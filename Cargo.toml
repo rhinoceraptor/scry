@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 aya = "0.16"
-# aya 0.16 depends on object 0.40. Matching it avoids building two versions.
+# aya 0.16 and aya-obj 0.6 both specifically depend on object 0.40
 object = { version = "0.40", default-features = false, features = ["std", "elf", "write"] }
 
 [dev-dependencies]

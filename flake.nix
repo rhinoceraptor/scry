@@ -63,6 +63,9 @@
             clippy
             rustfmt
             rust-analyzer
+            # llvm and bpftools are development dependencies only!!!
+            llvm
+            bpftools
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
