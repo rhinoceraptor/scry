@@ -1,12 +1,16 @@
-// TODO:COMMENT
+//! Source text and byte spans into it, for pointing errors at the script.
 
 use std::fmt;
 use std::ops::Range;
 
-// TODO:COMMENT
+/// The largest script we accept. Real scripts are a few lines, and the cap
+/// keeps every offset small enough to store in a `u32`.
 pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 
-// TODO:COMMENT
+/// A half-open byte range `start..end` into a [`Source`]'s text.
+///
+/// Spans are carried from the AST through the IR, so that errors from any
+/// stage, including the kernel verifier, can point back at the script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
     pub start: u32,
@@ -23,7 +27,8 @@ impl Span {
         }
     }
 
-    // TODO:COMMENT
+    /// Returns the smallest span covering both `self` and `other`, for building a
+    /// node's span from its first and last parts.
     pub fn to(self, other: Span) -> Span {
         Span {
             start: self.start.min(other.start),
@@ -36,17 +41,18 @@ impl Span {
     }
 }
 
-// TODO:COMMENT
+/// A script and the name to show for it in errors: `-e`, `stdin` or a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     name: String,
     text: String,
-    // TODO:COMMENT
+    /// Byte offset where each line begins, so [`Source::line_col`] can binary
+    /// search instead of rescanning the text.
     line_starts: Vec<usize>,
 }
 
 impl Source {
-    // TODO:COMMENT
+    /// Wraps `text`, refusing it if it is over [`MAX_SOURCE_BYTES`].
     pub fn new(name: impl Into<String>, text: impl Into<String>) -> Result<Source, SourceTooLarge> {
         let name = name.into();
         let text = text.into();
@@ -74,7 +80,11 @@ impl Source {
         &self.text
     }
 
-    // TODO:COMMENT
+    /// Returns the 1-based line and column of a byte offset. Columns count
+    /// characters, not bytes, so carets line up under non-ASCII text.
+    ///
+    /// Out-of-range offsets are clamped rather than panicking, because this
+    /// runs while reporting an error and must not cause another one.
     pub fn line_col(&self, offset: u32) -> (usize, usize) {
         let mut offset = (offset as usize).min(self.text.len());
         while !self.text.is_char_boundary(offset) {
@@ -86,7 +96,7 @@ impl Source {
         (line + 1, col + 1)
     }
 
-    // TODO:COMMENT
+    /// Returns the text of a 1-based line, without its line ending.
     pub fn line_text(&self, line: usize) -> &str {
         let start = self.line_starts[line - 1];
         let end = self
@@ -97,7 +107,7 @@ impl Source {
     }
 }
 
-// TODO:COMMENT
+/// The error from [`Source::new`] when a script is over [`MAX_SOURCE_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceTooLarge {
     pub name: String,

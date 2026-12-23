@@ -1,19 +1,25 @@
-// TODO:COMMENT
+//! Splits a script into tokens.
+//!
+//! The parser drives the lexer and picks what to read next: [`Lexer::next_token`]
+//! for ordinary tokens, and [`Lexer::probe_spec`] where a probe can start.
+//! Probe names such as `kprobe:vfs_*` don't follow the expression rules, and
+//! splitting the two this way means the lexer needs no modes.
 
 use super::diagnostic::{Code, Diagnostic};
 use super::span::{Source, Span};
 
-// TODO:COMMENT
+/// The kinds of token, with any value they carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Ident(String),
-    // TODO:COMMENT
+    /// `@name`, or `None` for the anonymous map `@`.
     Map(Option<String>),
-    // TODO:COMMENT
+    /// A scratch variable, `$name`. The name doesn't include the `$`.
     Var(String),
     Int(u64),
     Str(String),
-    // TODO:COMMENT
+    /// A whole probe such as `tracepoint:raw_syscalls:sys_enter`, as returned by
+    /// [`Lexer::probe_spec`]. The parser splits it at the colons.
     Probe(String),
 
     LBrace,
@@ -68,7 +74,7 @@ pub struct Token {
     pub span: Span,
 }
 
-// TODO:COMMENT
+/// Reads tokens from a [`Source`] one at a time, on the parser's request.
 pub struct Lexer<'a> {
     text: &'a str,
     pos: usize,
@@ -82,7 +88,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    // TODO:COMMENT
+    /// Skips whitespace and comments, then reads the next ordinary token.
+    /// Returns [`TokenKind::Eof`] at the end of input.
     pub fn next_token(&mut self) -> Result<Token, Diagnostic> {
         self.skip_trivia()?;
         let start = self.pos;
@@ -167,7 +174,9 @@ impl<'a> Lexer<'a> {
         Ok(self.token(kind, start))
     }
 
-    // TODO:COMMENT
+    /// Skips whitespace and comments, then reads a probe as one token. It ends at
+    /// the first character that can't be part of a probe, such as a space, `,`,
+    /// `/` or `{`. Returns [`TokenKind::Eof`] at the end of input.
     pub fn probe_spec(&mut self) -> Result<Token, Diagnostic> {
         self.skip_trivia()?;
         let start = self.pos;
@@ -190,7 +199,8 @@ impl<'a> Lexer<'a> {
         Ok(self.token(TokenKind::Probe(spec), start))
     }
 
-    // TODO:COMMENT
+    /// Skips whitespace and comments, plus a `#!` line at the very start of the
+    /// script so it can be run as an executable file.
     fn skip_trivia(&mut self) -> Result<(), Diagnostic> {
         if self.pos == 0 && self.text.starts_with("#!") {
             self.skip_line();
@@ -224,7 +234,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    // TODO:COMMENT
+    /// Reads a decimal or `0x` hex integer. `_` may separate digits, as in
+    /// `1_000_000`.
     fn integer(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
         let radix = if self.text[start..].starts_with("0x") || self.text[start..].starts_with("0X")
@@ -246,7 +257,9 @@ impl<'a> Lexer<'a> {
             .filter(|&c| c != '_')
             .collect();
 
-        // TODO:COMMENT
+        // A letter straight after the digits is an error, not a separate token, so
+        // `10ms` fails now and time suffixes can be added later without changing
+        // what existing scripts mean.
         if digits.is_empty() || self.peek().is_some_and(is_ident_continue) {
             while self.peek().is_some_and(is_ident_continue) {
                 self.pos += 1;
@@ -269,7 +282,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    // TODO:COMMENT
+    /// Reads a double-quoted string and processes its escapes. Strings can't
+    /// span lines, so a missing quote is reported on the line where it's missing.
     fn string(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
         self.pos += 1;
@@ -368,7 +382,9 @@ fn is_ident_continue(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
-// TODO:COMMENT
+/// Characters allowed in a probe: identifiers plus `:` between parts, `*` and
+/// `?` for wildcards, `.` for names like `foo.isra.0`, and `+`/`-` for offsets
+/// like `+0x10`.
 fn is_probe_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'*' | b'?' | b'+' | b'-')
 }

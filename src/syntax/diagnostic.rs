@@ -1,10 +1,12 @@
-// TODO:COMMENT
+//! Errors about a script, kept as data so the same error can be rendered for
+//! a terminal or sent as JSON.
 
 use std::fmt::Write as _;
 
 use super::span::{Source, Span};
 
-// TODO:COMMENT
+/// What kind of error a [`Diagnostic`] is. Each code has a stable name, so
+/// scripts and agents reading `--json` output can match on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Code {
     UnexpectedCharacter,
@@ -17,7 +19,7 @@ pub enum Code {
 }
 
 impl Code {
-    // TODO:COMMENT
+    /// The stable name of this code. Never change one once it has shipped.
     pub fn as_str(self) -> &'static str {
         match self {
             Code::UnexpectedCharacter => "unexpected-character",
@@ -31,7 +33,8 @@ impl Code {
     }
 }
 
-// TODO:COMMENT
+/// One error about a script: what went wrong, where, and optional notes
+/// on how to fix it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub code: Code,
@@ -55,7 +58,11 @@ impl Diagnostic {
         self
     }
 
-    // TODO:COMMENT
+    /// Formats this error for a terminal, rustc style: the message, the location,
+    /// the source line and carets under the span.
+    ///
+    /// Control characters in the source line are shown as spaces, so a script
+    /// can't send escape codes to the terminal through an error message.
     pub fn render(&self, source: &Source) -> String {
         let (line, col) = source.line_col(self.span.start);
         let text: String = source
@@ -64,7 +71,8 @@ impl Diagnostic {
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
 
-        // TODO:COMMENT
+        // Only underline the first line of a multi-line span, and always draw at
+        // least one caret, even for an empty span at the end of input.
         let line_len = text.chars().count();
         let span_len = source
             .text()
