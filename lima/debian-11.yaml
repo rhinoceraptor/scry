@@ -1,0 +1,11 @@
+# TODO:COMMENT
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/debian-11
+cpus: 2
+memory: 2GiB
+disk: 10GiB
+mounts: []
+containerd:
+  system: false
+  user: false

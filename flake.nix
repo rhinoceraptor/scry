@@ -29,6 +29,31 @@
         default = creeprs pkgs;
         # pkgsStatic builds against musl and links statically.
         static = creeprs pkgs.pkgsStatic;
+        # The unit test binary, linked statically so it runs in the test VMs.
+        # Run the privileged tests with `just vm-test`.
+        static-tests =
+          let
+            static = pkgs.pkgsStatic;
+            target = static.stdenv.hostPlatform.rust.rustcTarget;
+          in
+          (creeprs static).overrideAttrs (old: {
+            pname = "creeprs-static-tests";
+            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.jq ];
+            doCheck = false;
+            buildPhase = ''
+              runHook preBuild
+              cargo test --lib --release --offline --no-run --target ${target} \
+                --message-format=json > build.json
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p $out/bin
+              cp "$(jq -r 'select(.profile.test == true) | .executable' build.json)" \
+                $out/bin/creeprs-tests
+              runHook postInstall
+            '';
+          });
       });
 
       checks = forAllSystems (pkgs: {
@@ -63,6 +88,7 @@
             clippy
             rustfmt
             rust-analyzer
+            just
             # llvm and bpftools are development dependencies only!!!
             llvm
             bpftools
