@@ -1,0 +1,155 @@
+// TODO:COMMENT
+
+use std::fmt::Write as _;
+
+use super::span::{Source, Span};
+
+// TODO:COMMENT
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Code {
+    UnexpectedCharacter,
+    UnterminatedString,
+    UnterminatedComment,
+    InvalidEscape,
+    InvalidInteger,
+    IntegerTooLarge,
+    ExpectedProbe,
+}
+
+impl Code {
+    // TODO:COMMENT
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Code::UnexpectedCharacter => "unexpected-character",
+            Code::UnterminatedString => "unterminated-string",
+            Code::UnterminatedComment => "unterminated-comment",
+            Code::InvalidEscape => "invalid-escape",
+            Code::InvalidInteger => "invalid-integer",
+            Code::IntegerTooLarge => "integer-too-large",
+            Code::ExpectedProbe => "expected-probe",
+        }
+    }
+}
+
+// TODO:COMMENT
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: Code,
+    pub span: Span,
+    pub message: String,
+    pub notes: Vec<String>,
+}
+
+impl Diagnostic {
+    pub fn new(code: Code, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            code,
+            span,
+            message: message.into(),
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Diagnostic {
+        self.notes.push(note.into());
+        self
+    }
+
+    // TODO:COMMENT
+    pub fn render(&self, source: &Source) -> String {
+        let (line, col) = source.line_col(self.span.start);
+        let text: String = source
+            .line_text(line)
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+
+        // TODO:COMMENT
+        let line_len = text.chars().count();
+        let span_len = source
+            .text()
+            .get(self.span.range())
+            .unwrap_or_default()
+            .chars()
+            .take_while(|&c| c != '\n')
+            .count();
+        let carets = span_len.clamp(1, (line_len + 1).saturating_sub(col - 1).max(1));
+
+        let gutter = line.to_string().len();
+        let mut out = String::new();
+        let _ = writeln!(out, "error[{}]: {}", self.code.as_str(), self.message);
+        let _ = writeln!(
+            out,
+            "{:gutter$}--> {}:{line}:{col}",
+            "",
+            source.name().escape_debug()
+        );
+        let _ = writeln!(out, "{:gutter$} |", "");
+        let _ = writeln!(out, "{line} | {text}");
+        let _ = writeln!(
+            out,
+            "{:gutter$} | {:pad$}{}",
+            "",
+            "",
+            "^".repeat(carets),
+            pad = col - 1,
+        );
+        for note in &self.notes {
+            let _ = writeln!(out, "{:gutter$} = note: {note}", "");
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_the_line_and_carets() {
+        let source = Source::new("-e", "BEGIN {\n  x = \"abc\n}").unwrap();
+        let diag = Diagnostic::new(
+            Code::UnterminatedString,
+            Span::new(14, 18),
+            "string is missing its closing quote",
+        )
+        .with_note("strings can't span lines");
+        assert_eq!(
+            diag.render(&source),
+            "error[unterminated-string]: string is missing its closing quote\n \
+             --> -e:2:7\n  \
+             |\n\
+             2 |   x = \"abc\n  \
+             |       ^^^^\n  \
+             = note: strings can't span lines\n"
+        );
+    }
+
+    #[test]
+    fn points_at_the_end_of_input() {
+        let source = Source::new("-e", "BEGIN {").unwrap();
+        let diag = Diagnostic::new(Code::ExpectedProbe, Span::new(7, 7), "msg");
+        let rendered = diag.render(&source);
+        assert!(
+            rendered.ends_with("1 | BEGIN {\n  |        ^\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn survives_a_span_past_the_end() {
+        let source = Source::new("-e", "é").unwrap();
+        let diag = Diagnostic::new(Code::UnexpectedCharacter, Span::new(1, 40), "msg");
+        assert!(diag.render(&source).contains("1 | é\n"));
+    }
+
+    #[test]
+    fn replaces_control_characters_in_the_source_line() {
+        let source = Source::new("-e", "a\u{1b}[31mb $").unwrap();
+        let diag = Diagnostic::new(Code::UnexpectedCharacter, Span::new(8, 9), "msg");
+        let rendered = diag.render(&source);
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(rendered.contains("1 | a [31mb $\n"), "{rendered}");
+        assert!(rendered.contains("  |         ^\n"), "{rendered}");
+    }
+}

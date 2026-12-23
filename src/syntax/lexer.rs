@@ -1,0 +1,573 @@
+// TODO:COMMENT
+
+use super::diagnostic::{Code, Diagnostic};
+use super::span::{Source, Span};
+
+// TODO:COMMENT
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    Ident(String),
+    // TODO:COMMENT
+    Map(Option<String>),
+    // TODO:COMMENT
+    Var(String),
+    Int(u64),
+    Str(String),
+    // TODO:COMMENT
+    Probe(String),
+
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Semi,
+    Colon,
+    Question,
+    Dot,
+    Arrow,
+
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    Tilde,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
+    AndAnd,
+    OrOr,
+    EqEq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+
+    Assign,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    PlusPlus,
+    MinusMinus,
+
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+// TODO:COMMENT
+pub struct Lexer<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(source: &'a Source) -> Lexer<'a> {
+        Lexer {
+            text: source.text(),
+            pos: 0,
+        }
+    }
+
+    // TODO:COMMENT
+    pub fn next_token(&mut self) -> Result<Token, Diagnostic> {
+        self.skip_trivia()?;
+        let start = self.pos;
+        let Some(c) = self.peek() else {
+            return Ok(self.token(TokenKind::Eof, start));
+        };
+
+        if is_ident_start(c) {
+            let name = self.eat_ident();
+            return Ok(self.token(TokenKind::Ident(name), start));
+        }
+        if c.is_ascii_digit() {
+            return self.integer();
+        }
+        match c {
+            b'"' => return self.string(),
+            b'@' => {
+                self.pos += 1;
+                let name = self.peek().filter(|&c| is_ident_start(c));
+                let name = name.map(|_| self.eat_ident());
+                return Ok(self.token(TokenKind::Map(name), start));
+            }
+            b'$' => {
+                self.pos += 1;
+                if !self.peek().is_some_and(is_ident_continue) {
+                    return Err(Diagnostic::new(
+                        Code::UnexpectedCharacter,
+                        Span::new(start, self.pos),
+                        "`$` must be followed by a variable name, as in `$count`",
+                    ));
+                }
+                let name = self.eat_ident();
+                return Ok(self.token(TokenKind::Var(name), start));
+            }
+            _ => {}
+        }
+
+        let (kind, len) = match (c, self.peek_at(1), self.peek_at(2)) {
+            (b'<', Some(b'<'), _) => (TokenKind::Shl, 2),
+            (b'>', Some(b'>'), _) => (TokenKind::Shr, 2),
+            (b'<', Some(b'='), _) => (TokenKind::Le, 2),
+            (b'>', Some(b'='), _) => (TokenKind::Ge, 2),
+            (b'=', Some(b'='), _) => (TokenKind::EqEq, 2),
+            (b'!', Some(b'='), _) => (TokenKind::NotEq, 2),
+            (b'&', Some(b'&'), _) => (TokenKind::AndAnd, 2),
+            (b'|', Some(b'|'), _) => (TokenKind::OrOr, 2),
+            (b'-', Some(b'>'), _) => (TokenKind::Arrow, 2),
+            (b'+', Some(b'+'), _) => (TokenKind::PlusPlus, 2),
+            (b'-', Some(b'-'), _) => (TokenKind::MinusMinus, 2),
+            (b'+', Some(b'='), _) => (TokenKind::PlusAssign, 2),
+            (b'-', Some(b'='), _) => (TokenKind::MinusAssign, 2),
+            (b'*', Some(b'='), _) => (TokenKind::StarAssign, 2),
+            (b'/', Some(b'='), _) => (TokenKind::SlashAssign, 2),
+            (b'%', Some(b'='), _) => (TokenKind::PercentAssign, 2),
+            (b'{', _, _) => (TokenKind::LBrace, 1),
+            (b'}', _, _) => (TokenKind::RBrace, 1),
+            (b'(', _, _) => (TokenKind::LParen, 1),
+            (b')', _, _) => (TokenKind::RParen, 1),
+            (b'[', _, _) => (TokenKind::LBracket, 1),
+            (b']', _, _) => (TokenKind::RBracket, 1),
+            (b',', _, _) => (TokenKind::Comma, 1),
+            (b';', _, _) => (TokenKind::Semi, 1),
+            (b':', _, _) => (TokenKind::Colon, 1),
+            (b'?', _, _) => (TokenKind::Question, 1),
+            (b'.', _, _) => (TokenKind::Dot, 1),
+            (b'+', _, _) => (TokenKind::Plus, 1),
+            (b'-', _, _) => (TokenKind::Minus, 1),
+            (b'*', _, _) => (TokenKind::Star, 1),
+            (b'/', _, _) => (TokenKind::Slash, 1),
+            (b'%', _, _) => (TokenKind::Percent, 1),
+            (b'!', _, _) => (TokenKind::Bang, 1),
+            (b'~', _, _) => (TokenKind::Tilde, 1),
+            (b'&', _, _) => (TokenKind::Amp, 1),
+            (b'|', _, _) => (TokenKind::Pipe, 1),
+            (b'^', _, _) => (TokenKind::Caret, 1),
+            (b'<', _, _) => (TokenKind::Lt, 1),
+            (b'>', _, _) => (TokenKind::Gt, 1),
+            (b'=', _, _) => (TokenKind::Assign, 1),
+            _ => return Err(self.unexpected_character()),
+        };
+        self.pos += len;
+        Ok(self.token(kind, start))
+    }
+
+    // TODO:COMMENT
+    pub fn probe_spec(&mut self) -> Result<Token, Diagnostic> {
+        self.skip_trivia()?;
+        let start = self.pos;
+        if self.peek().is_none() {
+            return Ok(self.token(TokenKind::Eof, start));
+        }
+        while self.peek().is_some_and(is_probe_char) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            let c = self.text[start..].chars().next().unwrap_or_default();
+            return Err(Diagnostic::new(
+                Code::ExpectedProbe,
+                Span::new(start, start + c.len_utf8()),
+                format!("expected a probe, found {c:?}"),
+            )
+            .with_note("a probe looks like `tracepoint:raw_syscalls:sys_enter`"));
+        }
+        let spec = self.text[start..self.pos].to_string();
+        Ok(self.token(TokenKind::Probe(spec), start))
+    }
+
+    // TODO:COMMENT
+    fn skip_trivia(&mut self) -> Result<(), Diagnostic> {
+        if self.pos == 0 && self.text.starts_with("#!") {
+            self.skip_line();
+        }
+        loop {
+            match (self.peek(), self.peek_at(1)) {
+                (Some(c), _) if c.is_ascii_whitespace() => self.pos += 1,
+                (Some(b'/'), Some(b'/')) => self.skip_line(),
+                (Some(b'/'), Some(b'*')) => {
+                    let start = self.pos;
+                    match self.text[start + 2..].find("*/") {
+                        Some(end) => self.pos = start + 2 + end + 2,
+                        None => {
+                            return Err(Diagnostic::new(
+                                Code::UnterminatedComment,
+                                Span::new(start, start + 2),
+                                "comment is missing its closing `*/`",
+                            ));
+                        }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn skip_line(&mut self) {
+        match self.text[self.pos..].find('\n') {
+            Some(end) => self.pos += end + 1,
+            None => self.pos = self.text.len(),
+        }
+    }
+
+    // TODO:COMMENT
+    fn integer(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        let radix = if self.text[start..].starts_with("0x") || self.text[start..].starts_with("0X")
+        {
+            self.pos += 2;
+            16
+        } else {
+            10
+        };
+        let digits_start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|c| c == b'_' || (c as char).is_digit(radix))
+        {
+            self.pos += 1;
+        }
+        let digits: String = self.text[digits_start..self.pos]
+            .chars()
+            .filter(|&c| c != '_')
+            .collect();
+
+        // TODO:COMMENT
+        if digits.is_empty() || self.peek().is_some_and(is_ident_continue) {
+            while self.peek().is_some_and(is_ident_continue) {
+                self.pos += 1;
+            }
+            let span = Span::new(start, self.pos);
+            return Err(Diagnostic::new(
+                Code::InvalidInteger,
+                span,
+                format!("invalid integer {:?}", &self.text[span.range()]),
+            ));
+        }
+
+        match u64::from_str_radix(&digits, radix) {
+            Ok(value) => Ok(self.token(TokenKind::Int(value), start)),
+            Err(_) => Err(Diagnostic::new(
+                Code::IntegerTooLarge,
+                Span::new(start, self.pos),
+                "integer doesn't fit in 64 bits",
+            )),
+        }
+    }
+
+    // TODO:COMMENT
+    fn string(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        self.pos += 1;
+        let mut value = String::new();
+        loop {
+            let Some(c) = self.text[self.pos..].chars().next() else {
+                return Err(self.unterminated_string(start));
+            };
+            match c {
+                '"' => {
+                    self.pos += 1;
+                    return Ok(self.token(TokenKind::Str(value), start));
+                }
+                '\n' => return Err(self.unterminated_string(start)),
+                '\\' => {
+                    let escape_start = self.pos;
+                    self.pos += 1;
+                    let Some(escaped) = self.text[self.pos..].chars().next() else {
+                        return Err(self.unterminated_string(start));
+                    };
+                    self.pos += escaped.len_utf8();
+                    value.push(match escaped {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '0' => '\0',
+                        '\\' => '\\',
+                        '"' => '"',
+                        _ => {
+                            return Err(Diagnostic::new(
+                                Code::InvalidEscape,
+                                Span::new(escape_start, self.pos),
+                                format!("unknown escape sequence {:?}", format!("\\{escaped}")),
+                            )
+                            .with_note(r#"the escapes are \n, \t, \r, \0, \\ and \""#));
+                        }
+                    });
+                }
+                _ => {
+                    self.pos += c.len_utf8();
+                    value.push(c);
+                }
+            }
+        }
+    }
+
+    fn unterminated_string(&self, start: usize) -> Diagnostic {
+        let end = self.text[start..]
+            .find('\n')
+            .map_or(self.text.len(), |n| start + n);
+        Diagnostic::new(
+            Code::UnterminatedString,
+            Span::new(start, end),
+            "string is missing its closing quote",
+        )
+    }
+
+    fn unexpected_character(&self) -> Diagnostic {
+        let c = self.text[self.pos..].chars().next().unwrap_or_default();
+        Diagnostic::new(
+            Code::UnexpectedCharacter,
+            Span::new(self.pos, self.pos + c.len_utf8()),
+            format!("unexpected character {c:?}"),
+        )
+    }
+
+    fn eat_ident(&mut self) -> String {
+        let start = self.pos;
+        while self.peek().is_some_and(is_ident_continue) {
+            self.pos += 1;
+        }
+        self.text[start..self.pos].to_string()
+    }
+
+    fn token(&self, kind: TokenKind, start: usize) -> Token {
+        Token {
+            kind,
+            span: Span::new(start, self.pos),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.peek_at(0)
+    }
+
+    fn peek_at(&self, n: usize) -> Option<u8> {
+        self.text.as_bytes().get(self.pos + n).copied()
+    }
+}
+
+fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+fn is_ident_continue(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+// TODO:COMMENT
+fn is_probe_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'*' | b'?' | b'+' | b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TokenKind::*;
+    use super::*;
+
+    fn lex(text: &str) -> Result<Vec<TokenKind>, Diagnostic> {
+        let source = Source::new("-e", text).unwrap();
+        let mut lexer = Lexer::new(&source);
+        let mut kinds = Vec::new();
+        loop {
+            let token = lexer.next_token()?;
+            if token.kind == Eof {
+                return Ok(kinds);
+            }
+            kinds.push(token.kind);
+        }
+    }
+
+    fn lex_err(text: &str) -> Diagnostic {
+        lex(text).expect_err("lexing should have failed")
+    }
+
+    fn ident(name: &str) -> TokenKind {
+        Ident(name.to_string())
+    }
+
+    #[test]
+    fn lexes_the_milestone_one_body() {
+        assert_eq!(
+            lex("{ @[comm] = count(); }").unwrap(),
+            [
+                LBrace,
+                Map(None),
+                LBracket,
+                ident("comm"),
+                RBracket,
+                Assign,
+                ident("count"),
+                LParen,
+                RParen,
+                Semi,
+                RBrace,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_maps_and_variables() {
+        assert_eq!(
+            lex("@ @bytes $x $1").unwrap(),
+            [
+                Map(None),
+                Map(Some("bytes".to_string())),
+                Var("x".to_string()),
+                Var("1".to_string()),
+            ]
+        );
+        assert_eq!(lex_err("$ x").code, Code::UnexpectedCharacter);
+    }
+
+    #[test]
+    fn operators_take_the_longest_match() {
+        assert_eq!(
+            lex("a<<=b->c != !d ++ +").unwrap(),
+            [
+                ident("a"),
+                Shl,
+                Assign,
+                ident("b"),
+                Arrow,
+                ident("c"),
+                NotEq,
+                Bang,
+                ident("d"),
+                PlusPlus,
+                Plus,
+            ]
+        );
+    }
+
+    #[test]
+    fn lexes_integers() {
+        assert_eq!(
+            lex("0 42 1_000 0x1F 0XfF 18446744073709551615").unwrap(),
+            [Int(0), Int(42), Int(1000), Int(31), Int(255), Int(u64::MAX)]
+        );
+        assert_eq!(lex_err("18446744073709551616").code, Code::IntegerTooLarge);
+        let err = lex_err("x = 10ms");
+        assert_eq!(err.code, Code::InvalidInteger);
+        assert_eq!(err.span, Span::new(4, 8));
+        assert_eq!(lex_err("0x").code, Code::InvalidInteger);
+        assert_eq!(lex_err("0xfg").code, Code::InvalidInteger);
+    }
+
+    #[test]
+    fn lexes_strings_and_escapes() {
+        assert_eq!(
+            lex(r#""a\tb\n\"q\" \\ é""#).unwrap(),
+            [Str("a\tb\n\"q\" \\ é".to_string())]
+        );
+        assert_eq!(lex(r#""""#).unwrap(), [Str(String::new())]);
+    }
+
+    #[test]
+    fn reports_bad_strings() {
+        let err = lex_err("x = \"abc\ny\"");
+        assert_eq!(err.code, Code::UnterminatedString);
+        assert_eq!(err.span, Span::new(4, 8));
+        assert_eq!(lex_err("\"abc").code, Code::UnterminatedString);
+        assert_eq!(lex_err("\"abc\\").code, Code::UnterminatedString);
+
+        let err = lex_err(r#""a\qb""#);
+        assert_eq!(err.code, Code::InvalidEscape);
+        assert_eq!(err.span, Span::new(2, 4));
+    }
+
+    #[test]
+    fn skips_comments_and_a_shebang() {
+        assert_eq!(
+            lex("#!/usr/bin/env creeprs\na // one\n/* two\n */ b").unwrap(),
+            [ident("a"), ident("b")]
+        );
+        let err = lex_err("a /* never closed");
+        assert_eq!(err.code, Code::UnterminatedComment);
+        assert_eq!(err.span, Span::new(2, 4));
+    }
+
+    #[test]
+    fn rejects_unknown_characters_without_echoing_them_raw() {
+        let err = lex_err("a \u{1b} b");
+        assert_eq!(err.code, Code::UnexpectedCharacter);
+        assert_eq!(err.span, Span::new(2, 3));
+        assert!(!err.message.contains('\u{1b}'), "{:?}", err.message);
+
+        let err = lex_err("é");
+        assert_eq!(err.span, Span::new(0, 2));
+    }
+
+    #[test]
+    fn spans_cover_each_token() {
+        let source = Source::new("-e", "  @x = 0x10;").unwrap();
+        let mut lexer = Lexer::new(&source);
+        let spans: Vec<_> = std::iter::from_fn(|| {
+            let token = lexer.next_token().unwrap();
+            (token.kind != Eof).then_some(token.span)
+        })
+        .collect();
+        assert_eq!(
+            spans,
+            [
+                Span::new(2, 4),
+                Span::new(5, 6),
+                Span::new(7, 11),
+                Span::new(11, 12),
+            ]
+        );
+    }
+
+    fn probes(text: &str) -> Vec<String> {
+        let source = Source::new("-e", text).unwrap();
+        let mut lexer = Lexer::new(&source);
+        let mut specs = Vec::new();
+        loop {
+            match lexer.probe_spec().unwrap().kind {
+                Probe(spec) => specs.push(spec),
+                Eof => return specs,
+                other => panic!("probe_spec returned {other:?}"),
+            }
+            // Step over what separates probes, the way the parser will.
+            let next = lexer.next_token().unwrap();
+            if next.kind != Comma {
+                return specs;
+            }
+        }
+    }
+
+    #[test]
+    fn reads_probe_specs() {
+        assert_eq!(
+            probes("tracepoint:raw_syscalls:sys_enter /pid != 0/"),
+            ["tracepoint:raw_syscalls:sys_enter"]
+        );
+        assert_eq!(
+            probes("kprobe:vfs_*,kprobe:foo.isra.0+0x10 {"),
+            ["kprobe:vfs_*", "kprobe:foo.isra.0+0x10"]
+        );
+        assert_eq!(probes("BEGIN{"), ["BEGIN"]);
+        assert_eq!(probes("  // nothing\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn reports_a_missing_probe() {
+        let source = Source::new("-e", "  { x }").unwrap();
+        let err = Lexer::new(&source).probe_spec().unwrap_err();
+        assert_eq!(err.code, Code::ExpectedProbe);
+        assert_eq!(err.span, Span::new(2, 3));
+    }
+}
