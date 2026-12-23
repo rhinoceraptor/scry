@@ -1,4 +1,7 @@
-# TODO:COMMENT
+# Build, test and VM recipes. Run `just` to list them.
+#
+# The VM recipes take a VM name matching a file in lima/, for example
+# `just vm-run debian-11`. Never run privileged traces on the host.
 
 default_vm := "debian-13"
 
@@ -26,7 +29,7 @@ static:
 static-tests:
     nix build .#static-tests -o result-tests
 
-# TODO:COMMENT
+# Create a test VM from lima/<vm>.yaml (doesn't boot it)
 vm-create vm=default_vm:
     limactl create --tty=false --name=creeprs-{{vm}} lima/{{vm}}.yaml
 
@@ -42,16 +45,16 @@ vm-delete vm=default_vm:
 vm-shell vm=default_vm:
     limactl shell --workdir /tmp creeprs-{{vm}}
 
-# TODO:COMMENT
+# Show the VM's kernel, architecture and whether it has BTF
 vm-info vm=default_vm:
     limactl shell --workdir /tmp creeprs-{{vm}} sh -c 'uname -mr; ls -l /sys/kernel/btf/vmlinux'
 
-# TODO:COMMENT
+# Build the static binary, copy it into the VM and run count-syscalls as root
 vm-run vm=default_vm seconds="5": static
     limactl copy result/bin/creeprs creeprs-{{vm}}:/tmp/creeprs
     limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs count-syscalls {{seconds}}
 
-# TODO:COMMENT
+# Build the static test binary, copy it into the VM and run the #[ignore] root tests
 vm-test vm=default_vm: static-tests
     limactl copy result-tests/bin/creeprs-tests creeprs-{{vm}}:/tmp/creeprs-tests
     limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs-tests --ignored --test-threads=1

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 
 use creeprs::runtime::{MAX_DURATION, count_tracepoint};
 
-// TODO:COMMENT
+/// How long `count-syscalls` runs when no duration is given.
 const DEFAULT_SECONDS: u64 = 5;
 
 fn main() -> Result<()> {

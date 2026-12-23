@@ -1,4 +1,6 @@
-// TODO:COMMENT
+//! Builds an in-memory ELF object from a [`Program`], laid out the way
+//! `aya::Ebpf::load` expects: a `license` section, a `maps` section of legacy
+//! map definitions, and the program's instructions in a `tracepoint` section.
 
 use std::ffi::CStr;
 
@@ -11,20 +13,33 @@ use object::{
 use crate::codegen::insn::{INSN_SIZE, Insn};
 use crate::codegen::{MapDef, Program};
 
-// TODO:COMMENT
+/// The license string embedded in every generated program.
+///
+/// The kernel only lets a program call GPL-only helpers (such as
+/// `bpf_probe_read_kernel` and the ring buffer helpers) if its license is one
+/// of the strings in `include/linux/license.h`. `"MPL-2.0"` isn't on that
+/// list, but `"Dual MPL/GPL"` is, and it matches the tool's own license.
 pub const LICENSE: &CStr = c"Dual MPL/GPL";
 
-// TODO:COMMENT
+/// The section that holds the program. aya picks the program type from the
+/// section name, and a bare `tracepoint` means "attach it yourself", which
+/// is what the runtime does.
 const PROGRAM_SECTION: &str = "tracepoint";
 
-// TODO:COMMENT
+/// Encodes `program` and its maps into ELF bytes that `aya::Ebpf::load` accepts.
+///
+/// # Panics
+///
+/// Panics if an instruction refers to a map that `program.maps` doesn't have.
+/// That's a codegen bug, not a user error.
 pub fn build_object(program: &Program) -> Result<Vec<u8>, object::write::Error> {
     let mut obj = Object::new(BinaryFormat::Elf, Architecture::Bpf, Endianness::Little);
 
     let license = obj.add_section(Vec::new(), b"license".to_vec(), SectionKind::Data);
     obj.append_section_data(license, LICENSE.to_bytes_with_nul(), 1);
 
-    // TODO:COMMENT
+    // One symbol per map, in the same order as `program.maps`, so that
+    // `MapId(n)` can find its symbol at `map_symbols[n]`.
     let mut map_symbols = Vec::new();
     if !program.maps.is_empty() {
         let maps = obj.add_section(Vec::new(), b"maps".to_vec(), SectionKind::Data);
@@ -66,7 +81,11 @@ pub fn build_object(program: &Program) -> Result<Vec<u8>, object::write::Error> 
         flags: SymbolFlags::None,
     });
 
-    // TODO:COMMENT
+    // Each `LoadMap` gets a relocation pointing at its map's symbol. aya
+    // replaces it with the map's fd at load time. Relocation offsets count
+    // 8-byte slots, and `LoadMap` takes up two of them, so track the slot
+    // rather than the instruction index. The addend must stay 0, because
+    // object stores REL addends in the instruction bytes.
     let mut slot = 0;
     for insn in &program.insns {
         if let Insn::LoadMap { map, .. } = insn {
@@ -95,7 +114,8 @@ pub fn build_object(program: &Program) -> Result<Vec<u8>, object::write::Error> 
     obj.write()
 }
 
-// TODO:COMMENT
+/// Encodes `map` as a legacy `struct bpf_map_def`: seven little-endian `u32`
+/// fields, which is what aya expects to find in the `maps` section.
 fn legacy_map_def(map: &MapDef) -> Vec<u8> {
     let MapDef {
         name: _,
@@ -135,7 +155,7 @@ mod tests {
     use super::*;
     use crate::codegen::count_program;
 
-    // TODO:COMMENT
+    // Helpers shared by the tests below.
 
     fn count_object() -> Vec<u8> {
         build_object(&count_program()).expect("building the count program's ELF failed")

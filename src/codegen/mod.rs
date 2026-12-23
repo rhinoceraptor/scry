@@ -7,7 +7,7 @@ use insn::{BpfHelperFunction, Insn, MapId, Reg, Size};
 pub struct Program {
     pub name: String,
     pub insns: Vec<Insn>,
-    /// MapId(n) refers to maps[n]
+    /// `MapId(n)` refers to `maps[n]`
     pub maps: Vec<MapDef>,
 }
 

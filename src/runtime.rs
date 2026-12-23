@@ -1,4 +1,5 @@
-// TODO:COMMENT
+//! Loads generated programs into the kernel, attaches them and reads their
+//! results back. For now this is only the Milestone 0 count program.
 
 use std::thread;
 use std::time::Duration;
@@ -11,10 +12,16 @@ use aya::programs::TracePoint;
 use crate::codegen::count_program;
 use crate::elf::build_object;
 
-// TODO:COMMENT
+/// The longest a single run may last. Every run is bounded, so this is a hard
+/// cap rather than a default.
 pub const MAX_DURATION: Duration = Duration::from_secs(60);
 
-// TODO:COMMENT
+/// Counts how many times the tracepoint `category:name` fires during
+/// `duration`, using the program from [`count_program`].
+///
+/// The program detaches when this returns or the process exits, because the
+/// tracepoint link is tied to a file descriptor. Needs root, or `CAP_BPF` and
+/// `CAP_PERFMON`.
 pub fn count_tracepoint(category: &str, name: &str, duration: Duration) -> Result<u64> {
     anyhow::ensure!(
         duration <= MAX_DURATION,
