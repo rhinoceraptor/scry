@@ -1,0 +1,16 @@
+[package]
+name = "creeprs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+aya = "0.16"
+# aya 0.16 depends on object 0.40. Matching it avoids building two versions.
+object = { version = "0.40", default-features = false, features = ["std", "elf", "write"] }
+
+[dev-dependencies]
+aya-obj = "0.6"
