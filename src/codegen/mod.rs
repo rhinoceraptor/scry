@@ -46,7 +46,7 @@ pub fn count_program() -> Program {
         max_entries: 1,
     }];
 
-    /// Demo program instructions
+    // Demo program instructions
     let insns = vec![
         Insn::MovReg {
             dst: Reg::R6,
