@@ -1,0 +1,2277 @@
+
+use std::cell::RefCell;
+
+use super::*;
+use crate::syntax::parser::parse;
+
+// A target with a fixed set of tracepoints, which records each lookup.
+struct FakeTarget {
+    tracepoints: Vec<(&'static str, &'static str)>,
+    unknown: bool,
+    lookups: RefCell<Vec<String>>,
+    btf: crate::btf::Btf,
+}
+
+// A few kernel functions, with types as Linux has them, shortened.
+fn fake_btf() -> crate::btf::Btf {
+    let mut b = crate::btf::builder::Builder::new();
+    let int = b.int("int", 4, true);
+    let long = b.int("long", 8, true);
+    let ulong = b.int("long unsigned int", 8, false);
+    let char = b.int("char", 1, true);
+    let bool = b.int("_Bool", 1, false);
+    let size_t = b.typedef("size_t", ulong);
+    let ssize_t = b.typedef("ssize_t", long);
+    let loff_t = b.typedef("loff_t", long);
+    let u32_ = b.int("unsigned int", 4, false);
+    let u16_ = b.int("unsigned short", 2, false);
+    let u64_ = b.int("long long unsigned int", 8, false);
+    let uchar = b.int("unsigned char", 1, false);
+    let uchar_ptr = b.ptr(uchar);
+    let cchar_ptr = b.ptr(uchar_ptr);
+    let _ = cchar_ptr;
+    // struct qstr { union { struct { u32 hash; u32 len; }; u64 hash_len; };
+    //               const unsigned char *name; }
+    let hash_len = b.composite("", 8, false, &[("hash", u32_, 0, 0), ("len", u32_, 32, 0)]);
+    let anon = b.composite(
+        "",
+        8,
+        true,
+        &[("", hash_len, 0, 0), ("hash_len", u64_, 0, 0)],
+    );
+    let qstr = b.composite(
+        "qstr",
+        16,
+        false,
+        &[("", anon, 0, 0), ("name", uchar_ptr, 64, 0)],
+    );
+    let iname = b.array(uchar, 32);
+    let dentry = b.composite(
+        "dentry",
+        96,
+        false,
+        &[
+            ("d_flags", u32_, 0, 0),
+            ("d_name", qstr, 256, 0),
+            ("d_iname", iname, 448, 0),
+        ],
+    );
+    let dentry_ptr = b.ptr(dentry);
+    let vfsmount = b.fwd("vfsmount");
+    let vfsmount_ptr = b.ptr(vfsmount);
+    let path = b.composite(
+        "path",
+        16,
+        false,
+        &[("mnt", vfsmount_ptr, 0, 0), ("dentry", dentry_ptr, 64, 0)],
+    );
+    let inode = b.composite(
+        "inode",
+        72,
+        false,
+        &[("i_mode", u16_, 0, 0), ("i_ino", ulong, 512, 0)],
+    );
+    let inode_ptr = b.ptr(inode);
+    let ops = b.fwd("file_operations");
+    let ops_ptr = b.ptr(ops);
+    let file = b.composite(
+        "file",
+        48,
+        false,
+        &[
+            ("f_flags", int, 0, 0),
+            ("f_path", path, 64, 0),
+            ("f_inode", inode_ptr, 192, 0),
+            ("f_op", ops_ptr, 256, 0),
+            ("f_mode", u32_, 320, 3),
+        ],
+    );
+    let file_ptr = b.ptr(file);
+    b.function("get_file", &[("fd", int)], file_ptr);
+    let char_ptr = b.ptr(char);
+    let loff_ptr = b.ptr(loff_t);
+    let rw = [
+        ("file", file_ptr),
+        ("buf", char_ptr),
+        ("count", size_t),
+        ("pos", loff_ptr),
+    ];
+    b.function("vfs_read", &rw, ssize_t);
+    b.function("vfs_write", &rw, ssize_t);
+    b.function("do_exit", &[("code", long)], 0);
+    let many: Vec<(&str, u32)> = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+        .iter()
+        .map(|n| (*n, int))
+        .collect();
+    b.function("many_args", &many, int);
+    let ts = b.composite(
+        "timespec64",
+        16,
+        false,
+        &[("tv_sec", long, 0, 0), ("tv_nsec", long, 64, 0)],
+    );
+    b.function("by_value", &[("ts", ts)], bool);
+    b.function("unnamed", &[("", int)], int);
+    // task_struct points to itself, so its pointer comes first.
+    let pid_t = b.typedef("pid_t", int);
+    let task_ptr = b.next_id() + 1;
+    let task_ptr = b.ptr(task_ptr);
+    b.composite(
+        "task_struct",
+        32,
+        false,
+        &[
+            ("pid", pid_t, 0, 0),
+            ("tgid", pid_t, 32, 0),
+            ("real_parent", task_ptr, 64, 0),
+        ],
+    );
+    crate::btf::Btf::parse(&b.build()).unwrap()
+}
+
+impl FakeTarget {
+    fn new() -> FakeTarget {
+        FakeTarget {
+            tracepoints: vec![
+                ("raw_syscalls", "sys_enter"),
+                ("sched", "sched_switch"),
+                ("syscalls", "sys_enter_openat"),
+                ("sched", "sched_process_exec"),
+                ("sched", "sched_wakeup"),
+            ],
+            unknown: false,
+            lookups: RefCell::new(Vec::new()),
+            btf: fake_btf(),
+        }
+    }
+}
+
+// Format files as Linux 6.12 has them, shortened.
+fn fake_format(name: &str) -> &'static str {
+    match name {
+        "sys_enter" => {
+            "\tfield:long id;\toffset:8;\tsize:8;\tsigned:1;
+\tfield:unsigned long args[6];\toffset:16;\tsize:48;\tsigned:0;"
+        }
+        "sched_switch" => {
+            "\tfield:char prev_comm[16];\toffset:8;\tsize:16;\tsigned:0;
+\tfield:pid_t prev_pid;\toffset:24;\tsize:4;\tsigned:1;
+\tfield:char next_comm[16];\toffset:40;\tsize:16;\tsigned:0;
+\tfield:pid_t next_pid;\toffset:56;\tsize:4;\tsigned:1;"
+        }
+        "sys_enter_openat" => {
+            "\tfield:int dfd;\toffset:16;\tsize:8;\tsigned:0;
+\tfield:const char * filename;\toffset:24;\tsize:8;\tsigned:0;"
+        }
+        "sched_process_exec" => {
+            "\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;
+\tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;"
+        }
+        "sched_wakeup" => {
+            "\tfield:char comm[16];\toffset:8;\tsize:16;\tsigned:0;
+\tfield:pid_t pid;\toffset:24;\tsize:4;\tsigned:1;"
+        }
+        _ => "",
+    }
+}
+
+impl Target for FakeTarget {
+    fn tracepoint(&self, category: &str, name: &str) -> Lookup {
+        self.lookups.borrow_mut().push(format!("{category}:{name}"));
+        if self.unknown {
+            Lookup::Unknown("permission denied".to_string())
+        } else if self.tracepoints.contains(&(category, name)) {
+            Lookup::Found(fake_format(name).to_string())
+        } else {
+            Lookup::Missing
+        }
+    }
+
+    fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
+        if self.unknown {
+            return Err("permission denied".to_string());
+        }
+        let mut list: Vec<_> = self
+            .tracepoints
+            .iter()
+            .map(|(c, n)| (c.to_string(), n.to_string()))
+            .collect();
+        list.sort();
+        Ok(list)
+    }
+
+    fn btf(&self) -> Result<&crate::btf::Btf, String> {
+        if self.unknown {
+            return Err("permission denied".to_string());
+        }
+        Ok(&self.btf)
+    }
+
+    fn user_functions(
+        &self,
+        name: &str,
+    ) -> Result<(std::path::PathBuf, crate::symbols::SymbolTable), String> {
+        match name {
+            "/bin/fake" | "fake" => Ok((
+                "/bin/fake".into(),
+                crate::symbols::SymbolTable::fake(&[
+                    ("main", 0x401000),
+                    ("readline", 0x402000),
+                    ("read_history", 0x403000),
+                    ("elsewhere", 0x900000),
+                ]),
+            )),
+            _ => Err(format!("can't open {name}: No such file or directory")),
+        }
+    }
+}
+
+fn check_with(text: &str, target: &FakeTarget) -> Result<Checked, Diagnostic> {
+    let source = Source::new("-e", text).unwrap();
+    let script = parse(&source).unwrap_or_else(|d| panic!("{}", d.render(&source)));
+    check(&source, &script, target)
+}
+
+fn check_ok(text: &str) -> TypedScript {
+    let source = Source::new("-e", text).unwrap();
+    match check_with(text, &FakeTarget::new()) {
+        Ok(checked) => {
+            assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+            checked.script
+        }
+        Err(d) => panic!("{}", d.render(&source)),
+    }
+}
+
+fn check_err(text: &str) -> Diagnostic {
+    check_with(text, &FakeTarget::new()).expect_err("checking should have failed")
+}
+
+const SYS_ENTER: &str = "tracepoint:raw_syscalls:sys_enter";
+
+// The first key of the first update in the first block.
+fn first_key(script: &TypedScript) -> &TypedExpr {
+    match &script.blocks[0].stmts[0] {
+        TypedStmt::Update { keys, value, .. } => keys.first().or(value.as_ref()).unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn types_kernel_function_arguments() {
+    let script = check_ok("kprobe:vfs_read { @[args.count] = count(); }");
+    assert_eq!(
+        script.blocks[0].attach,
+        [AttachPoint::Function {
+            function: "vfs_read".to_string(),
+            probe: FunctionProbe::Kprobe,
+            span: Span::new(0, 15)
+        }]
+    );
+    let key = first_key(&script);
+    assert_eq!(
+        key.kind,
+        TypedExprKind::Arg {
+            offset: crate::arch::arg_offset(2).unwrap(),
+            size: 8
+        }
+    );
+    assert_eq!(key.ty, Type::U64);
+    // Pointers are addresses; `str()` reads kernel memory.
+    let script = check_ok("kprobe:vfs_read { @[args.file, str(args.buf)] = count(); }");
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(keys[0].ty, Type::U64);
+    assert!(matches!(
+        keys[1].kind,
+        TypedExprKind::ReadStr { user: false, .. }
+    ));
+    // Unnamed parameters are numbered.
+    check_ok("kprobe:unnamed { @[args.arg0] = count(); }");
+}
+
+#[test]
+fn types_return_values() {
+    let script = check_ok("kretprobe:vfs_read { @ = sum(retval); }");
+    assert_eq!(script.blocks[0].attach[0].name(), "kretprobe:vfs_read");
+    let value = first_key(&script);
+    assert_eq!(
+        value.kind,
+        TypedExprKind::Arg {
+            offset: crate::arch::RETVAL_OFFSET,
+            size: 8
+        }
+    );
+    assert_eq!(value.ty, Type::I64);
+    let bool = check_ok("kretprobe:by_value { @[retval] = count(); }");
+    assert_eq!(
+        first_key(&bool).kind,
+        TypedExprKind::Arg {
+            offset: crate::arch::RETVAL_OFFSET,
+            size: 1
+        }
+    );
+}
+
+#[test]
+fn explains_what_kernel_probes_cant_see() {
+    for (text, code, message) in [
+        (
+            "kretprobe:vfs_read { @[args.count] = count(); }",
+            Code::ProbeUnverified,
+            "can't read the arguments of kretprobe `vfs_read`: a kretprobe can't see the arguments",
+        ),
+        (
+            "kprobe:vfs_read { @[retval] = count(); }",
+            Code::Unsupported,
+            "kprobe `vfs_read` has no `retval`: only kretprobe, fexit and uretprobe blocks have `retval`",
+        ),
+        (
+            "kretprobe:do_exit { @[retval] = count(); }",
+            Code::Unsupported,
+            "kretprobe `do_exit` has no `retval`: `do_exit` returns nothing",
+        ),
+        (
+            "kprobe:vfs_read { @[args.nope] = count(); }",
+            Code::UnknownName,
+            "kprobe `vfs_read` has no argument `nope`",
+        ),
+        (
+            "kprobe:many_args { @[args.i] = count(); }",
+            Code::Unsupported,
+            "`args.i` is `int`, and arguments passed on the stack aren't supported yet",
+        ),
+        (
+            "kprobe:by_value { @[args.ts] = count(); }",
+            Code::Unsupported,
+            "`args.ts` is `struct timespec64`, and structs passed by value aren't supported yet",
+        ),
+        (
+            "kprobe:nope { }",
+            Code::ProbeNotFound,
+            "kernel function `nope` doesn't exist on this host",
+        ),
+        (
+            "kprobe:nope* { }",
+            Code::ProbeNotFound,
+            "no kernel function on this host matches `kprobe:nope*`",
+        ),
+        (
+            "kprobe:vfs_read, tracepoint:sched:sched_switch { }",
+            Code::InvalidProbe,
+            "a block's probes must all be of one kind, but this is a tracepoint and `kprobe:vfs_read` is a kprobe",
+        ),
+        (
+            "kprobe:vfs_read, kretprobe:vfs_read { }",
+            Code::InvalidProbe,
+            "a block's probes must all be of one kind",
+        ),
+        (
+            "kprobe:a:b { }",
+            Code::InvalidProbe,
+            "`kprobe:a:b` isn't a valid kprobe",
+        ),
+        (
+            "BEGIN { printf(\"%d\\n\", retval); }",
+            Code::Unsupported,
+            "`retval` describes the traced event",
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+        assert!(err.message.starts_with(message), "{text}: {}", err.message);
+    }
+}
+
+// A load of `size` bytes at `ptr + offset`.
+fn load(ptr: TypedExprKind, offset: u32, size: u32) -> TypedExprKind {
+    TypedExprKind::Load {
+        ptr: Box::new(TypedExpr {
+            kind: ptr,
+            ty: Type::U64,
+            span: Span::new(0, 0),
+        }),
+        offset,
+        size,
+        user: false,
+    }
+}
+
+// Compares expressions without their spans.
+fn shape(kind: &TypedExprKind) -> String {
+    let text = format!("{kind:?}");
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("span: Span") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        rest = &rest[rest.find('}').unwrap() + 1..];
+    }
+    out + rest
+}
+
+#[test]
+fn reads_members_of_kernel_structs() {
+    let file = TypedExprKind::Arg {
+        offset: crate::arch::arg_offset(0).unwrap(),
+        size: 8,
+    };
+    let key = |text: &str| {
+        let script = check_ok(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
+        let key = first_key(&script);
+        (shape(&key.kind), key.ty)
+    };
+    // Through two pointers: the inode, then its number.
+    let ino = (shape(&load(load(file.clone(), 24, 8), 64, 8)), Type::U64);
+    assert_eq!(key("args.file->f_inode->i_ino"), ino);
+    // `.` follows pointers too.
+    assert_eq!(key("args.file.f_inode.i_ino"), ino);
+    // An embedded struct adds its offset: f_path at 8, dentry at 8 in it;
+    // then d_name at 32, and len at 4 inside its anonymous union.
+    let dentry = load(file.clone(), 16, 8);
+    assert_eq!(
+        key("args.file->f_path.dentry->d_name.len"),
+        (shape(&load(dentry.clone(), 36, 4)), Type::U64)
+    );
+    assert_eq!(key("args.file->f_inode->i_mode").1, Type::U64);
+    assert_eq!(key("args.file->f_flags").1, Type::I64);
+    // A char array is a string, read from the kernel.
+    let script = check_ok("kprobe:vfs_read { @[args.file->f_path.dentry->d_iname] = count(); }");
+    let iname = first_key(&script);
+    assert_eq!(iname.ty, Type::Str { len: 32 });
+    let TypedExprKind::ReadStr { ptr, user: false } = &iname.kind else {
+        panic!("{iname:?}")
+    };
+    assert!(matches!(
+        &ptr.kind,
+        TypedExprKind::Binary {
+            op: BinaryOp::Add,
+            ..
+        }
+    ));
+    // str() of a pointer member.
+    let script =
+        check_ok("kprobe:vfs_read { @[str(args.file->f_path.dentry->d_name.name)] = count(); }");
+    let name = first_key(&script);
+    assert_eq!(
+        name.ty,
+        Type::Str {
+            len: DEFAULT_STR_LEN
+        }
+    );
+    let TypedExprKind::ReadStr { ptr, user: false } = &name.kind else {
+        panic!("{name:?}")
+    };
+    assert_eq!(shape(&ptr.kind), shape(&load(dentry, 40, 8)));
+    // And of the return value.
+    check_ok(
+        "kretprobe:get_file { @[retval->f_flags, str(retval->f_path.dentry->d_name.name)] = count(); }",
+    );
+}
+
+#[test]
+fn types_trampoline_arguments_and_return_values() {
+    let context = TypedExprKind::Context;
+    let key = |text: &str| {
+        let script = check_ok(text);
+        let key = first_key(&script);
+        (shape(&key.kind), key.ty)
+    };
+    // vfs_read(struct file *file, char *buf, size_t count, loff_t *pos):
+    // each argument has a slot, and the return value follows them.
+    assert_eq!(
+        key("fentry:vfs_read { @[args.count] = count(); }"),
+        (shape(&load(context.clone(), 16, 8)), Type::U64)
+    );
+    assert_eq!(
+        key("fexit:vfs_read { @[retval] = count(); }"),
+        (shape(&load(context.clone(), 32, 8)), Type::I64)
+    );
+    assert_eq!(
+        key("fexit:vfs_read { @[args.file->f_inode->i_ino] = count(); }"),
+        (
+            shape(&load(load(load(context, 0, 8), 24, 8), 64, 8)),
+            Type::U64
+        )
+    );
+    let err = check_err("fentry:vfs_read { @[retval] = count(); }");
+    assert!(
+        err.message
+            .contains("only kretprobe, fexit and uretprobe blocks"),
+        "{}",
+        err.message
+    );
+    let err = check_err("kretprobe:vfs_read { @[args.count] = count(); }");
+    assert!(err.message.contains("fexit can"), "{}", err.message);
+}
+
+#[test]
+fn checks_each_trampoline_against_its_own_function() {
+    // retval is ssize_t in one and a pointer in the other.
+    let text = "fexit:vfs_read, fexit:get_file { @[retval] = count(); exit(); @x = count(); }";
+    let source = Source::new("-e", text).unwrap();
+    let script = parse(&source).unwrap();
+    let checked = check(&source, &script, &FakeTarget::new()).unwrap();
+    assert_eq!(checked.script.blocks.len(), 2);
+    assert_eq!(checked.script.maps[0].key, [Type::I64]);
+    // The unreachable statement is reported once, not once per probe.
+    assert_eq!(checked.warnings.len(), 1, "{:?}", checked.warnings);
+}
+
+#[test]
+fn gives_each_trampoline_its_own_program() {
+    let script = check_ok("fentry:vfs_* { @[comm] = count(); }");
+    assert!(script.blocks.len() > 1);
+    assert!(script.blocks.iter().all(|b| b.attach.len() == 1));
+    let script = check_ok("kprobe:vfs_* { @[comm] = count(); }");
+    assert_eq!(script.blocks.len(), 1);
+}
+
+#[test]
+fn types_user_function_arguments() {
+    let script = check_ok("uprobe:fake:readline { @[args.arg1, str(args.arg0)] = count(); }");
+    assert_eq!(
+        script.blocks[0].attach,
+        [AttachPoint::User {
+            binary: "/bin/fake".to_string(),
+            symbol: "readline".to_string(),
+            offset: 0x2000,
+            ret: false,
+            span: Span::new(0, 20),
+        }]
+    );
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(
+        keys[0].kind,
+        TypedExprKind::Arg {
+            offset: crate::arch::arg_offset(1).unwrap(),
+            size: 8
+        }
+    );
+    assert_eq!(keys[0].ty, Type::U64);
+    assert!(matches!(
+        keys[1].kind,
+        TypedExprKind::ReadStr { user: true, .. }
+    ));
+    // A wildcard matches each function.
+    let script = check_ok("uretprobe:/bin/fake:read* { @[probe, retval] = count(); }");
+    let names: Vec<String> = script.blocks.iter().map(|b| b.attach[0].name()).collect();
+    assert_eq!(
+        names,
+        [
+            "uretprobe:/bin/fake:readline",
+            "uretprobe:/bin/fake:read_history"
+        ]
+    );
+    let script = check_ok("uretprobe:fake:readline { @[str(retval)] = count(); }");
+    assert!(matches!(
+        first_key(&script).kind,
+        TypedExprKind::ReadStr { user: true, .. }
+    ));
+}
+
+#[test]
+fn warns_about_busy_probes() {
+    let warned = |text: &str| {
+        let script = check_ok(text);
+        busy_probe_warnings(&script)
+            .into_iter()
+            .map(|w| w.message)
+            .collect::<Vec<_>>()
+    };
+    let found = warned("tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("`tracepoint:raw_syscalls:sys_enter` can fire"),
+        "{found:?}"
+    );
+    assert!(warned("tracepoint:raw_syscalls:sys_enter /pid == 1/ { @ = count(); }").is_empty());
+    assert!(warned("kprobe:vfs_read { @ = count(); }").is_empty());
+    // A pair's start is checked; its end can't have a predicate.
+    assert_eq!(
+        warned("pair x[tid] = tracepoint:raw_syscalls:sys_enter -> tracepoint:sched:sched_switch")
+            .len(),
+        1
+    );
+    assert!(warned("pair x[tid] = tracepoint:raw_syscalls:sys_enter /pid == 1/ -> tracepoint:sched:sched_switch").is_empty());
+}
+
+#[test]
+fn checks_pair_probes() {
+    let err = check_err("pair x[tid] = kprobe:vfs_read -> kprobe:vfs_read x:end { @ = count(); }");
+    assert_eq!(err.code, Code::InvalidPair);
+    assert!(
+        err.message.contains("starts and ends at `kprobe:vfs_read`"),
+        "{}",
+        err.message
+    );
+    // Overlapping wildcards are caught after expansion.
+    let err = check_err("pair x[tid] = kprobe:vfs_* -> kprobe:vfs_write");
+    assert!(
+        err.message.contains("`kprobe:vfs_write`"),
+        "{}",
+        err.message
+    );
+
+    let warnings = |text: &str| check_with(text, &FakeTarget::new()).unwrap().warnings;
+    let found = warnings("pair x[tid] = kprobe:vfs_* -> kretprobe:vfs_* x:end { @ = count(); }");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].code, Code::AmbiguousPair);
+    // Naming the function in the key matches each with its own return.
+    check_ok(
+        "pair x[tid, func] = kprobe:vfs_* -> kretprobe:vfs_* x:end { @[probe] = hist(x.ns); }",
+    );
+
+    let found = warnings(
+        "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read
+             x:end /pid == 1/ { exit(); } x:end { exit(); } x:end { @ = count(); }",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].code, Code::UnreachableCode);
+    assert!(
+        found[0].message.contains("earlier `x:end`"),
+        "{}",
+        found[0].message
+    );
+
+    let err =
+        check_err("pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read y:end { @ = count(); }");
+    assert_eq!(err.code, Code::UnknownName);
+    assert_eq!(err.message, "there is no pair called `y`");
+    assert_eq!(err.notes, ["the pairs are `x`"]);
+    // `kprobe:end` is still a kprobe.
+    assert_ne!(
+        check_err("kprobe:end { @ = count(); }").code,
+        Code::UnknownName
+    );
+}
+
+#[test]
+fn keeps_strings_in_pairs() {
+    let script = check_ok(
+        "pair x[tid] = kprobe:vfs_read with { name = comm } -> kretprobe:vfs_read
+             x:end { @[x.name] = count(); }",
+    );
+    assert_eq!(script.pairs[0].capture_types, [Type::Str { len: 16 }]);
+    assert_eq!(script.maps[0].key, [Type::Str { len: 16 }]);
+    let err = check_err("pair x[tid] = kprobe:vfs_read with { s = kstack } -> kretprobe:vfs_read");
+    assert!(
+        err.message.contains("can't keep a stack"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn follows_kept_pointers() {
+    let script = check_ok(
+        "pair x[tid] = kprobe:vfs_read with { f = args.file, n = args.count } -> kretprobe:vfs_read
+             x:end { @[str(x.f->f_path.dentry->d_name.name)] = sum(x.n); }",
+    );
+    assert_eq!(script.maps[0].key, [Type::Str { len: 64 }]);
+    let err = check_err(
+        "pair x[tid] = kprobe:vfs_read with { n = args.count } -> kretprobe:vfs_read
+             x:end { @ = sum(x.n->f_pos); }",
+    );
+    assert!(
+        err.message.starts_with("`x.n` has no kernel type"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn checks_pairs() {
+    let script = check_ok(
+        "pair read[tid] = kprobe:vfs_read with { bytes = args.count } -> kretprobe:vfs_read
+             tracepoint:raw_syscalls:sys_enter { @x = 1; }
+             read:end /read.ns > 1000/ { $us = read.ns / 1000; @us[comm] = hist($us); }
+             read:end { $us = read.bytes; @bytes = sum($us); }",
+    );
+    assert_eq!(
+        script.pairs,
+        [PairInfo {
+            name: "read".to_string(),
+            key: vec![Type::U64],
+            captures: vec!["bytes".to_string()],
+            capture_types: vec![Type::U64],
+            nested: false,
+            handlers: 2,
+            start: vec!["kprobe:vfs_read".to_string()],
+            end: vec!["kretprobe:vfs_read".to_string()],
+            span: script.pairs[0].span,
+        }]
+    );
+    // The start where the pair is declared, the end where its last
+    // handler is.
+    let kinds: Vec<&str> = script.blocks.iter().map(|b| b.attach[0].kind()).collect();
+    assert_eq!(kinds, ["kprobe", "tracepoint", "kretprobe"]);
+    let TypedStmt::PairEnd { vars, handlers, .. } = &script.blocks[2].stmts[0] else {
+        panic!("{:?}", script.blocks[2].stmts)
+    };
+    assert_eq!(handlers.len(), 2);
+    // ns, bytes, then each handler's own $us.
+    assert_eq!(vars, &[0, 1]);
+    assert_eq!(script.blocks[2].vars.len(), 4);
+    // Keys on each probe, with strings padded to the longer one.
+    let script = check_ok(
+        "pair x = tracepoint:sched:sched_wakeup[args.comm] -> tracepoint:sched:sched_switch[args.next_comm]",
+    );
+    assert_eq!(script.pairs[0].key, [Type::Str { len: 16 }]);
+    let script = check_ok(
+        "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read interval:s:5 { print(open(x)); }",
+    );
+    assert!(matches!(
+        script.blocks.last().unwrap().stmts[..],
+        [TypedStmt::PrintOpen { pair: 0, .. }]
+    ));
+    for (text, code, message) in [
+        (
+            "pair x = kprobe:a -> kprobe:b",
+            Code::InvalidPair,
+            "needs a key",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read[tid] -> kretprobe:vfs_read",
+            Code::InvalidPair,
+            "not both",
+        ),
+        (
+            "pair x = kprobe:vfs_read[tid] -> kretprobe:vfs_read",
+            Code::InvalidPair,
+            "both need one",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read pair x[tid] = kprobe:vfs_write -> kretprobe:vfs_write",
+            Code::InvalidPair,
+            "already a pair",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read with { ns = 1 } -> kretprobe:vfs_read",
+            Code::InvalidPair,
+            "two values called `ns`",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read x:start { }",
+            Code::InvalidProbe,
+            "`x:end`",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read x:end { @ = hist(x.bytes); }",
+            Code::UnknownName,
+            "has no `bytes`",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read kprobe:vfs_write { @ = hist(x.ns); }",
+            Code::Unsupported,
+            "only be read in `x:end`",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read[comm]",
+            Code::InvalidPair,
+            "not both",
+        ),
+        (
+            "pair x = kprobe:vfs_read[tid] -> kretprobe:vfs_read[comm]",
+            Code::MapKeyMismatch,
+            "at one probe but",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read x:end { $a = 1; } x:end { @ = sum($a); }",
+            Code::UnsetVariable,
+            "`$a`",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read END { print(open(y)); }",
+            Code::UnknownName,
+            "no pair called `y`",
+        ),
+        (
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read kprobe:vfs_write { print(open(x)); }",
+            Code::Unsupported,
+            "BEGIN, END and interval",
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+        assert!(
+            err.message.contains(message) || err.notes.iter().any(|n| n.contains(message)),
+            "{text}: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn substitutes_script_arguments() {
+    let check_params = |text: &str, params: &[&str]| {
+        let source = Source::new("-e", text).unwrap();
+        let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+        check_with_params(
+            &source,
+            &parse(&source).unwrap(),
+            &FakeTarget::new(),
+            &params,
+        )
+    };
+    let checked = check_params(
+            "tracepoint:raw_syscalls:sys_enter /pid == $1 && comm == str($2) && $# == 3/ { @[$3] = count(); }",
+            &["42", "bash", "-0x10"],
+        )
+        .unwrap();
+    let key = first_key(&checked.script);
+    assert_eq!(
+        (&key.kind, key.ty),
+        (&TypedExprKind::Int(-16i64 as u64), Type::I64)
+    );
+    let predicate = checked.script.blocks[0].predicate.as_ref().unwrap();
+    let mut constants = Vec::new();
+    let mut block = checked.script.blocks[0].clone();
+    for_each_expr(&mut block, &mut |e| {
+        if let TypedExprKind::Int(_) | TypedExprKind::Str(_) = e.kind {
+            constants.push(e.kind.clone());
+        }
+    });
+    assert!(constants.contains(&TypedExprKind::Int(42)), "{predicate:?}");
+    assert!(constants.contains(&TypedExprKind::Str(b"bash".to_vec())));
+    assert!(constants.contains(&TypedExprKind::Int(3)));
+    for (text, params, code, message) in [
+        (
+            "BEGIN { printf(\"%d\\n\", $2); }",
+            &["1"][..],
+            Code::MissingArgument,
+            "only 1 argument was given",
+        ),
+        (
+            "BEGIN { printf(\"%d\\n\", $1); }",
+            &[][..],
+            Code::MissingArgument,
+            "no arguments were given",
+        ),
+        (
+            "BEGIN { printf(\"%d\\n\", $1); }",
+            &["abc"][..],
+            Code::TypeMismatch,
+            "isn't an integer",
+        ),
+        (
+            "BEGIN { $1 = 2; }",
+            &["1"][..],
+            Code::TypeMismatch,
+            "can't be set",
+        ),
+    ] {
+        let err = check_params(text, params).unwrap_err();
+        assert_eq!(err.code, code, "{text}");
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
+fn casts_integers_and_pointers() {
+    // Integer casts are masks and shifts, so the constant evaluator
+    // gives their results.
+    for (text, value) in [
+        ("(u8)0x1ff", 0xff),
+        ("(u32)-1", 0xffff_ffff),
+        ("(s8)0xff", u64::MAX),
+        ("(int16)0x8000", 0xffff_ffff_ffff_8000),
+        ("(s32)0x7fffffff", 0x7fff_ffff),
+        ("(u64)-1", u64::MAX),
+    ] {
+        let script = check_ok(&format!(
+            "tracepoint:raw_syscalls:sys_enter /{text} == 0/ {{ }}"
+        ));
+        let TypedExprKind::Binary { lhs, .. } = &script.blocks[0].predicate.as_ref().unwrap().kind
+        else {
+            panic!()
+        };
+        assert_eq!(evaluate(lhs, &[]), value, "{text}");
+    }
+    let script = check_ok("tracepoint:raw_syscalls:sys_enter { @[(s8)pid, (u16)pid] = count(); }");
+    assert_eq!(script.maps[0].key, [Type::I64, Type::U64]);
+    // A struct cast reads members through BTF.
+    let script = check_ok("kprobe:vfs_read { @[((struct file *)args.buf)->f_flags] = count(); }");
+    assert!(matches!(
+        first_key(&script).kind,
+        TypedExprKind::Load {
+            size: 4,
+            user: false,
+            ..
+        }
+    ));
+    let err = check_err("kprobe:vfs_read { @[((struct nope *)args.buf)->x] = count(); }");
+    assert_eq!(err.code, Code::UnknownName);
+    let err = check_err("uprobe:fake:main { @[((struct file *)args.arg0)->f_flags] = count(); }");
+    assert_eq!(err.code, Code::Unsupported);
+    assert!(err.message.contains("user memory"), "{}", err.message);
+}
+
+#[test]
+fn keeps_and_reads_map_values() {
+    let script = check_ok(
+        "tracepoint:raw_syscalls:sys_enter { @start[tid] = nsecs; @last = pid; }
+             tracepoint:sched:sched_switch /@start[tid] != 0/ {
+                 @us = hist((nsecs - @start[tid]) / 1000);
+                 delete(@start[tid]);
+             }",
+    );
+    assert_eq!(script.maps[0].value, MapValue::Value { signed: false });
+    assert_eq!(script.maps[0].value.name(), "uint");
+    assert_eq!(script.maps[1].value, MapValue::Value { signed: false });
+    let predicate = script.blocks[1].predicate.as_ref().unwrap();
+    let TypedExprKind::Binary { lhs, .. } = &predicate.kind else {
+        panic!("{predicate:?}")
+    };
+    assert!(matches!(&lhs.kind, TypedExprKind::MapRead { map: MapId(0), keys } if keys.len() == 1));
+    // Assigning a signed value makes the map signed.
+    let script =
+        check_ok("tracepoint:raw_syscalls:sys_enter { @x[pid] = @x[pid] + 1; @x[pid] = pid; }");
+    assert_eq!(script.maps[0].value, MapValue::Value { signed: true });
+    for (text, code, message) in [
+        (
+            "tracepoint:raw_syscalls:sys_enter { @n = count(); @x = @n; }",
+            Code::Unsupported,
+            "each CPU keeps apart",
+        ),
+        (
+            "tracepoint:raw_syscalls:sys_enter { @x = @nope; }",
+            Code::UnknownName,
+            "unknown map `@nope`",
+        ),
+        (
+            "tracepoint:raw_syscalls:sys_enter { @x[pid] = 1; @y = @x[@x[pid]]; }",
+            Code::Unsupported,
+            "another map",
+        ),
+        (
+            "tracepoint:raw_syscalls:sys_enter { @x = comm; }",
+            Code::Unsupported,
+            "only hold integers",
+        ),
+        (
+            "tracepoint:raw_syscalls:sys_enter { @x = 1; @x = count(); }",
+            Code::MapValueMismatch,
+            "assigned values",
+        ),
+        (
+            "tracepoint:raw_syscalls:sys_enter { @x = 1; } END { printf(\"%d\\n\", @x); }",
+            Code::Unsupported,
+            "print()",
+        ),
+        ("BEGIN { @x = 1; }", Code::Unsupported, "kernel probes"),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}");
+        assert!(
+            err.message.contains(message) || err.notes.iter().any(|n| n.contains(message)),
+            "{text}: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn checks_time_and_identity_builtins() {
+    let script = check_ok(
+        "tracepoint:raw_syscalls:sys_enter { @[uid, gid, cgroup, nsecs / 1000, elapsed] = count(); }",
+    );
+    let keys: Vec<_> = match &script.blocks[0].stmts[0] {
+        TypedStmt::Update { keys, .. } => keys.iter().map(|k| k.ty).collect(),
+        other => panic!("{other:?}"),
+    };
+    // A literal is signed, so the division is too.
+    assert_eq!(
+        keys,
+        [Type::U64, Type::U64, Type::U64, Type::I64, Type::U64]
+    );
+    // Userspace blocks have the time, but nothing about a task.
+    check_ok("BEGIN { printf(\"%d %d\\n\", nsecs, elapsed); }");
+    assert_eq!(
+        check_err("BEGIN { printf(\"%d\\n\", uid); }").code,
+        Code::Unsupported
+    );
+    assert_eq!(
+        check_err("END { printf(\"%d\\n\", ppid); }").code,
+        Code::Unsupported
+    );
+    // func is the function's name, as a string, one block per function.
+    let script = check_ok("kprobe:vfs_read, kprobe:vfs_write { @[func] = count(); }");
+    assert_eq!(script.blocks.len(), 2);
+    assert_eq!(
+        first_key(&script).kind,
+        TypedExprKind::Str(b"vfs_read".to_vec())
+    );
+    assert_eq!(
+        check_err("tracepoint:raw_syscalls:sys_enter { @[func] = count(); }").code,
+        Code::Unsupported
+    );
+}
+
+#[test]
+fn reads_ppid_and_curtask_members_through_btf() {
+    let script = check_ok("tracepoint:raw_syscalls:sys_enter { @[ppid, curtask->pid] = count(); }");
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    // ppid: curtask->real_parent, then ->tgid of that.
+    let TypedExprKind::Load { ptr, size: 4, .. } = &keys[0].kind else {
+        panic!("{:?}", keys[0])
+    };
+    let TypedExprKind::Load { ptr, size: 8, .. } = &ptr.kind else {
+        panic!("{ptr:?}")
+    };
+    assert_eq!(ptr.kind, TypedExprKind::Builtin(Builtin::CurTask));
+    assert!(matches!(keys[1].kind, TypedExprKind::Load { size: 4, .. }));
+    assert_eq!(keys[0].ty, Type::I64);
+}
+
+#[test]
+fn types_usdt_arguments() {
+    let script = check_ok(
+        "usdt:fake:app:start { @[args.arg0, args.arg1, args.arg2, args.arg3] = count(); }",
+    );
+    // Each site is a block, since its arguments are in other places.
+    assert_eq!(script.blocks.len(), 2);
+    let keys = |block: &TypedBlock| match &block.stmts[0] {
+        TypedStmt::Update { keys, .. } => keys.clone(),
+        other => panic!("{other:?}"),
+    };
+    let first = keys(&script.blocks[0]);
+    assert_eq!(
+        first[0].kind,
+        TypedExprKind::Arg {
+            offset: crate::arch::register_offset("rdi").unwrap(),
+            size: 8
+        }
+    );
+    assert_eq!(
+        (&first[1].kind, first[1].ty),
+        (
+            &TypedExprKind::Arg {
+                offset: crate::arch::register_offset("esi").unwrap(),
+                size: 4
+            },
+            Type::I64
+        )
+    );
+    assert!(
+        matches!(
+            &first[2].kind,
+            TypedExprKind::Load { offset, size: 8, user: true, .. } if *offset == -8i32 as u32
+        ),
+        "{:?}",
+        first[2]
+    );
+    assert_eq!(first[3].kind, TypedExprKind::Int(7));
+    let second = keys(&script.blocks[1]);
+    assert_eq!(
+        second[0].kind,
+        TypedExprKind::Arg {
+            offset: crate::arch::register_offset("rax").unwrap(),
+            size: 8
+        }
+    );
+    assert_eq!(
+        script.blocks[0].attach[0].name(),
+        "usdt:/bin/fake:app:start"
+    );
+    // str() of a pointer in memory reads user memory through it.
+    let script = check_ok("usdt:fake:app:other { @[str(args.arg0)] = count(); }");
+    let TypedExprKind::ReadStr { ptr, user: true } = &first_key(&script).kind else {
+        panic!()
+    };
+    assert!(matches!(ptr.kind, TypedExprKind::Load { user: true, .. }));
+    // A semaphore is refused by name, and left out of a wildcard.
+    let err = check_err("usdt:fake:app:guarded { @ = count(); }");
+    assert_eq!(err.code, Code::Unsupported);
+    assert!(err.message.contains("semaphore"), "{}", err.message);
+    let source = Source::new("-e", "usdt:fake:app:* { @ = count(); }").unwrap();
+    let checked = check(&source, &parse(&source).unwrap(), &FakeTarget::new()).unwrap();
+    assert_eq!(checked.script.blocks.len(), 3);
+    assert_eq!(checked.warnings[0].code, Code::Unsupported);
+    let err = check_err("usdt:fake:nope { @ = count(); }");
+    assert_eq!(err.code, Code::ProbeNotFound);
+}
+
+#[test]
+fn explains_what_user_probes_cant_see() {
+    for (text, code, message) in [
+        (
+            "uprobe:fake:nope { @ = count(); }",
+            Code::ProbeNotFound,
+            "/bin/fake has no function matching `nope`",
+        ),
+        (
+            "uprobe:nothing:main { @ = count(); }",
+            Code::ProbeNotFound,
+            "can't use `nothing`",
+        ),
+        (
+            "uprobe:fake { @ = count(); }",
+            Code::InvalidProbe,
+            "`uprobe:fake` isn't a valid uprobe",
+        ),
+        (
+            "uprobe:fake:elsewhere { @ = count(); }",
+            Code::ProbeNotFound,
+            "`elsewhere` in /bin/fake isn't in a part of the file that is loaded",
+        ),
+        (
+            "uretprobe:fake:main { @[args.arg0] = count(); }",
+            Code::ProbeUnverified,
+            "can't read the arguments of uretprobe `main`",
+        ),
+        (
+            "uprobe:fake:main { @[retval] = count(); }",
+            Code::Unsupported,
+            "uprobe `main` has no `retval`",
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+        assert!(err.message.starts_with(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
+fn keeps_stacks_to_map_keys() {
+    let script = check_ok("profile:hz:99 { @[kstack, ustack, comm] = count(); }");
+    assert_eq!(
+        script.maps[0].key,
+        [
+            Type::Stack { user: false },
+            Type::Stack { user: true },
+            Type::Str { len: COMM_LEN }
+        ]
+    );
+    for text in [
+        "profile:hz:99 { printf(\"%d\\n\", kstack); }",
+        "profile:hz:99 { $s = ustack; }",
+        "profile:hz:99 /kstack == kstack/ { @ = count(); }",
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, Code::TypeMismatch, "{text}");
+        assert!(
+            err.message
+                .ends_with("can only be a map key, as in `@[kstack] = count()`")
+                || err
+                    .message
+                    .ends_with("can only be a map key, as in `@[ustack] = count()`"),
+            "{text}: {}",
+            err.message
+        );
+    }
+    let err = check_err("profile:hz:99 { @ = sum(kstack); }");
+    assert_eq!(err.code, Code::TypeMismatch);
+    let err = check_err("BEGIN { @[kstack] = count(); }");
+    assert_eq!(err.code, Code::Unsupported, "{}", err.message);
+}
+
+#[test]
+fn reads_profile_rates() {
+    let rate = |text: &str| {
+        let script = check_ok(&format!("{text} {{ @[cpu] = count(); }}"));
+        assert_eq!(
+            first_key(&script).kind,
+            TypedExprKind::Builtin(Builtin::Cpu)
+        );
+        match &script.blocks[0].attach[..] {
+            [point @ AttachPoint::Profile { rate, .. }] => (*rate, point.name()),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        rate("profile:hz:99"),
+        (ProfileRate::Hz(99), "profile:hz:99".to_string())
+    );
+    assert_eq!(
+        rate("profile:99hz"),
+        (ProfileRate::Hz(99), "profile:hz:99".to_string())
+    );
+    assert_eq!(
+        rate("profile:ms:10"),
+        (ProfileRate::Period(10_000_000), "profile:ms:10".to_string())
+    );
+    assert_eq!(
+        rate("profile:us:1500"),
+        (
+            ProfileRate::Period(1_500_000),
+            "profile:us:1500".to_string()
+        )
+    );
+    assert_eq!(rate("profile:2s").1, "profile:s:2");
+    for (text, message) in [
+        (
+            "profile:hz:5000",
+            "a profile probe can fire 1 to 1000 times",
+        ),
+        ("profile:hz:0", "a profile probe can fire 1 to 1000 times"),
+        (
+            "profile:us:10",
+            "a profile probe's period must be between 1ms and 1h",
+        ),
+        ("profile:m:1", "unknown profile unit `m`"),
+        ("profile", "`profile` isn't a valid profile probe"),
+    ] {
+        let err = check_err(&format!("{text} {{ @ = count(); }}"));
+        assert_eq!(err.code, Code::InvalidProbe, "{text}");
+        assert!(err.message.starts_with(message), "{text}: {}", err.message);
+    }
+    let err = check_err("profile:hz:99 { @[args.x] = count(); }");
+    assert!(err.message.contains("no arguments"), "{}", err.message);
+    let err = check_err("BEGIN { printf(\"%d\\n\", cpu); }");
+    assert_eq!(err.code, Code::Unsupported, "{}", err.message);
+}
+
+#[test]
+fn explains_struct_access_errors() {
+    for (text, code, message) in [
+        (
+            "args.file->f_path",
+            Code::TypeMismatch,
+            "this is `struct path`; pick a member, as in `.mnt`",
+        ),
+        (
+            "args.file->nope",
+            Code::UnknownName,
+            "`struct file` has no member `nope`",
+        ),
+        (
+            "args.file->f_path->dentry",
+            Code::TypeMismatch,
+            "`->` needs a pointer, but this is `struct path`; use `.`",
+        ),
+        (
+            "args.count.x",
+            Code::TypeMismatch,
+            "this is `size_t`, which has no members",
+        ),
+        (
+            "args.file->f_mode",
+            Code::Unsupported,
+            "`f_mode` is a bitfield",
+        ),
+        (
+            "args.file->f_op->read",
+            Code::TypeMismatch,
+            "`struct file_operations` isn't defined in this kernel's BTF",
+        ),
+        (
+            "str(args.file->f_flags)",
+            Code::TypeMismatch,
+            "`str()` needs a pointer, but this is `int`",
+        ),
+        ("args->file", Code::TypeMismatch, "`args` isn't a pointer"),
+    ] {
+        let err = check_err(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+        assert!(err.message.starts_with(message), "{text}: {}", err.message);
+    }
+    let err = check_err("tracepoint:sched:sched_switch { @[args.prev_pid.x] = count(); }");
+    assert_eq!(err.code, Code::Unsupported);
+    assert!(
+        err.message.contains("has no kernel type"),
+        "{}",
+        err.message
+    );
+    let err = check_err("kprobe:vfs_read { @[args.file->nope] = count(); }");
+    assert!(
+        err.notes[0].starts_with("its members are f_flags, f_path, f_inode"),
+        "{:?}",
+        err.notes
+    );
+}
+
+#[test]
+fn expands_kernel_function_wildcards() {
+    let script = check_ok("kprobe:vfs_* { @[probe, args.count] = count(); }");
+    let names: Vec<String> = script
+        .blocks
+        .iter()
+        .flat_map(|b| &b.attach)
+        .map(AttachPoint::name)
+        .collect();
+    assert_eq!(names, ["kprobe:vfs_read", "kprobe:vfs_write"]);
+    // `probe` split the block in two.
+    assert_eq!(script.blocks.len(), 2);
+    assert_eq!(
+        first_key(&script).kind,
+        TypedExprKind::Str(b"kprobe:vfs_read".to_vec())
+    );
+}
+
+#[test]
+fn warns_when_kernel_functions_cant_be_checked() {
+    let mut target = FakeTarget::new();
+    target.unknown = true;
+    let checked = check_with("kprobe:vfs_read { @ = count(); }", &target).unwrap();
+    assert_eq!(checked.warnings[0].code, Code::ProbeUnverified);
+    let err = check_with("kprobe:vfs_* { @ = count(); }", &target).unwrap_err();
+    assert_eq!(err.code, Code::ProbeUnverified);
+}
+
+#[test]
+fn checks_the_milestone_one_script() {
+    let script = check_ok(&format!("{SYS_ENTER} /pid != 0/ {{ @[comm] = count(); }}"));
+    assert_eq!(
+        script.maps,
+        [MapInfo {
+            name: None,
+            key: vec![Type::Str { len: COMM_LEN }],
+            value: MapValue::Count,
+            span: Span::new(47, 54),
+        }]
+    );
+    let block = &script.blocks[0];
+    assert_eq!(
+        block.attach,
+        [AttachPoint::Tracepoint {
+            category: "raw_syscalls".to_string(),
+            name: "sys_enter".to_string(),
+            span: Span::new(0, 33),
+        }]
+    );
+    let predicate = block.predicate.as_ref().unwrap();
+    let TypedExprKind::Binary { op, lhs, rhs } = &predicate.kind else {
+        panic!("{predicate:?}");
+    };
+    assert_eq!(*op, BinaryOp::Ne);
+    assert_eq!(lhs.kind, TypedExprKind::Builtin(Builtin::Pid));
+    assert_eq!(rhs.kind, TypedExprKind::Int(0));
+    let [TypedStmt::Update { map, keys, .. }] = block.stmts.as_slice() else {
+        panic!("{:?}", block.stmts);
+    };
+    assert_eq!(*map, MapId(0));
+    assert_eq!(keys[0].kind, TypedExprKind::Builtin(Builtin::Comm));
+}
+
+#[test]
+fn shares_maps_between_statements_and_blocks() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @a[pid] = count(); @b = count(); }}\n\
+             tracepoint:sched:sched_switch {{ @a[tid + 1] = count(); }}"
+    ));
+    let names: Vec<_> = script.maps.iter().map(MapInfo::display_name).collect();
+    assert_eq!(names, ["@a", "@b"]);
+    assert_eq!(script.maps[1].key, []);
+    let TypedStmt::Update { map, .. } = &script.blocks[1].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(*map, MapId(0));
+}
+
+#[test]
+fn reports_map_key_mismatches() {
+    let err = check_err(&format!(
+        "{SYS_ENTER} {{ @a[pid] = count();\n@a[comm, pid] = count(); }}"
+    ));
+    assert_eq!(err.code, Code::MapKeyMismatch);
+    assert_eq!(err.message, "`@a` is used with a different key than before");
+    assert_eq!(
+        err.notes,
+        [
+            "here the key is (a string of up to 16 bytes, an integer), but on line 1 it is an integer"
+        ]
+    );
+}
+
+#[test]
+fn looks_up_every_probe_in_the_target() {
+    let target = FakeTarget::new();
+    check_with(
+        &format!("{SYS_ENTER}, tracepoint:sched:sched_switch {{ }}"),
+        &target,
+    )
+    .unwrap();
+    assert_eq!(
+        *target.lookups.borrow(),
+        ["raw_syscalls:sys_enter", "sched:sched_switch"]
+    );
+
+    let err = check_err("tracepoint:raw_syscalls:sys_entr { }");
+    assert_eq!(err.code, Code::ProbeNotFound);
+    assert_eq!(
+        err.message,
+        "tracepoint `raw_syscalls:sys_entr` doesn't exist on this host"
+    );
+}
+
+#[test]
+fn warns_when_a_probe_cant_be_checked() {
+    let target = FakeTarget {
+        unknown: true,
+        ..FakeTarget::new()
+    };
+    let checked = check_with(&format!("{SYS_ENTER} {{ }}"), &target).unwrap();
+    let [warning] = checked.warnings.as_slice() else {
+        panic!("{:?}", checked.warnings);
+    };
+    assert_eq!(warning.code, Code::ProbeUnverified);
+    assert_eq!(
+        warning.severity,
+        crate::syntax::diagnostic::Severity::Warning
+    );
+}
+
+fn attached(script: &TypedScript) -> Vec<String> {
+    script.blocks[0]
+        .attach
+        .iter()
+        .map(|a| a.name().trim_start_matches("tracepoint:").to_string())
+        .collect()
+}
+
+#[test]
+fn expands_wildcard_probes() {
+    let script = check_ok("tracepoint:sched:* { @[comm] = count(); }");
+    assert_eq!(
+        attached(&script),
+        [
+            "sched:sched_process_exec",
+            "sched:sched_switch",
+            "sched:sched_wakeup"
+        ]
+    );
+    // A tracepoint named twice is attached once.
+    let script =
+        check_ok("tracepoint:sched:sched_switch, tracepoint:sched:sched_s* { @[comm] = count(); }");
+    assert_eq!(attached(&script), ["sched:sched_switch"]);
+    // An argument every match has, at the same place.
+    let script = check_ok("tracepoint:s*:sys_enter_open* { @[args.dfd] = count(); }");
+    assert_eq!(attached(&script), ["syscalls:sys_enter_openat"]);
+}
+
+#[test]
+fn names_the_probe_that_fired() {
+    let script = check_ok(
+        r#"tracepoint:sched:sched_s*, tracepoint:sched:sched_wakeup { @[probe] = count(); }
+               tracepoint:raw_syscalls:sys_enter /probe != "x"/ { @[probe] = count(); }
+               BEGIN { printf("%s\n", probe); }"#,
+    );
+    let probes: Vec<_> = script
+        .blocks
+        .iter()
+        .map(|block| {
+            let attach = block.attach.len();
+            let name = match &block.stmts[0] {
+                TypedStmt::Update { keys, .. } => &keys[0],
+                TypedStmt::Printf { args, .. } => &args[0],
+                other => panic!("{other:?}"),
+            };
+            let TypedExprKind::Str(bytes) = &name.kind else {
+                panic!("{name:?}");
+            };
+            assert_eq!(name.ty, Type::Str { len: PROBE_LEN });
+            (attach, String::from_utf8(bytes.clone()).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        probes,
+        [
+            (1, "tracepoint:sched:sched_switch".to_string()),
+            (1, "tracepoint:sched:sched_wakeup".to_string()),
+            (1, "tracepoint:raw_syscalls:sys_enter".to_string()),
+            (0, "BEGIN".to_string()),
+        ]
+    );
+    // One map, keyed the same way from every block.
+    assert_eq!(script.maps.len(), 1);
+    // The predicate's `probe` was replaced too.
+    let Some(predicate) = &script.blocks[2].predicate else {
+        panic!()
+    };
+    let TypedExprKind::Binary { lhs, .. } = &predicate.kind else {
+        panic!("{predicate:?}")
+    };
+    assert_eq!(
+        lhs.kind,
+        TypedExprKind::Str(b"tracepoint:raw_syscalls:sys_enter".to_vec())
+    );
+    // A block that doesn't use `probe` isn't split.
+    let script = check_ok("tracepoint:sched:* { @[comm] = count(); }");
+    assert_eq!(script.blocks.len(), 1);
+}
+
+#[test]
+fn limits_the_probes_a_script_attaches() {
+    let text =
+        "tracepoint:raw_syscalls:sys_enter { @a = count(); } tracepoint:sched:* { @b = count(); }";
+    let script = check_ok(text);
+    assert!(check_probe_limit(&script, 4).is_ok());
+    let err = check_probe_limit(&script, 3).unwrap_err();
+    assert_eq!(err.code, Code::TooManyProbes);
+    assert_eq!(
+        err.message,
+        "the script attaches to 4 probes, over the limit of 3; this matches 3"
+    );
+    // It points at the wildcard.
+    assert_eq!(
+        err.span.start as usize,
+        text.find("tracepoint:sched").unwrap()
+    );
+}
+
+#[test]
+fn reports_wildcards_that_cant_be_expanded() {
+    let err = check_err("tracepoint:nope:* { }");
+    assert_eq!(err.code, Code::ProbeNotFound);
+    let target = FakeTarget {
+        unknown: true,
+        ..FakeTarget::new()
+    };
+    let err = check_with("tracepoint:sched:* { }", &target).unwrap_err();
+    assert_eq!(err.code, Code::ProbeUnverified);
+    // An argument some matches lack, or have elsewhere.
+    let err = check_err("tracepoint:sched:* { @[args.pid] = count(); }");
+    assert_eq!(err.code, Code::UnknownName);
+    assert!(err.message.contains("sched_switch"), "{}", err.message);
+    let err = check_err(
+        "tracepoint:sched:sched_process_exec, tracepoint:sched:sched_wakeup { @[args.pid] = count(); }",
+    );
+    assert_eq!(err.code, Code::TypeMismatch);
+    assert_eq!(
+        err.notes,
+        [
+            "it is `pid_t` at offset 12 in `sched:sched_process_exec`, but `pid_t` at offset 24 in `sched:sched_wakeup`"
+        ]
+    );
+}
+
+#[test]
+fn rejects_bad_probes_before_touching_the_target() {
+    let target = FakeTarget::new();
+    for (text, code) in [
+        ("tracepoint:..:x { }", Code::InvalidProbe),
+        ("tracepoint:a:b:c { }", Code::InvalidProbe),
+        ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
+        ("hardware:cycles:1000 { }", Code::UnsupportedProbe),
+        ("interval:s:0 { }", Code::InvalidProbe),
+        ("interval:h:1 { }", Code::InvalidProbe),
+        ("interval:5ms { }", Code::InvalidProbe),
+        ("interval:s { }", Code::InvalidProbe),
+        ("interval:s:x { }", Code::InvalidProbe),
+        ("interval:s:86401 { }", Code::InvalidProbe),
+        ("interval:s:1, tracepoint:a:b { }", Code::InvalidProbe),
+        ("interval:s:1 /1/ { }", Code::InvalidProbe),
+        ("tracepint:a:b { }", Code::InvalidProbe),
+    ] {
+        let err = check_with(text, &target).expect_err(text);
+        assert_eq!(err.code, code, "{text}");
+    }
+    assert!(target.lookups.borrow().is_empty());
+}
+
+#[test]
+fn types_predicates() {
+    check_ok(&format!(
+        "{SYS_ENTER} /pid > 100 && !(tid == 3) || -1 / 2/ {{ }}"
+    ));
+    let err = check_err(&format!("{SYS_ENTER} /comm/ {{ }}"));
+    assert_eq!(err.code, Code::TypeMismatch);
+    assert_eq!(
+        err.message,
+        "a predicate must be an integer, but this is a string of up to 16 bytes"
+    );
+    let err = check_err(&format!("{SYS_ENTER} /comm == 1/ {{ }}"));
+    assert_eq!(
+        err.message,
+        "`==` can't compare a string of up to 16 bytes with an integer"
+    );
+}
+
+// The type of the predicate, which is a lone expression.
+fn predicate_type(predicate: &str) -> Type {
+    let script = check_ok(&format!("{SYS_ENTER} /{predicate}/ {{ }}"));
+    script.blocks[0].predicate.as_ref().unwrap().ty
+}
+
+#[test]
+fn tracks_signedness() {
+    for (expr, ty) in [
+        ("1", Type::I64),
+        ("9223372036854775807", Type::I64),
+        ("9223372036854775808", Type::U64),
+        ("pid", Type::U64),
+        ("pid + tid", Type::U64),
+        // Signed wins when the sides differ.
+        ("pid + 1", Type::I64),
+        ("pid / -2", Type::I64),
+        ("-pid", Type::I64),
+        ("~pid", Type::U64),
+        ("~1", Type::I64),
+        // Shifts follow the left side.
+        ("pid >> 1", Type::U64),
+        ("1 << pid", Type::I64),
+        // Comparisons and logic give 0 or 1.
+        ("pid < tid", Type::I64),
+        ("!pid", Type::I64),
+        ("pid && tid", Type::I64),
+    ] {
+        assert_eq!(predicate_type(expr), ty, "{expr}");
+    }
+    assert!(operation_is_signed(BinaryOp::Lt, Type::U64, Type::I64));
+    assert!(!operation_is_signed(BinaryOp::Lt, Type::U64, Type::U64));
+    assert!(!operation_is_signed(BinaryOp::Shr, Type::U64, Type::I64));
+}
+
+#[test]
+fn map_keys_become_signed_if_any_use_is() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @[pid, comm] = count(); @[-1, comm] = count(); }}"
+    ));
+    assert_eq!(script.maps[0].key, [Type::I64, Type::Str { len: COMM_LEN }]);
+    let err = check_err(&format!(
+        "{SYS_ENTER} {{ @[pid] = count(); @[comm] = count(); }}"
+    ));
+    assert_eq!(err.code, Code::MapKeyMismatch);
+}
+
+#[test]
+fn checks_printf_formats_and_arguments() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ printf(\"%s %d\\n\", comm, pid); printf(\"hi\"); exit(); }}"
+    ));
+    assert_eq!(
+        script.formats,
+        [
+            FormatInfo {
+                text: "%s %d\n".to_string(),
+                args: vec![Type::Str { len: COMM_LEN }, Type::U64],
+            },
+            FormatInfo {
+                text: "hi".to_string(),
+                args: vec![],
+            },
+        ]
+    );
+    assert!(matches!(script.blocks[0].stmts[2], TypedStmt::Exit { .. }));
+    for (body, code, message) in [
+        ("printf()", Code::WrongArgCount, "needs a format string"),
+        (
+            "printf(pid)",
+            Code::InvalidFormat,
+            "must be a string literal",
+        ),
+        (
+            "printf(\"%q\")",
+            Code::InvalidFormat,
+            "unknown conversion `%q`",
+        ),
+        (
+            "printf(\"%d %d\", pid)",
+            Code::WrongArgCount,
+            "the format has 2 conversions, but 1 argument follows",
+        ),
+        (
+            "printf(\"x\", pid, tid)",
+            Code::WrongArgCount,
+            "the format has 0 conversions, but 2 arguments follow",
+        ),
+        (
+            "printf(\"%d\", comm)",
+            Code::TypeMismatch,
+            "needs an integer",
+        ),
+        ("printf(\"%s\", pid)", Code::TypeMismatch, "needs a string"),
+        (
+            "exit(1)",
+            Code::WrongArgCount,
+            "`exit()` takes no arguments",
+        ),
+        ("pid", Code::Unsupported, "this statement does nothing"),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+        assert_eq!(err.code, code, "{body}");
+        assert!(err.message.contains(message), "{body}: {}", err.message);
+    }
+    let many = vec!["pid"; MAX_PRINTF_ARGS + 1].join(", ");
+    let format = "%d".repeat(MAX_PRINTF_ARGS + 1);
+    let err = check_err(&format!("{SYS_ENTER} {{ printf(\"{format}\", {many}); }}"));
+    assert!(err.message.contains("at most 16"), "{}", err.message);
+}
+
+#[test]
+fn warns_about_statements_after_exit() {
+    let text = format!("{SYS_ENTER} {{ exit(); @a = count(); @b = count(); }}");
+    let checked = check_with(&text, &FakeTarget::new()).unwrap();
+    let [warning] = &checked.warnings[..] else {
+        panic!("{:?}", checked.warnings)
+    };
+    assert_eq!(warning.code, Code::UnreachableCode);
+    assert_eq!(&text[warning.span.range()], "@a = count(); @b = count()");
+}
+
+// The same expressions as the kernel test `computes_integers_in_the_kernel`
+// in runtime.rs, so userspace and the kernel are known to agree.
+#[test]
+fn evaluates_like_the_kernel() {
+    for (expr, expected) in [
+        ("-7 / 2", -3),
+        ("-7 % 2", -1),
+        ("7 / -2", -3),
+        ("7 % -2", 1),
+        ("-7 / -2", 3),
+        ("-7 % -2", -1),
+        ("-7 / 0", 0),
+        ("-7 % 0", -7),
+        ("(-9223372036854775807 - 1) / -1", i64::MIN),
+        ("-8 >> 1", -4),
+        ("-1 < 1", 1),
+        ("-1 >= 0", 0),
+        ("~0 / 2", 0),
+        ("18446744073709551615 / 18446744073709551615", 1),
+        ("18446744073709551615 > 1 + 0", 0),
+        ("1 << 65", 2),
+        ("0 && 1 / 0", 0),
+        ("2 || 0", 1),
+        ("!5 + !0", 1),
+    ] {
+        let script = check_ok(&format!("BEGIN {{ printf(\"%d\", {expr}); }}"));
+        let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[0] else {
+            panic!()
+        };
+        assert_eq!(evaluate(&args[0], &[]) as i64, expected, "{expr}");
+    }
+}
+
+#[test]
+fn checks_begin_and_end_blocks() {
+    let script = check_ok(&format!(
+        "END {{ print(@n); clear(@n); exit(); }} BEGIN {{ printf(\"hi\\n\"); }} {SYS_ENTER} {{ @n = count(); }}"
+    ));
+    let kinds: Vec<_> = script.blocks.iter().map(|b| b.kind).collect();
+    assert_eq!(kinds, [BlockKind::End, BlockKind::Begin, BlockKind::Probe]);
+    assert_eq!(
+        script.blocks[0].stmts[..2],
+        [
+            TypedStmt::Print {
+                map: MapId(0),
+                span: Span::new(6, 15)
+            },
+            TypedStmt::Clear {
+                map: MapId(0),
+                span: Span::new(17, 26)
+            },
+        ]
+    );
+    for (text, code, message) in [
+        (
+            "BEGIN { printf(\"%d\", pid); }",
+            Code::Unsupported,
+            "BEGIN, END and interval blocks don't have it",
+        ),
+        (
+            "BEGIN { @x = count(); }",
+            Code::Unsupported,
+            "only be updated in kernel probes",
+        ),
+        (
+            "BEGIN { print(@nope); }",
+            Code::UnknownName,
+            "unknown map `@nope`",
+        ),
+        ("BEGIN { print(1); }", Code::TypeMismatch, "takes a map"),
+        ("BEGIN { clear(); }", Code::WrongArgCount, "takes one map"),
+        (
+            "BEGIN, END { }",
+            Code::InvalidProbe,
+            "must be the only probe",
+        ),
+        (
+            &format!("{SYS_ENTER}, BEGIN {{ }}"),
+            Code::InvalidProbe,
+            "must be the only probe",
+        ),
+        (
+            "BEGIN /1/ { }",
+            Code::InvalidProbe,
+            "can't have a predicate",
+        ),
+        (
+            &format!("{SYS_ENTER} {{ @n = count(); print(@n); }}"),
+            Code::Unsupported,
+            "only be used in BEGIN, END and interval",
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}");
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+// The key types of the first map, for a script with one statement.
+fn key_types(text: &str) -> Vec<Type> {
+    check_ok(text).maps[0].key.clone()
+}
+
+#[test]
+fn types_tracepoint_arguments() {
+    assert_eq!(
+        key_types("tracepoint:sched:sched_switch { @[args.prev_pid, args.next_comm] = count(); }"),
+        [Type::I64, Type::Str { len: 16 }]
+    );
+    // A syscall's `int` is signed even though the format says signed:0.
+    let script = check_ok(
+        "tracepoint:syscalls:sys_enter_openat /args.dfd < 0/ { @a[str(args.filename)] = count(); @b[str(args.filename, 8)] = count(); }",
+    );
+    let predicate = script.blocks[0].predicate.as_ref().unwrap();
+    let TypedExprKind::Binary { lhs, .. } = &predicate.kind else {
+        panic!()
+    };
+    assert_eq!(
+        lhs.kind,
+        TypedExprKind::Arg {
+            offset: 16,
+            size: 4
+        }
+    );
+    assert_eq!(lhs.ty, Type::I64);
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(
+        keys[0].ty,
+        Type::Str {
+            len: DEFAULT_STR_LEN
+        }
+    );
+    assert!(matches!(
+        keys[0].kind,
+        TypedExprKind::ReadStr { user: true, .. }
+    ));
+}
+
+#[test]
+fn explains_bad_arguments() {
+    for (text, code, message) in [
+        (
+            "tracepoint:sched:sched_switch { @[args.nope] = count(); }",
+            Code::UnknownName,
+            "tracepoint `sched:sched_switch` has no argument `nope`",
+        ),
+        (
+            "tracepoint:sched:sched_process_exec { @[args.filename] = count(); }",
+            Code::Unsupported,
+            "`args.filename` is `__data_loc char[]`, and dynamic strings (`__data_loc`) aren't supported yet",
+        ),
+        (
+            "tracepoint:raw_syscalls:sys_enter { @[args.args] = count(); }",
+            Code::Unsupported,
+            "arrays other than `char[N]` aren't supported yet",
+        ),
+        (
+            "tracepoint:sched:sched_switch { @[args] = count(); }",
+            Code::TypeMismatch,
+            "`args` needs a field",
+        ),
+        (
+            "tracepoint:sched:sched_switch { @[comm.x] = count(); }",
+            Code::Unsupported,
+            "`comm` has no kernel type",
+        ),
+        (
+            "BEGIN { printf(\"%d\", args.x); }",
+            Code::Unsupported,
+            "BEGIN, END and interval blocks don't have it",
+        ),
+        (
+            "tracepoint:sched:sched_switch, tracepoint:sched:sched_process_exec { @[args.prev_pid] = count(); }",
+            Code::UnknownName,
+            "`sched:sched_process_exec` has no argument `prev_pid`",
+        ),
+        (
+            "tracepoint:sched:sched_switch { @[str(args.prev_pid)] = count(); }",
+            Code::TypeMismatch,
+            "`str()` needs a pointer, but `args.prev_pid` is `pid_t`",
+        ),
+        (
+            "tracepoint:sched:sched_switch { @[str(pid)] = count(); }",
+            Code::Unsupported,
+            "only reads pointer arguments",
+        ),
+        (
+            "tracepoint:syscalls:sys_enter_openat { @[str(args.filename, 0)] = count(); }",
+            Code::TypeMismatch,
+            "a number from 1 to 256",
+        ),
+        (
+            "tracepoint:sched:sched_switch /args.next_comm/ { }",
+            Code::TypeMismatch,
+            "must be an integer",
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}");
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    let err = check_err("tracepoint:sched:sched_switch { @[args.nope] = count(); }");
+    assert_eq!(
+        err.notes,
+        ["its arguments are prev_comm, prev_pid, next_comm, next_pid"]
+    );
+    let target = FakeTarget {
+        unknown: true,
+        ..FakeTarget::new()
+    };
+    let err = check_with(
+        "tracepoint:sched:sched_switch { @[args.next_pid] = count(); }",
+        &target,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.message,
+        "can't read the arguments of tracepoint `sched:sched_switch`: permission denied"
+    );
+}
+
+#[test]
+fn checks_aggregates() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @s = sum(pid); @s = sum(-1); @m[comm] = min(args.id); @x = max(pid); @a = avg(tid); }}"
+    ));
+    let values: Vec<_> = script.maps.iter().map(|m| m.value).collect();
+    assert_eq!(
+        values,
+        [
+            // Signed wins, as for keys.
+            MapValue::Sum { signed: true },
+            MapValue::Min { signed: true },
+            MapValue::Max { signed: false },
+            MapValue::Avg { signed: false },
+        ]
+    );
+    assert_eq!(values[0].name(), "sum(int)");
+    assert_eq!(MapValue::Count.name(), "count()");
+    for (body, code, message) in [
+        (
+            "@x = count(); @x = sum(1)",
+            Code::MapValueMismatch,
+            "`@x` holds `count()` values, so it can't take `sum()` here",
+        ),
+        (
+            "@x = sum()",
+            Code::WrongArgCount,
+            "`sum()` takes one integer",
+        ),
+        (
+            "@x = min(1, 2)",
+            Code::WrongArgCount,
+            "`min()` takes one integer",
+        ),
+        (
+            "@x = count(1)",
+            Code::WrongArgCount,
+            "`count()` takes no arguments",
+        ),
+        (
+            "@x = avg(comm)",
+            Code::TypeMismatch,
+            "the argument of `avg()` must be an integer",
+        ),
+        (
+            "@x = printf(\"x\")",
+            Code::TypeMismatch,
+            "`printf()` gives no value",
+        ),
+        (
+            "@[sum(1)] = count()",
+            Code::Unsupported,
+            "`sum()` can only be assigned to a map",
+        ),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+        assert_eq!(err.code, code, "{body}");
+        assert!(err.message.contains(message), "{body}: {}", err.message);
+    }
+}
+
+#[test]
+fn checks_scratch_variables() {
+    const OPENAT: &str = "tracepoint:syscalls:sys_enter_openat";
+    let script = check_ok(&format!(
+        "{OPENAT} {{ $x = pid; $x += 1; $s = str(args.filename); $s = comm; @[$x, $s] = count(); }}"
+    ));
+    let block = &script.blocks[0];
+    // `$s` keeps room for its longest string.
+    assert_eq!(block.vars, [8, 64]);
+    assert_eq!(script.maps[0].key, [Type::I64, Type::Str { len: 16 }]);
+    let [
+        TypedStmt::Let { var: 0, .. },
+        TypedStmt::Let { var: 0, value, .. },
+        ..,
+    ] = block.stmts.as_slice()
+    else {
+        panic!("{:?}", block.stmts);
+    };
+    // `$x += 1` reads `$x`.
+    let TypedExprKind::Binary {
+        op: BinaryOp::Add,
+        lhs,
+        ..
+    } = &value.kind
+    else {
+        panic!("{value:?}")
+    };
+    assert_eq!(lhs.kind, TypedExprKind::Var(0));
+
+    for (body, code, message) in [
+        (
+            "@[$y] = count()",
+            Code::UnsetVariable,
+            "`$y` is used before it is set",
+        ),
+        (
+            "@[$y] = count(); $y = 1",
+            Code::UnsetVariable,
+            "`$y` is used before it is set",
+        ),
+        (
+            "$x = 1; $x = comm",
+            Code::TypeMismatch,
+            "`$x` holds an integer, so it can't be set to",
+        ),
+        ("$s = comm; $s += 1", Code::TypeMismatch, ""),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+        assert_eq!(err.code, code, "{body}");
+        assert!(err.message.contains(message), "{body}: {}", err.message);
+    }
+
+    // Each block has its own variables, and they are unset in the
+    // predicate, which runs first.
+    let err = check_err(&format!(
+        "{SYS_ENTER} {{ $x = 1; }} {SYS_ENTER} {{ @[$x] = count(); }}"
+    ));
+    assert_eq!(err.code, Code::UnsetVariable);
+    let err = check_err(&format!("{SYS_ENTER} /$x/ {{ $x = 1; }}"));
+    assert_eq!(err.code, Code::UnsetVariable);
+
+    let many: String = (0..17)
+        .map(|i| format!("$s{i} = str(args.filename, 256); "))
+        .collect();
+    let err = check_err(&format!("{OPENAT} {{ {many} }}"));
+    assert_eq!(err.code, Code::TooManyVariables);
+    assert!(err.message.contains("4352 bytes"), "{}", err.message);
+
+    // Userspace blocks can set integers.
+    let script = check_ok("BEGIN { $n = 6; $n *= 7; printf(\"%d\\n\", $n); }");
+    let [
+        TypedStmt::Let { .. },
+        TypedStmt::Let { value, .. },
+        TypedStmt::Printf { args, .. },
+    ] = script.blocks[0].stmts.as_slice()
+    else {
+        panic!()
+    };
+    let mut vars = vec![Value::Int(6)];
+    vars[0] = Value::Int(evaluate(value, &vars) as i64);
+    assert_eq!(evaluate(&args[0], &vars), 42);
+}
+
+#[test]
+fn checks_delete() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @[tid, comm] = sum(1); delete(@[tid - 1, comm]); }}"
+    ));
+    let TypedStmt::Delete { map, keys, .. } = &script.blocks[0].stmts[1] else {
+        panic!("{:?}", script.blocks[0].stmts)
+    };
+    assert_eq!(map.0, 0);
+    assert_eq!(keys.len(), 2);
+    // `tid - 1` is signed, so signed wins for the key, as for an update.
+    assert_eq!(script.maps[0].key[0], Type::I64);
+
+    for (body, code, message) in [
+        ("delete(@x[1])", Code::UnknownName, "unknown map `@x`"),
+        (
+            "@x = count(); delete(@x)",
+            Code::TypeMismatch,
+            "`@x` has no key",
+        ),
+        (
+            "@x[1] = count(); delete(@x)",
+            Code::MapKeyMismatch,
+            "a different key",
+        ),
+        (
+            "@x[1] = count(); delete(@x[comm])",
+            Code::MapKeyMismatch,
+            "a different key",
+        ),
+        (
+            "@x[1] = hist(1); delete(@x[1])",
+            Code::Unsupported,
+            "from a histogram",
+        ),
+        ("delete(1)", Code::TypeMismatch, "takes a map entry"),
+        ("delete()", Code::WrongArgCount, "takes one map entry"),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+        assert_eq!(err.code, code, "{body}");
+        assert!(err.message.contains(message), "{body}: {}", err.message);
+    }
+    let err = check_err(&format!(
+        "{SYS_ENTER} {{ @x[1] = count(); }} END {{ delete(@x[1]); }}"
+    ));
+    assert_eq!(err.code, Code::Unsupported);
+}
+
+#[test]
+fn checks_interval_probes() {
+    let script = check_ok(&format!(
+        "interval:s:2 {{ print(@n); clear(@n); }} interval:250ms {{ $x = 1; printf(\"%d\\n\", $x); }} interval:ms:10 {{ exit(); }} {SYS_ENTER} {{ @n = count(); }}"
+    ));
+    let periods: Vec<_> = script
+        .blocks
+        .iter()
+        .filter_map(|b| match b.kind {
+            BlockKind::Interval { period } => Some(period),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        periods,
+        [
+            Duration::from_secs(2),
+            Duration::from_millis(250),
+            Duration::from_millis(10)
+        ]
+    );
+    // Like BEGIN and END, interval blocks don't describe an event.
+    let err = check_err("interval:s:1 { printf(\"%d\", pid); }");
+    assert!(
+        err.message.contains("interval blocks don't have it"),
+        "{}",
+        err.message
+    );
+    let err = check_err("interval:s:1 { @x = count(); }");
+    assert_eq!(err.code, Code::Unsupported);
+    let err = check_err(&format!("{SYS_ENTER}, interval:s:1 {{ }}"));
+    assert_eq!(err.code, Code::InvalidProbe);
+    assert!(
+        err.message.contains("only probe in its block"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn compares_strings() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} /comm == \"bash\" || comm != \"sh\"/ {{ $s = \"x\"; @[\"key\", $s == comm] = count(); printf(\"%s\\n\", \"hi\"); }}"
+    ));
+    let block = &script.blocks[0];
+    let Some(TypedExpr {
+        kind: TypedExprKind::Binary { lhs, .. },
+        ..
+    }) = &block.predicate
+    else {
+        panic!()
+    };
+    let TypedExprKind::Binary {
+        op: BinaryOp::Eq,
+        rhs,
+        ..
+    } = &lhs.kind
+    else {
+        panic!("{lhs:?}")
+    };
+    assert_eq!(rhs.kind, TypedExprKind::Str(b"bash".to_vec()));
+    // The length counts the NUL.
+    assert_eq!(rhs.ty, Type::Str { len: 5 });
+    assert_eq!(script.maps[0].key, [Type::Str { len: 4 }, Type::I64]);
+
+    for (body, message) in [
+        (
+            "@[comm < \"a\"] = count()",
+            "strings can only be compared with `==` and `!=`",
+        ),
+        (
+            "@[comm == 1] = count()",
+            "`==` can't compare a string of up to 16 bytes with an integer",
+        ),
+        (
+            "@[1 != comm] = count()",
+            "`!=` can't compare an integer with a string",
+        ),
+        (
+            "@[comm + 1] = count()",
+            "each side of `+` must be an integer",
+        ),
+        ("@[\"a\\0b\"] = count()", "strings can't contain"),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+        assert_eq!(err.code, Code::TypeMismatch, "{body}");
+        assert!(err.message.contains(message), "{body}: {}", err.message);
+    }
+    let long = "x".repeat(256);
+    let err = check_err(&format!("{SYS_ENTER} {{ @[\"{long}\"] = count(); }}"));
+    assert!(err.message.contains("257 bytes"), "{}", err.message);
+
+    // Userspace blocks compare literals and variables holding them.
+    let script =
+        check_ok("BEGIN { $s = \"abc\"; printf(\"%d %d %s\", $s == \"abc\", $s == \"ab\", $s); }");
+    let [TypedStmt::Let { value, .. }, TypedStmt::Printf { args, .. }] =
+        script.blocks[0].stmts.as_slice()
+    else {
+        panic!()
+    };
+    let vars = [Value::Str(evaluate_str(value, &[]).to_vec())];
+    assert_eq!(evaluate(&args[0], &vars), 1);
+    assert_eq!(evaluate(&args[1], &vars), 0);
+    assert_eq!(evaluate_str(&args[2], &vars), b"abc");
+}
+
+#[test]
+fn tells_unknown_names_from_later_features() {
+    for (body, code, message) in [
+        ("@[foo] = count()", Code::UnknownName, "unknown name `foo`"),
+        (
+            "@[username] = count()",
+            Code::Unsupported,
+            "`username` isn't supported yet",
+        ),
+        (
+            "@[f()] = count()",
+            Code::UnknownFunction,
+            "unknown function `f()`",
+        ),
+        (
+            "@[delete(1)] = count()",
+            Code::TypeMismatch,
+            "`delete()` gives no value, so it must be a statement of its own",
+        ),
+        (
+            "$x = count()",
+            Code::Unsupported,
+            "`count()` can only be assigned to a map, as in `@[comm] = count()`",
+        ),
+        (
+            "@ += count()",
+            Code::Unsupported,
+            "compound assignment such as `+=` isn't supported yet",
+        ),
+        (
+            "count()",
+            Code::Unsupported,
+            "`count()` can only be assigned to a map, as in `@[comm] = count()`",
+        ),
+        (
+            "@[count()] = count()",
+            Code::Unsupported,
+            "`count()` can only be assigned to a map, as in `@[comm] = count()`",
+        ),
+        (
+            "@ = count(1, 2)",
+            Code::WrongArgCount,
+            "`count()` takes no arguments",
+        ),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ {body} }}"));
+        assert_eq!((err.code, err.message.as_str()), (code, message), "{body}");
+    }
+}
