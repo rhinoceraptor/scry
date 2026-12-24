@@ -83,6 +83,40 @@ impl Drop for StopSignals {
     }
 }
 
+/// A thread that can be sent a signal from another thread, by its kernel
+/// thread ID. (musl's `pthread_t` is a pointer, which can't be moved to
+/// another thread.)
+#[derive(Debug, Clone, Copy)]
+pub struct Thread {
+    process: libc::pid_t,
+    thread: libc::c_long,
+}
+
+impl Thread {
+    pub fn current() -> Thread {
+        // SAFETY: these syscalls take no pointers.
+        unsafe {
+            Thread {
+                process: libc::getpid(),
+                thread: libc::syscall(libc::SYS_gettid),
+            }
+        }
+    }
+
+    /// Sends `signal` to the thread. If the thread doesn't block it, its
+    /// default action applies to the whole process.
+    pub fn signal(self, signal: libc::c_int) -> io::Result<()> {
+        // SAFETY: no pointers. tgkill checks that the thread still belongs
+        // to the process, so a reused thread ID can't be hit by mistake.
+        let result = unsafe { libc::syscall(libc::SYS_tgkill, self.process, self.thread, signal) };
+        if result == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// The signal's name, such as `SIGINT`.
 pub fn name(signal: libc::c_int) -> &'static str {
     match signal {
@@ -118,16 +152,13 @@ mod tests {
     #[test]
     fn returns_a_signal_sent_to_this_thread() {
         let signals = StopSignals::block().unwrap();
-        // Aim the signal at this thread by its kernel thread ID. (musl's
-        // pthread_t is a pointer, which can't be moved to another thread.)
-        // SAFETY: these syscalls take no pointers.
-        let (process, this_thread) = unsafe { (libc::getpid(), libc::syscall(libc::SYS_gettid)) };
+        // The waiting thread is alive until the sender is joined, and the
+        // signal is blocked there, so it waits for sigtimedwait instead of
+        // killing the test process.
+        let this_thread = Thread::current();
         let sender = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
-            // SAFETY: no pointers. The waiting thread is alive until the
-            // sender is joined, and the signal is blocked there, so it waits
-            // for sigtimedwait instead of killing the test process.
-            unsafe { libc::syscall(libc::SYS_tgkill, process, this_thread, libc::SIGTERM) };
+            this_thread.signal(libc::SIGTERM).unwrap();
         });
         let started = Instant::now();
         let signal = signals.wait(Duration::from_secs(10)).unwrap();

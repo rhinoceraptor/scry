@@ -131,7 +131,7 @@ fn main() -> ExitCode {
 // Serves a request on stdin and stdout. Problems with the conversation
 // itself go to stderr, which the local side shows.
 fn agent() -> ExitCode {
-    match remote::agent::serve(io::stdin().lock(), io::stdout().lock()) {
+    match remote::agent::serve(io::stdin(), io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("creeprs agent: {err:#}");

@@ -202,6 +202,13 @@ pub enum Action {
     Check,
 }
 
+/// What the local side can send an agent after the [`Request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Control {
+    /// Stop the run as a local Ctrl-C would, and send the results.
+    Stop,
+}
+
 /// What came of a [`Request`], in order. A request ends with
 /// [`Reply::Done`] or [`Reply::Failed`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

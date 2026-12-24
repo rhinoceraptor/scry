@@ -4,7 +4,7 @@
 //! same code can serve a local terminal and, later, a remote agent.
 
 mod maps;
-mod signals;
+pub mod signals;
 
 use std::fmt;
 use std::time::{Duration, Instant};

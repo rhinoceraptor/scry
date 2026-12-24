@@ -4,21 +4,46 @@
 //! two binaries don't match. The local side answers with its own [`Hello`],
 //! then the [`Request`]. The agent then sends [`Reply`]s until
 //! [`Reply::Done`] or [`Reply::Failed`].
+//!
+//! While the request runs, the local side can send [`Control::Stop`], which
+//! stops the run as Ctrl-C would. If its stream ends instead, the local side
+//! is gone (killed, or the connection dropped), and the agent stops the run
+//! at once, so the probes are detached. Both reach the runtime as signals
+//! to the thread running the request, which waits for them anyway.
 
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::output::escape_text;
 use crate::protocol::wire::{read_frame, write_frame};
-use crate::protocol::{Hello, Message, Reply, Request, StopReason, VERSION};
+use crate::protocol::{Control, Hello, Message, Reply, Request, StopReason, VERSION};
+use crate::runtime::signals::{StopSignals, Thread};
 use crate::session;
 
 /// Serves one request as the agent: reads it from `input`, runs it here, and
 /// writes the replies to `output`.
-pub fn serve(input: impl Read, output: impl Write) -> Result<()> {
+pub fn serve(input: impl Read + Send + 'static, output: impl Write) -> Result<()> {
+    // Keep the stop signals blocked throughout, so one that arrives outside
+    // the runtime's wait is held for it rather than killing us halfway.
+    let signals = StopSignals::block().context("blocking signals failed")?;
+    let result = serve_blocked(input, output, &signals);
+    // Swallow any signal still pending, so it doesn't fire once the mask is
+    // restored. (The watcher no longer sends any by now.)
+    while let Ok(Some(_)) = signals.wait(Duration::ZERO) {}
+    result
+}
+
+fn serve_blocked(
+    input: impl Read + Send + 'static,
+    output: impl Write,
+    _signals: &StopSignals,
+) -> Result<()> {
     let mut input = BufReader::new(input);
     let mut output = BufWriter::new(output);
     write_frame(&mut output, &Hello { version: VERSION })?;
@@ -32,9 +57,10 @@ pub fn serve(input: impl Read, output: impl Write) -> Result<()> {
     );
     let request: Request =
         read_frame(&mut input)?.ok_or_else(|| anyhow!("the input closed before the request"))?;
+    let finished = watch(input, Thread::current());
 
     // Keep running if a write fails, so the probes are detached and the run
-    // ends the normal way.
+    // ends the normal way. (The watcher also notices the local side is gone.)
     let mut write_error = None;
     session::execute(&request, &mut |reply| {
         if write_error.is_none()
@@ -43,10 +69,39 @@ pub fn serve(input: impl Read, output: impl Write) -> Result<()> {
             write_error = Some(err);
         }
     });
+    *finished.lock().unwrap_or_else(|e| e.into_inner()) = true;
     match write_error {
         Some(err) => Err(anyhow::Error::new(err).context("sending a reply failed")),
         None => Ok(()),
     }
+}
+
+// Reads the rest of `input` on another thread, and signals `runner` when
+// the local side asks to stop (SIGINT) or goes away (SIGHUP). Once the
+// returned flag is set, no more signals are sent: the flag is checked and
+// the signal sent under its lock, so after setting it the caller can clear
+// any that are pending.
+fn watch(mut input: impl Read + Send + 'static, runner: Thread) -> Arc<Mutex<bool>> {
+    let finished = Arc::new(Mutex::new(false));
+    let flag = Arc::clone(&finished);
+    let send = move |signal| {
+        let finished = flag.lock().unwrap_or_else(|e| e.into_inner());
+        if !*finished {
+            let _ = runner.signal(signal);
+        }
+    };
+    thread::spawn(move || {
+        // Signal masks are inherited, so the stop signals are blocked here
+        // too, and a stray one can't be taken by this thread instead.
+        loop {
+            match read_frame::<Control>(&mut input) {
+                Ok(Some(Control::Stop)) => send(libc::SIGINT),
+                // The stream ended or broke: the local side is gone.
+                Ok(None) | Err(_) => break send(libc::SIGHUP),
+            }
+        }
+    });
+    finished
 }
 
 /// Starts an agent with `command`, sends it `request`, and passes each reply
@@ -54,7 +109,8 @@ pub fn serve(input: impl Read, output: impl Write) -> Result<()> {
 /// since the agent's host may not be trustworthy.
 ///
 /// The agent runs in its own process group, so a Ctrl-C in this terminal
-/// reaches only us.
+/// reaches only us. The first Ctrl-C (or SIGTERM or SIGHUP) asks the agent
+/// to stop and send its results; a second one exits without waiting.
 pub fn call(
     mut command: Command,
     request: &Request,
@@ -65,10 +121,13 @@ pub fn call(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
+    // Spawn before blocking signals: the mask is inherited across exec.
     let mut child = command.spawn().context("starting the agent failed")?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let mut stdin = child.stdin.take();
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let signals = StopSignals::block().context("blocking signals failed")?;
 
+    let mut stopper = None;
     let mut converse = || -> Result<()> {
         let hello: Hello = read_frame(&mut stdout)?
             .ok_or_else(|| anyhow!("the agent exited before it started talking"))?;
@@ -77,9 +136,12 @@ pub fn call(
             "the agent speaks protocol version {}, but this binary speaks {VERSION}",
             hello.version
         );
-        write_frame(&mut stdin, &Hello { version: VERSION })?;
-        write_frame(&mut stdin, request)?;
-        stdin.flush()?;
+        let mut input = stdin.take().expect("stdin is piped");
+        write_frame(&mut input, &Hello { version: VERSION })?;
+        write_frame(&mut input, request)?;
+        input.flush()?;
+        // From here the stopper owns the agent's stdin.
+        stopper = Some(Stopper::start(input));
         loop {
             let Some(mut reply) = read_frame::<Reply>(&mut stdout)? else {
                 bail!("the agent exited before it finished");
@@ -93,10 +155,68 @@ pub fn call(
         }
     };
     let result = converse();
-    // Closing its stdin tells the agent we're gone.
+    // Closing its stdin tells the agent we're gone, if it is still running.
+    if let Some(stopper) = stopper {
+        stopper.finish();
+    }
     drop(stdin);
     let status = child.wait().context("waiting for the agent failed")?;
+    // Swallow any signal still pending, so it doesn't fire once the mask is
+    // restored.
+    while let Ok(Some(_)) = signals.wait(Duration::ZERO) {}
     result.with_context(|| format!("the agent failed ({status})"))
+}
+
+// Waits for stop signals on its own thread while the agent runs, and
+// passes them on.
+struct Stopper {
+    done: Arc<Mutex<bool>>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl Stopper {
+    fn start(mut agent: impl Write + Send + 'static) -> Stopper {
+        let done = Arc::new(Mutex::new(false));
+        let flag = Arc::clone(&done);
+        let thread = thread::spawn(move || {
+            // The mask is inherited from the spawning thread, so this only
+            // gets a handle to wait with.
+            let Ok(signals) = StopSignals::block() else {
+                return;
+            };
+            let mut asked = false;
+            while !*flag.lock().unwrap_or_else(|e| e.into_inner()) {
+                match signals.wait(Duration::from_millis(100)) {
+                    Ok(Some(_)) if !asked => {
+                        asked = true;
+                        notice(b"Stopping the remote run...\n");
+                        let _ =
+                            write_frame(&mut agent, &Control::Stop).and_then(|()| agent.flush());
+                    }
+                    // A second signal: don't wait for the results. The
+                    // agent stops when its input closes.
+                    Ok(Some(signal)) => std::process::exit(128 + signal),
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        Stopper { done, thread }
+    }
+
+    // Stops the thread, which closes the agent's stdin.
+    fn finish(self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        let _ = self.thread.join();
+    }
+}
+
+// Writes to stderr without taking its lock, which the main thread holds
+// while it prints. Best effort: a short or failed write loses only this.
+fn notice(text: &[u8]) {
+    // SAFETY: the pointer and length describe `text`, and fd 2 is only
+    // written to, never closed.
+    let _ = unsafe { libc::write(libc::STDERR_FILENO, text.as_ptr().cast(), text.len()) };
 }
 
 // Escapes control characters in the text of a reply from another host.
@@ -172,7 +292,7 @@ mod tests {
         write_frame(&mut input, &Hello { version: VERSION }).unwrap();
         write_frame(&mut input, request).unwrap();
         let mut output = Vec::new();
-        serve(input.as_slice(), &mut output).unwrap();
+        serve(std::io::Cursor::new(input), &mut output).unwrap();
         let mut output = output.as_slice();
         assert_eq!(
             read_frame::<Hello>(&mut output).unwrap(),
@@ -221,7 +341,7 @@ mod tests {
             },
         )
         .unwrap();
-        let err = serve(input.as_slice(), Vec::new()).unwrap_err();
+        let err = serve(std::io::Cursor::new(input), Vec::new()).unwrap_err();
         assert!(err.to_string().contains("protocol version"), "{err}");
     }
 
