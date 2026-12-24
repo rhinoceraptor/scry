@@ -1,0 +1,219 @@
+//! The plan hash that ties a `run --approved HASH` to an earlier `check`.
+//!
+//! The hash covers what a run would do: the script, the limits, whether
+//! creeprs's own processes are traced, the probes the script expands to, and
+//! the host it runs on. Any change to these gives a different hash, so a run
+//! refuses to start if something changed by accident since the check.
+//!
+//! It doesn't prove that a person approved the plan: anyone, an AI agent
+//! included, can copy a hash from a `check`. Real approval belongs in that
+//! agent's own permission prompt.
+
+use sha2::{Digest, Sha256};
+
+use crate::protocol::{Limits, TargetInfo};
+
+/// How many hex digits of the SHA-256 a hash shows. 64 bits is plenty to
+/// catch accidental changes, and short enough to read and paste.
+const HASH_DIGITS: usize = 16;
+
+/// What a plan hash covers.
+pub struct PlanIdentity<'a> {
+    pub script: &'a str,
+    pub limits: &'a Limits,
+    pub include_self: bool,
+    /// Every probe the run attaches to, as `tracepoint:CATEGORY:NAME`.
+    pub probes: &'a [String],
+    pub target: &'a TargetInfo,
+}
+
+impl PlanIdentity<'_> {
+    /// The hash, as lowercase hex.
+    pub fn hash(&self) -> String {
+        let mut hasher = Fields(Sha256::new());
+        // Bump the version whenever what goes in changes, so an old hash
+        // never matches a plan it didn't cover.
+        hasher.field(b"creeprs plan v1");
+        hasher.field(self.script.as_bytes());
+        let Limits {
+            duration,
+            map_entries,
+            max_map_memory,
+            max_events,
+            max_probes,
+        } = self.limits;
+        match duration {
+            Some(duration) => hasher.field(&duration.as_nanos().to_le_bytes()),
+            None => hasher.field(b"no time limit"),
+        }
+        hasher.field(&map_entries.to_le_bytes());
+        hasher.field(&max_map_memory.to_le_bytes());
+        hasher.field(&max_events.to_le_bytes());
+        hasher.field(&max_probes.to_le_bytes());
+        hasher.field(&[self.include_self as u8]);
+        hasher.field(&(self.probes.len() as u64).to_le_bytes());
+        for probe in self.probes {
+            hasher.field(probe.as_bytes());
+        }
+        let TargetInfo {
+            hostname,
+            kernel,
+            arch,
+        } = self.target;
+        hasher.field(hostname.as_bytes());
+        hasher.field(kernel.as_bytes());
+        hasher.field(arch.as_bytes());
+        let digest = hasher.0.finalize();
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        hex[..HASH_DIGITS].to_string()
+    }
+}
+
+/// Whether `approved`, as the user typed it, names the plan hash `hash`.
+/// Case and surrounding spaces don't matter.
+pub fn matches(approved: &str, hash: &str) -> bool {
+    approved.trim().eq_ignore_ascii_case(hash)
+}
+
+// Feeds length-prefixed fields to a hasher, so that two different lists of
+// fields can never hash the same bytes.
+struct Fields(Sha256);
+
+impl Fields {
+    fn field(&mut self, bytes: &[u8]) {
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+}
+
+/// The identity of the machine this process runs on, from `uname(2)`.
+pub fn this_target() -> TargetInfo {
+    // SAFETY: `uname` fills the struct it is given, and zeroes are a valid
+    // starting value for it.
+    let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut name) } != 0 {
+        return TargetInfo {
+            hostname: String::new(),
+            kernel: String::new(),
+            arch: String::new(),
+        };
+    }
+    let text = |field: &[libc::c_char]| {
+        let bytes: Vec<u8> = field
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    TargetInfo {
+        hostname: text(&name.nodename),
+        kernel: text(&name.release),
+        arch: text(&name.machine),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn limits() -> Limits {
+        Limits {
+            duration: Some(Duration::from_secs(10)),
+            map_entries: 4096,
+            max_map_memory: 64 << 20,
+            max_events: 10_000,
+            max_probes: 100,
+        }
+    }
+
+    fn target() -> TargetInfo {
+        TargetInfo {
+            hostname: "web1".to_string(),
+            kernel: "6.12.0".to_string(),
+            arch: "x86_64".to_string(),
+        }
+    }
+
+    fn hash(
+        change: impl FnOnce(&mut String, &mut Limits, &mut Vec<String>, &mut TargetInfo),
+    ) -> String {
+        let mut script = "tracepoint:sched:sched_switch { @ = count(); }".to_string();
+        let mut limits = limits();
+        let mut probes = vec!["tracepoint:sched:sched_switch".to_string()];
+        let mut target = target();
+        change(&mut script, &mut limits, &mut probes, &mut target);
+        PlanIdentity {
+            script: &script,
+            limits: &limits,
+            include_self: false,
+            probes: &probes,
+            target: &target,
+        }
+        .hash()
+    }
+
+    #[test]
+    fn changes_with_anything_the_plan_covers() {
+        let base = hash(|_, _, _, _| {});
+        assert_eq!(base.len(), HASH_DIGITS);
+        assert!(base.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(base, hash(|_, _, _, _| {}), "the same plan hashes the same");
+        let changed = [
+            hash(|s, _, _, _| s.push(' ')),
+            hash(|_, l, _, _| l.duration = None),
+            hash(|_, l, _, _| l.duration = Some(Duration::from_secs(11))),
+            hash(|_, l, _, _| l.map_entries += 1),
+            hash(|_, l, _, _| l.max_map_memory += 1),
+            hash(|_, l, _, _| l.max_events += 1),
+            hash(|_, l, _, _| l.max_probes += 1),
+            hash(|_, _, p, _| p.push("tracepoint:sched:sched_wakeup".to_string())),
+            hash(|_, _, _, t| t.hostname = "web2".to_string()),
+            hash(|_, _, _, t| t.kernel = "6.12.1".to_string()),
+            hash(|_, _, _, t| t.arch = "aarch64".to_string()),
+        ];
+        for (index, other) in changed.iter().enumerate() {
+            assert_ne!(&base, other, "change {index} kept the hash");
+        }
+        let include_self = PlanIdentity {
+            script: "tracepoint:sched:sched_switch { @ = count(); }",
+            limits: &limits(),
+            include_self: true,
+            probes: &["tracepoint:sched:sched_switch".to_string()],
+            target: &target(),
+        }
+        .hash();
+        assert_ne!(base, include_self);
+    }
+
+    #[test]
+    fn keeps_fields_apart() {
+        // Moving bytes from one field to the next changes the hash.
+        let a = hash(|_, _, _, t| {
+            t.hostname = "web".to_string();
+            t.kernel = "16.12.0".to_string();
+        });
+        let b = hash(|_, _, _, t| {
+            t.hostname = "web1".to_string();
+            t.kernel = "6.12.0".to_string();
+        });
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn matches_what_the_user_typed() {
+        assert!(matches("0123456789abcdef", "0123456789abcdef"));
+        assert!(matches(" 0123456789ABCDEF\n", "0123456789abcdef"));
+        assert!(!matches("0123456789abcde", "0123456789abcdef"));
+        assert!(!matches("", "0123456789abcdef"));
+    }
+
+    #[test]
+    fn names_this_machine() {
+        let target = this_target();
+        assert!(!target.kernel.is_empty());
+        assert_eq!(target.arch, std::env::consts::ARCH);
+    }
+}

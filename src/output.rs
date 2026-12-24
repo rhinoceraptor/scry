@@ -210,6 +210,12 @@ impl<'a> Output<'a> {
                 "limits": json_limits(&report.limits),
                 "estimated_map_memory": report.estimated_map_memory,
                 "cpus": report.cpus,
+                "target": {
+                    "hostname": report.target.hostname,
+                    "kernel": report.target.kernel,
+                    "arch": report.target.arch,
+                },
+                "hash": report.hash,
                 "loaded": false,
             }));
         }
@@ -249,6 +255,19 @@ impl<'a> Output<'a> {
             "estimated map memory: {} on {} CPUs",
             format_bytes(report.estimated_map_memory),
             report.cpus,
+        )?;
+        let target = &report.target;
+        writeln!(
+            self.out,
+            "host: {} (Linux {}, {})",
+            escape_text(&target.hostname),
+            escape_text(&target.kernel),
+            escape_text(&target.arch)
+        )?;
+        writeln!(
+            self.out,
+            "plan hash: {} (run with --approved {} to refuse any change to this plan)",
+            report.hash, report.hash
         )?;
         writeln!(self.out, "nothing was loaded or attached")
     }

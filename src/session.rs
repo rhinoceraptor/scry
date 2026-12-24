@@ -6,6 +6,7 @@
 //! what happens to the replies differs: printed here, or framed and sent
 //! back over SSH.
 
+use crate::approval::{self, PlanIdentity};
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, compile};
 use crate::protocol::{Action, CheckStatus, Limits, MapMeta, Plan, Process, Reply, Request};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected};
@@ -120,6 +121,21 @@ fn script_error(diagnostic: Diagnostic, emit: &mut dyn FnMut(Reply)) -> Failure 
 }
 
 fn run(compiled: &Compiled, request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), Failure> {
+    if let Some(approved) = &request.approved {
+        let probes = probe_names(compiled);
+        let hash = plan_hash(request, &probes, &approval::this_target());
+        if !approval::matches(approved, &hash) {
+            // The run's own hash isn't shown, so the way on is a new check
+            // rather than pasting it.
+            return Err(Failure::new(
+                "plan-changed",
+                format!(
+                    "this run doesn't match the approved plan {}: the script, limits, probes or host changed since it was checked; run `creeprs check` with the same arguments to see the plan now",
+                    approved.trim()
+                ),
+            ));
+        }
+    }
     let result = runtime::run(compiled, &request.limits, &mut |message| {
         emit(Reply::Message(message))
     });
@@ -150,17 +166,12 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
     let cpus = aya::util::nr_cpus()
         .map_err(|(path, err)| Failure::new("error", format!("can't read {path}: {err}")))?
         .get() as u32;
+    let probes = probe_names(compiled);
+    let target = approval::this_target();
     Ok(Plan {
-        probes: compiled
-            .object
-            .programs
-            .iter()
-            .flat_map(|p| &p.attach)
-            .map(|attach| {
-                let AttachPoint::Tracepoint { category, name, .. } = attach;
-                format!("tracepoint:{category}:{name}")
-            })
-            .collect(),
+        hash: plan_hash(request, &probes, &target),
+        target,
+        probes,
         intervals: compiled.intervals.iter().map(|i| i.period).collect(),
         maps: compiled
             .maps
@@ -175,6 +186,31 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
         estimated_map_memory: compiled.object.estimated_memory(cpus),
         cpus,
     })
+}
+
+// Each probe the run attaches to, as `tracepoint:CATEGORY:NAME`.
+fn probe_names(compiled: &Compiled) -> Vec<String> {
+    compiled
+        .object
+        .programs
+        .iter()
+        .flat_map(|p| &p.attach)
+        .map(|attach| {
+            let AttachPoint::Tracepoint { category, name, .. } = attach;
+            format!("tracepoint:{category}:{name}")
+        })
+        .collect()
+}
+
+fn plan_hash(request: &Request, probes: &[String], target: &crate::protocol::TargetInfo) -> String {
+    PlanIdentity {
+        script: &request.script,
+        limits: &request.limits,
+        include_self: request.include_self,
+        probes,
+        target,
+    }
+    .hash()
 }
 
 /// This process, and when it was started over SSH, the processes between it
@@ -225,6 +261,59 @@ fn read_process(pid: u32) -> Option<(Vec<u8>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(action: Action, approved: Option<&str>) -> Request {
+        Request {
+            action,
+            source_name: "-e".to_string(),
+            script: "BEGIN { printf(\"hi\\n\"); exit(); }".to_string(),
+            limits: Limits {
+                duration: None,
+                map_entries: 16,
+                max_map_memory: 64 << 20,
+                max_events: 10,
+                max_probes: 100,
+            },
+            include_self: false,
+            approved: approved.map(str::to_string),
+        }
+    }
+
+    fn replies(request: &Request) -> Vec<Reply> {
+        let mut replies = Vec::new();
+        execute(request, &mut |reply| replies.push(reply));
+        replies
+    }
+
+    #[test]
+    fn refuses_a_run_that_differs_from_the_approved_plan() {
+        // Refused before anything is loaded, so this needs no root.
+        let replies = replies(&request(Action::Run, Some("0123456789abcdef")));
+        let [Reply::Failed { code, message, .. }] = &replies[..] else {
+            panic!("{replies:?}")
+        };
+        assert_eq!(code, "plan-changed");
+        assert!(message.contains("0123456789abcdef"), "{message}");
+    }
+
+    #[test]
+    fn check_gives_the_plan_hash() {
+        // The nix build sandbox has no /sys to count CPUs from.
+        if !std::path::Path::new("/sys/devices/system/cpu/possible").exists() {
+            return;
+        }
+        let replies = replies(&request(Action::Check, None));
+        let [Reply::Plan(plan), Reply::Done] = &replies[..] else {
+            panic!("{replies:?}")
+        };
+        let target = approval::this_target();
+        assert_eq!(plan.target, target);
+        let expected = plan_hash(&request(Action::Run, None), &[], &target);
+        assert_eq!(
+            plan.hash, expected,
+            "a run with the same arguments hashes the same"
+        );
+    }
 
     fn lookup(table: &[(u32, &str, u32)]) -> impl Fn(u32) -> Option<(Vec<u8>, u32)> {
         let table: Vec<_> = table

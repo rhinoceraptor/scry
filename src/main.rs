@@ -25,7 +25,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run a script until it is stopped, then print its maps
-    Run(CommonArgs),
+    Run(RunArgs),
     /// Check a script and show what it would trace. Loads and attaches nothing
     Check(CommonArgs),
     /// List the probes a host has, such as `creeprs probes 'syscalls:*open*'`
@@ -58,6 +58,18 @@ struct CommonArgs {
     include_self: bool,
     #[command(flatten)]
     remote: RemoteArgs,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    /// Refuse to run unless the plan still has this hash, from an earlier
+    /// `creeprs check` with the same arguments: the same script, limits,
+    /// probes and host. This catches accidental changes; anyone can copy a
+    /// hash, so it doesn't prove that a person approved
+    #[arg(long, value_name = "HASH")]
+    approved: Option<String>,
 }
 
 #[derive(Args)]
@@ -181,7 +193,13 @@ impl ScriptArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let (invocation, json) = match &cli.command {
-        Command::Run(args) => (Invocation::script(Action::Run, args), args.json),
+        Command::Run(args) => (
+            Invocation {
+                approved: args.approved.clone(),
+                ..Invocation::script(Action::Run, &args.common)
+            },
+            args.common.json,
+        ),
         Command::Check(args) => (Invocation::script(Action::Check, args), args.json),
         Command::Probes(args) => (
             Invocation {
@@ -192,6 +210,7 @@ fn main() -> ExitCode {
                 script: None,
                 limits: LimitArgs::default_limits(),
                 include_self: false,
+                approved: None,
                 remote: &args.remote,
             },
             args.json,
@@ -202,6 +221,7 @@ fn main() -> ExitCode {
                 script: None,
                 limits: LimitArgs::default_limits(),
                 include_self: false,
+                approved: None,
                 remote: &args.remote,
             },
             args.json,
@@ -246,6 +266,7 @@ struct Invocation<'a> {
     script: Option<&'a ScriptArgs>,
     limits: Limits,
     include_self: bool,
+    approved: Option<String>,
     remote: &'a RemoteArgs,
 }
 
@@ -256,6 +277,7 @@ impl Invocation<'_> {
             script: Some(&args.script),
             limits: args.limits.limits(),
             include_self: args.include_self,
+            approved: None,
             remote: &args.remote,
         }
     }
@@ -275,6 +297,7 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
         script: source.text().to_string(),
         limits: invocation.limits.clone(),
         include_self: invocation.include_self,
+        approved: invocation.approved.clone(),
     };
     let mut presenter = Presenter {
         output,

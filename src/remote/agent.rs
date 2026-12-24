@@ -390,6 +390,7 @@ mod tests {
                 max_probes: 100,
             },
             include_self: false,
+            approved: None,
         }
     }
 

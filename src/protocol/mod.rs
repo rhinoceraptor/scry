@@ -214,6 +214,9 @@ pub struct Request {
     pub limits: Limits,
     /// Trace this tool's own processes too, which are left out by default.
     pub include_self: bool,
+    /// For a run: the plan hash from an earlier `check`. The run is refused
+    /// unless its own plan hashes the same.
+    pub approved: Option<String>,
 }
 
 /// What to do. Only [`Action::Run`] and [`Action::Check`] use the script.
@@ -317,4 +320,17 @@ pub struct Plan {
     pub limits: Limits,
     pub estimated_map_memory: u64,
     pub cpus: u32,
+    /// The host the plan was made for.
+    pub target: TargetInfo,
+    /// Covers the script, limits, probes and host; `run --approved HASH`
+    /// refuses to start unless it still matches.
+    pub hash: String,
+}
+
+/// Which machine a plan is for, from its `uname`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetInfo {
+    pub hostname: String,
+    pub kernel: String,
+    pub arch: String,
 }

@@ -1,3 +1,4 @@
+pub mod approval;
 pub mod codegen;
 pub mod doctor;
 pub mod elf;
