@@ -5,6 +5,8 @@ pub mod input;
 pub mod ir;
 pub mod output;
 pub mod protocol;
+pub mod remote;
 pub mod runtime;
+pub mod session;
 pub mod syntax;
 pub mod types;

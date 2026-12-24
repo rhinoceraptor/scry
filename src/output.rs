@@ -13,7 +13,7 @@ use serde_json::{Value as Json, json};
 
 use crate::format;
 use crate::protocol::{
-    Aggregate, Bucket, Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value,
+    Aggregate, Bucket, Limits, MapEntry, MapMeta, MapSnapshot, Message, Plan, StopReason, Value,
 };
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
@@ -33,18 +33,6 @@ pub enum Format {
     Human,
     /// One JSON object per line, all on `out`.
     Json,
-}
-
-/// What `check` found, for [`Output::check_report`].
-pub struct CheckReport<'a> {
-    pub source: &'a str,
-    pub probes: Vec<String>,
-    /// The period of each `interval` block.
-    pub intervals: Vec<Duration>,
-    pub maps: Vec<MapMeta>,
-    pub limits: Limits,
-    pub estimated_map_memory: u64,
-    pub cpus: u32,
 }
 
 pub struct Output<'a> {
@@ -124,11 +112,12 @@ impl<'a> Output<'a> {
         }
     }
 
-    pub fn check_report(&mut self, report: &CheckReport) -> io::Result<()> {
+    /// Reports what `check` found for the script called `source`.
+    pub fn check_report(&mut self, source: &str, report: &Plan) -> io::Result<()> {
         if self.format == Format::Json {
             return self.json_line(json!({
                 "type": "check",
-                "source": report.source,
+                "source": source,
                 "probes": report.probes,
                 "intervals_ms": report.intervals.iter().map(|d| d.as_millis() as u64).collect::<Vec<_>>(),
                 "maps": report.maps.iter().map(json_map_meta).collect::<Vec<_>>(),
@@ -138,7 +127,7 @@ impl<'a> Output<'a> {
                 "loaded": false,
             }));
         }
-        writeln!(self.out, "script {:?} is valid", report.source)?;
+        writeln!(self.out, "script {source:?} is valid")?;
         writeln!(self.out, "probes:")?;
         for probe in &report.probes {
             writeln!(self.out, "  {probe}")?;
@@ -488,6 +477,23 @@ fn entry_name(map: &str, entry: &MapEntry) -> String {
 
 /// Makes traced bytes safe to print to a terminal. Control characters,
 /// backslashes, and invisible or reordering Unicode characters become escapes,
+/// Escapes the control and invisible characters in text such as an error
+/// message or a `printf` format, but keeps newlines, tabs and backslashes,
+/// which such text uses as it is. For text that came from another host.
+pub fn escape_text(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' | '\\' => out.push(c),
+            c if c.is_control() || is_invisible(c) => {
+                out.push_str(&escape(c.encode_utf8(&mut [0; 4]).as_bytes()))
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// and bytes that aren't UTF-8 become `\xNN`.
 pub fn escape(bytes: &[u8]) -> String {
     let mut out = String::new();

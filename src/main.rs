@@ -6,16 +6,13 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
-use creeprs::codegen::lower::{Compiled, DEFAULT_MAP_ENTRIES, compile};
+use creeprs::codegen::lower::DEFAULT_MAP_ENTRIES;
 use creeprs::input::{ScriptInput, read_script};
-use creeprs::output::{CheckReport, Format, Output};
-use creeprs::protocol::{Limits, MapMeta};
-use creeprs::runtime::{self, DEFAULT_MAX_EVENTS, MapMemoryLimit, VerifierRejected};
-use creeprs::syntax::diagnostic::{Code, ScriptError};
-use creeprs::syntax::parser::parse;
+use creeprs::output::{Format, Output};
+use creeprs::protocol::{Action, Limits, Reply, Request};
+use creeprs::runtime::DEFAULT_MAX_EVENTS;
 use creeprs::syntax::span::Source;
-use creeprs::types::target::LocalTarget;
-use creeprs::types::{self, AttachPoint};
+use creeprs::{remote, session};
 
 /// A bpftrace-like tracer for Linux, in one static binary.
 #[derive(Parser)]
@@ -31,6 +28,9 @@ enum Command {
     Run(CommonArgs),
     /// Check a script and show what it would trace. Loads and attaches nothing
     Check(CommonArgs),
+    /// Serve one request from stdin as the agent of a remote run
+    #[command(hide = true)]
+    Agent,
 }
 
 #[derive(Args)]
@@ -42,6 +42,10 @@ struct CommonArgs {
     /// Print one JSON object per line instead of text
     #[arg(long)]
     json: bool,
+    /// Run the script through an agent started by this shell command, such
+    /// as `sudo creeprs agent`. For testing the agent protocol
+    #[arg(long, value_name = "COMMAND", hide = true)]
+    agent_command: Option<String>,
 }
 
 /// Where to read the script from. With neither -e nor a file, it is read from
@@ -100,7 +104,11 @@ impl ScriptArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (Command::Run(args) | Command::Check(args)) = &cli.command;
+    let (action, args) = match &cli.command {
+        Command::Run(args) => (Action::Run, args),
+        Command::Check(args) => (Action::Check, args),
+        Command::Agent => return agent(),
+    };
     let format = if args.json {
         Format::Json
     } else {
@@ -108,119 +116,102 @@ fn main() -> ExitCode {
     };
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
     let mut output = Output::new(format, &mut stdout, &mut stderr);
-
-    let result = match &cli.command {
-        Command::Run(args) => run(args, &mut output),
-        Command::Check(args) => check(args, &mut output),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    match execute(action, args, &mut output) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(err) => {
             // If even the error can't be written, there's nowhere left to
             // report it.
-            let _ = report_error(&mut output, &err);
+            let _ = output.error("error", &format!("{err:#}"));
             ExitCode::FAILURE
         }
     }
 }
 
-// Reads, parses, checks and compiles the script, reporting any warnings.
-fn prepare(args: &CommonArgs, output: &mut Output) -> Result<(Source, Compiled)> {
+// Serves a request on stdin and stdout. Problems with the conversation
+// itself go to stderr, which the local side shows.
+fn agent() -> ExitCode {
+    match remote::agent::serve(io::stdin().lock(), io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("creeprs agent: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// Runs the request here or through an agent, and presents the replies.
+// Returns whether it succeeded.
+fn execute(action: Action, args: &CommonArgs, output: &mut Output) -> Result<bool> {
     let source = read_script(args.script.input())?;
-    let script_error = |diagnostic| ScriptError {
-        source: source.clone(),
-        diagnostic,
-    };
-    let script = parse(&source).map_err(script_error)?;
-    let checked = types::check(&source, &script, &LocalTarget).map_err(script_error)?;
-    for warning in &checked.warnings {
-        output.diagnostic(&source, warning)?;
-    }
-    let compiled = compile(&checked.script, args.limits.map_entries).map_err(script_error)?;
-    Ok((source, compiled))
-}
-
-fn run(args: &CommonArgs, output: &mut Output) -> Result<()> {
-    let (source, compiled) = prepare(args, output)?;
-    // Keep running even if output fails (say, stdout was closed), so the
-    // probes are detached and the run ends the normal way. Report the first
-    // failure afterwards.
-    let mut output_error = None;
-    let result = runtime::run(&compiled, &args.limits.limits(), &mut |message| {
-        if output_error.is_none()
-            && let Err(err) = output.message(&message)
-        {
-            output_error = Some(err);
-        }
-    });
-    if let Err(err) = result {
-        // Point a verifier rejection at the script, then show the full log.
-        if let Some(rejected) = err.downcast_ref::<VerifierRejected>()
-            && let Some(span) = rejected.span
-        {
-            let diagnostic = creeprs::syntax::diagnostic::Diagnostic::new(
-                Code::VerifierRejected,
-                span,
-                "the kernel's verifier rejected the code generated for this",
-            );
-            output.diagnostic(&source, &diagnostic)?;
-        }
-        return Err(err);
-    }
-    match output_error {
-        Some(err) => Err(anyhow::Error::new(err).context("writing the results failed")),
-        None => Ok(()),
-    }
-}
-
-fn check(args: &CommonArgs, output: &mut Output) -> Result<()> {
-    let (source, compiled) = prepare(args, output)?;
-    let cpus = aya::util::nr_cpus()
-        .map_err(|(path, err)| anyhow::anyhow!("can't read {path}: {err}"))?
-        .get();
-    let probes = compiled
-        .object
-        .programs
-        .iter()
-        .flat_map(|p| &p.attach)
-        .map(|attach| {
-            let AttachPoint::Tracepoint { category, name, .. } = attach;
-            format!("tracepoint:{category}:{name}")
-        })
-        .collect();
-    let intervals = compiled.intervals.iter().map(|i| i.period).collect();
-    let maps = compiled
-        .maps
-        .iter()
-        .map(|m| MapMeta {
-            name: m.info.display_name(),
-            key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
-            value: m.info.value.name(),
-        })
-        .collect();
-    output.check_report(&CheckReport {
-        source: source.name(),
-        probes,
-        intervals,
-        maps,
+    let request = Request {
+        action,
+        source_name: source.name().to_string(),
+        script: source.text().to_string(),
         limits: args.limits.limits(),
-        estimated_map_memory: compiled.object.estimated_memory(cpus),
-        cpus,
-    })?;
-    Ok(())
+    };
+    let mut presenter = Presenter {
+        output,
+        source: &source,
+        succeeded: false,
+        output_error: None,
+    };
+    let mut on_reply = |reply| presenter.reply(reply);
+    match &args.agent_command {
+        Some(command) => {
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.arg("-c").arg(command);
+            remote::agent::call(shell, &request, &mut on_reply)?;
+        }
+        None => session::execute(&request, &mut on_reply),
+    }
+    if let Some(err) = presenter.output_error {
+        return Err(anyhow::Error::new(err).context("writing the results failed"));
+    }
+    Ok(presenter.succeeded)
 }
 
-fn report_error(output: &mut Output, err: &anyhow::Error) -> io::Result<()> {
-    if let Some(ScriptError { source, diagnostic }) = err.downcast_ref() {
-        return output.diagnostic(source, diagnostic);
+// Turns replies into output, against the local copy of the script.
+struct Presenter<'a, 'o> {
+    output: &'a mut Output<'o>,
+    source: &'a Source,
+    succeeded: bool,
+    // The first failure to write. Writing stops after it, but the run goes
+    // on, so the probes are detached the normal way.
+    output_error: Option<io::Error>,
+}
+
+impl Presenter<'_, '_> {
+    fn reply(&mut self, reply: Reply) {
+        if self.output_error.is_some() {
+            return;
+        }
+        let result = match reply {
+            Reply::Diagnostic(diagnostic) => self
+                .output
+                .diagnostic(self.source, &diagnostic.fit_to(self.source)),
+            Reply::Plan(plan) => self.output.check_report(self.source.name(), &plan),
+            Reply::Message(message) => self.output.message(&message),
+            Reply::Failed {
+                code,
+                message,
+                diagnosed,
+            } => {
+                if diagnosed {
+                    Ok(())
+                } else {
+                    self.output.error(&code, &message)
+                }
+            }
+            Reply::Done => {
+                self.succeeded = true;
+                Ok(())
+            }
+        };
+        if let Err(err) = result {
+            self.output_error = Some(err);
+        }
     }
-    if let Some(rejected) = err.downcast_ref::<VerifierRejected>() {
-        return output.error(Code::VerifierRejected.as_str(), &rejected.to_string());
-    }
-    if err.downcast_ref::<MapMemoryLimit>().is_some() {
-        return output.error("map-memory-limit", &err.to_string());
-    }
-    output.error("error", &format!("{err:#}"))
 }
 
 /// Parses a time such as `500ms`, `30s`, `5m` or `1h`. A bare number is
