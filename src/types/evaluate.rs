@@ -13,6 +13,17 @@ use super::*;
 /// variables, by id. Strings are compared with [`evaluate_str`].
 pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
     match &expr.kind {
+        TypedExprKind::Cond {
+            cond,
+            then,
+            otherwise,
+        } => {
+            if evaluate(cond, vars) != 0 {
+                evaluate(then, vars)
+            } else {
+                evaluate(otherwise, vars)
+            }
+        }
         TypedExprKind::Int(value) => *value,
         TypedExprKind::Var(var) => match &vars[*var] {
             Value::Int(n) => *n as u64,
@@ -95,6 +106,17 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
 pub fn evaluate_str<'a>(expr: &'a TypedExpr, vars: &'a [Value]) -> &'a [u8] {
     match &expr.kind {
         TypedExprKind::Str(bytes) => bytes,
+        TypedExprKind::Cond {
+            cond,
+            then,
+            otherwise,
+        } => {
+            if evaluate(cond, vars) != 0 {
+                evaluate_str(then, vars)
+            } else {
+                evaluate_str(otherwise, vars)
+            }
+        }
         TypedExprKind::Var(var) => match &vars[*var] {
             Value::Str(bytes) => bytes,
             other => panic!("variable {var} holds {other:?}, not a string"),

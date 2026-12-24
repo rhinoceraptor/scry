@@ -214,7 +214,12 @@ impl Parser<'_> {
     }
 
     fn block(&mut self) -> Result<Block, Diagnostic> {
-        let open = self.expect(TokenKind::LBrace, "`{` to start the probe's actions")?;
+        self.block_after("`{` to start the probe's actions")
+    }
+
+    // A `{ ... }` block, where `expected` says what the `{` starts.
+    fn block_after(&mut self, expected: &str) -> Result<Block, Diagnostic> {
+        let open = self.expect(TokenKind::LBrace, expected)?;
         let mut stmts = Vec::new();
         loop {
             let token = self.peek()?;
@@ -236,7 +241,13 @@ impl Parser<'_> {
                         .with_note(format!("the block starts on line {}", self.line(open.span))));
                 }
                 _ => {
-                    stmts.push(self.stmt()?);
+                    let stmt = self.stmt()?;
+                    let is_if = matches!(stmt.kind, StmtKind::If { .. });
+                    stmts.push(stmt);
+                    // An `if` ends with its `}`, so it needs no `;`.
+                    if is_if {
+                        continue;
+                    }
                     let next = self.peek()?;
                     if !matches!(next.kind, TokenKind::Semi | TokenKind::RBrace) {
                         let next = next.clone();
@@ -248,6 +259,11 @@ impl Parser<'_> {
     }
 
     fn stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "if")
+            && self.peek2()?.kind == TokenKind::LParen
+        {
+            return self.if_stmt();
+        }
         let expr = self.expr()?;
         let Some(op) = assign_op(&self.peek()?.kind) else {
             let span = expr.span;
@@ -266,8 +282,63 @@ impl Parser<'_> {
         })
     }
 
+    // `if (cond) { ... }`, then `else { ... }` or `else if ...`.
+    fn if_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start = self.bump()?.span;
+        self.expect(TokenKind::LParen, "`(` before the condition")?;
+        let cond = self.expr()?;
+        self.expect(TokenKind::RParen, "`)` after the condition")?;
+        let then = self.block_after("`{` to start what runs if the condition holds")?;
+        let mut span = start.to(then.span);
+        let otherwise = if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "else") {
+            self.bump()?;
+            let block = if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "if") {
+                let inner = self.if_stmt()?;
+                let span = inner.span;
+                Block {
+                    stmts: vec![inner],
+                    span,
+                }
+            } else {
+                self.block_after("`{` or `if` after `else`")?
+            };
+            span = span.to(block.span);
+            Some(block)
+        } else {
+            None
+        };
+        Ok(Stmt {
+            kind: StmtKind::If {
+                cond,
+                then,
+                otherwise,
+            },
+            span,
+        })
+    }
+
     fn expr(&mut self) -> Result<Expr, Diagnostic> {
-        self.binary(0)
+        let cond = self.binary(0)?;
+        if self.peek()?.kind != TokenKind::Question {
+            return Ok(cond);
+        }
+        self.bump()?;
+        let then = self.expr()?;
+        self.expect(
+            TokenKind::Colon,
+            "`:` and the value if the condition is false",
+        )?;
+        // Right to left, so `a ? b : c ? d : e` is `a ? b : (c ? d : e)`.
+        let otherwise = self.expr()?;
+        let span = cond.span.to(otherwise.span);
+        Ok(Expr {
+            kind: ExprKind::Cond {
+                cond: Box::new(cond),
+                then: Box::new(then),
+                otherwise: Box::new(otherwise),
+            },
+            span,
+        })
     }
 
     // Pratt parsing: keep folding operators into `lhs` while they bind at
@@ -663,23 +734,36 @@ mod tests {
             }
             for stmt in &block.body.stmts {
                 out.push(' ');
-                out.push_str(&match &stmt.kind {
-                    StmtKind::Expr(e) => expr(e),
-                    StmtKind::Assign { target, op, value } => {
-                        let target = match target {
-                            Place::Map { name, keys, .. } => map(name, keys),
-                            Place::Var { name, .. } => format!("${name}"),
-                        };
-                        format!("({op:?} {target} {})", expr(value))
-                    }
-                    StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
-                        unreachable!("the parser doesn't make these")
-                    }
-                });
+                out.push_str(&statement(stmt));
             }
             out.push(')');
         }
         out
+    }
+
+    fn statement(stmt: &Stmt) -> String {
+        let block = |b: &Block| b.stmts.iter().map(statement).collect::<Vec<_>>().join(" ");
+        match &stmt.kind {
+            StmtKind::Expr(e) => expr(e),
+            StmtKind::If {
+                cond,
+                then,
+                otherwise,
+            } => match otherwise {
+                Some(o) => format!("(if {} [{}] [{}])", expr(cond), block(then), block(o)),
+                None => format!("(if {} [{}])", expr(cond), block(then)),
+            },
+            StmtKind::Assign { target, op, value } => {
+                let target = match target {
+                    Place::Map { name, keys, .. } => map(name, keys),
+                    Place::Var { name, .. } => format!("${name}"),
+                };
+                format!("({op:?} {target} {})", expr(value))
+            }
+            StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
+                unreachable!("the parser doesn't make these")
+            }
+        }
     }
 
     fn expr(e: &Expr) -> String {
@@ -702,6 +786,13 @@ mod tests {
             }
             ExprKind::Unary { op, operand } => format!("({op:?} {})", expr(operand)),
             ExprKind::Cast { to, operand } => format!("(cast {to:?} {})", expr(operand)),
+            ExprKind::Cond {
+                cond,
+                then,
+                otherwise,
+            } => {
+                format!("(? {} {} {})", expr(cond), expr(then), expr(otherwise))
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 format!("({} {} {})", op.as_str(), expr(lhs), expr(rhs))
             }
@@ -826,6 +917,30 @@ mod tests {
         assert_eq!(
             parse_err("pair x[tid] kprobe:a -> kprobe:b").message,
             "expected `=` and the pair's two probes, found `kprobe`"
+        );
+    }
+
+    #[test]
+    fn parses_conditionals() {
+        assert_eq!(
+            parse_ok(
+                "BEGIN { if (pid > 1) { @a = 1; } else if ($x) { @b = 2 } else { exit() } @c = 3; }"
+            ),
+            "(probe [BEGIN] (if (> pid 1) [(Assign @a 1)] [(if $x [(Assign @b 2)] [(exit)])]) (Assign @c 3))"
+        );
+        assert_eq!(
+            parse_ok("BEGIN { if (1) { } }"),
+            "(probe [BEGIN] (if 1 []))"
+        );
+        assert_eq!(parse_expr("a ? b : c ? d : e"), "(? a b (? c d e))");
+        assert_eq!(parse_expr("a || b ? 1 + 2 : 3"), "(? (|| a b) (+ 1 2) 3)");
+        assert_eq!(
+            parse_err("BEGIN { if (1) @a = 1; }").message,
+            "expected `{` to start what runs if the condition holds, found `@a`"
+        );
+        assert_eq!(
+            parse_err("BEGIN { @a = 1 ? 2; }").message,
+            "expected `:` and the value if the condition is false, found `;`"
         );
     }
 

@@ -345,6 +345,7 @@ impl Checker<'_> {
                 _ => 8,
             };
             self.vars.push(VarInfo {
+                set: true,
                 name: format!("{}.{name}", decl.name),
                 ty,
                 size,
@@ -372,18 +373,12 @@ impl Checker<'_> {
                 Some(expr) => Some(self.int_expr(expr, "a predicate")?),
                 None => None,
             };
-            let stmts = handler
-                .body
-                .stmts
-                .iter()
-                .map(|stmt| self.stmt(stmt))
-                .collect::<Result<Vec<_>, _>>()?;
+            let stmts = self.stmts(&handler.body.stmts)?;
             // Each handler's variables are its own, as each block's are.
             for var in &mut self.vars[first_var..] {
                 var.name.insert(0, '\0');
             }
-            exited |=
-                predicate.is_none() && stmts.iter().any(|s| matches!(s, TypedStmt::Exit { .. }));
+            exited |= predicate.is_none() && stmts.iter().any(always_exits);
             typed.push(Handler {
                 predicate,
                 stmts,

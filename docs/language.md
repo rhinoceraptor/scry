@@ -63,7 +63,22 @@ tracepoint:syscalls:sys_enter_openat /str(args.filename) == "/etc/passwd"/ {
 }
 ```
 
-Predicates are the only conditional for now; there is no `if`.
+Inside a block, `if` chooses between statements:
+
+```
+kretprobe:vfs_read {
+    if (retval < 0) {
+        @errors[comm] = count();
+    } else if (retval == 0) {
+        @eof[comm] = count();
+    } else {
+        @bytes[comm] = sum(retval);
+    }
+}
+```
+
+The braces are required. A variable set on only one side of an `if` can't
+be read after it, unless the other side always calls `exit()`.
 
 A block with no predicate on a probe that fires very often, such as
 `raw_syscalls:sys_enter`, `sched:sched_switch` or `kprobe:kfree`, gets a
@@ -252,6 +267,7 @@ From tightest to loosest:
 | `\|` | |
 | `&&` | The right side is skipped when the left is 0 |
 | `\|\|` | The right side is skipped when the left is non-zero |
+| `c ? a : b` | `a` if `c` is non-zero, else `b`: both integers or both strings |
 
 An operation is signed if either side is signed.
 

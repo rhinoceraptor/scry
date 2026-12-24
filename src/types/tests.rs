@@ -2274,3 +2274,41 @@ fn tells_unknown_names_from_later_features() {
         assert_eq!((err.code, err.message.as_str()), (code, message), "{body}");
     }
 }
+
+#[test]
+fn checks_conditionals() {
+    let script = check_ok(
+        "kprobe:vfs_read {
+             if (pid > 1) { $x = 1; } else if (tid > 1) { $x = 2; } else { $x = 3; }
+             @[$x, pid > 1 ? comm : \"none\", tid ? 1 : -1] = count();
+         }",
+    );
+    assert!(matches!(script.blocks[0].stmts[0], TypedStmt::If { .. }));
+    assert_eq!(
+        script.maps[0].key,
+        [Type::I64, Type::Str { len: 16 }, Type::I64]
+    );
+    // Set on one side only.
+    let err = check_err("kprobe:vfs_read { if (pid) { $x = 1; } @[$x] = count(); }");
+    assert_eq!(err.code, Code::UnsetVariable);
+    assert_eq!(err.message, "`$x` might not be set here");
+    // Unless the other side always exits.
+    check_ok("kprobe:vfs_read { if (pid) { $x = 1; } else { exit(); } @[$x] = count(); }");
+    check_ok("kprobe:vfs_read { $x = 0; if (pid) { $x = 1; } @[$x] = count(); }");
+    let err = check_err("kprobe:vfs_read { @[pid ? 1 : comm] = count(); }");
+    assert_eq!(err.code, Code::TypeMismatch);
+    assert!(
+        err.message.starts_with("the two values of `?:`"),
+        "{}",
+        err.message
+    );
+    // Both sides exit, so what follows can't run.
+    let warnings = check_with(
+        "kprobe:vfs_read { if (pid) { exit(); } else { exit(); } @ = count(); }",
+        &FakeTarget::new(),
+    )
+    .unwrap()
+    .warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, Code::UnreachableCode);
+}

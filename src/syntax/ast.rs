@@ -81,6 +81,13 @@ pub enum StmtKind {
         op: AssignOp,
         value: Expr,
     },
+    /// `if (cond) { ... } else { ... }`. An `else if` is an `otherwise`
+    /// holding one `If`.
+    If {
+        cond: Expr,
+        then: Block,
+        otherwise: Option<Block>,
+    },
     /// Records the start of pair number `pair`. Made by the type checker for
     /// the pair's start probe; scripts can't write it.
     PairStart { pair: usize },
@@ -202,6 +209,12 @@ pub enum ExprKind {
     Cast {
         to: CastType,
         operand: Box<Expr>,
+    },
+    /// `cond ? then : otherwise`.
+    Cond {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
     },
     Binary {
         op: BinaryOp,

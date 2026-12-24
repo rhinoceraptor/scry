@@ -444,6 +444,13 @@ impl Type {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedStmt {
+    /// `if (cond) { then } else { otherwise }`.
+    If {
+        cond: TypedExpr,
+        then: Vec<TypedStmt>,
+        otherwise: Vec<TypedStmt>,
+        span: Span,
+    },
     /// `delete(@map[keys])`: removes one key from a keyed map.
     Delete {
         map: MapId,
@@ -560,6 +567,12 @@ pub enum TypedExprKind {
         operand: Box<TypedExpr>,
     },
     /// Comparisons and `&&`/`||` give 0 or 1.
+    /// `cond ? then : otherwise`, both integers or both strings.
+    Cond {
+        cond: Box<TypedExpr>,
+        then: Box<TypedExpr>,
+        otherwise: Box<TypedExpr>,
+    },
     Binary {
         op: BinaryOp,
         lhs: Box<TypedExpr>,
@@ -1104,6 +1117,18 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
         .collect()
 }
 
+/// Whether `stmt` always ends the run: `exit()`, or an `if` whose sides
+/// both always do.
+pub fn always_exits(stmt: &TypedStmt) -> bool {
+    match stmt {
+        TypedStmt::Exit { .. } => true,
+        TypedStmt::If {
+            then, otherwise, ..
+        } => then.iter().any(always_exits) && otherwise.iter().any(always_exits),
+        _ => false,
+    }
+}
+
 /// Calls `f` on every expression in `stmts` and `predicate`, outer ones
 /// first.
 pub fn visit_exprs(
@@ -1149,6 +1174,15 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                 walk(lhs, f);
                 walk(rhs, f);
             }
+            TypedExprKind::Cond {
+                cond,
+                then,
+                otherwise,
+            } => {
+                walk(cond, f);
+                walk(then, f);
+                walk(otherwise, f);
+            }
             TypedExprKind::Int(_)
             | TypedExprKind::Context
             | TypedExprKind::Str(_)
@@ -1169,6 +1203,26 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                     .for_each(|e| walk(e, f));
             }
             TypedStmt::Delete { keys, .. } => keys.iter_mut().for_each(|e| walk(e, f)),
+            TypedStmt::If {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                walk(cond, f);
+                for side in [then, otherwise] {
+                    let mut inner = TypedBlock {
+                        kind: BlockKind::Probe,
+                        attach: Vec::new(),
+                        predicate: None,
+                        stmts: std::mem::take(side),
+                        vars: Vec::new(),
+                        span: Span::new(0, 0),
+                    };
+                    for_each_expr(&mut inner, f);
+                    *side = inner.stmts;
+                }
+            }
             TypedStmt::Let { value, .. } => walk(value, f),
             TypedStmt::Printf { args, .. } => args.iter_mut().for_each(|e| walk(e, f)),
             TypedStmt::PairStart { keys, captures, .. } => {
@@ -1222,6 +1276,9 @@ struct Checker<'a> {
 
 struct VarInfo {
     name: String,
+    // Whether it is set on every path to here. After an `if` that sets it
+    // on one side only, it isn't.
+    set: bool,
     // The type it was last set to.
     ty: Type,
     // The bytes it needs for the largest value it is set to.
@@ -1324,25 +1381,7 @@ impl Checker<'_> {
             Some(expr) => Some(self.int_expr(expr, "a predicate")?),
             None => None,
         };
-        let stmts: Vec<TypedStmt> = block
-            .body
-            .stmts
-            .iter()
-            .map(|stmt| self.stmt(stmt))
-            .collect::<Result<_, _>>()?;
-        if let Some(exit) = stmts
-            .iter()
-            .position(|s| matches!(s, TypedStmt::Exit { .. }))
-            && exit + 1 < stmts.len()
-        {
-            let first = &block.body.stmts[exit + 1];
-            let last = &block.body.stmts[stmts.len() - 1];
-            self.warnings.push(Diagnostic::warning(
-                Code::UnreachableCode,
-                first.span.to(last.span),
-                "this never runs, because `exit()` comes first",
-            ));
-        }
+        let stmts = self.stmts(&block.body.stmts)?;
         Ok(TypedBlock {
             kind,
             attach,
@@ -1353,6 +1392,66 @@ impl Checker<'_> {
         })
     }
 
+    // Checks statements in order, warning about any after one that always
+    // calls `exit()`: the kernel refuses code that can't be reached, so it
+    // isn't generated.
+    fn stmts(&mut self, stmts: &[ast::Stmt]) -> Result<Vec<TypedStmt>, Diagnostic> {
+        let typed = stmts
+            .iter()
+            .map(|stmt| self.stmt(stmt))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(exit) = typed.iter().position(always_exits)
+            && exit + 1 < typed.len()
+        {
+            self.warnings.push(Diagnostic::warning(
+                Code::UnreachableCode,
+                stmts[exit + 1].span.to(stmts[stmts.len() - 1].span),
+                "this never runs, because `exit()` comes first",
+            ));
+        }
+        Ok(typed)
+    }
+
+    // `if (cond) { ... } else { ... }`. A variable is set after it if it is
+    // set on every side that carries on past it.
+    fn if_stmt(
+        &mut self,
+        cond: &ast::Expr,
+        then: &ast::Block,
+        otherwise: Option<&ast::Block>,
+        span: Span,
+    ) -> Result<TypedStmt, Diagnostic> {
+        let cond = self.int_expr(cond, "an `if` condition")?;
+        let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
+        let then = self.stmts(&then.stmts)?;
+        let after_then: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
+        for (i, var) in self.vars.iter_mut().enumerate() {
+            var.set = before.get(i).copied().unwrap_or(false);
+        }
+        let otherwise = match otherwise {
+            Some(block) => self.stmts(&block.stmts)?,
+            None => Vec::new(),
+        };
+        let (then_exits, otherwise_exits) = (
+            then.iter().any(always_exits),
+            otherwise.iter().any(always_exits),
+        );
+        for (i, var) in self.vars.iter_mut().enumerate() {
+            let in_then = after_then.get(i).copied().unwrap_or(false);
+            var.set = match (then_exits, otherwise_exits) {
+                (true, _) => var.set,
+                (_, true) => in_then,
+                _ => in_then && var.set,
+            };
+        }
+        Ok(TypedStmt::If {
+            cond,
+            then,
+            otherwise,
+            span,
+        })
+    }
+
     fn stmt(&mut self, stmt: &ast::Stmt) -> Result<TypedStmt, Diagnostic> {
         let (target, op, value) = match &stmt.kind {
             StmtKind::PairStart { pair } => return self.pair_start(*pair, stmt.span),
@@ -1360,6 +1459,11 @@ impl Checker<'_> {
                 return self.pair_end(*pair, handlers, stmt.span);
             }
             StmtKind::Assign { target, op, value } => (target, op, value),
+            StmtKind::If {
+                cond,
+                then,
+                otherwise,
+            } => return self.if_stmt(cond, then, otherwise.as_ref(), stmt.span),
             StmtKind::Expr(expr) => {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     match name.as_str() {
@@ -2140,11 +2244,13 @@ impl Checker<'_> {
                 }
                 existing.ty = value.ty;
                 existing.size = existing.size.max(size);
+                existing.set = true;
                 id
             }
             None => {
                 self.vars.push(VarInfo {
                     name: name.to_string(),
+                    set: true,
                     ty: value.ty,
                     size,
                     span,
@@ -2413,6 +2519,42 @@ impl Checker<'_> {
                     Type::Str { len },
                 )
             }
+            ExprKind::Cond {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let cond = self.int_expr(cond, "a condition")?;
+                let then = self.expr(then)?;
+                let otherwise = self.expr(otherwise)?;
+                self.refuse_stack(&then)?;
+                self.refuse_stack(&otherwise)?;
+                let ty = match (then.ty, otherwise.ty) {
+                    (Type::Int { signed: a }, Type::Int { signed: b }) => {
+                        Type::Int { signed: a || b }
+                    }
+                    (Type::Str { len: a }, Type::Str { len: b }) => Type::Str { len: a.max(b) },
+                    (a, b) => {
+                        return Err(Diagnostic::new(
+                            Code::TypeMismatch,
+                            then.span.to(otherwise.span),
+                            format!(
+                                "the two values of `?:` must both be integers or both be strings, but these are {} and {}",
+                                a.describe(),
+                                b.describe()
+                            ),
+                        ));
+                    }
+                };
+                (
+                    TypedExprKind::Cond {
+                        cond: Box::new(cond),
+                        then: Box::new(then),
+                        otherwise: Box::new(otherwise),
+                    },
+                    ty,
+                )
+            }
             ExprKind::Var(name) if is_param(name) => {
                 let value = self.param_int(name, expr.span)?;
                 return self
@@ -2427,6 +2569,16 @@ impl Checker<'_> {
                     });
             }
             ExprKind::Var(name) => match self.vars.iter().position(|v| v.name == *name) {
+                Some(id) if !self.vars[id].set => {
+                    return Err(Diagnostic::new(
+                        Code::UnsetVariable,
+                        expr.span,
+                        format!("`${name}` might not be set here"),
+                    )
+                    .with_note(
+                        "an `if` above sets it on one side only; set it before the `if` too",
+                    ));
+                }
                 Some(id) => (TypedExprKind::Var(id), self.vars[id].ty),
                 None => {
                     return Err(Diagnostic::new(

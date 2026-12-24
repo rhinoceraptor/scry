@@ -318,17 +318,42 @@ impl Session<'_> {
         }
         // Scratch variables, by id.
         let mut vars: Vec<Value> = Vec::new();
+        self.run_stmts(stmts, &mut vars, emit)
+    }
+
+    // Runs a userspace block's statements, up to an `exit()` or a limit.
+    fn run_stmts(
+        &mut self,
+        stmts: &[TypedStmt],
+        vars: &mut Vec<Value>,
+        emit: &mut dyn FnMut(Message),
+    ) -> Result<Option<StopReason>> {
         for stmt in stmts {
             match stmt {
+                TypedStmt::If {
+                    cond,
+                    then,
+                    otherwise,
+                    ..
+                } => {
+                    let side = if evaluate(cond, vars) != 0 {
+                        then
+                    } else {
+                        otherwise
+                    };
+                    if let Some(reason) = self.run_stmts(side, vars, emit)? {
+                        return Ok(Some(reason));
+                    }
+                }
                 TypedStmt::Let { var, value, .. } => {
-                    let value = evaluate_value(value, &vars);
+                    let value = evaluate_value(value, vars);
                     if vars.len() <= *var {
                         vars.resize(var + 1, Value::Uint(0));
                     }
                     vars[*var] = value;
                 }
                 TypedStmt::Printf { format, args, .. } => {
-                    let args = args.iter().map(|arg| evaluate_value(arg, &vars)).collect();
+                    let args = args.iter().map(|arg| evaluate_value(arg, vars)).collect();
                     if let Some(reason) = self.printf(*format as u32, args, emit) {
                         return Ok(Some(reason));
                     }
@@ -2566,6 +2591,80 @@ mod tests {
         } else {
             assert_eq!(after.rlim_cur, low.rlim_cur);
         }
+    }
+
+    // Needs root. `if`/`else` and `?:` in the kernel and in userspace.
+    #[test]
+    #[ignore]
+    fn branches_in_the_kernel() {
+        let script = r#"
+            BEGIN { $a = 3; if ($a > 2) { printf("big\n"); } else { printf("small\n"); } }
+            tracepoint:syscalls:sys_enter_getppid {
+                if (pid == 0) { $x = 0; @wrong = count(); } else if (tid > 0) { $x = 1; } else { $x = 2; }
+                @x[$x] = count();
+                @cond[pid > 0 ? 10 : 20, (pid == 0 ? "zero" : comm) == comm] = count();
+                $s = pid == 0 ? "a" : "bb";
+                @s[$s] = count();
+                if (pid != 0) { if (tid != 0) { @nested = count(); } }
+                if (pid == 0) { exit(); }
+            }"#;
+        let source = Source::new("-e", script).unwrap();
+        let checked = parse(&source)
+            .and_then(|s| check(&source, &s, &LocalTarget))
+            .unwrap_or_else(|d| panic!("{}", d.render(&source)));
+        let compiled = compile(
+            &checked.script,
+            DEFAULT_MAP_ENTRIES,
+            &[],
+            Some(std::process::id()),
+        )
+        .unwrap();
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..3 {
+                // SAFETY: getppid has no preconditions.
+                unsafe { libc::getppid() };
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let printed: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Printf { format, .. } => {
+                    Some(compiled.formats[*format as usize].text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(printed, ["big\n"]);
+        let maps = snapshots(&messages);
+        let entries = |name: &str| -> Vec<(Vec<Value>, Aggregate)> {
+            maps.iter()
+                .find(|m| m.name == name)
+                .map(|m| {
+                    m.entries
+                        .iter()
+                        .map(|e| (e.key.clone(), e.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(entries("@wrong"), []);
+        assert_eq!(entries("@x"), [(vec![Value::Int(1)], Aggregate::Count(3))]);
+        assert_eq!(
+            entries("@cond"),
+            [(vec![Value::Int(10), Value::Int(1)], Aggregate::Count(3))]
+        );
+        assert_eq!(
+            entries("@s"),
+            [(vec![Value::Str(b"bb".to_vec())], Aggregate::Count(3))]
+        );
+        assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
     }
 
     // Needs root. Nested pairs stack starts for one key, and each end

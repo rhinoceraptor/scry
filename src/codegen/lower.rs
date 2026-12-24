@@ -161,10 +161,19 @@ fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
     let mut all = Vec::new();
     for stmt in stmts {
         all.push(stmt);
-        if let TypedStmt::PairEnd { handlers, .. } = stmt {
-            for handler in handlers {
-                all.extend(all_stmts(&handler.stmts));
+        match stmt {
+            TypedStmt::PairEnd { handlers, .. } => {
+                for handler in handlers {
+                    all.extend(all_stmts(&handler.stmts));
+                }
             }
+            TypedStmt::If {
+                then, otherwise, ..
+            } => {
+                all.extend(all_stmts(then));
+                all.extend(all_stmts(otherwise));
+            }
+            _ => {}
         }
     }
     all
@@ -650,6 +659,7 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
     let mut exprs: Vec<&TypedExpr> = block.predicate.iter().collect();
     for stmt in all_stmts(&block.stmts) {
         match stmt {
+            TypedStmt::If { cond, .. } => exprs.push(cond),
             TypedStmt::PairStart { keys, captures, .. } => {
                 exprs.extend(keys);
                 exprs.extend(captures);
@@ -681,6 +691,13 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
             inner + u32::from(!lhs.ty.is_int())
         }
         TypedExprKind::Unary { operand, .. } => compare_depth(operand),
+        TypedExprKind::Cond {
+            cond,
+            then,
+            otherwise,
+        } => compare_depth(cond)
+            .max(compare_depth(then))
+            .max(compare_depth(otherwise)),
         TypedExprKind::ReadStr { ptr, .. } => compare_depth(ptr),
         TypedExprKind::MapRead { keys, .. } => keys.iter().map(compare_depth).max().unwrap_or(0),
         _ => 0,
@@ -749,8 +766,10 @@ impl Lower<'_> {
         });
         let uses_scratch = block_compare_depth(block) > 0
             || reads_keyed_map
-            || block.stmts.iter().any(|stmt| match stmt {
+            || all_stmts(&block.stmts).iter().any(|stmt| match stmt {
                 TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
+                // Their statements are in the list too.
+                TypedStmt::If { .. } => false,
                 TypedStmt::Printf { .. }
                 | TypedStmt::Exit { .. }
                 | TypedStmt::Let { .. }
@@ -786,6 +805,31 @@ impl Lower<'_> {
         let maps = self.maps;
         for stmt in stmts {
             match stmt {
+                TypedStmt::If {
+                    cond,
+                    then,
+                    otherwise,
+                    span,
+                } => {
+                    let (other_side, end) = (self.b.label(), self.b.label());
+                    let previous = self.b.set_span(*span);
+                    self.expr(cond)?;
+                    self.b.set_span(*span);
+                    self.b
+                        .jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), other_side);
+                    let then_exits = self.stmts(then, exit)?;
+                    // After an exit() there is nothing to jump over.
+                    if !then_exits {
+                        self.b.jump(end);
+                    }
+                    self.b.bind(other_side);
+                    let otherwise_exits = self.stmts(otherwise, exit)?;
+                    self.b.bind(end);
+                    self.b.set_span(previous);
+                    if then_exits && otherwise_exits {
+                        return Ok(true);
+                    }
+                }
                 TypedStmt::PairStart {
                     pair,
                     keys,
@@ -1580,6 +1624,22 @@ impl Lower<'_> {
                     self.store_u64(Reg::R7, off + done, Reg::R0);
                 }
             }
+            TypedExprKind::Cond {
+                cond,
+                then,
+                otherwise,
+            } => {
+                // Whichever is written, the slot past it is already zero.
+                let (other_side, end) = (self.b.label(), self.b.label());
+                self.expr(cond)?;
+                self.b
+                    .jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), other_side);
+                self.string(then, off, len)?;
+                self.b.jump(end);
+                self.b.bind(other_side);
+                self.string(otherwise, off, len)?;
+                self.b.bind(end);
+            }
             other => unreachable!("{other:?} isn't a string"),
         }
         Ok(())
@@ -1730,6 +1790,21 @@ impl Lower<'_> {
         let previous = self.b.set_span(expr.span);
         match &expr.kind {
             TypedExprKind::Int(value) => self.load_const(Reg::R0, *value),
+            TypedExprKind::Cond {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let (other_side, end) = (self.b.label(), self.b.label());
+                self.expr(cond)?;
+                self.b
+                    .jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), other_side);
+                self.expr(then)?;
+                self.b.jump(end);
+                self.b.bind(other_side);
+                self.expr(otherwise)?;
+                self.b.bind(end);
+            }
             TypedExprKind::Str(_) => unreachable!("a string isn't an integer"),
             TypedExprKind::Var(var) => self.b.emit(Insn::Load {
                 size: Size::U64,
