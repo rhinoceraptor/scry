@@ -1,0 +1,104 @@
+//! Evaluating expressions in userspace, for `BEGIN`, `END` and `interval`
+//! blocks, with the results the kernel code would give.
+
+use super::*;
+
+/// Evaluates an integer expression in userspace, with the same results as
+/// the code `codegen` generates for it: 64-bit wrapping arithmetic, division
+/// by zero giving 0, `%` by zero giving the dividend, and shift counts taken
+/// modulo 64.
+///
+/// It is for `BEGIN` and `END` blocks, where the type checker rules out
+/// builtins, so it panics on one. `vars` holds the values of scratch
+/// variables, by id. Strings are compared with [`evaluate_str`].
+pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
+    match &expr.kind {
+        TypedExprKind::Int(value) => *value,
+        TypedExprKind::Var(var) => match &vars[*var] {
+            Value::Int(n) => *n as u64,
+            Value::Uint(n) => *n,
+            Value::Str(_) => panic!("variable {var} holds a string"),
+            Value::Stack { .. } => panic!("variable {var} holds a stack"),
+        },
+        TypedExprKind::Str(_) => panic!("a string isn't an integer"),
+        TypedExprKind::Builtin(_)
+        | TypedExprKind::MapRead { .. }
+        | TypedExprKind::Arg { .. }
+        | TypedExprKind::Load { .. }
+        | TypedExprKind::Context
+        | TypedExprKind::CharArrayArg { .. }
+        | TypedExprKind::ReadStr { .. } => {
+            panic!(
+                "{:?} describes an event, so it can't be evaluated in userspace",
+                expr.kind
+            )
+        }
+        TypedExprKind::Unary { op, operand } => {
+            let value = evaluate(operand, vars);
+            match op {
+                UnaryOp::Neg => value.wrapping_neg(),
+                UnaryOp::BitNot => !value,
+                UnaryOp::Not => u64::from(value == 0),
+            }
+        }
+        TypedExprKind::Binary { op, lhs, rhs } => {
+            // `&&` and `||` skip the right side when the left decides.
+            match op {
+                BinaryOp::And => {
+                    return u64::from(evaluate(lhs, vars) != 0 && evaluate(rhs, vars) != 0);
+                }
+                BinaryOp::Or => {
+                    return u64::from(evaluate(lhs, vars) != 0 || evaluate(rhs, vars) != 0);
+                }
+                BinaryOp::Eq | BinaryOp::Ne if !lhs.ty.is_int() => {
+                    let equal = evaluate_str(lhs, vars) == evaluate_str(rhs, vars);
+                    return u64::from(equal == (*op == BinaryOp::Eq));
+                }
+                _ => {}
+            }
+            let (a, b) = (evaluate(lhs, vars), evaluate(rhs, vars));
+            let signed = operation_is_signed(*op, lhs.ty, rhs.ty);
+            let (sa, sb) = (a as i64, b as i64);
+            let compare = |unsigned: bool, signed_result: bool| {
+                u64::from(if signed { signed_result } else { unsigned })
+            };
+            match op {
+                BinaryOp::Add => a.wrapping_add(b),
+                BinaryOp::Sub => a.wrapping_sub(b),
+                BinaryOp::Mul => a.wrapping_mul(b),
+                BinaryOp::Div if b == 0 => 0,
+                BinaryOp::Div if signed => sa.wrapping_div(sb) as u64,
+                BinaryOp::Div => a / b,
+                BinaryOp::Mod if b == 0 => a,
+                BinaryOp::Mod if signed => sa.wrapping_rem(sb) as u64,
+                BinaryOp::Mod => a % b,
+                BinaryOp::Shl => a.wrapping_shl(b as u32),
+                BinaryOp::Shr if signed => sa.wrapping_shr(b as u32) as u64,
+                BinaryOp::Shr => a.wrapping_shr(b as u32),
+                BinaryOp::BitAnd => a & b,
+                BinaryOp::BitOr => a | b,
+                BinaryOp::BitXor => a ^ b,
+                BinaryOp::Eq => u64::from(a == b),
+                BinaryOp::Ne => u64::from(a != b),
+                BinaryOp::Lt => compare(a < b, sa < sb),
+                BinaryOp::Le => compare(a <= b, sa <= sb),
+                BinaryOp::Gt => compare(a > b, sa > sb),
+                BinaryOp::Ge => compare(a >= b, sa >= sb),
+                BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
+            }
+        }
+    }
+}
+
+/// Evaluates a string expression in userspace: a literal, or a variable
+/// holding one.
+pub fn evaluate_str<'a>(expr: &'a TypedExpr, vars: &'a [Value]) -> &'a [u8] {
+    match &expr.kind {
+        TypedExprKind::Str(bytes) => bytes,
+        TypedExprKind::Var(var) => match &vars[*var] {
+            Value::Str(bytes) => bytes,
+            other => panic!("variable {var} holds {other:?}, not a string"),
+        },
+        other => panic!("{other:?} can't be evaluated as a string in userspace"),
+    }
+}

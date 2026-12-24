@@ -1,0 +1,453 @@
+//! Values with a type from the kernel's BTF: where they are, and how
+//! members are read through them.
+
+use super::*;
+
+// A value with a type from the kernel's BTF, and where it is.
+pub(super) struct KernelPlace {
+    pub(super) place: Location,
+    pub(super) ty: crate::btf::TypeId,
+}
+
+pub(super) enum Location {
+    // Already read, such as a register.
+    Value(TypedExpr),
+    // In kernel memory, `offset` bytes past the address `ptr` gives.
+    Memory { ptr: TypedExpr, offset: u32 },
+}
+
+impl KernelPlace {
+    pub(super) fn value(field: &Field, ty: crate::btf::TypeId, span: Span) -> KernelPlace {
+        let (kind, ty_) = field_value(field);
+        KernelPlace {
+            place: Location::Value(TypedExpr {
+                kind,
+                ty: ty_,
+                span,
+            }),
+            ty,
+        }
+    }
+
+    // The integer of `size` bytes at this place. Its signedness is left to
+    // the caller.
+    pub(super) fn load(self, size: u32, span: Span) -> TypedExpr {
+        match self.place {
+            Location::Value(value) => value,
+            Location::Memory { ptr, offset } => TypedExpr {
+                kind: TypedExprKind::Load {
+                    ptr: Box::new(ptr),
+                    offset,
+                    size,
+                    user: false,
+                },
+                ty: Type::U64,
+                span,
+            },
+        }
+    }
+}
+
+// `ptr + offset`, as an address.
+pub(super) fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
+    if offset == 0 {
+        return ptr;
+    }
+    let span = ptr.span;
+    TypedExpr {
+        kind: TypedExprKind::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(ptr),
+            rhs: Box::new(TypedExpr {
+                kind: TypedExprKind::Int(offset.into()),
+                ty: Type::U64,
+                span,
+            }),
+        },
+        ty: Type::U64,
+        span,
+    }
+}
+
+// The value of an argument or return value, as an expression and its type.
+pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
+    let span = Span::new(0, 0);
+    let int = || match field.kind {
+        FieldKind::Int { size, signed } => (size, signed),
+        FieldKind::Pointer => (8, false),
+        _ => unreachable!("only tracepoint fields are char arrays or unsupported"),
+    };
+    match field.source {
+        FieldSource::Context => {}
+        FieldSource::Slot => {
+            let (size, signed) = int();
+            let context = TypedExpr {
+                kind: TypedExprKind::Context,
+                ty: Type::U64,
+                span,
+            };
+            return (
+                TypedExprKind::Load {
+                    ptr: Box::new(context),
+                    offset: field.offset,
+                    size,
+                    user: false,
+                },
+                Type::Int { signed },
+            );
+        }
+        FieldSource::UserMemory { disp } => {
+            let (size, signed) = int();
+            let base = TypedExpr {
+                kind: TypedExprKind::Arg {
+                    offset: field.offset,
+                    size: 8,
+                },
+                ty: Type::U64,
+                span,
+            };
+            return (
+                TypedExprKind::Load {
+                    ptr: Box::new(base),
+                    // Added as a 32-bit immediate, so a negative
+                    // displacement wraps back.
+                    offset: disp as u32,
+                    size,
+                    user: true,
+                },
+                Type::Int { signed },
+            );
+        }
+        FieldSource::Constant(value) => {
+            let (_, signed) = int();
+            return (TypedExprKind::Int(value as u64), Type::Int { signed });
+        }
+    }
+    match field.kind {
+        FieldKind::Int { size, signed } => (
+            TypedExprKind::Arg {
+                offset: field.offset,
+                size,
+            },
+            Type::Int { signed },
+        ),
+        FieldKind::Pointer => (
+            TypedExprKind::Arg {
+                offset: field.offset,
+                size: 8,
+            },
+            Type::U64,
+        ),
+        FieldKind::CharArray { len } => (
+            TypedExprKind::CharArrayArg {
+                offset: field.offset,
+                len,
+            },
+            Type::Str { len: len as usize },
+        ),
+        FieldKind::Unsupported(_) => unreachable!("callers refuse these"),
+    }
+}
+
+// A function argument or return value in a register at `offset` in the
+// context, typed from BTF.
+pub(super) fn btf_field(
+    btf: &crate::btf::Btf,
+    name: String,
+    ty: crate::btf::TypeId,
+    offset: u32,
+) -> Field {
+    use crate::btf::Kind;
+    let kind = match btf.kind(btf.resolve(ty)) {
+        Kind::Int { size, signed, .. } | Kind::Enum { size, signed, .. }
+            if matches!(size, 1 | 2 | 4 | 8) =>
+        {
+            FieldKind::Int {
+                size: *size,
+                signed: *signed,
+            }
+        }
+        Kind::Ptr { .. } => FieldKind::Pointer,
+        Kind::Struct(_) | Kind::Union(_) => FieldKind::Unsupported("structs passed by value"),
+        Kind::Float { .. } => FieldKind::Unsupported("floating-point values"),
+        _ => FieldKind::Unsupported("values of this type"),
+    };
+    Field {
+        name,
+        c_type: btf.describe(ty),
+        offset,
+        kind,
+        btf_type: Some(ty),
+        source: FieldSource::Context,
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn btf(&self, span: Span) -> Result<&crate::btf::Btf, Diagnostic> {
+        self.target.btf().map_err(|reason| {
+            Diagnostic::new(
+                Code::ProbeUnverified,
+                span,
+                format!("can't read the kernel's types: {reason}"),
+            )
+        })
+    }
+
+    // Where `expr` is, if it has a kernel type: `args.NAME` of a kernel
+    // function, `retval`, or a member reached from one of them. `None` for
+    // anything else, such as a tracepoint's argument.
+    pub(super) fn kernel_place(
+        &mut self,
+        expr: &ast::Expr,
+    ) -> Result<Option<KernelPlace>, Diagnostic> {
+        match &expr.kind {
+            ExprKind::Field {
+                base,
+                field,
+                arrow: false,
+            } if matches!(&base.kind, ExprKind::Ident(b) if b == "args") => {
+                let (found, _) = self.arg(base, field, expr.span)?;
+                Ok(found
+                    .btf_type
+                    .map(|ty| KernelPlace::value(&found, ty, expr.span)))
+            }
+            ExprKind::Cast {
+                to: ast::CastType::Struct(name),
+                operand,
+            } => {
+                let pointer = self.int_expr(operand, "what is cast")?;
+                if self.probes.iter().any(|p| p.user_memory) {
+                    return Err(unsupported(
+                        expr.span,
+                        "this probe's pointers are to user memory, which has no kernel types",
+                    )
+                    .with_note("a cast reads kernel memory through BTF"));
+                }
+                let btf = self.btf(expr.span)?;
+                let Some(ty) = btf.pointer_to_struct(name) else {
+                    return Err(Diagnostic::new(
+                        Code::UnknownName,
+                        expr.span,
+                        format!("the kernel's types have no `struct {name} *`"),
+                    ));
+                };
+                Ok(Some(KernelPlace {
+                    place: Location::Value(pointer),
+                    ty,
+                }))
+            }
+            ExprKind::Ident(name) if name == "curtask" || name == "ppid" => {
+                if self.context.in_userspace() {
+                    return Err(Diagnostic::new(
+                        Code::Unsupported,
+                        expr.span,
+                        format!(
+                            "`{name}` describes the traced event, so BEGIN, END and interval blocks don't have it"
+                        ),
+                    ));
+                }
+                let btf = self.btf(expr.span)?;
+                let Some(ty) = btf.pointer_to_struct("task_struct") else {
+                    return Err(Diagnostic::new(
+                        Code::ProbeUnverified,
+                        expr.span,
+                        "the kernel's types have no `struct task_struct *`",
+                    ));
+                };
+                let task = KernelPlace {
+                    place: Location::Value(TypedExpr {
+                        kind: TypedExprKind::Builtin(Builtin::CurTask),
+                        ty: Type::U64,
+                        span: expr.span,
+                    }),
+                    ty,
+                };
+                if name == "curtask" {
+                    return Ok(Some(task));
+                }
+                // ppid is curtask->real_parent->tgid.
+                let parent = self.member(task, "real_parent", true, expr.span)?;
+                self.member(parent, "tgid", true, expr.span).map(Some)
+            }
+            ExprKind::Ident(name) if name == "retval" && !self.context.in_userspace() => {
+                let found = self.retval_field(expr.span)?;
+                Ok(found
+                    .btf_type
+                    .map(|ty| KernelPlace::value(&found, ty, expr.span)))
+            }
+            ExprKind::Field {
+                base,
+                field,
+                arrow: false,
+            } if self.kept_pointer(base, field, expr.span).is_some() => {
+                Ok(self.kept_pointer(base, field, expr.span))
+            }
+            ExprKind::Field { base, field, arrow } => match self.kernel_place(base)? {
+                Some(place) => self.member(place, field, *arrow, expr.span).map(Some),
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    // The member `name` of the struct or union at `place`, or of the one it
+    // points to.
+    pub(super) fn member(
+        &self,
+        place: KernelPlace,
+        name: &str,
+        arrow: bool,
+        span: Span,
+    ) -> Result<KernelPlace, Diagnostic> {
+        use crate::btf::Kind;
+        let btf = self.btf(span)?;
+        let ty = btf.resolve(place.ty);
+        let (ptr, offset, composite) = match btf.kind(ty) {
+            Kind::Ptr { to } => (place.load(8, span), 0, *to),
+            Kind::Struct(_) | Kind::Union(_) if arrow => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "`->` needs a pointer, but this is `{}`; use `.`",
+                        btf.describe(place.ty)
+                    ),
+                ));
+            }
+            Kind::Struct(_) | Kind::Union(_) => match place.place {
+                Location::Memory { ptr, offset } => (ptr, offset, ty),
+                Location::Value(_) => unreachable!("structs passed by value are refused"),
+            },
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!("this is `{}`, which has no members", btf.describe(place.ty)),
+                ));
+            }
+        };
+        let outer = btf.resolve(composite);
+        match btf.kind(outer) {
+            Kind::Struct(_) | Kind::Union(_) => {}
+            Kind::Fwd { .. } => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "`{}` isn't defined in this kernel's BTF, so its members are unknown",
+                        btf.describe(outer)
+                    ),
+                ));
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "this points to `{}`, which has no members",
+                        btf.describe(composite)
+                    ),
+                ));
+            }
+        }
+        let Some(found) = btf.member(outer, name) else {
+            let mut names: Vec<&str> = match btf.kind(outer) {
+                Kind::Struct(c) | Kind::Union(c) => btf
+                    .members(c)
+                    .iter()
+                    .map(|m| btf.name(m.name))
+                    .filter(|n| !n.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let more = names.len() > 12;
+            names.truncate(12);
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                span,
+                format!("`{}` has no member `{name}`", btf.describe(outer)),
+            )
+            .with_note(format!(
+                "its members are {}{}",
+                names.join(", "),
+                if more { ", ..." } else { "" }
+            )));
+        };
+        if found.bitfield_size != 0 || found.bit_offset % 8 != 0 {
+            return Err(unsupported(
+                span,
+                format!("`{name}` is a bitfield, and bitfields aren't supported yet"),
+            ));
+        }
+        Ok(KernelPlace {
+            place: Location::Memory {
+                ptr,
+                offset: offset + found.bit_offset / 8,
+            },
+            ty: found.ty,
+        })
+    }
+
+    // Reads the value at `place`: an integer, a pointer (as an address) or
+    // a `char` array (as a string).
+    pub(super) fn finish_place(
+        &self,
+        place: KernelPlace,
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        use crate::btf::Kind;
+        let btf = self.btf(span)?;
+        let ty = btf.resolve(place.ty);
+        let (size, signed) = match btf.kind(ty) {
+            Kind::Int { size, signed, .. } | Kind::Enum { size, signed, .. }
+                if matches!(size, 1 | 2 | 4 | 8) =>
+            {
+                (*size, *signed)
+            }
+            Kind::Ptr { .. } => (8, false),
+            Kind::Array { elem, len }
+                if matches!(btf.kind(btf.resolve(*elem)), Kind::Int { size: 1, .. }) =>
+            {
+                let Location::Memory { ptr, offset } = place.place else {
+                    unreachable!("arrays aren't passed in registers")
+                };
+                let len = (*len as usize).clamp(1, MAX_STR_LEN);
+                let ptr = offset_by(ptr, offset);
+                return Ok((
+                    TypedExprKind::ReadStr {
+                        ptr: Box::new(ptr),
+                        user: false,
+                    },
+                    Type::Str { len },
+                ));
+            }
+            Kind::Struct(c) | Kind::Union(c) => {
+                let first = btf
+                    .members(c)
+                    .iter()
+                    .map(|m| btf.name(m.name))
+                    .find(|n| !n.is_empty())
+                    .unwrap_or("member");
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "this is `{}`; pick a member, as in `.{first}`",
+                        btf.describe(place.ty)
+                    ),
+                ));
+            }
+            _ => {
+                return Err(unsupported(
+                    span,
+                    format!(
+                        "values of type `{}` aren't supported yet",
+                        btf.describe(place.ty)
+                    ),
+                ));
+            }
+        };
+        let typed = place.load(size, span);
+        Ok((typed.kind, Type::Int { signed }))
+    }
+}

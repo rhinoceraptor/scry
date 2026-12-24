@@ -1,0 +1,668 @@
+//! Finding what each probe in a script attaches to, and what it can read.
+
+use super::*;
+
+// `BEGIN`, `END` or an `interval` probe alone makes a userspace block.
+// Mixing them with other probes is an error the checker reports. An
+// interval's period is filled in by `Checker::block`.
+pub(super) fn block_kind(block: &ast::ProbeBlock) -> BlockKind {
+    match block.probes[0].parts.as_slice() {
+        [name] if name == "BEGIN" => BlockKind::Begin,
+        [name] if name == "END" => BlockKind::End,
+        [name, ..] if name == "interval" => BlockKind::Interval {
+            period: Duration::ZERO,
+        },
+        _ => BlockKind::Probe,
+    }
+}
+
+// The period of `interval:s:N`, `interval:ms:N`, `interval:Ns` or
+// `interval:Nms`.
+pub(super) fn interval_period(probe: &ast::Probe) -> Result<Duration, Diagnostic> {
+    let invalid = |message: String| {
+        Diagnostic::new(Code::InvalidProbe, probe.span, message)
+            .with_note("an interval looks like interval:s:1 or interval:100ms")
+    };
+    let (unit, count) = match probe.parts.as_slice() {
+        [_, unit, count] => (unit.as_str(), count.as_str()),
+        [_, spec] => {
+            let digits = spec
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(spec.len());
+            (&spec[digits..], &spec[..digits])
+        }
+        _ => {
+            return Err(invalid(format!(
+                "`{}` isn't a valid interval",
+                probe.parts.join(":")
+            )));
+        }
+    };
+    let count: u64 = count
+        .parse()
+        .map_err(|_| invalid(format!("`{count}` isn't a whole number")))?;
+    let period = match unit {
+        "s" => Duration::from_secs(count),
+        "ms" => Duration::from_millis(count),
+        _ => {
+            return Err(invalid(format!(
+                "unknown interval unit `{unit}`, expected `s` or `ms`"
+            )));
+        }
+    };
+    if !(MIN_INTERVAL..=MAX_INTERVAL).contains(&period) {
+        return Err(invalid(format!(
+            "an interval must be between {}ms and {}h",
+            MIN_INTERVAL.as_millis(),
+            MAX_INTERVAL.as_secs() / 3600
+        )));
+    }
+    Ok(period)
+}
+
+// The rate of `profile:hz:N`, `profile:s:N`, `profile:ms:N` or
+// `profile:us:N`, also written `profile:99hz` or `profile:10ms`.
+pub(super) fn profile_rate(probe: &ast::Probe) -> Result<ProfileRate, Diagnostic> {
+    let invalid = |message: String| {
+        Diagnostic::new(Code::InvalidProbe, probe.span, message)
+            .with_note("a profile probe looks like profile:hz:99 or profile:ms:10")
+    };
+    let (unit, count) = match probe.parts.as_slice() {
+        [_, unit, count] => (unit.as_str(), count.as_str()),
+        [_, spec] => {
+            let digits = spec
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(spec.len());
+            (&spec[digits..], &spec[..digits])
+        }
+        _ => {
+            return Err(invalid(format!(
+                "`{}` isn't a valid profile probe",
+                probe.parts.join(":")
+            )));
+        }
+    };
+    let count: u64 = count
+        .parse()
+        .map_err(|_| invalid(format!("`{count}` isn't a whole number")))?;
+    let nanos = match unit {
+        "hz" => {
+            if !(1..=MAX_PROFILE_HZ).contains(&count) {
+                return Err(invalid(format!(
+                    "a profile probe can fire 1 to {MAX_PROFILE_HZ} times a second on each CPU"
+                )));
+            }
+            return Ok(ProfileRate::Hz(count));
+        }
+        "s" => count.checked_mul(1_000_000_000),
+        "ms" => count.checked_mul(1_000_000),
+        "us" => count.checked_mul(1000),
+        _ => {
+            return Err(invalid(format!(
+                "unknown profile unit `{unit}`, expected `hz`, `s`, `ms` or `us`"
+            )));
+        }
+    };
+    let min = 1_000_000_000 / MAX_PROFILE_HZ;
+    match nanos {
+        Some(nanos) if (min..=3_600_000_000_000).contains(&nanos) => Ok(ProfileRate::Period(nanos)),
+        _ => Err(invalid(format!(
+            "a profile probe's period must be between {}ms and 1h",
+            min / 1_000_000
+        ))),
+    }
+}
+
+impl Checker<'_> {
+    // Adds the tracepoints `probe` names to `attach`: one, or every match of
+    // a wildcard. A tracepoint already there isn't added again, since it
+    // would count every event twice.
+    pub(super) fn probe(
+        &mut self,
+        probe: &ast::Probe,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        // Probe text is limited to ASCII letters, digits and a few symbols by
+        // the lexer, so it's safe to quote in messages.
+        let spec = probe.parts.join(":");
+        let kind = probe.parts[0].as_str();
+        if kind == "BEGIN" || kind == "END" || kind == "interval" {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{kind}` must be the only probe in its block"),
+            ));
+        }
+        if let Some(function_probe) = FunctionProbe::from_name(kind) {
+            return self.kprobe(probe, function_probe, attach);
+        }
+        if kind == "profile" {
+            let point = AttachPoint::Profile {
+                rate: profile_rate(probe)?,
+                span: probe.span,
+            };
+            if !attach.contains(&point) {
+                let none = || {
+                    Err(
+                        "profile probes sample whatever is running, so they have no arguments"
+                            .to_string(),
+                    )
+                };
+                self.probes.push(ProbeArgs {
+                    what: format!("`{}`", point.name()),
+                    label: point.name(),
+                    user_memory: false,
+                    fields: none(),
+                    retval: Err("profile probes have no `retval`".to_string()),
+                });
+                attach.push(point);
+            }
+            return Ok(());
+        }
+        if kind == "uprobe" || kind == "uretprobe" {
+            return self.uprobe(probe, kind == "uretprobe", attach);
+        }
+        if kind == "usdt" {
+            return self.usdt(probe, attach);
+        }
+        if kind != "tracepoint" {
+            let (code, message) = if LATER_PROBES.contains(&kind) {
+                (
+                    Code::UnsupportedProbe,
+                    format!("`{kind}` probes aren't supported yet"),
+                )
+            } else {
+                (Code::InvalidProbe, format!("unknown probe type `{kind}`"))
+            };
+            return Err(Diagnostic::new(code, probe.span, message)
+                .with_note(
+                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, usdt, profile, interval, BEGIN and END probes",
+                ));
+        }
+
+        let [_, category, name] = probe.parts.as_slice() else {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid tracepoint"),
+            )
+            .with_note("a tracepoint looks like tracepoint:CATEGORY:NAME"));
+        };
+        if category.contains(['*', '?']) || name.contains(['*', '?']) {
+            let all = self.target.tracepoints().map_err(|reason| {
+                Diagnostic::new(
+                    Code::ProbeUnverified,
+                    probe.span,
+                    format!("can't list the tracepoints to match `{spec}`: {reason}"),
+                )
+            })?;
+            let pattern = Pattern::new(&format!("{category}:{name}"));
+            let matches: Vec<_> = all
+                .into_iter()
+                .filter(|(c, n)| pattern.matches(c, n))
+                .collect();
+            if matches.is_empty() {
+                return Err(Diagnostic::new(
+                    Code::ProbeNotFound,
+                    probe.span,
+                    format!("no tracepoint on this host matches `{spec}`"),
+                )
+                .with_note("`creeprs probes` lists them"));
+            }
+            for (category, name) in matches {
+                let lookup = self.target.tracepoint(&category, &name);
+                self.tracepoint(&category, &name, lookup, probe.span, attach);
+            }
+            return Ok(());
+        }
+        for part in [category, name] {
+            if !is_tracefs_name(part) {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    probe.span,
+                    format!("`{spec}` isn't a valid tracepoint"),
+                )
+                .with_note("tracepoint names only use letters, digits and `_`"));
+            }
+        }
+
+        let lookup = self.target.tracepoint(category, name);
+        if lookup == Lookup::Missing {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("tracepoint `{category}:{name}` doesn't exist on this host"),
+            ));
+        }
+        self.tracepoint(category, name, lookup, probe.span, attach);
+        Ok(())
+    }
+
+    // Adds one tracepoint, with what looking it up found, and its arguments
+    // for `args`.
+    pub(super) fn tracepoint(
+        &mut self,
+        category: &str,
+        name: &str,
+        lookup: Lookup,
+        span: Span,
+        attach: &mut Vec<AttachPoint>,
+    ) {
+        let duplicate = attach.iter().any(|a| {
+            matches!(a, AttachPoint::Tracepoint { category: c, name: n, .. }
+                if (c.as_str(), n.as_str()) == (category, name))
+        });
+        if duplicate {
+            return;
+        }
+        let fields = match lookup {
+            Lookup::Found(format) => Ok(parse_format(&format, category)),
+            // A wildcard only matches listed tracepoints, so this is a race
+            // with the tracepoint going away.
+            Lookup::Missing => Err("it doesn't exist".to_string()),
+            Lookup::Unknown(reason) => {
+                self.warnings.push(Diagnostic::warning(
+                    Code::ProbeUnverified,
+                    span,
+                    format!("couldn't check that tracepoint `{category}:{name}` exists: {reason}"),
+                ));
+                Err(reason)
+            }
+        };
+        self.probes.push(ProbeArgs {
+            what: format!("tracepoint `{category}:{name}`"),
+            label: format!("{category}:{name}"),
+            user_memory: category == "syscalls",
+            fields,
+            retval: Err("tracepoints have no return value".to_string()),
+        });
+        attach.push(AttachPoint::Tracepoint {
+            category: category.to_string(),
+            name: name.to_string(),
+            span,
+        });
+    }
+
+    // Adds the kernel functions `probe` names: one, or every match of a
+    // wildcard.
+    pub(super) fn kprobe(
+        &mut self,
+        probe: &ast::Probe,
+        ret: FunctionProbe,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let kind = &probe.parts[0];
+        let [_, function] = probe.parts.as_slice() else {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid {kind}"),
+            )
+            .with_note(format!("a {kind} looks like {kind}:FUNCTION")));
+        };
+        if function.contains(['*', '?']) {
+            let all = self.target.kernel_functions().map_err(|reason| {
+                Diagnostic::new(
+                    Code::ProbeUnverified,
+                    probe.span,
+                    format!("can't list the kernel functions to match `{spec}`: {reason}"),
+                )
+            })?;
+            let matches: Vec<String> = all
+                .into_iter()
+                .filter(|name| pattern::glob(function, name))
+                .collect();
+            if matches.is_empty() {
+                return Err(Diagnostic::new(
+                    Code::ProbeNotFound,
+                    probe.span,
+                    format!("no kernel function on this host matches `{spec}`"),
+                ));
+            }
+            for name in matches {
+                self.kernel_function(&name, ret, probe.span, attach);
+            }
+            return Ok(());
+        }
+        if !function
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid {kind}"),
+            )
+            .with_note("function names only use letters, digits, `_` and `.`"));
+        }
+        if let Ok(btf) = self.target.btf()
+            && btf.function(function).is_none()
+        {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("kernel function `{function}` doesn't exist on this host"),
+            )
+            .with_note(
+                "its BTF lists every function that can be traced; `creeprs probes` searches them",
+            ));
+        }
+        self.kernel_function(function, ret, probe.span, attach);
+        Ok(())
+    }
+
+    // `uprobe:BINARY:SYMBOL` and `uretprobe:BINARY:SYMBOL`, where SYMBOL
+    // may have wildcards. User programs have no BTF, so the arguments are
+    // the registers that carry them, as 64-bit values.
+    pub(super) fn uprobe(
+        &mut self,
+        probe: &ast::Probe,
+        ret: bool,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let kind = &probe.parts[0];
+        let invalid = |note: &str| {
+            Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid {kind}"),
+            )
+            .with_note(note.to_string())
+        };
+        let [_, binary, symbol] = probe.parts.as_slice() else {
+            return Err(invalid(&format!(
+                "a {kind} looks like {kind}:/bin/bash:readline or {kind}:libc:malloc"
+            )));
+        };
+        if symbol.is_empty()
+            || !symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'*' | b'?'))
+        {
+            return Err(invalid(
+                "symbol names only use letters, digits, `_`, `.` and `$`",
+            ));
+        }
+        let (path, table) = self.target.user_functions(binary).map_err(|reason| {
+            Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("can't use `{binary}` for {kind} `{spec}`: {reason}"),
+            )
+        })?;
+        let Some(path) = path.to_str().map(str::to_string) else {
+            return Err(invalid("the file's path must be UTF-8"));
+        };
+        let matches: Vec<&crate::symbols::Function> = if symbol.contains(['*', '?']) {
+            table
+                .functions()
+                .iter()
+                .filter(|f| pattern::glob(symbol, &f.name))
+                .collect()
+        } else {
+            table.function(symbol).into_iter().collect()
+        };
+        if matches.is_empty() {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("{path} has no function matching `{symbol}`"),
+            )
+            .with_note("its symbol table may have been stripped; `creeprs probes 'uprobe:PATH:*'` lists what it has"));
+        }
+        for function in matches {
+            let Some(offset) = table.file_offset(function.address) else {
+                return Err(Diagnostic::new(
+                    Code::ProbeNotFound,
+                    probe.span,
+                    format!(
+                        "`{}` in {path} isn't in a part of the file that is loaded",
+                        function.name
+                    ),
+                ));
+            };
+            let point = AttachPoint::User {
+                binary: path.clone(),
+                symbol: function.name.clone(),
+                offset,
+                ret,
+                span: probe.span,
+            };
+            if attach.contains(&point) {
+                continue;
+            }
+            let (fields, retval) = user_fields(ret);
+            self.probes.push(ProbeArgs {
+                what: format!("{kind} `{}`", function.name),
+                label: point.name(),
+                user_memory: true,
+                fields,
+                retval,
+            });
+            attach.push(point);
+        }
+        Ok(())
+    }
+
+    // `usdt:BINARY:PROVIDER:NAME`, or `usdt:BINARY:NAME` for any provider,
+    // where the provider and name may have wildcards. Each site of a probe
+    // is attached on its own, since its arguments have their own places.
+    pub(super) fn usdt(
+        &mut self,
+        probe: &ast::Probe,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let (binary, provider, name) = match probe.parts.as_slice() {
+            [_, binary, provider, name] => (binary, provider.as_str(), name),
+            [_, binary, name] => (binary, "*", name),
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    probe.span,
+                    format!("`{spec}` isn't a valid usdt probe"),
+                )
+                .with_note(
+                    "a usdt probe looks like usdt:/usr/bin/python3:python:function__entry",
+                ));
+            }
+        };
+        let (path, table) = self.target.user_functions(binary).map_err(|reason| {
+            Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("can't use `{binary}` for `{spec}`: {reason}"),
+            )
+        })?;
+        let Some(path) = path.to_str().map(str::to_string) else {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                "the file's path must be UTF-8",
+            ));
+        };
+        let matches: Vec<&crate::usdt::Probe> = table
+            .usdt()
+            .iter()
+            .filter(|p| pattern::glob(provider, &p.provider) && pattern::glob(name, &p.name))
+            .collect();
+        if matches.is_empty() {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("{path} has no USDT probe matching `{provider}:{name}`"),
+            )
+            .with_note(format!(
+                "`creeprs probes 'usdt:{binary}'` lists the probes it has"
+            )));
+        }
+        let wildcard = format!("{provider}:{name}").contains(['*', '?']);
+        let mut guarded = 0;
+        for site in matches {
+            if site.semaphore != 0 {
+                // Its code only runs while a counter in the process is
+                // raised, which would mean changing the process.
+                if !wildcard {
+                    return Err(unsupported(
+                        probe.span,
+                        format!(
+                            "`{}:{}` in {path} is guarded by a semaphore, which isn't supported yet",
+                            site.provider, site.name
+                        ),
+                    ));
+                }
+                guarded += 1;
+                continue;
+            }
+            let Some(offset) = table.file_offset(site.address) else {
+                return Err(Diagnostic::new(
+                    Code::ProbeNotFound,
+                    probe.span,
+                    format!(
+                        "`{}:{}` in {path} isn't in a part of the file that is loaded",
+                        site.provider, site.name
+                    ),
+                ));
+            };
+            let point = AttachPoint::Usdt {
+                binary: path.clone(),
+                provider: site.provider.clone(),
+                name: site.name.clone(),
+                offset,
+                span: probe.span,
+            };
+            if attach.contains(&point) {
+                continue;
+            }
+            self.probes.push(ProbeArgs {
+                what: format!("usdt `{}:{}`", site.provider, site.name),
+                label: point.name(),
+                user_memory: true,
+                fields: Ok(site
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| usdt_field(i, arg))
+                    .collect()),
+                retval: Err("USDT probes have no `retval`".to_string()),
+            });
+            attach.push(point);
+        }
+        if guarded > 0 {
+            self.warnings.push(Diagnostic::warning(
+                Code::Unsupported,
+                probe.span,
+                format!("left out {guarded} USDT probes guarded by a semaphore, which isn't supported yet"),
+            ));
+        }
+        if attach.is_empty() {
+            return Err(unsupported(
+                probe.span,
+                format!("every USDT probe matching `{provider}:{name}` is guarded by a semaphore"),
+            ));
+        }
+        Ok(())
+    }
+
+    // Adds one kernel function, with its arguments (at entry) or return
+    // value (at return), from its BTF signature.
+    pub(super) fn kernel_function(
+        &mut self,
+        function: &str,
+        kind: FunctionProbe,
+        span: Span,
+        attach: &mut Vec<AttachPoint>,
+    ) {
+        let duplicate = attach.iter().any(|a| {
+            matches!(a, AttachPoint::Function { function: f, probe, .. } if f == function && *probe == kind)
+        });
+        if duplicate {
+            return;
+        }
+        let point = AttachPoint::Function {
+            function: function.to_string(),
+            probe: kind,
+            span,
+        };
+        let signature = match self.target.btf() {
+            Ok(btf) => btf
+                .function(function)
+                .map(|sig| (btf, sig))
+                .ok_or_else(|| format!("its BTF doesn't describe `{function}`")),
+            Err(reason) => {
+                self.warnings.push(Diagnostic::warning(
+                    Code::ProbeUnverified,
+                    span,
+                    format!("couldn't check that kernel function `{function}` exists: {reason}"),
+                ));
+                Err(reason)
+            }
+        };
+        let (fields, retval) = match &signature {
+            Err(reason) => (Err(reason.clone()), Err(reason.clone())),
+            Ok((btf, sig)) => function_fields(btf, function, sig, kind),
+        };
+        self.probes.push(ProbeArgs {
+            what: point.name().replacen(':', " `", 1) + "`",
+            label: point.name(),
+            user_memory: false,
+            fields,
+            retval,
+        });
+        attach.push(point);
+    }
+
+    // `retval`: the same in every probe of the block.
+    pub(super) fn retval(&self, span: Span) -> Result<(TypedExprKind, Type), Diagnostic> {
+        Ok(field_value(&self.retval_field(span)?))
+    }
+
+    // The field `retval` reads, the same in every probe of the block.
+    pub(super) fn retval_field(&self, span: Span) -> Result<Field, Diagnostic> {
+        if self.context.in_userspace() {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                span,
+                "`retval` describes the traced event, so BEGIN, END and interval blocks don't have it",
+            ));
+        }
+        let mut found: Option<(&Field, &ProbeArgs)> = None;
+        for probe in &self.probes {
+            let field = probe.retval.as_ref().map_err(|reason| {
+                Diagnostic::new(
+                    Code::Unsupported,
+                    span,
+                    format!("{} has no `retval`: {reason}", probe.what),
+                )
+            })?;
+            if let FieldKind::Unsupported(what) = field.kind {
+                return Err(unsupported(
+                    span,
+                    format!(
+                        "`retval` is `{}`, and {what} aren't supported yet",
+                        field.c_type
+                    ),
+                ));
+            }
+            match found {
+                Some((first, first_probe)) if first.kind != field.kind => {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        span,
+                        "`retval` differs between the probes of this block",
+                    )
+                    .with_note(format!(
+                        "it is `{}` in `{}`, but `{}` in `{}`",
+                        first.c_type, first_probe.label, field.c_type, probe.label
+                    )));
+                }
+                Some(_) => {}
+                None => found = Some((field, probe)),
+            }
+        }
+        let (field, _) = found.expect("a kernel block has at least one probe");
+        Ok(field.clone())
+    }
+}
