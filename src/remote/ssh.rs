@@ -1,0 +1,213 @@
+//! Building `ssh` commands.
+//!
+//! We run the system `ssh`, so the user's config, keys, jump hosts and
+//! `ProxyCommand` tunnels all work. `--ssh-command` replaces `ssh` with
+//! shell code, for wrappers such as `gcloud compute ssh VM --`.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+/// How long `ssh` may take to connect before it gives up.
+const CONNECT_TIMEOUT_SECS: u32 = 15;
+
+/// How long a master connection we started stays up after its last session,
+/// so follow-up queries skip the login.
+const CONTROL_PERSIST: &str = "10m";
+
+/// How to reach one host.
+#[derive(Debug, Clone)]
+pub struct Ssh {
+    /// Shell code that runs ssh or a wrapper. `ssh` unless `--ssh-command`
+    /// was given.
+    command: String,
+    /// Passed after the options, if given. A wrapper may name the host
+    /// itself.
+    host: Option<String>,
+    /// Options for plain ssh: no PTY, a connect timeout, and our own
+    /// ControlMaster unless the user configured one.
+    options: Vec<String>,
+}
+
+impl Ssh {
+    /// Prepares to reach `host` with `ssh_command` (default `ssh`). For plain
+    /// ssh this asks `ssh -G` whether the user has a ControlMaster set up,
+    /// and if not, prepares our own in a private directory.
+    pub fn new(host: Option<&str>, ssh_command: Option<&str>) -> Result<Ssh> {
+        if let Some(host) = host {
+            // A host that looks like an option would be read as one.
+            if host.is_empty() || host.starts_with('-') {
+                bail!("{host:?} isn't a host name");
+            }
+        }
+        if host.is_none() && ssh_command.is_none() {
+            bail!("give a host with --host, or a command that reaches one with --ssh-command");
+        }
+        let command = ssh_command.unwrap_or("ssh").to_string();
+        let mut ssh = Ssh {
+            command,
+            host: host.map(str::to_string),
+            options: Vec::new(),
+        };
+        if ssh.is_plain_ssh() {
+            ssh.options = vec![
+                // Never a PTY: it could corrupt the binary data.
+                "-T".to_string(),
+                "-o".to_string(),
+                format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
+            ];
+            if !ssh.has_control_master()? {
+                let dir = control_dir()?;
+                ssh.options.extend([
+                    "-o".to_string(),
+                    "ControlMaster=auto".to_string(),
+                    "-o".to_string(),
+                    format!("ControlPath={}/%C", dir.display()),
+                    "-o".to_string(),
+                    format!("ControlPersist={CONTROL_PERSIST}"),
+                ]);
+            }
+        }
+        Ok(ssh)
+    }
+
+    /// What to call the target in messages.
+    pub fn target(&self) -> &str {
+        self.host.as_deref().unwrap_or(&self.command)
+    }
+
+    /// A command that runs `remote` on the host. `remote` is parsed by the
+    /// remote user's login shell.
+    pub fn command(&self, remote: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        // The user's command is shell code, and our arguments follow it as
+        // "$@", so they need no quoting.
+        command
+            .arg("-c")
+            .arg(format!("{} \"$@\"", self.command))
+            .arg("creeprs-ssh")
+            .args(&self.options)
+            .args(&self.host)
+            .arg(remote);
+        command
+    }
+
+    // Whether the command's first word is `ssh`, so we know its options.
+    fn is_plain_ssh(&self) -> bool {
+        let first = self.command.split_whitespace().next().unwrap_or("");
+        first.rsplit('/').next() == Some("ssh")
+    }
+
+    // Asks `ssh -G` whether the user's config already sets up a
+    // ControlMaster for this host. It reads the config without connecting.
+    fn has_control_master(&self) -> Result<bool> {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("{} \"$@\"", self.command))
+            .arg("creeprs-ssh")
+            .arg("-G")
+            .args(&self.host)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let output = command.output().context("running ssh -G failed")?;
+        if !output.status.success() {
+            // An old ssh without -G: use our own master.
+            return Ok(false);
+        }
+        Ok(control_master_configured(&String::from_utf8_lossy(
+            &output.stdout,
+        )))
+    }
+}
+
+// Whether `ssh -G` output turns ControlMaster on.
+fn control_master_configured(config: &str) -> bool {
+    config.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("controlmaster") && !matches!(words.next(), Some("false" | "no"))
+    })
+}
+
+// A directory for our ControlMaster sockets that only this user can use:
+// $XDG_RUNTIME_DIR/creeprs, or /tmp/creeprs-UID. A socket there lets anyone
+// who can open it run commands on the host, so refuse a directory someone
+// else owns or can enter.
+fn control_dir() -> Result<PathBuf> {
+    // SAFETY: getuid can't fail and takes no pointers.
+    let uid = unsafe { libc::getuid() };
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(runtime) if !runtime.is_empty() => PathBuf::from(runtime).join("creeprs"),
+        _ => PathBuf::from(format!("/tmp/creeprs-{uid}")),
+    };
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err).with_context(|| format!("creating {} failed", dir.display())),
+    }
+    let meta =
+        fs::symlink_metadata(&dir).with_context(|| format!("reading {} failed", dir.display()))?;
+    if !meta.is_dir() || meta.uid() != uid || meta.permissions().mode() & 0o077 != 0 {
+        bail!(
+            "{} must be a directory owned by you that no one else can open; remove it or fix its permissions",
+            dir.display()
+        );
+    }
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ssh(command: &str, host: Option<&str>, options: &[&str]) -> Ssh {
+        Ssh {
+            command: command.to_string(),
+            host: host.map(str::to_string),
+            options: options.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn passes_arguments_after_the_users_command() {
+        let command = ssh("ssh -F '/a b'", Some("web1"), &["-T"]).command("echo hi");
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "ssh -F '/a b' \"$@\"",
+                "creeprs-ssh",
+                "-T",
+                "web1",
+                "echo hi"
+            ]
+        );
+    }
+
+    #[test]
+    fn recognizes_plain_ssh() {
+        assert!(ssh("ssh", None, &[]).is_plain_ssh());
+        assert!(ssh("/usr/bin/ssh -F x", None, &[]).is_plain_ssh());
+        assert!(!ssh("gcloud compute ssh vm --", None, &[]).is_plain_ssh());
+    }
+
+    #[test]
+    fn refuses_hosts_that_look_like_options() {
+        assert!(Ssh::new(Some("-oProxyCommand=x"), Some("true")).is_err());
+        assert!(Ssh::new(None, None).is_err());
+    }
+
+    #[test]
+    fn reads_control_master_from_ssh_g() {
+        assert!(control_master_configured("user jack\ncontrolmaster auto\n"));
+        assert!(!control_master_configured(
+            "user jack\ncontrolmaster false\n"
+        ));
+        assert!(!control_master_configured("user jack\n"));
+    }
+}
