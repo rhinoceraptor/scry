@@ -3,9 +3,9 @@
 //! Keeping this behind a trait lets the checker run in unit tests without
 //! root, and later lets `check` run against a remote host's answers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::btf::Btf;
 use std::path::{Path, PathBuf};
@@ -45,13 +45,47 @@ pub trait Target {
     }
 
     /// The kernel functions that can be traced, in name order, or why they
-    /// can't be listed.
+    /// can't be listed. Kernel modules' functions are included.
     fn kernel_functions(&self) -> Result<Vec<String>, String> {
         let mut names: Vec<String> = self.btf()?.function_names().map(str::to_string).collect();
         names.sort();
         Ok(names)
     }
+
+    /// The kernel module a function is in, if it isn't in the kernel
+    /// itself. A module's name is made of ASCII letters, digits, `_` and
+    /// `-`.
+    fn function_module(&self, _function: &str) -> Option<String> {
+        None
+    }
+
+    /// A kernel module's types: its split BTF, going on from the kernel's.
+    fn module_btf(&self, module: &str) -> Result<&Btf, String> {
+        Err(format!("this target has no BTF for module `{module}`"))
+    }
+
+    /// The types describing a kernel function, from the kernel's BTF or
+    /// its module's, and the module, if it is in one.
+    fn function_btf(&self, function: &str) -> Result<(&Btf, Option<String>), String> {
+        let btf = self.btf()?;
+        if btf.function(function).is_some() {
+            return Ok((btf, None));
+        }
+        let Some(module) = self.function_module(function) else {
+            return Err(format!("its BTF doesn't describe `{function}`"));
+        };
+        let btf = self.module_btf(&module)?;
+        if btf.function(function).is_none() {
+            return Err(format!(
+                "module `{module}`'s BTF doesn't describe `{function}`"
+            ));
+        }
+        Ok((btf, Some(module)))
+    }
 }
+
+/// Where the kernel's own BTF and its modules' are.
+pub const BTF_DIR: &str = "/sys/kernel/btf";
 
 /// The machine we're running on, read through tracefs.
 pub struct LocalTarget;
@@ -71,36 +105,92 @@ impl Target for LocalTarget {
     }
 
     fn btf(&self) -> Result<&Btf, String> {
-        static VMLINUX: OnceLock<Result<Btf, String>> = OnceLock::new();
-        VMLINUX
-            .get_or_init(|| Btf::vmlinux().map_err(|err| err.to_string()))
-            .as_ref()
-            .map_err(Clone::clone)
+        local_vmlinux()
     }
 
     // The functions BTF describes. When tracefs can be read, only those
     // that ftrace can trace too: the others are `notrace`, or inlined
-    // everywhere, and attaching to them fails.
+    // everywhere, and attaching to them fails. Modules' functions come
+    // from tracefs too, for modules with BTF.
     fn kernel_functions(&self) -> Result<Vec<String>, String> {
         let btf = self.btf()?;
-        let traceable = TRACEFS_EVENTS.iter().find_map(|events| {
-            let path = Path::new(events).with_file_name("available_filter_functions");
-            std::fs::read_to_string(path).ok()
-        });
-        let mut names: Vec<String> = match traceable {
-            Some(list) => {
-                // Module functions end in ` [module]`; only vmlinux's are
-                // in its BTF.
-                let traceable: HashSet<&str> = list.lines().filter(|l| !l.contains(' ')).collect();
-                btf.function_names()
-                    .filter(|n| traceable.contains(n))
+        let mut names: Vec<String> = match traceable_functions() {
+            Some(traceable) => {
+                let kernel: HashSet<&str> = traceable
+                    .iter()
+                    .filter(|(_, module)| module.is_none())
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                let mut names: Vec<String> = btf
+                    .function_names()
+                    .filter(|n| kernel.contains(n))
                     .map(str::to_string)
-                    .collect()
+                    .collect();
+                let mut with_btf: HashMap<&str, bool> = HashMap::new();
+                for (name, module) in &traceable {
+                    let Some(module) = module.as_deref() else {
+                        continue;
+                    };
+                    if *with_btf
+                        .entry(module)
+                        .or_insert_with(|| has_module_btf(module))
+                    {
+                        names.push(name.clone());
+                    }
+                }
+                names
             }
             None => btf.function_names().map(str::to_string).collect(),
         };
         names.sort();
+        names.dedup();
         Ok(names)
+    }
+
+    fn function_module(&self, function: &str) -> Option<String> {
+        static MODULES: OnceLock<HashMap<String, String>> = OnceLock::new();
+        MODULES
+            .get_or_init(|| {
+                let mut modules = HashMap::new();
+                for (name, module) in traceable_functions().unwrap_or_default() {
+                    if let Some(module) = module {
+                        // A name in two modules: the first is kept.
+                        modules.entry(name).or_insert(module);
+                    }
+                }
+                modules
+            })
+            .get(function)
+            .cloned()
+    }
+
+    // Each module's BTF is read once and kept for the life of the process,
+    // like the kernel's: it refers to the kernel's for everything but the
+    // module's own types.
+    fn module_btf(&self, module: &str) -> Result<&Btf, String> {
+        static MODULES: Mutex<Option<HashMap<String, &'static Btf>>> = Mutex::new(None);
+        if !is_module_name(module) || module == "vmlinux" {
+            return Err(format!("`{module}` isn't a kernel module's name"));
+        }
+        let base = local_vmlinux()?;
+        let mut modules = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        let modules = modules.get_or_insert_with(HashMap::new);
+        if let Some(btf) = modules.get(module) {
+            return Ok(btf);
+        }
+        let path = Path::new(BTF_DIR).join(module);
+        let data = std::fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => format!(
+                "module `{module}` has no BTF on this host ({} is missing; it needs a kernel built with CONFIG_DEBUG_INFO_BTF_MODULES)",
+                path.display()
+            ),
+            _ => describe(&path, &err),
+        })?;
+        let btf = Btf::parse_split(&data, base)
+            .map_err(|err| format!("can't read {}: {err}", path.display()))?;
+        let btf: &'static Btf = Box::leak(Box::new(btf));
+        modules.insert(module.to_string(), btf);
+        Ok(btf)
     }
 
     fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
@@ -114,6 +204,60 @@ impl Target for LocalTarget {
         }
         Ok(found)
     }
+}
+
+// This machine's kernel types, read once.
+fn local_vmlinux() -> Result<&'static Btf, String> {
+    static VMLINUX: OnceLock<Result<Btf, String>> = OnceLock::new();
+    VMLINUX
+        .get_or_init(|| Btf::vmlinux().map_err(|err| err.to_string()))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+// The functions ftrace can trace, each with its module if it is in one,
+// or `None` if tracefs can't be read.
+fn traceable_functions() -> Option<Vec<(String, Option<String>)>> {
+    let list = TRACEFS_EVENTS.iter().find_map(|events| {
+        let path = Path::new(events).with_file_name("available_filter_functions");
+        std::fs::read_to_string(path).ok()
+    })?;
+    Some(parse_filter_functions(&list))
+}
+
+// Lines of `available_filter_functions`: `NAME`, or `NAME [MODULE]` for a
+// module's function. Names that aren't plain identifiers are skipped.
+fn parse_filter_functions(list: &str) -> Vec<(String, Option<String>)> {
+    list.lines()
+        .filter_map(|line| {
+            let (name, module) = match line.split_once(' ') {
+                None => (line, None),
+                Some((name, rest)) => {
+                    let module = rest.strip_prefix('[')?.strip_suffix(']')?;
+                    (name, Some(module))
+                }
+            };
+            let plain = name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+            if name.is_empty() || !plain || module.is_some_and(|m| !is_module_name(m)) {
+                return None;
+            }
+            Some((name.to_string(), module.map(str::to_string)))
+        })
+        .collect()
+}
+
+fn is_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+// Whether a module has BTF, which its functions' arguments need.
+fn has_module_btf(module: &str) -> bool {
+    is_module_name(module) && Path::new(BTF_DIR).join(module).exists()
 }
 
 // The first tracefs events directory we can read.
@@ -234,6 +378,24 @@ impl Target for EveryTracepoint {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_filter_functions() {
+        let list = "vfs_read\nnf_conntrack_in [nf_conntrack]\next4_.cold [ext4]\n\
+                    bad [mod/x]\n__ftrace_invalid_address___48\nweird name\n";
+        assert_eq!(
+            super::parse_filter_functions(list),
+            [
+                ("vfs_read".to_string(), None),
+                (
+                    "nf_conntrack_in".to_string(),
+                    Some("nf_conntrack".to_string())
+                ),
+                ("ext4_.cold".to_string(), Some("ext4".to_string())),
+                ("__ftrace_invalid_address___48".to_string(), None),
+            ]
+        );
+    }
+
     use std::fs;
 
     use super::*;

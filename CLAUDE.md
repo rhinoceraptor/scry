@@ -105,6 +105,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - **Tracepoints:** `args` from tracefs `format` files. Syscall tracepoints hold raw 8-byte registers, so width and signedness come from the C type. `char[N]` fields carry stale bytes after the NUL, so codegen masks them. `__data_loc` strings are the ctx pointer plus the masked low 16 bits, read with `bpf_probe_read_kernel_str`.
 - **Wildcards** (`*`, `?`) expand in the checker from `Target`. A field must be at the same offset with the same kind in every match. `probe` and `func` become string constants, splitting a block into one program per probe.
 - **kprobe/kretprobe:** arguments named from BTF, read from `pt_regs` (`arch`). Arguments on the stack are refused. Wildcards use BTF functions intersected with `available_filter_functions`.
+- **Module functions:** `available_filter_functions` says which module a function is in (`NAME [MODULE]`). The module's split BTF continues vmlinux's type IDs and strings, so a split `Btf` refers to its base (`&'static`, read once and leaked, like vmlinux's) rather than copying it. A block uses its module's BTF for every type; a block spanning two modules is checked a probe at a time, since their type IDs overlap. Pair captures of a module's own types become plain numbers. Without module BTF, the function attaches by name with no `args`. fentry/fexit on them is refused.
 - **fentry/fexit:** arguments from the trampoline's u64 slots (read with `Load`, since the verifier refuses arithmetic on a direct ctx load), `retval` after them. aya loads a trampoline per function, so each gets its own program. Blocks with one program per probe are type-checked once per attach point.
 - **Struct access:** `->` and `.` on BTF-typed values become `Load { ptr, offset, size }` (one `bpf_probe_read_kernel` per pointer, so NULL reads as 0) or `ReadStr` for `char` arrays. Codegen needs no BTF. Casts to `(struct NAME *)` work on kernel pointers.
 - **uprobe/uretprobe:** `symbols` reads `.symtab`/`.dynsym` and maps addresses to file offsets. `find_binary` takes a path, a program in `PATH`, or `libNAME.so*` in the usual library directories. Arguments are untyped `args.arg0..5`, user memory for `str()`.
@@ -323,7 +324,7 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] `print`/`clear` from kernel probes (userspace blocks only now).
 
 ### Probes
-- [ ] Kernel module functions, with their BTF from `/sys/kernel/btf/MODULE`.
+- [ ] fentry/fexit on kernel module functions (needs the module's BTF object fd at load, which aya doesn't pass).
 - [ ] USDT `%rip`-relative and indexed operands. Test against a real program with notes (Debian's libc and python3 have none).
 - [ ] Library lookup through `ld.so.cache` for uprobes.
 - [ ] Names for user stacks of processes that exit within a second: `BPF_F_USER_BUILD_ID` and lookup by build ID.

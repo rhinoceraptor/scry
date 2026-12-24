@@ -1468,6 +1468,9 @@ struct ProbeArgs {
     user_memory: bool,
     fields: Result<Vec<Field>, String>,
     retval: Result<Field, String>,
+    // The kernel module of a function in one, whose BTF describes its
+    // arguments' types.
+    module: Option<String>,
 }
 
 impl Checker<'_> {
@@ -1519,7 +1522,17 @@ impl Checker<'_> {
             }
             attach
         };
-        if attach.len() < 2 || !attach[0].one_per_program() {
+        // Two modules' types can't be told apart, since each module's type
+        // IDs go on from the kernel's: a block with functions in several
+        // modules is checked a probe at a time too.
+        let mut modules: Vec<&str> = self
+            .probes
+            .iter()
+            .filter_map(|p| p.module.as_deref())
+            .collect();
+        modules.sort();
+        modules.dedup();
+        if attach.len() < 2 || (!attach[0].one_per_program() && modules.len() < 2) {
             return Ok(vec![self.body(block, kind, attach)?]);
         }
         let probes = std::mem::take(&mut self.probes);
@@ -2365,7 +2378,7 @@ impl Checker<'_> {
                     ),
                 ));
             }
-            let btf = self.target.btf().ok();
+            let btf = self.btf(span).ok();
             let resolved = |ty: Option<u32>| ty.map(|t| btf.map_or(t, |b| b.resolve(t)));
             match &found {
                 Some((first, first_probe))

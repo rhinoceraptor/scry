@@ -26,12 +26,26 @@ const MAX_DEPTH: usize = 32;
 pub type TypeId = u32;
 
 /// Kernel types read from BTF.
+///
+/// A kernel module's BTF is split BTF: it goes on from the kernel's, so
+/// its type IDs, string offsets (and here member and parameter indexes)
+/// start where the base's end. A split `Btf` answers for both, sending
+/// anything below its own start to the base, so a module's types are the
+/// kernel's types plus its own.
 pub struct Btf {
+    base: Option<&'static Btf>,
+    // Where this BTF's own types, strings, members and parameters start:
+    // all 0 without a base.
+    first_type: u32,
+    first_string: u32,
+    first_member: u32,
+    first_param: u32,
     strings: Vec<u8>,
-    // Index 0 is `void`, so a type's ID is its index.
+    // Without a base, index 0 is `void`, so a type's ID is its index.
     types: Vec<Kind>,
     members: Vec<Member>,
     params: Vec<Param>,
+    // This BTF's own functions.
     functions: OnceLock<HashMap<String, TypeId>>,
 }
 
@@ -185,6 +199,15 @@ impl Btf {
 
     /// Parses BTF in this machine's byte order.
     pub fn parse(data: &[u8]) -> Result<Btf, BtfError> {
+        Btf::parse_with(data, None)
+    }
+
+    /// Parses a kernel module's split BTF, which goes on from `base`.
+    pub fn parse_split(data: &[u8], base: &'static Btf) -> Result<Btf, BtfError> {
+        Btf::parse_with(data, Some(base))
+    }
+
+    fn parse_with(data: &[u8], base: Option<&'static Btf>) -> Result<Btf, BtfError> {
         let field = |at: usize, len: usize| {
             data.get(at..at + len)
                 .ok_or_else(|| error("the BTF header is cut short"))
@@ -214,8 +237,19 @@ impl Btf {
         let strings = section(word(16)?, word(20)?)?.to_vec();
 
         let mut btf = Btf {
+            base,
+            first_type: base.map_or(0, |b| b.len() as u32),
+            first_string: base.map_or(0, |b| b.first_string + b.strings.len() as u32),
+            first_member: base.map_or(0, |b| b.first_member + b.members.len() as u32),
+            first_param: base.map_or(0, |b| b.first_param + b.params.len() as u32),
             strings,
-            types: vec![Kind::Void],
+            // Split BTF has no `void` of its own: its first type follows
+            // the base's last.
+            types: if base.is_some() {
+                Vec::new()
+            } else {
+                vec![Kind::Void]
+            },
             members: Vec::new(),
             params: Vec::new(),
             functions: OnceLock::new(),
@@ -255,7 +289,7 @@ impl Btf {
                 Kind::Array { elem, len }
             }
             kind @ (4 | 5) => {
-                let start = self.members.len() as u32;
+                let start = self.first_member + self.members.len() as u32;
                 for _ in 0..vlen {
                     let name = r.u32()?;
                     let ty = r.u32()?;
@@ -275,7 +309,7 @@ impl Btf {
                 let composite = Composite {
                     name,
                     size: size_or_type,
-                    members: (start, self.members.len() as u32),
+                    members: (start, self.first_member + self.members.len() as u32),
                 };
                 if kind == 4 {
                     Kind::Struct(composite)
@@ -320,7 +354,7 @@ impl Btf {
                 proto: size_or_type,
             },
             13 => {
-                let start = self.params.len() as u32;
+                let start = self.first_param + self.params.len() as u32;
                 for _ in 0..vlen {
                     let name = r.u32()?;
                     let ty = r.u32()?;
@@ -328,7 +362,7 @@ impl Btf {
                 }
                 Kind::FuncProto {
                     ret: size_or_type,
-                    params: (start, self.params.len() as u32),
+                    params: (start, self.first_param + self.params.len() as u32),
                 }
             }
             14 => {
@@ -359,23 +393,37 @@ impl Btf {
 
     /// How many types there are, `void` included.
     pub fn len(&self) -> usize {
-        self.types.len()
+        self.first_type as usize + self.types.len()
     }
 
     /// Whether there are no types but `void`.
     pub fn is_empty(&self) -> bool {
-        self.types.len() <= 1
+        self.len() <= 1
+    }
+
+    /// The BTF this one goes on from, for a kernel module's.
+    pub fn base(&self) -> Option<&'static Btf> {
+        self.base
     }
 
     /// The type with this ID. Unknown IDs read as `void`.
     pub fn kind(&self, id: TypeId) -> &Kind {
-        self.types.get(id as usize).unwrap_or(&Kind::Void)
+        match (id.checked_sub(self.first_type), self.base) {
+            (Some(own), _) => self.types.get(own as usize).unwrap_or(&Kind::Void),
+            (None, Some(base)) => base.kind(id),
+            (None, None) => &Kind::Void,
+        }
     }
 
     /// The string at `offset` in the string section, or "" if it is out of
     /// bounds or not UTF-8.
     pub fn name(&self, offset: u32) -> &str {
-        let Some(rest) = self.strings.get(offset as usize..) else {
+        let own = match (offset.checked_sub(self.first_string), self.base) {
+            (Some(own), _) => own,
+            (None, Some(base)) => return base.name(offset),
+            (None, None) => return "",
+        };
+        let Some(rest) = self.strings.get(own as usize..) else {
             return "";
         };
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
@@ -385,9 +433,26 @@ impl Btf {
     /// The members of a struct or union.
     pub fn members(&self, composite: &Composite) -> &[Member] {
         let (start, end) = composite.members;
-        self.members
-            .get(start as usize..end as usize)
-            .unwrap_or(&[])
+        match (start.checked_sub(self.first_member), self.base) {
+            (Some(own), _) => self
+                .members
+                .get(own as usize..(end - self.first_member) as usize)
+                .unwrap_or(&[]),
+            (None, Some(base)) => base.members(composite),
+            (None, None) => &[],
+        }
+    }
+
+    // The parameters in the range a function prototype gives.
+    fn params(&self, (start, end): (u32, u32)) -> &[Param] {
+        match (start.checked_sub(self.first_param), self.base) {
+            (Some(own), _) => self
+                .params
+                .get(own as usize..(end - self.first_param) as usize)
+                .unwrap_or(&[]),
+            (None, Some(base)) => base.params((start, end)),
+            (None, None) => &[],
+        }
     }
 
     /// Follows typedefs and modifiers to the type they name.
@@ -414,11 +479,10 @@ impl Btf {
         }
     }
 
-    /// The names of the functions described, in no particular order.
     /// A pointer type to the struct called `name`, if the kernel's types
     /// have one.
     pub fn pointer_to_struct(&self, name: &str) -> Option<TypeId> {
-        (1..self.types.len() as TypeId).find(|&id| match self.kind(id) {
+        (1..self.len() as TypeId).find(|&id| match self.kind(id) {
             Kind::Ptr { to } => {
                 matches!(self.kind(*to), Kind::Struct(c) if self.name(c.name) == name)
             }
@@ -426,6 +490,8 @@ impl Btf {
         })
     }
 
+    /// The names of the functions this BTF describes itself (not its
+    /// base's), in no particular order.
     pub fn function_names(&self) -> impl Iterator<Item = &str> {
         self.function_index().keys().map(String::as_str)
     }
@@ -439,14 +505,15 @@ impl Btf {
                     // files); the first is kept.
                     index
                         .entry(self.name(*name).to_string())
-                        .or_insert(id as TypeId);
+                        .or_insert(self.first_type + id as TypeId);
                 }
             }
             index
         })
     }
 
-    /// A function's parameters and return type.
+    /// A function's parameters and return type, if this BTF describes it
+    /// itself.
     pub fn function(&self, name: &str) -> Option<Signature> {
         let id = *self.function_index().get(name)?;
         let Kind::Func { proto, .. } = self.kind(id) else {
@@ -456,9 +523,7 @@ impl Btf {
             return None;
         };
         let params = self
-            .params
-            .get(params.0 as usize..params.1 as usize)
-            .unwrap_or(&[])
+            .params(*params)
             .iter()
             // A trailing `...` is a parameter of type 0.
             .filter(|p| p.ty != 0)
@@ -556,6 +621,7 @@ pub mod builder {
         types: Vec<u8>,
         strings: Vec<u8>,
         count: u32,
+        first_string: u32,
     }
 
     impl Builder {
@@ -566,11 +632,21 @@ pub mod builder {
             }
         }
 
+        /// Writes split BTF that goes on from `base`, as a kernel module's
+        /// does: its first string has no NUL before it.
+        pub fn split(base: &super::Btf) -> Builder {
+            Builder {
+                count: base.len() as u32 - 1,
+                first_string: base.first_string + base.strings.len() as u32,
+                ..Builder::default()
+            }
+        }
+
         fn string(&mut self, s: &str) -> u32 {
             if s.is_empty() {
                 return 0;
             }
-            let at = self.strings.len() as u32;
+            let at = self.first_string + self.strings.len() as u32;
             self.strings.extend_from_slice(s.as_bytes());
             self.strings.push(0);
             at
@@ -754,6 +830,36 @@ mod tests {
         let mut names: Vec<&str> = btf.function_names().collect();
         names.sort();
         assert_eq!(names, ["do_thing", "noop"]);
+    }
+
+    #[test]
+    fn reads_split_btf() {
+        let (base, task, task_ptr) = sample();
+        let base: &'static Btf = Box::leak(Box::new(base));
+        let mut b = Builder::split(base);
+        let int = 1;
+        // struct module_thing { int n; struct task *task; }
+        let thing = b.composite(
+            "module_thing",
+            16,
+            false,
+            &[("n", int, 0, 0), ("task", task_ptr, 64, 0)],
+        );
+        let thing_ptr = b.ptr(thing);
+        b.function("module_fn", &[("thing", thing_ptr)], int);
+        let split = Btf::parse_split(&b.build(), base).unwrap();
+        // The struct, its pointer, and the function with its prototype.
+        assert_eq!(split.len(), base.len() + 4);
+        assert_eq!(split.function_names().collect::<Vec<_>>(), ["module_fn"]);
+        assert_eq!(split.function("do_thing"), None);
+        let sig = split.function("module_fn").unwrap();
+        assert_eq!(split.describe(sig.params[0].1), "struct module_thing *");
+        // The module's struct, then through it the base's.
+        let found = split.member(thing, "task").unwrap();
+        assert_eq!(split.describe(found.ty), "const struct task *");
+        let pid = split.member(task, "pid").unwrap();
+        assert_eq!(split.describe(pid.ty), "int");
+        assert_eq!(split.pointer_to_struct("module_thing"), Some(thing_ptr));
     }
 
     #[test]

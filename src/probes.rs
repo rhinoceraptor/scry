@@ -86,7 +86,6 @@ fn kernel_functions(
     } else {
         format!("*{text}*")
     };
-    let btf = LocalTarget.btf()?;
     for function in LocalTarget.kernel_functions()? {
         if !glob(&pattern, &function) {
             continue;
@@ -94,8 +93,12 @@ fn kernel_functions(
         if found.len() == MAX_PROBES {
             break;
         }
-        let (args, retval) = match (with_args, btf.function(&function)) {
-            (true, Some(sig)) => {
+        let types = with_args
+            .then(|| LocalTarget.function_btf(&function).ok())
+            .flatten();
+        let signature = types.and_then(|(btf, _)| Some((btf, btf.function(&function)?)));
+        let (args, retval) = match signature {
+            Some((btf, sig)) => {
                 let (args, retval) = crate::types::function_fields(btf, &function, &sig, kind);
                 (
                     Some(

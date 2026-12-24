@@ -8,7 +8,39 @@ struct FakeTarget {
     tracepoints: Vec<(&'static str, &'static str)>,
     unknown: bool,
     lookups: RefCell<Vec<String>>,
-    btf: crate::btf::Btf,
+    btf: &'static crate::btf::Btf,
+    modules: Vec<(&'static str, &'static crate::btf::Btf)>,
+}
+
+// Two kernel modules, each with a struct of its own (at the same type ID,
+// since both go on from the kernel's types) and a function taking it.
+fn fake_modules(base: &'static crate::btf::Btf) -> Vec<(&'static str, &'static crate::btf::Btf)> {
+    let int = 1;
+    let file_ptr = base.pointer_to_struct("file").unwrap();
+    let mut b = crate::btf::builder::Builder::split(base);
+    let conn = b.composite(
+        "nf_conn",
+        16,
+        false,
+        &[("status", int, 0, 0), ("file", file_ptr, 64, 0)],
+    );
+    let conn_ptr = b.ptr(conn);
+    b.function("nf_conn_in", &[("ct", conn_ptr), ("dir", int)], int);
+    let nf = crate::btf::Btf::parse_split(&b.build(), base).unwrap();
+    let mut b = crate::btf::builder::Builder::split(base);
+    let other = b.composite(
+        "other_thing",
+        16,
+        false,
+        &[("pad", int, 0, 0), ("count", int, 96, 0)],
+    );
+    let other_ptr = b.ptr(other);
+    b.function("other_conn_in", &[("ct", other_ptr), ("dir", int)], int);
+    let other = crate::btf::Btf::parse_split(&b.build(), base).unwrap();
+    vec![
+        ("nf_fake", &*Box::leak(Box::new(nf))),
+        ("other_mod", &*Box::leak(Box::new(other))),
+    ]
 }
 
 // A few kernel functions, with types as Linux has them, shortened.
@@ -142,7 +174,8 @@ impl FakeTarget {
             ],
             unknown: false,
             lookups: RefCell::new(Vec::new()),
-            btf: fake_btf(),
+            btf: Box::leak(Box::new(fake_btf())),
+            modules: Vec::new(),
         }
     }
 }
@@ -218,7 +251,31 @@ impl Target for FakeTarget {
         if self.unknown {
             return Err("permission denied".to_string());
         }
-        Ok(&self.btf)
+        Ok(self.btf)
+    }
+
+    fn kernel_functions(&self) -> Result<Vec<String>, String> {
+        let mut names: Vec<String> = self.btf()?.function_names().map(str::to_string).collect();
+        for (_, btf) in &self.modules {
+            names.extend(btf.function_names().map(str::to_string));
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn function_module(&self, function: &str) -> Option<String> {
+        self.modules
+            .iter()
+            .find(|(_, btf)| btf.function(function).is_some())
+            .map(|(name, _)| name.to_string())
+    }
+
+    fn module_btf(&self, module: &str) -> Result<&crate::btf::Btf, String> {
+        self.modules
+            .iter()
+            .find(|(name, _)| *name == module)
+            .map(|(_, btf)| *btf)
+            .ok_or_else(|| format!("no BTF for module `{module}`"))
     }
 
     fn user_functions(
@@ -2554,6 +2611,35 @@ fn checks_formatted_values() {
         let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
+}
+
+#[test]
+fn reads_module_functions_types() {
+    let mut target = FakeTarget::new();
+    target.modules = fake_modules(target.btf);
+    let script = check_with(
+        "kprobe:nf_conn_in { @[args.ct->status, args.ct->file->f_flags, args.dir] = count(); }",
+        &target,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.message))
+    .script;
+    assert_eq!(script.blocks.len(), 1);
+    // A wildcard over two modules: their structs share a type ID, so each
+    // probe is checked with its own module's types.
+    let script = check_with("kprobe:*_conn_in { @[func, args.dir] = count(); }", &target)
+        .unwrap_or_else(|d| panic!("{}", d.message))
+        .script;
+    assert_eq!(script.blocks.len(), 2);
+    let err = check_with("kprobe:*_conn_in { @[args.ct->count] = count(); }", &target)
+        .expect_err("nf_conn has no count");
+    assert!(err.message.contains("count"), "{}", err.message);
+    let err = check_with("fentry:nf_conn_in { @ = count(); }", &target).unwrap_err();
+    assert!(
+        err.message.contains("in kernel module `nf_fake`"),
+        "{}",
+        err.message
+    );
+    assert!(check_with("kprobe:missing_fn { @ = count(); }", &target).is_err());
 }
 
 #[test]

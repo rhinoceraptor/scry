@@ -191,8 +191,14 @@ pub(super) fn btf_field(
 }
 
 impl Checker<'_> {
+    // The types of the block's probes: the kernel's, or for a function in
+    // a module, its module's, which include the kernel's.
     pub(super) fn btf(&self, span: Span) -> Result<&crate::btf::Btf, Diagnostic> {
-        self.target.btf().map_err(|reason| {
+        let types = match self.probes.iter().find_map(|p| p.module.as_deref()) {
+            Some(module) => self.target.module_btf(module),
+            None => self.target.btf(),
+        };
+        types.map_err(|reason| {
             Diagnostic::new(
                 Code::ProbeUnverified,
                 span,

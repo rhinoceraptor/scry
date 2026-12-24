@@ -169,6 +169,16 @@ are reused by the time the function returns; `fexit` can.
 trace gets its own program, so a wildcard loads one program per match.
 `creeprs doctor` says whether they are available.
 
+Functions in kernel modules work with `kprobe` and `kretprobe`, named as
+any other function: `kprobe:nf_conntrack_in`. Their types come from the
+module's own BTF (`/sys/kernel/btf/MODULE`), which includes the module's
+structs, so a cast such as `(struct virtio_blk *)` works too. Wildcards and
+`creeprs probes` include the functions of modules with BTF. A module
+without BTF (a kernel built without `CONFIG_DEBUG_INFO_BTF_MODULES`) can
+still be traced by function name, without `args` or `retval`. `fentry` and
+`fexit` don't support module functions yet. A pair keeps a pointer to one
+of a module's own structs as a plain number.
+
 ### Kernel structs
 
 A pointer from a kernel function, or a struct reached through one, can be

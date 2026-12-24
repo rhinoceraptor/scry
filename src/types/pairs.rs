@@ -395,7 +395,12 @@ impl Checker<'_> {
             btf.kind(btf.resolve(place.ty)),
             crate::btf::Kind::Ptr { .. }
         );
-        Ok(is_pointer.then_some(place.ty))
+        // A module's own type means nothing in the end's block, which may
+        // use another module's types: such a pointer is kept as a number.
+        let module_type = btf
+            .base()
+            .is_some_and(|base| place.ty as usize >= base.len());
+        Ok((is_pointer && !module_type).then_some(place.ty))
     }
 
     // A kept pointer read in its pair's handler, as a place to follow:

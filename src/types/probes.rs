@@ -154,6 +154,7 @@ impl Checker<'_> {
                     user_memory: false,
                     fields: none(),
                     retval: Err("profile probes have no `retval`".to_string()),
+                    module: None,
                 });
                 attach.push(point);
             }
@@ -275,6 +276,7 @@ impl Checker<'_> {
             user_memory: category == "syscalls",
             fields,
             retval: Err("tracepoints have no return value".to_string()),
+            module: None,
         });
         attach.push(AttachPoint::Tracepoint {
             category: category.to_string(),
@@ -321,7 +323,7 @@ impl Checker<'_> {
                 ));
             }
             for name in matches {
-                self.kernel_function(&name, ret, probe.span, attach);
+                self.kernel_function(&name, ret, probe.span, attach)?;
             }
             return Ok(());
         }
@@ -338,6 +340,7 @@ impl Checker<'_> {
         }
         if let Ok(btf) = self.target.btf()
             && btf.function(function).is_none()
+            && self.target.function_module(function).is_none()
         {
             return Err(Diagnostic::new(
                 Code::ProbeNotFound,
@@ -348,8 +351,7 @@ impl Checker<'_> {
                 "its BTF lists every function that can be traced; `creeprs probes` searches them",
             ));
         }
-        self.kernel_function(function, ret, probe.span, attach);
-        Ok(())
+        self.kernel_function(function, ret, probe.span, attach)
     }
 
     // `uprobe:BINARY:SYMBOL` and `uretprobe:BINARY:SYMBOL`, where SYMBOL
@@ -440,6 +442,7 @@ impl Checker<'_> {
                 user_memory: true,
                 fields,
                 retval,
+                module: None,
             });
             attach.push(point);
         }
@@ -562,6 +565,7 @@ impl Checker<'_> {
                     .map(|(i, arg)| usdt_field(i, arg))
                     .collect()),
                 retval: Err("USDT probes have no `retval`".to_string()),
+                module: None,
             });
             attach.push(point);
         }
@@ -591,23 +595,26 @@ impl Checker<'_> {
         kind: FunctionProbe,
         span: Span,
         attach: &mut Vec<AttachPoint>,
-    ) {
+    ) -> Result<(), Diagnostic> {
         let duplicate = attach.iter().any(|a| {
             matches!(a, AttachPoint::Function { function: f, probe, .. } if f == function && *probe == kind)
         });
         if duplicate {
-            return;
+            return Ok(());
         }
         let point = AttachPoint::Function {
             function: function.to_string(),
             probe: kind,
             span,
         };
+        let mut module = None;
         let signature = match self.target.btf() {
-            Ok(btf) => btf
-                .function(function)
-                .map(|sig| (btf, sig))
-                .ok_or_else(|| format!("its BTF doesn't describe `{function}`")),
+            Ok(_) => self.target.function_btf(function).and_then(|(btf, found)| {
+                module = found;
+                btf.function(function)
+                    .map(|sig| (btf, sig))
+                    .ok_or_else(|| format!("its BTF doesn't describe `{function}`"))
+            }),
             Err(reason) => {
                 self.warnings.push(Diagnostic::warning(
                     Code::ProbeUnverified,
@@ -621,14 +628,31 @@ impl Checker<'_> {
             Err(reason) => (Err(reason.clone()), Err(reason.clone())),
             Ok((btf, sig)) => function_fields(btf, function, sig, kind),
         };
+        if let Some(module) = &module
+            && matches!(kind, FunctionProbe::Fentry | FunctionProbe::Fexit)
+        {
+            return Err(unsupported(
+                span,
+                format!(
+                    "`{function}` is in kernel module `{module}`, and {} on module functions isn't supported yet",
+                    kind.name()
+                ),
+            )
+            .with_note(format!(
+                "a {} sees the same arguments",
+                if kind == FunctionProbe::Fentry { "kprobe" } else { "kretprobe" }
+            )));
+        }
         self.probes.push(ProbeArgs {
             what: point.name().replacen(':', " `", 1) + "`",
             label: point.name(),
             user_memory: false,
             fields,
             retval,
+            module,
         });
         attach.push(point);
+        Ok(())
     }
 
     // `retval`: the same in every probe of the block.

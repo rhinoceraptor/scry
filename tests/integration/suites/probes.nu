@@ -2,8 +2,9 @@
 # functions (kprobe, kretprobe, fentry, fexit), user functions, profiling,
 # stacks and pairs. Also checks every example script against the VM.
 
-use ../lib/creeprs.nu [trace entries on]
+use ../lib/creeprs.nu [trace entries on parse]
 use ../lib/expect.nu
+use ../lib/vm.nu
 
 const EXAMPLES = path self ../../../examples
 
@@ -69,6 +70,41 @@ export def tests []: nothing -> list<record> {
             ok $run
             let funcs = keys $run "@" | each { |k| $k.0 }
             expect that ("vfs_read" in $funcs) $"vfs_read is among: ($funcs)"
+        }}
+
+        {name: "kernel module functions", run: { |ctx|
+            # Disk writes that skip the page cache reach the virtio_blk
+            # module at once. Its requests may come from another process,
+            # so the whole VM is traced while dd runs.
+            let file = "/var/tmp/creeprs-module-test"
+            let traced = { |script|
+                let code = $"\(sleep 1; dd if=/dev/zero of=($file) bs=4k count=20 oflag=direct status=none; sync; rm -f ($file); sync\) & sudo ($ctx.vm_bin) run --json --duration 3s -e (vm quote $script); wait"
+                vm sh $ctx.vm $code | parse
+            }
+            let has_btf = (vm sh $ctx.vm "test -e /sys/kernel/btf/virtio_blk").exit_code == 0
+            if not $has_btf {
+                # Without the module's BTF it is still traced by name, but
+                # its arguments' types are unknown.
+                let run = do $traced 'kprobe:virtio_queue_rq { @ = count(); }'
+                ok $run
+                expect that ((count $run "@") > 0) "calls were counted"
+                let check = on $ctx check --json -e 'kprobe:virtio_queue_rq { @[args.hctx] = count(); }'
+                expect contains $check.stdout "module `virtio_blk` has no BTF on this host"
+                return
+            }
+            # The driver's own struct, through a cast, with its module's
+            # types. Recent kernels send batches through virtio_queue_rqs,
+            # and a flush through virtio_queue_rq.
+            let run = do $traced 'kprobe:virtio_queue_rq* { @[func] = count(); }
+                kprobe:virtio_queue_rq { @vqs[((struct virtio_blk *)args.hctx->queue->queuedata)->num_vqs] = count(); }'
+            ok $run
+            let funcs = keys $run "@" | each { |k| $k.0 }
+            expect that ("virtio_queue_rq" in $funcs) $"virtio_queue_rq is among: ($funcs)"
+            let cpus = (vm sh $ctx.vm nproc).stdout | str trim | into int
+            let vqs = keys $run "@vqs" | each { |k| $k.0 }
+            expect that ($vqs | all { |n| $n >= 1 and $n <= $cpus }) $"a queue count from 1 to ($cpus): ($vqs)"
+            let check = on $ctx check --json -e 'fentry:virtio_queue_rq { @ = count(); }'
+            expect contains $check.stdout "is in kernel module `virtio_blk`"
         }}
 
         {name: "kernel struct casts", run: { |ctx|
