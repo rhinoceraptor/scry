@@ -534,7 +534,11 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
                 (AyaProgram::KProbe(p), AttachPoint::Function { function, .. }) => {
                     p.attach(function, 0).with_context(failed)?;
                 }
-                (AyaProgram::UProbe(p), AttachPoint::User { binary, offset, .. }) => {
+                (
+                    AyaProgram::UProbe(p),
+                    AttachPoint::User { binary, offset, .. }
+                    | AttachPoint::Usdt { binary, offset, .. },
+                ) => {
                     // The checker found the offset, so what is attached is
                     // what `check` showed.
                     let at = aya::programs::uprobe::UProbeAttachLocation::AbsoluteOffset(*offset);
@@ -1789,6 +1793,79 @@ mod tests {
         assert!(
             frames[0].starts_with("creeprs_uprobe_target+0x0 ("),
             "{frames:?}"
+        );
+    }
+
+    // A USDT probe `creeprs:test` in this test binary, written the way
+    // `sys/sdt.h` writes one: a nop where the probe goes, and a note giving
+    // its address and arguments. The third argument is in memory, through a
+    // pointer in a register.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn creeprs_usdt_site(a: u64, b: i32, c: &i64) {
+        // SAFETY: a nop, and data in a note section that isn't loaded.
+        unsafe {
+            std::arch::asm!(
+                "990: nop",
+                ".pushsection .note.stapsdt,\"\",@note",
+                ".balign 4",
+                ".4byte 992f-991f, 994f-993f, 3",
+                "991: .asciz \"stapsdt\"",
+                "992: .balign 4",
+                "993: .8byte 990b",
+                ".8byte 0",
+                ".8byte 0",
+                ".asciz \"creeprs\"",
+                ".asciz \"test\"",
+                ".asciz \"8@{a} -4@{b:e} -8@({c})\"",
+                "994: .balign 4",
+                ".popsection",
+                a = in(reg) a,
+                b = in(reg) b,
+                c = in(reg) c,
+                options(att_syntax, nostack, readonly, preserves_flags),
+            );
+        }
+    }
+
+    // Needs root. A USDT probe's arguments are read from where its note
+    // says: registers, and memory.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn reads_usdt_arguments() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let compiled = compile_with(
+            &format!(
+                "usdt:{exe}:creeprs:test /pid == {pid}/ {{ @[args.arg0, args.arg1, args.arg2] = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            let value = std::hint::black_box(-1234i64);
+            for _ in 0..10 {
+                creeprs_usdt_site(std::hint::black_box(5), std::hint::black_box(-3), &value);
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let entries: Vec<_> = maps[0]
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.value.magnitude()))
+            .collect();
+        assert_eq!(
+            entries,
+            [(vec![Value::Uint(5), Value::Int(-3), Value::Int(-1234)], 10)]
         );
     }
 

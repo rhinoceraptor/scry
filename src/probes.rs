@@ -20,6 +20,9 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
     if let Some((kind @ ("uprobe" | "uretprobe"), rest)) = text.split_once(':') {
         return user_functions(kind, rest, with_args);
     }
+    if let Some(("usdt", rest)) = text.split_once(':') {
+        return usdt_probes(rest, with_args);
+    }
     let (kind, rest) = match text.split_once(':') {
         Some(("tracepoint", rest)) => (Some(None), rest),
         Some((kind, rest)) => match FunctionProbe::from_name(kind) {
@@ -144,6 +147,46 @@ fn user_functions(kind: &str, text: &str, with_args: bool) -> Result<Vec<ProbeIn
             retval: with_args
                 .then(|| retval.as_ref().ok().map(describe_field))
                 .flatten(),
+        })
+        .collect())
+}
+
+// `usdt:BINARY` or `usdt:BINARY:PATTERN`, matching `PROVIDER:NAME`: the
+// USDT probes of a program or library, once each however many sites they
+// have. Arguments are shown as the first site has them.
+fn usdt_probes(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
+    let (binary, pattern) = match text.split_once(':') {
+        Some((binary, pattern)) => (binary, pattern),
+        None => (text, "*"),
+    };
+    let pattern = if pattern.contains(['*', '?']) {
+        pattern.to_string()
+    } else {
+        format!("*{pattern}*")
+    };
+    let (path, table) = LocalTarget.user_functions(binary)?;
+    let path = path.display();
+    let mut seen = std::collections::BTreeMap::new();
+    for probe in table.usdt() {
+        let name = format!("{}:{}", probe.provider, probe.name);
+        if glob(&pattern, &name) {
+            seen.entry(name).or_insert(probe);
+        }
+    }
+    Ok(seen
+        .into_iter()
+        .take(MAX_PROBES)
+        .map(|(name, probe)| ProbeInfo {
+            name: format!("usdt:{path}:{name}"),
+            args: with_args.then(|| {
+                probe
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| describe_field(&crate::types::usdt_field(i, arg)))
+                    .collect()
+            }),
+            retval: None,
         })
         .collect())
 }

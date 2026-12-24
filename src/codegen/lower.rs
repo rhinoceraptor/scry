@@ -1217,9 +1217,15 @@ impl Lower<'_> {
                 }
             }
             TypedExprKind::Context => self.mov(Reg::R0, Operand::Reg(Reg::R6)),
-            TypedExprKind::Load { ptr, offset, size } => {
-                // bpf_probe_read_kernel(slot, size, ptr + offset). A read
-                // that faults zeroes the slot, so it reads as 0.
+            TypedExprKind::Load {
+                ptr,
+                offset,
+                size,
+                user,
+            } => {
+                // bpf_probe_read_kernel(slot, size, ptr + offset), or the
+                // user version. A read that faults zeroes the slot, so it
+                // reads as 0.
                 self.expr(ptr)?;
                 self.b.set_span(expr.span);
                 let slot = self.push_temp(expr.span)?;
@@ -1230,7 +1236,11 @@ impl Lower<'_> {
                 self.mov(Reg::R1, Operand::Reg(Reg::R10));
                 self.alu(AluOp::Add, Reg::R1, Operand::Imm(slot.into()));
                 self.mov(Reg::R2, Operand::Imm(*size as i32));
-                self.b.emit(Insn::Call(BpfHelperFunction::ProbeReadKernel));
+                self.b.emit(Insn::Call(if *user {
+                    BpfHelperFunction::ProbeReadUser
+                } else {
+                    BpfHelperFunction::ProbeReadKernel
+                }));
                 self.b.emit(Insn::Load {
                     size: size_of_bytes(*size),
                     dst: Reg::R0,

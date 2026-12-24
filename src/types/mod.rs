@@ -18,7 +18,7 @@ use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::{Source, Span};
 use pattern::Pattern;
 use target::{Lookup, Target, is_tracefs_name};
-use tracepoint::{Field, FieldKind, parse_format};
+use tracepoint::{Field, FieldKind, FieldSource, parse_format};
 
 /// A checked script, ready to be lowered to IR.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +97,15 @@ pub enum AttachPoint {
     Function {
         function: String,
         probe: FunctionProbe,
+        span: Span,
+    },
+    /// `usdt:BINARY:PROVIDER:NAME`: one site of a USDT probe, at `offset`
+    /// bytes into the file.
+    Usdt {
+        binary: String,
+        provider: String,
+        name: String,
+        offset: u64,
         span: Span,
     },
     /// `profile:hz:N` and the like: a timer on every CPU.
@@ -188,6 +197,12 @@ impl AttachPoint {
                 "{}:{binary}:{symbol}",
                 if *ret { "uretprobe" } else { "uprobe" }
             ),
+            AttachPoint::Usdt {
+                binary,
+                provider,
+                name,
+                ..
+            } => format!("usdt:{binary}:{provider}:{name}"),
             AttachPoint::Profile { rate, .. } => match *rate {
                 ProfileRate::Hz(hz) => format!("profile:hz:{hz}"),
                 ProfileRate::Period(ns) if ns % 1_000_000_000 == 0 => {
@@ -205,7 +220,11 @@ impl AttachPoint {
     /// trampolines are loaded for one function, and each USDT site has its
     /// own argument locations.
     pub fn one_per_program(&self) -> bool {
-        matches!(self, AttachPoint::Function { probe, .. } if probe.one_function_per_program())
+        match self {
+            AttachPoint::Function { probe, .. } => probe.one_function_per_program(),
+            AttachPoint::Usdt { .. } => true,
+            _ => false,
+        }
     }
 
     /// The probe in the script that this came from.
@@ -214,6 +233,7 @@ impl AttachPoint {
             AttachPoint::Tracepoint { span, .. }
             | AttachPoint::Function { span, .. }
             | AttachPoint::User { span, .. }
+            | AttachPoint::Usdt { span, .. }
             | AttachPoint::Profile { span, .. } => *span,
         }
     }
@@ -227,6 +247,7 @@ impl AttachPoint {
             AttachPoint::Function { probe, .. } => probe.name(),
             AttachPoint::User { ret: false, .. } => "uprobe",
             AttachPoint::User { ret: true, .. } => "uretprobe",
+            AttachPoint::Usdt { .. } => "usdt",
             AttachPoint::Profile { .. } => "profile",
         }
     }
@@ -432,12 +453,14 @@ pub enum TypedExprKind {
         offset: u32,
         size: u32,
     },
-    /// `size` bytes of kernel memory at `ptr + offset`, read with
-    /// `bpf_probe_read_kernel`, as an integer. A read that faults gives 0.
+    /// `size` bytes of memory at `ptr + offset`, read with
+    /// `bpf_probe_read_user` if `user`, else the kernel version, as an
+    /// integer. A read that faults gives 0.
     Load {
         ptr: Box<TypedExpr>,
         offset: u32,
         size: u32,
+        user: bool,
     },
     /// The address of the program's context, for reading trampoline
     /// arguments with [`TypedExprKind::Load`]: a direct load would give
@@ -518,7 +541,7 @@ const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 /// be told to read.
 pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
-const LATER_PROBES: [&str; 2] = ["usdt", "hardware"];
+const LATER_PROBES: [&str; 1] = ["hardware"];
 
 // The most argument slots a trampoline passes a program.
 const MAX_TRAMPOLINE_SLOTS: u32 = 12;
@@ -548,7 +571,7 @@ pub fn function_fields(
         offset: 0,
         kind: FieldKind::Unsupported(what),
         btf_type: Some(ty),
-        indirect: false,
+        source: FieldSource::Context,
     };
     // A trampoline passes each argument in one or more 8-byte slots of an
     // array, followed by the return value.
@@ -561,18 +584,18 @@ pub fn function_fields(
             unsupported(name, *ty, "arguments past the twelfth slot")
         } else {
             Field {
-                indirect: true,
+                source: FieldSource::Slot,
                 ..btf_field(btf, name, *ty, 8 * slot)
             }
         });
         slot += slots;
     }
-    let returns = |offset: u32, indirect: bool| {
+    let returns = |offset: u32, source: FieldSource| {
         if sig.ret == 0 {
             Err(format!("`{function}` returns nothing"))
         } else {
             Ok(Field {
-                indirect,
+                source,
                 ..btf_field(btf, "retval".to_string(), sig.ret, offset)
             })
         }
@@ -596,17 +619,48 @@ pub fn function_fields(
         }
         FunctionProbe::Kretprobe => (
             Err("a kretprobe can't see the arguments, since the registers that held them are reused by then; fexit can".to_string()),
-            returns(crate::arch::RETVAL_OFFSET, false),
+            returns(crate::arch::RETVAL_OFFSET, FieldSource::Context),
         ),
         FunctionProbe::Fentry => (Ok(trampoline_fields), no_retval()),
         FunctionProbe::Fexit => {
             let retval = if slot >= MAX_TRAMPOLINE_SLOTS {
                 Err("its arguments fill every slot, so there is no room for the return value".to_string())
             } else {
-                returns(8 * slot, true)
+                returns(8 * slot, FieldSource::Slot)
             };
             (Ok(trampoline_fields), retval)
         }
+    }
+}
+
+/// A USDT argument as a field: its place, size and signedness come from
+/// the note.
+pub fn usdt_field(index: usize, arg: &crate::usdt::Arg) -> Field {
+    use crate::usdt::Location;
+    let kind = match (arg.size, arg.signed) {
+        // An unsigned 64-bit value may be a pointer, for `str()`.
+        (8, false) => FieldKind::Pointer,
+        (size, signed) => FieldKind::Int { size, signed },
+    };
+    let (offset, source, kind) = match arg.location {
+        Ok(Location::Register(offset)) => (offset, FieldSource::Context, kind),
+        Ok(Location::Memory { base, offset }) => {
+            (base, FieldSource::UserMemory { disp: offset }, kind)
+        }
+        Ok(Location::Constant(value)) => (0, FieldSource::Constant(value), kind),
+        Err(_) => (
+            0,
+            FieldSource::Context,
+            FieldKind::Unsupported("USDT operands of this form"),
+        ),
+    };
+    Field {
+        name: format!("arg{index}"),
+        c_type: arg.text.clone(),
+        offset,
+        kind,
+        btf_type: None,
+        source,
     }
 }
 
@@ -618,7 +672,7 @@ pub fn user_fields(ret: bool) -> FunctionFields {
         offset,
         kind,
         btf_type: None,
-        indirect: false,
+        source: FieldSource::Context,
     };
     if ret {
         return (
@@ -676,6 +730,7 @@ impl KernelPlace {
                     ptr: Box::new(ptr),
                     offset,
                     size,
+                    user: false,
                 },
                 ty: Type::U64,
                 span,
@@ -707,25 +762,57 @@ fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
 
 // The value of an argument or return value, as an expression and its type.
 fn field_value(field: &Field) -> (TypedExprKind, Type) {
-    if field.indirect {
-        let (size, signed) = match field.kind {
-            FieldKind::Int { size, signed } => (size, signed),
-            FieldKind::Pointer => (8, false),
-            _ => unreachable!("trampoline arguments are integers or pointers"),
-        };
-        let context = TypedExpr {
-            kind: TypedExprKind::Context,
-            ty: Type::U64,
-            span: Span::new(0, 0),
-        };
-        return (
-            TypedExprKind::Load {
-                ptr: Box::new(context),
-                offset: field.offset,
-                size,
-            },
-            Type::Int { signed },
-        );
+    let span = Span::new(0, 0);
+    let int = || match field.kind {
+        FieldKind::Int { size, signed } => (size, signed),
+        FieldKind::Pointer => (8, false),
+        _ => unreachable!("only tracepoint fields are char arrays or unsupported"),
+    };
+    match field.source {
+        FieldSource::Context => {}
+        FieldSource::Slot => {
+            let (size, signed) = int();
+            let context = TypedExpr {
+                kind: TypedExprKind::Context,
+                ty: Type::U64,
+                span,
+            };
+            return (
+                TypedExprKind::Load {
+                    ptr: Box::new(context),
+                    offset: field.offset,
+                    size,
+                    user: false,
+                },
+                Type::Int { signed },
+            );
+        }
+        FieldSource::UserMemory { disp } => {
+            let (size, signed) = int();
+            let base = TypedExpr {
+                kind: TypedExprKind::Arg {
+                    offset: field.offset,
+                    size: 8,
+                },
+                ty: Type::U64,
+                span,
+            };
+            return (
+                TypedExprKind::Load {
+                    ptr: Box::new(base),
+                    // Added as a 32-bit immediate, so a negative
+                    // displacement wraps back.
+                    offset: disp as u32,
+                    size,
+                    user: true,
+                },
+                Type::Int { signed },
+            );
+        }
+        FieldSource::Constant(value) => {
+            let (_, signed) = int();
+            return (TypedExprKind::Int(value as u64), Type::Int { signed });
+        }
     }
     match field.kind {
         FieldKind::Int { size, signed } => (
@@ -777,7 +864,7 @@ fn btf_field(btf: &crate::btf::Btf, name: String, ty: crate::btf::TypeId, offset
         offset,
         kind,
         btf_type: Some(ty),
-        indirect: false,
+        source: FieldSource::Context,
     }
 }
 
@@ -1254,6 +1341,9 @@ impl Checker<'_> {
         if kind == "uprobe" || kind == "uretprobe" {
             return self.uprobe(probe, kind == "uretprobe", attach);
         }
+        if kind == "usdt" {
+            return self.usdt(probe, attach);
+        }
         if kind != "tracepoint" {
             let (code, message) = if LATER_PROBES.contains(&kind) {
                 (
@@ -1265,7 +1355,7 @@ impl Checker<'_> {
             };
             return Err(Diagnostic::new(code, probe.span, message)
                 .with_note(
-                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, profile, interval, BEGIN and END probes",
+                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, usdt, profile, interval, BEGIN and END probes",
                 ));
         }
 
@@ -1531,6 +1621,126 @@ impl Checker<'_> {
                 retval,
             });
             attach.push(point);
+        }
+        Ok(())
+    }
+
+    // `usdt:BINARY:PROVIDER:NAME`, or `usdt:BINARY:NAME` for any provider,
+    // where the provider and name may have wildcards. Each site of a probe
+    // is attached on its own, since its arguments have their own places.
+    fn usdt(
+        &mut self,
+        probe: &ast::Probe,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let (binary, provider, name) = match probe.parts.as_slice() {
+            [_, binary, provider, name] => (binary, provider.as_str(), name),
+            [_, binary, name] => (binary, "*", name),
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    probe.span,
+                    format!("`{spec}` isn't a valid usdt probe"),
+                )
+                .with_note(
+                    "a usdt probe looks like usdt:/usr/bin/python3:python:function__entry",
+                ));
+            }
+        };
+        let (path, table) = self.target.user_functions(binary).map_err(|reason| {
+            Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("can't use `{binary}` for `{spec}`: {reason}"),
+            )
+        })?;
+        let Some(path) = path.to_str().map(str::to_string) else {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                "the file's path must be UTF-8",
+            ));
+        };
+        let matches: Vec<&crate::usdt::Probe> = table
+            .usdt()
+            .iter()
+            .filter(|p| pattern::glob(provider, &p.provider) && pattern::glob(name, &p.name))
+            .collect();
+        if matches.is_empty() {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("{path} has no USDT probe matching `{provider}:{name}`"),
+            )
+            .with_note(format!(
+                "`creeprs probes 'usdt:{binary}'` lists the probes it has"
+            )));
+        }
+        let wildcard = format!("{provider}:{name}").contains(['*', '?']);
+        let mut guarded = 0;
+        for site in matches {
+            if site.semaphore != 0 {
+                // Its code only runs while a counter in the process is
+                // raised, which would mean changing the process.
+                if !wildcard {
+                    return Err(unsupported(
+                        probe.span,
+                        format!(
+                            "`{}:{}` in {path} is guarded by a semaphore, which isn't supported yet",
+                            site.provider, site.name
+                        ),
+                    ));
+                }
+                guarded += 1;
+                continue;
+            }
+            let Some(offset) = table.file_offset(site.address) else {
+                return Err(Diagnostic::new(
+                    Code::ProbeNotFound,
+                    probe.span,
+                    format!(
+                        "`{}:{}` in {path} isn't in a part of the file that is loaded",
+                        site.provider, site.name
+                    ),
+                ));
+            };
+            let point = AttachPoint::Usdt {
+                binary: path.clone(),
+                provider: site.provider.clone(),
+                name: site.name.clone(),
+                offset,
+                span: probe.span,
+            };
+            if attach.contains(&point) {
+                continue;
+            }
+            self.probes.push(ProbeArgs {
+                what: format!("usdt `{}:{}`", site.provider, site.name),
+                label: point.name(),
+                user_memory: true,
+                fields: Ok(site
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, arg)| usdt_field(i, arg))
+                    .collect()),
+                retval: Err("USDT probes have no `retval`".to_string()),
+            });
+            attach.push(point);
+        }
+        if guarded > 0 {
+            self.warnings.push(Diagnostic::warning(
+                Code::Unsupported,
+                probe.span,
+                format!("left out {guarded} USDT probes guarded by a semaphore, which isn't supported yet"),
+            ));
+        }
+        if attach.is_empty() {
+            return Err(unsupported(
+                probe.span,
+                format!("every USDT probe matching `{provider}:{name}` is guarded by a semaphore"),
+            ));
         }
         Ok(())
     }
@@ -2328,10 +2538,7 @@ impl Checker<'_> {
             .with_note("split the probes into separate blocks"));
         };
         let ptr = TypedExpr {
-            kind: TypedExprKind::Arg {
-                offset: found.offset,
-                size: 8,
-            },
+            kind: field_value(&found).0,
             ty: Type::U64,
             span: ptr.span,
         };
@@ -2562,30 +2769,7 @@ impl Checker<'_> {
                     ));
                 }
                 let (field, _) = self.arg(base, field, expr.span)?;
-                match field.kind {
-                    FieldKind::Int { size, signed } => (
-                        TypedExprKind::Arg {
-                            offset: field.offset,
-                            size,
-                        },
-                        Type::Int { signed },
-                    ),
-                    FieldKind::Pointer => (
-                        TypedExprKind::Arg {
-                            offset: field.offset,
-                            size: 8,
-                        },
-                        Type::U64,
-                    ),
-                    FieldKind::CharArray { len } => (
-                        TypedExprKind::CharArrayArg {
-                            offset: field.offset,
-                            len,
-                        },
-                        Type::Str { len: len as usize },
-                    ),
-                    FieldKind::Unsupported(_) => unreachable!("arg() refuses these"),
-                }
+                field_value(&field)
             }
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
@@ -3291,6 +3475,7 @@ mod tests {
             }),
             offset,
             size,
+            user: false,
         }
     }
 
@@ -3469,6 +3654,74 @@ mod tests {
             first_key(&script).kind,
             TypedExprKind::ReadStr { user: true, .. }
         ));
+    }
+
+    #[test]
+    fn types_usdt_arguments() {
+        let script = check_ok(
+            "usdt:fake:app:start { @[args.arg0, args.arg1, args.arg2, args.arg3] = count(); }",
+        );
+        // Each site is a block, since its arguments are in other places.
+        assert_eq!(script.blocks.len(), 2);
+        let keys = |block: &TypedBlock| match &block.stmts[0] {
+            TypedStmt::Update { keys, .. } => keys.clone(),
+            other => panic!("{other:?}"),
+        };
+        let first = keys(&script.blocks[0]);
+        assert_eq!(
+            first[0].kind,
+            TypedExprKind::Arg {
+                offset: crate::arch::register_offset("rdi").unwrap(),
+                size: 8
+            }
+        );
+        assert_eq!(
+            (&first[1].kind, first[1].ty),
+            (
+                &TypedExprKind::Arg {
+                    offset: crate::arch::register_offset("esi").unwrap(),
+                    size: 4
+                },
+                Type::I64
+            )
+        );
+        assert!(
+            matches!(
+                &first[2].kind,
+                TypedExprKind::Load { offset, size: 8, user: true, .. } if *offset == -8i32 as u32
+            ),
+            "{:?}",
+            first[2]
+        );
+        assert_eq!(first[3].kind, TypedExprKind::Int(7));
+        let second = keys(&script.blocks[1]);
+        assert_eq!(
+            second[0].kind,
+            TypedExprKind::Arg {
+                offset: crate::arch::register_offset("rax").unwrap(),
+                size: 8
+            }
+        );
+        assert_eq!(
+            script.blocks[0].attach[0].name(),
+            "usdt:/bin/fake:app:start"
+        );
+        // str() of a pointer in memory reads user memory through it.
+        let script = check_ok("usdt:fake:app:other { @[str(args.arg0)] = count(); }");
+        let TypedExprKind::ReadStr { ptr, user: true } = &first_key(&script).kind else {
+            panic!()
+        };
+        assert!(matches!(ptr.kind, TypedExprKind::Load { user: true, .. }));
+        // A semaphore is refused by name, and left out of a wildcard.
+        let err = check_err("usdt:fake:app:guarded { @ = count(); }");
+        assert_eq!(err.code, Code::Unsupported);
+        assert!(err.message.contains("semaphore"), "{}", err.message);
+        let source = Source::new("-e", "usdt:fake:app:* { @ = count(); }").unwrap();
+        let checked = check(&source, &parse(&source).unwrap(), &FakeTarget::new()).unwrap();
+        assert_eq!(checked.script.blocks.len(), 3);
+        assert_eq!(checked.warnings[0].code, Code::Unsupported);
+        let err = check_err("usdt:fake:nope { @ = count(); }");
+        assert_eq!(err.code, Code::ProbeNotFound);
     }
 
     #[test]
@@ -3923,7 +4176,7 @@ mod tests {
             ("tracepoint:..:x { }", Code::InvalidProbe),
             ("tracepoint:a:b:c { }", Code::InvalidProbe),
             ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
-            ("usdt:sh:start { }", Code::UnsupportedProbe),
+            ("hardware:cycles:1000 { }", Code::UnsupportedProbe),
             ("interval:s:0 { }", Code::InvalidProbe),
             ("interval:h:1 { }", Code::InvalidProbe),
             ("interval:5ms { }", Code::InvalidProbe),

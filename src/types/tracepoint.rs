@@ -20,9 +20,23 @@ pub struct Field {
     /// The type in the kernel's BTF, for a kernel function's arguments, so
     /// members of what it points to can be read.
     pub btf_type: Option<u32>,
-    /// Read from memory at `offset` past the context rather than loaded
-    /// from the context: a trampoline's arguments.
-    pub indirect: bool,
+    /// Where the value is.
+    pub source: FieldSource,
+}
+
+/// Where a [`Field`]'s value is, relative to its `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldSource {
+    /// Loaded from the context at `offset`.
+    Context,
+    /// Read from memory at `offset` past the context, rather than loaded
+    /// from it: a trampoline's arguments.
+    Slot,
+    /// In user memory, `disp` bytes from the address in the register at
+    /// `offset` in the context: a USDT argument.
+    UserMemory { disp: i32 },
+    /// A constant: a USDT argument the compiler knew.
+    Constant(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +128,7 @@ fn parse_field(line: &str, syscall: bool) -> Option<Field> {
         offset,
         kind,
         btf_type: None,
-        indirect: false,
+        source: FieldSource::Context,
     })
 }
 
@@ -191,7 +205,7 @@ print fmt: \"prev_comm=%s prev_pid=%d\", REC->prev_comm, REC->prev_pid
             offset,
             kind,
             btf_type: None,
-            indirect: false,
+            source: FieldSource::Context,
         }
     }
 

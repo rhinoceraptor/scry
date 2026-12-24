@@ -103,10 +103,27 @@ impl SymbolTable {
             })
             .collect();
         functions.sort_by_key(|f| f.address);
+        // Two sites of app:start, with their arguments in different places,
+        // one probe with a pointer in memory, and one behind a semaphore.
+        let probe = |name: &str, address, semaphore, args: &str| crate::usdt::Probe {
+            provider: "app".to_string(),
+            name: name.to_string(),
+            address,
+            semaphore,
+            args: args
+                .split_whitespace()
+                .map(crate::usdt::parse_arg)
+                .collect(),
+        };
         SymbolTable {
             functions,
             segments: vec![(0x400000, 0, 0x100000)],
-            usdt: Vec::new(),
+            usdt: vec![
+                probe("start", 0x401100, 0, "8@%rdi -4@%esi 8@-8(%rbp) 4@$7"),
+                probe("start", 0x401200, 0, "8@%rax -4@%edi 8@(%rbx) 4@$7"),
+                probe("other", 0x401300, 0, "8@16(%rsp)"),
+                probe("guarded", 0x401400, 0x404000, ""),
+            ],
         }
     }
 

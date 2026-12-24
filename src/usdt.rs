@@ -28,6 +28,8 @@ pub struct Arg {
     pub signed: bool,
     /// Where the value is, or why we can't read it.
     pub location: Result<Location, String>,
+    /// As the note writes it, such as `-4@%edi`.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +115,7 @@ fn parse_desc(desc: &[u8], base_section: Option<u64>) -> Option<Probe> {
 }
 
 /// Parses one argument, such as `-4@%edi`.
-fn parse_arg(text: &str) -> Arg {
+pub fn parse_arg(text: &str) -> Arg {
     let (size, operand) = text.split_once('@').unwrap_or(("8", text));
     let size: i32 = size.parse().unwrap_or(8);
     let signed = size < 0;
@@ -127,6 +129,7 @@ fn parse_arg(text: &str) -> Arg {
         size,
         signed,
         location,
+        text: text.to_string(),
     }
 }
 
