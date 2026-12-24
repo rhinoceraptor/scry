@@ -88,7 +88,7 @@ mod tests {
     use aya::util::nr_cpus;
 
     use super::*;
-    use crate::codegen::lower::compile;
+    use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
     use crate::syntax::parser::parse;
     use crate::syntax::span::Source;
     use crate::types::check;
@@ -98,7 +98,7 @@ mod tests {
         let source = Source::new("-e", text).unwrap();
         let result = parse(&source)
             .and_then(|script| check(&source, &script, &LocalTarget))
-            .and_then(|checked| compile(&checked.script));
+            .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
     }
 

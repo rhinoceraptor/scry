@@ -22,9 +22,14 @@ use crate::types::{
     self, Builtin, MapInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
 };
 
-/// How many entries each keyed map holds. Hash maps are preallocated, so this
-/// is memory spent up front: entries × (key + 8 bytes × CPUs).
+/// How many entries each keyed map holds unless the user says otherwise. Hash
+/// maps are preallocated, so this is memory spent up front. See
+/// [`Object::estimated_memory`].
 pub const DEFAULT_MAP_ENTRIES: u32 = 4096;
+
+/// The largest map key, in bytes. It bounds the scratch buffer, and the
+/// runtime reads keys through fixed-size arrays up to this size.
+pub const MAX_KEY_SIZE: u32 = 128;
 
 /// The kernel's stack limit for one eBPF program.
 const STACK_SIZE: i16 = 512;
@@ -82,12 +87,26 @@ impl KeyLayout {
     }
 }
 
-/// Compiles `script` into an [`Object`] ready for the ELF builder.
-pub fn compile(script: &TypedScript) -> Result<Compiled, Diagnostic> {
+/// Compiles `script` into an [`Object`] ready for the ELF builder. Each keyed
+/// map holds up to `map_entries` entries.
+pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagnostic> {
+    assert!(map_entries > 0, "maps need at least one entry");
     let mut maps = Vec::new();
     let mut defs = Vec::new();
     for (index, info) in script.maps.iter().enumerate() {
         let key = KeyLayout::new(&info.key);
+        if key.size > MAX_KEY_SIZE {
+            return Err(Diagnostic::new(
+                Code::MapKeyTooLarge,
+                info.span,
+                format!(
+                    "the key of `{}` takes {} bytes, over the limit of {MAX_KEY_SIZE}",
+                    info.display_name(),
+                    key.size
+                ),
+            )
+            .with_note("integers take 8 bytes and `comm` takes 16"));
+        }
         defs.push(if key.fields.is_empty() {
             MapDef {
                 name: format!("m{index}"),
@@ -102,7 +121,7 @@ pub fn compile(script: &TypedScript) -> Result<Compiled, Diagnostic> {
                 kind: MapType::PerCpuHash,
                 key_size: key.size,
                 value_size: 8,
-                max_entries: DEFAULT_MAP_ENTRIES,
+                max_entries: map_entries,
             }
         });
         maps.push(CompiledMap {
@@ -514,7 +533,7 @@ mod tests {
         let source = Source::new("-e", text).unwrap();
         let result = parse(&source)
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
-            .and_then(|checked| compile(&checked.script));
+            .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
     }
 
@@ -691,10 +710,31 @@ mod tests {
             let expr = (0..n).fold("1".to_string(), |acc, _| format!("1 + ({acc})"));
             let source = Source::new("-e", format!("tracepoint:a:b /{expr}/ {{ }}")).unwrap();
             let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint);
-            compile(&checked.unwrap().script)
+            compile(&checked.unwrap().script, DEFAULT_MAP_ENTRIES)
         };
         assert!(nested(MAX_TEMPS).is_ok());
         let err = nested(MAX_TEMPS + 1).unwrap_err();
         assert_eq!(err.code, Code::ExpressionTooComplex);
+    }
+
+    #[test]
+    fn caps_key_size_and_uses_the_entry_count() {
+        let source = Source::new(
+            "-e",
+            "tracepoint:a:b { @big[comm, comm, comm, comm, comm, comm, comm, comm, pid] = count(); }",
+        )
+        .unwrap();
+        let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
+        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES).unwrap_err();
+        assert_eq!(err.code, Code::MapKeyTooLarge);
+        assert_eq!(
+            err.message,
+            "the key of `@big` takes 136 bytes, over the limit of 128"
+        );
+
+        let source = Source::new("-e", "tracepoint:a:b { @[pid] = count(); }").unwrap();
+        let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
+        let compiled = compile(&checked.script, 10).unwrap();
+        assert_eq!(compiled.object.maps[0].max_entries, 10);
     }
 }

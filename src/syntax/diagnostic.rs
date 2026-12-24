@@ -32,6 +32,7 @@ pub enum Code {
     MapKeyMismatch,
     ProgramTooLarge,
     ExpressionTooComplex,
+    MapKeyTooLarge,
 }
 
 impl Code {
@@ -61,6 +62,7 @@ impl Code {
             Code::MapKeyMismatch => "map-key-mismatch",
             Code::ProgramTooLarge => "program-too-large",
             Code::ExpressionTooComplex => "expression-too-complex",
+            Code::MapKeyTooLarge => "map-key-too-large",
         }
     }
 }

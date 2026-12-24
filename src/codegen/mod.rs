@@ -25,6 +25,33 @@ pub struct Program {
     pub attach: Vec<AttachPoint>,
 }
 
+impl Object {
+    /// Estimates the kernel memory the maps will take on a host with `cpus`
+    /// possible CPUs, in bytes. Erring high is fine: this decides whether a
+    /// run is allowed, before anything is loaded.
+    ///
+    /// Hash maps are preallocated: every entry is allocated up front, with a
+    /// per-CPU copy of its value. Each entry also carries a kernel header,
+    /// counted here as 64 bytes, and each bucket (one per entry, rounded up to
+    /// a power of two) is 16 bytes.
+    pub fn estimated_memory(&self, cpus: u32) -> u64 {
+        self.maps
+            .iter()
+            .map(|map| {
+                let entries = u64::from(map.max_entries);
+                let key = u64::from(map.key_size).next_multiple_of(8);
+                let per_cpu = u64::from(map.value_size).next_multiple_of(8) * u64::from(cpus);
+                match map.kind {
+                    MapType::PerCpuHash => {
+                        entries * (64 + key + per_cpu) + entries.next_power_of_two() * 16
+                    }
+                    MapType::PerCpuArray => entries * per_cpu,
+                }
+            })
+            .sum()
+    }
+}
+
 /// an eBPF map definition - legacy maps for now, not BTF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapDef {
@@ -137,5 +164,30 @@ pub fn count_object() -> Object {
             }],
         }],
         maps,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimates_map_memory() {
+        let map = |kind, key_size, max_entries| MapDef {
+            name: "m".to_string(),
+            kind,
+            key_size,
+            value_size: 8,
+            max_entries,
+        };
+        let object = Object {
+            programs: Vec::new(),
+            maps: vec![
+                map(MapType::PerCpuHash, 20, 1000),
+                map(MapType::PerCpuArray, 4, 1),
+            ],
+        };
+        // Hash: 1000 × (64 + 24 + 8 × 4) + 1024 × 16. Array: 1 × 8 × 4.
+        assert_eq!(object.estimated_memory(4), 120_000 + 16_384 + 32);
     }
 }
