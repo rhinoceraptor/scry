@@ -2485,7 +2485,8 @@ impl Checker<'_> {
 
     // Finds the map called `name`, or adds it. A map's key types are fixed by
     // its first use, and every later use must match, except that an integer
-    // part becomes signed if any use of it is signed.
+    // part becomes signed if any use of it is signed, and a string part as
+    // long as its longest use.
     fn map(
         &mut self,
         name: &Option<String>,
@@ -2513,17 +2514,7 @@ impl Checker<'_> {
         let key: Vec<Type> = keys.iter().map(|k| k.ty).collect();
         if let Some(index) = self.maps.iter().position(|m| &m.name == name) {
             let existing = &self.maps[index];
-            let unified: Option<Vec<Type>> = (existing.key.len() == key.len())
-                .then(|| {
-                    existing
-                        .key
-                        .iter()
-                        .zip(&key)
-                        .map(|(a, b)| a.unify(*b))
-                        .collect()
-                })
-                .flatten();
-            let Some(unified) = unified else {
+            let Some(unified) = unify_key(&existing.key, &key) else {
                 let (line, _) = self.source.line_col(existing.span.start);
                 return Err(Diagnostic::new(
                     Code::MapKeyMismatch,
@@ -3187,6 +3178,22 @@ fn map_name(name: &Option<String>) -> String {
         return name.clone().unwrap_or_default();
     }
     format!("@{}", name.as_deref().unwrap_or(""))
+}
+
+// The key types that two uses of a map or pair key have in common: integer
+// parts are signed if either is, and string parts as long as the longer.
+// Shorter strings are zero-padded in the key, so they match the same text.
+pub(super) fn unify_key(a: &[Type], b: &[Type]) -> Option<Vec<Type>> {
+    if a.len() != b.len() {
+        return None;
+    }
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| match (a, b) {
+            (Type::Str { len: x }, Type::Str { len: y }) => Some(Type::Str { len: *x.max(y) }),
+            _ => a.unify(*b),
+        })
+        .collect()
 }
 
 fn describe_key(key: &[Type]) -> String {

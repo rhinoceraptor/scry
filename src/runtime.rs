@@ -2346,13 +2346,20 @@ mod tests {
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
         );
-        let worker = thread::spawn(move || {
-            use std::io::Read;
-            let mut zero = std::fs::File::open("/dev/zero").unwrap();
-            let mut buf = [0u8; 777];
-            thread::sleep(Duration::from_millis(100));
-            for _ in 0..100 {
-                zero.read_exact(&mut buf).unwrap();
+        // Loading a trampoline parses the kernel's BTF, which can take
+        // longer than a fixed head start on a slow (emulated) machine, so
+        // read until the run is over.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = thread::spawn({
+            let stop = stop.clone();
+            move || {
+                use std::io::Read;
+                let mut zero = std::fs::File::open("/dev/zero").unwrap();
+                let mut buf = [0u8; 777];
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    zero.read_exact(&mut buf).unwrap();
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
         });
         let mut messages = Vec::new();
@@ -2360,6 +2367,7 @@ mod tests {
             messages.push(m)
         })
         .unwrap_or_else(|err| panic!("{err:#}"));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         worker.join().unwrap();
         let maps = snapshots(&messages);
         let entry = |name: &str| {
@@ -2370,8 +2378,10 @@ mod tests {
             assert_eq!(map.entries.len(), 1, "{map:?}");
             (map.entries[0].key.clone(), map.entries[0].value.magnitude())
         };
-        assert_eq!(entry("@calls"), (vec![Value::Int(1)], 100));
-        assert_eq!(entry("@returns"), (vec![Value::Int(777)], 100));
+        let (calls, returns) = (entry("@calls"), entry("@returns"));
+        assert_eq!(calls.0, [Value::Int(1)]);
+        assert_eq!(returns.0, [Value::Int(777)]);
+        assert!(calls.1 > 10 && returns.1 > 10, "{calls:?} {returns:?}");
     }
 
     // Needs root. Members of kernel structs are read through pointers, with
@@ -3034,6 +3044,76 @@ mod tests {
                 "lhist({text}, {limits})"
             );
         }
+    }
+
+    // Needs root. A string key part is as long as its longest use: here a
+    // 16-byte variable goes into a key part of 40 bytes, and a lookup by a
+    // shorter literal still finds its entry.
+    #[test]
+    #[ignore]
+    fn widens_string_keys_in_the_kernel() {
+        let script = r#"
+            tracepoint:syscalls:sys_enter_getppid {
+                $c = comm;
+                @k[$c] = count();
+                @k["a string longer than sixteen bytes"] = count();
+                @found[has_key(@k[$c]), has_key(@k["a string longer than sixteen bytes"]), has_key(@k["x"])] = count();
+            }"#;
+        let source = Source::new("-e", script).unwrap();
+        let checked = parse(&source)
+            .and_then(|s| check(&source, &s, &LocalTarget))
+            .unwrap_or_else(|d| panic!("{}", d.render(&source)));
+        let compiled = compile(
+            &checked.script,
+            DEFAULT_MAP_ENTRIES,
+            &[],
+            Some(std::process::id()),
+        )
+        .unwrap();
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..3 {
+                // SAFETY: getppid has no preconditions.
+                unsafe { libc::getppid() };
+            }
+            std::fs::read_to_string("/proc/thread-self/comm").unwrap()
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        let comm = worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let map = |name: &str| {
+            let map = maps.iter().find(|m| m.name == name).expect(name);
+            let mut entries: Vec<_> = map
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let mut expected = vec![
+            (
+                vec![Value::Str(comm.trim().as_bytes().to_vec())],
+                Aggregate::Count(3),
+            ),
+            (
+                vec![Value::Str(b"a string longer than sixteen bytes".to_vec())],
+                Aggregate::Count(3),
+            ),
+        ];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(map("@k"), expected);
+        assert_eq!(
+            map("@found"),
+            [(
+                vec![Value::Uint(1), Value::Uint(1), Value::Uint(0)],
+                Aggregate::Count(3)
+            )]
+        );
     }
 
     // Needs root. has_key() looks in a map in the kernel, and len() counts

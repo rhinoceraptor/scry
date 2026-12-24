@@ -1369,6 +1369,22 @@ fn shares_maps_between_statements_and_blocks() {
 }
 
 #[test]
+fn widens_string_keys_to_their_longest_use() {
+    let script = check_ok(
+        "tracepoint:syscalls:sys_enter_execve { @a[comm] = count();
+         if (has_key(@a[\"sh\"])) { @b[\"x\"] = count(); }
+         @b[str(args.filename)] = count(); }",
+    );
+    assert_eq!(script.maps[0].key, [Type::Str { len: COMM_LEN }]);
+    assert_eq!(
+        script.maps[1].key,
+        [Type::Str {
+            len: DEFAULT_STR_LEN
+        }]
+    );
+}
+
+#[test]
 fn reports_map_key_mismatches() {
     let err = check_err(&format!(
         "{SYS_ENTER} {{ @a[pid] = count();\n@a[comm, pid] = count(); }}"

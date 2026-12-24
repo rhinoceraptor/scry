@@ -232,19 +232,6 @@ pub(super) fn pair_blocks(
 
 // Unifies a pair's key types: integers as map keys do, and strings to the
 // longer one, since each side's string is zero-padded to it.
-pub(super) fn unify_pair_key(a: &[Type], b: &[Type]) -> Option<Vec<Type>> {
-    if a.len() != b.len() {
-        return None;
-    }
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| match (a, b) {
-            (Type::Str { len: x }, Type::Str { len: y }) => Some(Type::Str { len: *x.max(y) }),
-            _ => a.unify(*b),
-        })
-        .collect()
-}
-
 pub(super) struct PairState {
     pub(super) decl: ast::Pair,
     // The key's types, once a side has been checked.
@@ -282,7 +269,7 @@ impl Checker<'_> {
         let types: Vec<Type> = keys.iter().map(|k| k.ty).collect();
         let unified = match &self.pairs[pair].key {
             None => Some(types.clone()),
-            Some(existing) => unify_pair_key(existing, &types),
+            Some(existing) => unify_key(existing, &types),
         };
         let Some(unified) = unified else {
             return Err(Diagnostic::new(

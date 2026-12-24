@@ -1714,9 +1714,15 @@ impl Lower<'_> {
             }
             TypedExprKind::Var(var) => {
                 // Both sides are padded to 8 bytes with zeros, so copy whole
-                // words.
+                // words. The variable can be shorter than the space, as when
+                // a map's key is as long as its longest use; the rest of the
+                // space is already zero.
                 let from = self.vars[*var];
-                for done in (0..len as i16).step_by(8) {
+                let own = match value.ty {
+                    Type::Str { len: own } => (own as i32).min(len),
+                    _ => len,
+                };
+                for done in (0..own as i16).step_by(8) {
                     self.b.emit(Insn::Load {
                         size: Size::U64,
                         dst: Reg::R0,
