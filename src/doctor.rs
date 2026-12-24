@@ -24,6 +24,7 @@ pub fn diagnose() -> Vec<DoctorCheck> {
         privileges(),
         tracefs(),
         btf(),
+        trampolines(std::env::consts::ARCH, version),
         lockdown(),
         memlock(version),
         bpf(),
@@ -157,8 +158,44 @@ fn btf() -> DoctorCheck {
         check(
             "btf",
             CheckStatus::Warning,
-            "no /sys/kernel/btf/vmlinux: tracepoints work, but kernel function probes won't",
+            "no /sys/kernel/btf/vmlinux: tracepoints work, and kprobes attach but can't read arguments; fentry and fexit won't work",
         )
+    }
+}
+
+// fentry and fexit need BPF trampolines, which came to x86_64 in 5.5 and
+// to arm64 in 6.0. This goes by the version rather than loading a
+// program to find out.
+fn trampolines(arch: &str, version: Option<(u32, u32)>) -> DoctorCheck {
+    let since = match arch {
+        "x86_64" => (5, 5),
+        "aarch64" => (6, 0),
+        _ => (u32::MAX, 0),
+    };
+    match version {
+        Some(v) if v >= since => check(
+            "fentry",
+            CheckStatus::Ok,
+            "fentry and fexit probes are available",
+        ),
+        Some(_) if since.0 == u32::MAX => check(
+            "fentry",
+            CheckStatus::Warning,
+            format!("fentry and fexit aren't supported on {arch}; use kprobe and kretprobe"),
+        ),
+        Some(_) => check(
+            "fentry",
+            CheckStatus::Warning,
+            format!(
+                "fentry and fexit need Linux {}.{} or later on {arch}; use kprobe and kretprobe",
+                since.0, since.1
+            ),
+        ),
+        None => check(
+            "fentry",
+            CheckStatus::Warning,
+            "can't tell from the kernel version whether fentry and fexit work",
+        ),
     }
 }
 
@@ -280,6 +317,16 @@ mod tests {
     }
 
     #[test]
+    fn knows_where_trampolines_work() {
+        assert_eq!(trampolines("x86_64", Some((5, 10))).status, CheckStatus::Ok);
+        assert_eq!(
+            trampolines("aarch64", Some((5, 10))).status,
+            CheckStatus::Warning
+        );
+        assert_eq!(trampolines("aarch64", Some((6, 1))).status, CheckStatus::Ok);
+    }
+
+    #[test]
     fn runs_every_check() {
         let names: Vec<_> = diagnose().into_iter().map(|c| c.name).collect();
         assert_eq!(
@@ -290,6 +337,7 @@ mod tests {
                 "privileges",
                 "tracefs",
                 "btf",
+                "fentry",
                 "lockdown",
                 "memlock",
                 "bpf"

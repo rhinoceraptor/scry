@@ -1,18 +1,50 @@
 //! Searching the probes a host has, for `creeprs probes`.
 
 use crate::protocol::{ProbeArg, ProbeInfo};
-use crate::types::pattern::Pattern;
+use crate::types::FunctionProbe;
+use crate::types::pattern::{Pattern, glob};
 use crate::types::target::{LocalTarget, Lookup, Target};
-use crate::types::tracepoint::{FieldKind, parse_format};
+use crate::types::tracepoint::{Field, FieldKind, parse_format};
 
 /// The most probes one search returns, as a bound on the reply.
 pub const MAX_PROBES: usize = 20_000;
 
-/// Finds the tracepoints matching `pattern` (all of them without one), in
-/// name order, with their arguments if `with_args`. See [`Pattern`].
+/// Finds the probes matching `pattern` (all of them without one), in name
+/// order, with their arguments if `with_args`. See [`Pattern`] for
+/// tracepoints. A leading `kprobe:`, `kretprobe:`, `fentry:` or `fexit:`
+/// searches kernel functions only, and `tracepoint:` tracepoints only.
+/// Without either, tracepoints come first, then kernel functions as
+/// kprobes.
 pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
-    let pattern = Pattern::new(pattern.unwrap_or(""));
+    let text = pattern.unwrap_or("");
+    let (kind, rest) = match text.split_once(':') {
+        Some(("tracepoint", rest)) => (Some(None), rest),
+        Some((kind, rest)) => match FunctionProbe::from_name(kind) {
+            Some(kind) => (Some(Some(kind)), rest),
+            None => (None, text),
+        },
+        None => (None, text),
+    };
     let mut found = Vec::new();
+    if matches!(kind, None | Some(None)) {
+        tracepoints(&Pattern::new(rest), with_args, &mut found)?;
+    }
+    match kind {
+        Some(Some(kind)) => kernel_functions(rest, kind, with_args, &mut found)?,
+        // Without BTF there are just tracepoints.
+        None => {
+            let _ = kernel_functions(rest, FunctionProbe::Kprobe, with_args, &mut found);
+        }
+        Some(None) => {}
+    }
+    Ok(found)
+}
+
+fn tracepoints(
+    pattern: &Pattern,
+    with_args: bool,
+    found: &mut Vec<ProbeInfo>,
+) -> Result<(), String> {
     for (category, name) in LocalTarget.tracepoints()? {
         if !pattern.matches(&category, &name) {
             continue;
@@ -27,31 +59,83 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
         found.push(ProbeInfo {
             name: format!("tracepoint:{category}:{name}"),
             args,
+            retval: None,
         });
     }
-    Ok(found)
+    Ok(())
+}
+
+// Kernel functions have no category, so a pattern with `:` matches none.
+fn kernel_functions(
+    text: &str,
+    kind: FunctionProbe,
+    with_args: bool,
+    found: &mut Vec<ProbeInfo>,
+) -> Result<(), String> {
+    if text.contains(':') {
+        return Ok(());
+    }
+    let pattern = if text.contains(['*', '?']) {
+        text.to_string()
+    } else {
+        format!("*{text}*")
+    };
+    let btf = LocalTarget.btf()?;
+    for function in LocalTarget.kernel_functions()? {
+        if !glob(&pattern, &function) {
+            continue;
+        }
+        if found.len() == MAX_PROBES {
+            break;
+        }
+        let (args, retval) = match (with_args, btf.function(&function)) {
+            (true, Some(sig)) => {
+                let (args, retval) = crate::types::function_fields(btf, &function, &sig, kind);
+                (
+                    Some(
+                        args.map(|a| a.iter().map(describe_field).collect())
+                            .unwrap_or_default(),
+                    ),
+                    retval.ok().map(|r| describe_field(&r)),
+                )
+            }
+            _ => (None, None),
+        };
+        found.push(ProbeInfo {
+            name: format!("{}:{function}", kind.name()),
+            args,
+            retval,
+        });
+    }
+    Ok(())
 }
 
 // A tracepoint's arguments as a script sees them.
 fn describe_args(format: &str, category: &str) -> Vec<ProbeArg> {
     parse_format(format, category)
-        .into_iter()
-        .map(|field| ProbeArg {
-            // The parser keeps an array's length apart from its type.
-            c_type: match field.kind {
-                FieldKind::CharArray { len } => format!("{}[{len}]", field.c_type),
-                _ => field.c_type.clone(),
-            },
-            ty: match field.kind {
-                FieldKind::Int { signed: true, .. } => "int".to_string(),
-                FieldKind::Int { signed: false, .. } => "uint".to_string(),
-                FieldKind::Pointer => "pointer".to_string(),
-                FieldKind::CharArray { len } => format!("string[{len}]"),
-                FieldKind::Unsupported(why) => format!("unsupported: {why}"),
-            },
-            name: field.name,
-        })
+        .iter()
+        .map(describe_field)
         .collect()
+}
+
+fn describe_field(field: &Field) -> ProbeArg {
+    ProbeArg {
+        // The tracepoint parser keeps an array's length apart from its type.
+        c_type: match field.kind {
+            FieldKind::CharArray { len } if field.btf_type.is_none() => {
+                format!("{}[{len}]", field.c_type)
+            }
+            _ => field.c_type.clone(),
+        },
+        ty: match field.kind {
+            FieldKind::Int { signed: true, .. } => "int".to_string(),
+            FieldKind::Int { signed: false, .. } => "uint".to_string(),
+            FieldKind::Pointer => "pointer".to_string(),
+            FieldKind::CharArray { len } => format!("string[{len}]"),
+            FieldKind::Unsupported(why) => format!("unsupported: {why}"),
+        },
+        name: field.name.clone(),
+    }
 }
 
 #[cfg(test)]

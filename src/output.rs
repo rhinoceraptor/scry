@@ -138,6 +138,7 @@ impl<'a> Output<'a> {
                             .map(|a| json!({ "name": a.name, "c_type": a.c_type, "type": a.ty }))
                             .collect::<Vec<_>>()
                     }),
+                    "retval": probe.retval.as_ref().map(|a| json!({ "c_type": a.c_type, "type": a.ty })),
                 }))?;
             }
             return Ok(());
@@ -153,6 +154,9 @@ impl<'a> Output<'a> {
                     "    args.{}: {} ({})",
                     arg.name, arg.ty, arg.c_type
                 )?;
+            }
+            if let Some(retval) = &probe.retval {
+                writeln!(self.out, "    retval: {} ({})", retval.ty, retval.c_type)?;
             }
         }
         if probes.len() == crate::probes::MAX_PROBES {

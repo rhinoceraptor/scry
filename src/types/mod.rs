@@ -127,7 +127,7 @@ impl FunctionProbe {
         }
     }
 
-    fn from_name(name: &str) -> Option<FunctionProbe> {
+    pub fn from_name(name: &str) -> Option<FunctionProbe> {
         [
             FunctionProbe::Kprobe,
             FunctionProbe::Kretprobe,
@@ -450,10 +450,13 @@ const LATER_PROBES: [&str; 5] = ["uprobe", "uretprobe", "usdt", "profile", "hard
 // The most argument slots a trampoline passes a program.
 const MAX_TRAMPOLINE_SLOTS: u32 = 12;
 
-// A kernel function's arguments and return value as `kind` sees them.
-type FunctionFields = (Result<Vec<Field>, String>, Result<Field, String>);
+/// A kernel function's arguments and return value as a `kind` probe sees
+/// them, or why it can't.
+pub type FunctionFields = (Result<Vec<Field>, String>, Result<Field, String>);
 
-fn function_fields(
+/// The arguments and return value of `function`, with signature `sig`, as a
+/// `kind` probe sees them.
+pub fn function_fields(
     btf: &crate::btf::Btf,
     function: &str,
     sig: &crate::btf::Signature,

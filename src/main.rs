@@ -76,8 +76,10 @@ struct RunArgs {
 #[derive(Args)]
 struct ProbesArgs {
     /// What to list: CATEGORY:NAME with * and ? wildcards, such as
-    /// 'syscalls:sys_enter_open*', or a word to find anywhere. All without
-    /// one
+    /// 'syscalls:sys_enter_open*', or a word to find anywhere. Kernel
+    /// functions too, as kprobes; 'kprobe:vfs_*' (or kretprobe:, fentry:,
+    /// fexit:) lists only them, and 'tracepoint:...' only tracepoints. All
+    /// without one
     pattern: Option<String>,
     /// Show each probe's arguments and their types
     #[arg(short = 'v', long = "args")]

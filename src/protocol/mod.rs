@@ -312,6 +312,9 @@ pub struct ProbeInfo {
     pub name: String,
     /// Its arguments, when they were asked for.
     pub args: Option<Vec<ProbeArg>>,
+    /// Its return value as `retval`, when the arguments were asked for and
+    /// the probe has one.
+    pub retval: Option<ProbeArg>,
 }
 
 /// One argument of a probe, reached in a script as `args.NAME`.
