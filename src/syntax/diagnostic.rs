@@ -31,6 +31,7 @@ pub enum Code {
     WrongArgCount,
     MapKeyMismatch,
     ProgramTooLarge,
+    ExpressionTooComplex,
 }
 
 impl Code {
@@ -59,6 +60,7 @@ impl Code {
             Code::WrongArgCount => "wrong-arg-count",
             Code::MapKeyMismatch => "map-key-mismatch",
             Code::ProgramTooLarge => "program-too-large",
+            Code::ExpressionTooComplex => "expression-too-complex",
         }
     }
 }

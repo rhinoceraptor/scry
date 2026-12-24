@@ -1,0 +1,700 @@
+//! Lowers a [`TypedScript`] to eBPF programs: one program per probe block,
+//! sharing one set of maps.
+//!
+//! The code is deliberately naive, so that it is easy to read and easy for
+//! the verifier to follow:
+//!
+//! - `r6` holds the context pointer, saved at entry. `r7` points to the
+//!   per-CPU scratch buffer, where map keys are built.
+//! - An expression leaves its value in `r0`. A binary operator spills its
+//!   left side to a stack slot while it evaluates the right side, because
+//!   helper calls clobber `r0`-`r5`.
+//! - Failed map updates are counted per map in the `errors` map, so a full
+//!   map never loses data silently.
+
+use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
+use super::{MapDef, MapType, Object, Program};
+use crate::ir::Builder;
+use crate::syntax::ast::{BinaryOp, UnaryOp};
+use crate::syntax::diagnostic::{Code, Diagnostic};
+use crate::syntax::span::Span;
+use crate::types::{
+    self, Builtin, MapInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
+};
+
+/// How many entries each keyed map holds. Hash maps are preallocated, so this
+/// is memory spent up front: entries × (key + 8 bytes × CPUs).
+pub const DEFAULT_MAP_ENTRIES: u32 = 4096;
+
+/// The kernel's stack limit for one eBPF program.
+const STACK_SIZE: i16 = 512;
+/// A u32 key for array lookups.
+const ARRAY_KEY: i16 = -8;
+/// The value 1, used to insert a new count.
+const ONE: i16 = -16;
+/// Temporary values for expressions start here and grow down.
+const TEMPS: i16 = -24;
+const MAX_TEMPS: usize = ((STACK_SIZE + TEMPS) / 8 + 1) as usize;
+
+/// `bpf_map_update_elem` flag: create the entry or replace it.
+const BPF_ANY: i32 = 0;
+
+/// The compiled script, plus what userspace needs to read its maps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compiled {
+    pub object: Object,
+    /// The script's maps, in the same order as [`TypedScript::maps`].
+    pub maps: Vec<CompiledMap>,
+    /// A per-CPU array of failed updates, one `u64` per script map.
+    pub errors: MapId,
+}
+
+/// One of the script's maps, and how to decode its keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledMap {
+    pub info: MapInfo,
+    pub map: MapId,
+    pub key: KeyLayout,
+}
+
+/// Where each part of a map's key sits in the key bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyLayout {
+    /// Each key part's type and byte offset.
+    pub fields: Vec<(Type, u32)>,
+    pub size: u32,
+}
+
+impl KeyLayout {
+    /// Lays out `key` in order. Every part takes a multiple of 8 bytes, so
+    /// integers stay aligned and there is no padding between parts.
+    pub fn new(key: &[Type]) -> KeyLayout {
+        let mut fields = Vec::new();
+        let mut size = 0;
+        for &ty in key {
+            fields.push((ty, size));
+            size += match ty {
+                Type::Int => 8,
+                Type::Str { len } => (len as u32).next_multiple_of(8),
+            };
+        }
+        KeyLayout { fields, size }
+    }
+}
+
+/// Compiles `script` into an [`Object`] ready for the ELF builder.
+pub fn compile(script: &TypedScript) -> Result<Compiled, Diagnostic> {
+    let mut maps = Vec::new();
+    let mut defs = Vec::new();
+    for (index, info) in script.maps.iter().enumerate() {
+        let key = KeyLayout::new(&info.key);
+        defs.push(if key.fields.is_empty() {
+            MapDef {
+                name: format!("m{index}"),
+                kind: MapType::PerCpuArray,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 1,
+            }
+        } else {
+            MapDef {
+                name: format!("m{index}"),
+                kind: MapType::PerCpuHash,
+                key_size: key.size,
+                value_size: 8,
+                max_entries: DEFAULT_MAP_ENTRIES,
+            }
+        });
+        maps.push(CompiledMap {
+            info: info.clone(),
+            map: MapId(index),
+            key,
+        });
+    }
+
+    let errors = MapId(defs.len());
+    defs.push(MapDef {
+        name: "errors".to_string(),
+        kind: MapType::PerCpuArray,
+        key_size: 4,
+        value_size: 8,
+        max_entries: script.maps.len().max(1) as u32,
+    });
+    let scratch = MapId(defs.len());
+    let scratch_size = maps.iter().map(|m| m.key.size).max().unwrap_or(0).max(8);
+    defs.push(MapDef {
+        name: "scratch".to_string(),
+        kind: MapType::PerCpuArray,
+        key_size: 4,
+        value_size: scratch_size,
+        max_entries: 1,
+    });
+
+    let programs = script
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            Lower {
+                b: Builder::new(block.span),
+                maps: &maps,
+                errors,
+                scratch,
+                temps: 0,
+            }
+            .block(index, block)
+        })
+        .collect::<Result<_, _>>()?;
+
+    Ok(Compiled {
+        object: Object {
+            programs,
+            maps: defs,
+        },
+        maps,
+        errors,
+    })
+}
+
+struct Lower<'a> {
+    b: Builder,
+    maps: &'a [CompiledMap],
+    errors: MapId,
+    scratch: MapId,
+    // Temporary stack slots in use.
+    temps: usize,
+}
+
+impl Lower<'_> {
+    fn block(mut self, index: usize, block: &TypedBlock) -> Result<Program, Diagnostic> {
+        let exit = self.b.label();
+        self.mov(Reg::R6, Operand::Reg(Reg::R1));
+
+        let uses_scratch = block
+            .stmts
+            .iter()
+            .any(|types::TypedStmt::Count { keys, .. }| !keys.is_empty());
+        if uses_scratch {
+            self.lookup_array(self.scratch, 0);
+            self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), exit);
+            self.mov(Reg::R7, Operand::Reg(Reg::R0));
+        }
+
+        if let Some(predicate) = &block.predicate {
+            self.expr(predicate)?;
+            self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), exit);
+        }
+
+        let maps = self.maps;
+        for stmt in &block.stmts {
+            let types::TypedStmt::Count { map, keys, span } = stmt;
+            self.count(&maps[map.0], keys, *span)?;
+        }
+
+        self.b.set_span(block.span);
+        self.b.bind(exit);
+        self.mov(Reg::R0, Operand::Imm(0));
+        self.b.emit(Insn::Exit);
+
+        let lowered = self.b.finish()?;
+        Ok(Program {
+            name: format!("p{index}"),
+            insns: lowered.insns,
+            spans: lowered.spans,
+            attach: block.attach.clone(),
+        })
+    }
+
+    // `@map[keys] = count()`: add 1 to this CPU's value for the key, or
+    // insert 1 if the key is new.
+    fn count(
+        &mut self,
+        map: &CompiledMap,
+        keys: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(span);
+        let done = self.b.label();
+
+        if keys.is_empty() {
+            // A one-entry array: the entry always exists.
+            self.lookup_array(map.map, 0);
+            self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+            self.increment_r0();
+            self.b.bind(done);
+            self.b.set_span(previous);
+            return Ok(());
+        }
+
+        // Build the key in scratch, zeroed first so no stale bytes from the
+        // last event end up in it.
+        for off in (0..map.key.size).step_by(8) {
+            self.b.emit(Insn::StoreImm {
+                size: Size::U64,
+                dst: Reg::R7,
+                off: off as i16,
+                imm: 0,
+            });
+        }
+        for (key, &(ty, off)) in keys.iter().zip(&map.key.fields) {
+            let off = off as i16;
+            match ty {
+                Type::Int => {
+                    self.expr(key)?;
+                    self.b.set_span(span);
+                    self.store_u64(Reg::R7, off, Reg::R0);
+                }
+                Type::Str { len } => {
+                    assert_eq!(
+                        key.kind,
+                        TypedExprKind::Builtin(Builtin::Comm),
+                        "the only string key is comm"
+                    );
+                    self.b.set_span(key.span);
+                    self.mov(Reg::R1, Operand::Reg(Reg::R7));
+                    self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
+                    self.mov(Reg::R2, Operand::Imm(len as i32));
+                    self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentComm));
+                    self.b.set_span(span);
+                }
+            }
+        }
+
+        let insert = self.b.label();
+        self.b.emit(Insn::LoadMap {
+            dst: Reg::R1,
+            map: map.map,
+        });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), insert);
+        self.increment_r0();
+        self.b.jump(done);
+
+        // Insert 1. BPF_ANY rather than BPF_NOEXIST: if another CPU inserted
+        // the key since our lookup, this sets only our CPU's value, which is
+        // still the right count.
+        self.b.bind(insert);
+        self.b.emit(Insn::StoreImm {
+            size: Size::U64,
+            dst: Reg::R10,
+            off: ONE,
+            imm: 1,
+        });
+        self.b.emit(Insn::LoadMap {
+            dst: Reg::R1,
+            map: map.map,
+        });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.mov(Reg::R3, Operand::Reg(Reg::R10));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(ONE.into()));
+        self.mov(Reg::R4, Operand::Imm(BPF_ANY));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+
+        // The update failed, most likely because the map is full. Count it.
+        self.lookup_array(self.errors, map.map.0 as i32);
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+        self.increment_r0();
+
+        self.b.bind(done);
+        self.b.set_span(previous);
+        Ok(())
+    }
+
+    // Evaluates an integer expression into r0.
+    fn expr(&mut self, expr: &TypedExpr) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(expr.span);
+        match &expr.kind {
+            TypedExprKind::Int(value) => self.load_const(Reg::R0, *value),
+            TypedExprKind::Builtin(Builtin::Pid) => {
+                // The tgid is in the upper 32 bits.
+                self.b
+                    .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
+                self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            }
+            TypedExprKind::Builtin(Builtin::Tid) => {
+                // The kernel's pid is in the lower 32 bits. Shift up and back
+                // down to clear the rest, because an `and` immediate of
+                // 0xffffffff would be sign-extended to all ones.
+                self.b
+                    .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
+                self.alu(AluOp::Lsh, Reg::R0, Operand::Imm(32));
+                self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            }
+            TypedExprKind::Builtin(Builtin::Comm) => {
+                unreachable!("the type checker only allows comm as a map key")
+            }
+            TypedExprKind::Unary { op, operand } => {
+                self.expr(operand)?;
+                match op {
+                    UnaryOp::Neg => self.b.emit(Insn::Neg64 { dst: Reg::R0 }),
+                    UnaryOp::BitNot => self.alu(AluOp::Xor, Reg::R0, Operand::Imm(-1)),
+                    UnaryOp::Not => {
+                        self.mov(Reg::R1, Operand::Reg(Reg::R0));
+                        self.set_if(JmpOp::Eq, Reg::R1, Operand::Imm(0));
+                    }
+                }
+            }
+            TypedExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, expr.span)?,
+        }
+        self.b.set_span(previous);
+        Ok(())
+    }
+
+    fn binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: &TypedExpr,
+        rhs: &TypedExpr,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        // `&&` and `||` skip the right side when the left decides the result.
+        if let BinaryOp::And | BinaryOp::Or = op {
+            let (decided, decided_value) = match op {
+                BinaryOp::And => (JmpOp::Eq, 0),
+                _ => (JmpOp::Ne, 1),
+            };
+            let short = self.b.label();
+            let end = self.b.label();
+            self.expr(lhs)?;
+            self.b.jump_if(decided, Reg::R0, Operand::Imm(0), short);
+            self.expr(rhs)?;
+            self.b.jump_if(decided, Reg::R0, Operand::Imm(0), short);
+            self.mov(Reg::R0, Operand::Imm(1 - decided_value));
+            self.b.jump(end);
+            self.b.bind(short);
+            self.mov(Reg::R0, Operand::Imm(decided_value));
+            self.b.bind(end);
+            return Ok(());
+        }
+
+        // Evaluate the left side, park it on the stack, evaluate the right
+        // side, then bring the left back into r1.
+        self.expr(lhs)?;
+        let slot = self.push_temp(span)?;
+        self.store_u64(Reg::R10, slot, Reg::R0);
+        self.expr(rhs)?;
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst: Reg::R1,
+            src: Reg::R10,
+            off: slot,
+        });
+        self.temps -= 1;
+
+        let alu = match op {
+            BinaryOp::Add => AluOp::Add,
+            BinaryOp::Sub => AluOp::Sub,
+            BinaryOp::Mul => AluOp::Mul,
+            BinaryOp::Div => AluOp::Div,
+            BinaryOp::Mod => AluOp::Mod,
+            BinaryOp::Shl => AluOp::Lsh,
+            BinaryOp::Shr => AluOp::Rsh,
+            BinaryOp::BitAnd => AluOp::And,
+            BinaryOp::BitOr => AluOp::Or,
+            BinaryOp::BitXor => AluOp::Xor,
+            comparison => {
+                let jmp = match comparison {
+                    BinaryOp::Eq => JmpOp::Eq,
+                    BinaryOp::Ne => JmpOp::Ne,
+                    BinaryOp::Lt => JmpOp::Lt,
+                    BinaryOp::Le => JmpOp::Le,
+                    BinaryOp::Gt => JmpOp::Gt,
+                    BinaryOp::Ge => JmpOp::Ge,
+                    _ => unreachable!("{comparison:?} handled above"),
+                };
+                self.mov(Reg::R2, Operand::Reg(Reg::R0));
+                self.set_if(jmp, Reg::R1, Operand::Reg(Reg::R2));
+                return Ok(());
+            }
+        };
+        self.alu(alu, Reg::R1, Operand::Reg(Reg::R0));
+        self.mov(Reg::R0, Operand::Reg(Reg::R1));
+        Ok(())
+    }
+
+    // Sets r0 to 1 if `dst op src`, otherwise 0.
+    fn set_if(&mut self, op: JmpOp, dst: Reg, src: Operand) {
+        let end = self.b.label();
+        self.mov(Reg::R0, Operand::Imm(1));
+        self.b.jump_if(op, dst, src, end);
+        self.mov(Reg::R0, Operand::Imm(0));
+        self.b.bind(end);
+    }
+
+    // Reserves a stack slot for a temporary value and returns its offset from
+    // r10. The caller frees it by decrementing `temps`.
+    fn push_temp(&mut self, span: Span) -> Result<i16, Diagnostic> {
+        if self.temps == MAX_TEMPS {
+            return Err(Diagnostic::new(
+                Code::ExpressionTooComplex,
+                span,
+                format!(
+                    "this expression is too complex: it needs more than {MAX_TEMPS} \
+                     temporary values on the {STACK_SIZE}-byte eBPF stack"
+                ),
+            ));
+        }
+        let slot = TEMPS - 8 * self.temps as i16;
+        self.temps += 1;
+        Ok(slot)
+    }
+
+    // Looks up `index` in a per-CPU array, leaving a pointer to this CPU's
+    // value, or null, in r0.
+    fn lookup_array(&mut self, map: MapId, index: i32) {
+        self.b.emit(Insn::StoreImm {
+            size: Size::U32,
+            dst: Reg::R10,
+            off: ARRAY_KEY,
+            imm: index,
+        });
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+        self.mov(Reg::R2, Operand::Reg(Reg::R10));
+        self.alu(AluOp::Add, Reg::R2, Operand::Imm(ARRAY_KEY.into()));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+    }
+
+    // Adds 1 to the u64 that r0 points to. Per-CPU values need no atomics.
+    fn increment_r0(&mut self) {
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst: Reg::R1,
+            src: Reg::R0,
+            off: 0,
+        });
+        self.alu(AluOp::Add, Reg::R1, Operand::Imm(1));
+        self.store_u64(Reg::R0, 0, Reg::R1);
+    }
+
+    // Uses a 32-bit immediate when the CPU's sign extension gives back
+    // `value`, and a two-slot 64-bit load otherwise.
+    fn load_const(&mut self, dst: Reg, value: u64) {
+        match i32::try_from(value as i64) {
+            Ok(imm) => self.mov(dst, Operand::Imm(imm)),
+            Err(_) => self.b.emit(Insn::LoadImm64 { dst, imm: value }),
+        }
+    }
+
+    fn mov(&mut self, dst: Reg, src: Operand) {
+        self.alu(AluOp::Mov, dst, src);
+    }
+
+    fn alu(&mut self, op: AluOp, dst: Reg, src: Operand) {
+        self.b.emit(Insn::Alu64 { op, dst, src });
+    }
+
+    fn store_u64(&mut self, dst: Reg, off: i16, src: Reg) {
+        self.b.emit(Insn::Store {
+            size: Size::U64,
+            dst,
+            off,
+            src,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::parser::parse;
+    use crate::syntax::span::Source;
+    use crate::types::target::{Lookup, Target};
+
+    struct EveryTracepoint;
+
+    impl Target for EveryTracepoint {
+        fn tracepoint(&self, _: &str, _: &str) -> Lookup {
+            Lookup::Found
+        }
+    }
+
+    fn compile_ok(text: &str) -> Compiled {
+        let source = Source::new("-e", text).unwrap();
+        let result = parse(&source)
+            .and_then(|script| types::check(&source, &script, &EveryTracepoint))
+            .and_then(|checked| compile(&checked.script));
+        result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
+    }
+
+    // The program's disassembly, one numbered line per instruction, with
+    // slot numbers as in the verifier log.
+    fn listing(program: &Program) -> String {
+        let mut out = String::new();
+        let mut slot = 0;
+        for insn in &program.insns {
+            out.push_str(&format!("{slot:>3}: {insn}\n"));
+            slot += insn.slots();
+        }
+        out
+    }
+
+    #[test]
+    fn compiles_the_milestone_one_script() {
+        let compiled =
+            compile_ok("tracepoint:raw_syscalls:sys_enter /pid != 0/ { @[comm] = count(); }");
+        assert_eq!(
+            listing(&compiled.object.programs[0]),
+            "  0: r6 = r1
+  1: *(u32 *)(r10 - 8) = 0
+  2: r1 = map#2 ll
+  4: r2 = r10
+  5: r2 += -8
+  6: call bpf_map_lookup_elem
+  7: if r0 == 0 goto +45
+  8: r7 = r0
+  9: call bpf_get_current_pid_tgid
+ 10: r0 >>= 32
+ 11: *(u64 *)(r10 - 24) = r0
+ 12: r0 = 0
+ 13: r1 = *(u64 *)(r10 - 24)
+ 14: r2 = r0
+ 15: r0 = 1
+ 16: if r1 != r2 goto +1
+ 17: r0 = 0
+ 18: if r0 == 0 goto +34
+ 19: *(u64 *)(r7 + 0) = 0
+ 20: *(u64 *)(r7 + 8) = 0
+ 21: r1 = r7
+ 22: r1 += 0
+ 23: r2 = 16
+ 24: call bpf_get_current_comm
+ 25: r1 = map#0 ll
+ 27: r2 = r7
+ 28: call bpf_map_lookup_elem
+ 29: if r0 == 0 goto +4
+ 30: r1 = *(u64 *)(r0 + 0)
+ 31: r1 += 1
+ 32: *(u64 *)(r0 + 0) = r1
+ 33: goto +19
+ 34: *(u64 *)(r10 - 16) = 1
+ 35: r1 = map#0 ll
+ 37: r2 = r7
+ 38: r3 = r10
+ 39: r3 += -16
+ 40: r4 = 0
+ 41: call bpf_map_update_elem
+ 42: if r0 == 0 goto +10
+ 43: *(u32 *)(r10 - 8) = 0
+ 44: r1 = map#1 ll
+ 46: r2 = r10
+ 47: r2 += -8
+ 48: call bpf_map_lookup_elem
+ 49: if r0 == 0 goto +3
+ 50: r1 = *(u64 *)(r0 + 0)
+ 51: r1 += 1
+ 52: *(u64 *)(r0 + 0) = r1
+ 53: r0 = 0
+ 54: exit
+"
+        );
+    }
+
+    #[test]
+    fn lays_out_the_maps() {
+        let compiled = compile_ok(
+            "tracepoint:a:b { @[comm] = count(); @n[pid, comm, tid] = count(); @total = count(); }",
+        );
+        let defs: Vec<_> = compiled
+            .object
+            .maps
+            .iter()
+            .map(|d| {
+                (
+                    d.name.as_str(),
+                    d.kind,
+                    d.key_size,
+                    d.value_size,
+                    d.max_entries,
+                )
+            })
+            .collect();
+        assert_eq!(
+            defs,
+            [
+                ("m0", MapType::PerCpuHash, 16, 8, DEFAULT_MAP_ENTRIES),
+                ("m1", MapType::PerCpuHash, 32, 8, DEFAULT_MAP_ENTRIES),
+                ("m2", MapType::PerCpuArray, 4, 8, 1),
+                ("errors", MapType::PerCpuArray, 4, 8, 3),
+                ("scratch", MapType::PerCpuArray, 4, 32, 1),
+            ]
+        );
+        assert_eq!(
+            compiled.maps[1].key.fields,
+            [(Type::Int, 0), (Type::Str { len: 16 }, 8), (Type::Int, 24)]
+        );
+        assert_eq!(compiled.errors, MapId(3));
+    }
+
+    #[test]
+    fn keyless_maps_skip_the_scratch_buffer() {
+        let compiled = compile_ok("tracepoint:a:b { @total = count(); }");
+        let text = listing(&compiled.object.programs[0]);
+        assert!(!text.contains("r7"), "{text}");
+        assert!(!text.contains("bpf_map_update_elem"), "{text}");
+    }
+
+    #[test]
+    fn makes_one_program_per_block() {
+        let compiled = compile_ok(
+            "tracepoint:a:b, tracepoint:c:d { @ = count() }\ntracepoint:e:f { @ = count() }",
+        );
+        let programs = &compiled.object.programs;
+        let names: Vec<_> = programs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["p0", "p1"]);
+        assert_eq!(programs[0].attach.len(), 2);
+        assert_eq!(compiled.object.maps.len(), 3, "both blocks share @");
+    }
+
+    #[test]
+    fn gives_every_instruction_a_span() {
+        let text = "tracepoint:a:b /pid > 1 && tid < 2/ { @[comm, pid] = count(); }";
+        let compiled = compile_ok(text);
+        let program = &compiled.object.programs[0];
+        assert_eq!(program.spans.len(), program.insns.len());
+        let covered: Vec<_> = program
+            .insns
+            .iter()
+            .zip(&program.spans)
+            .filter(|(insn, _)| matches!(insn, Insn::Call(BpfHelperFunction::GetCurrentComm)))
+            .map(|(_, span)| &text[span.range()])
+            .collect();
+        assert_eq!(covered, ["comm"]);
+    }
+
+    #[test]
+    fn loads_constants_by_size() {
+        let text = |n: &str| {
+            let compiled = compile_ok(&format!("tracepoint:a:b /{n}/ {{ }}"));
+            listing(&compiled.object.programs[0])
+        };
+        assert!(text("2147483647").contains("r0 = 2147483647\n"));
+        assert!(text("2147483648").contains("r0 = 0x80000000 ll\n"));
+        assert!(text("0xffffffffffffffff").contains("r0 = -1\n"));
+        assert!(text("0xffffffff80000000").contains("r0 = -2147483648\n"));
+    }
+
+    #[test]
+    fn short_circuits_logical_operators() {
+        let compiled = compile_ok("tracepoint:a:b /pid && tid/ { }");
+        let text = listing(&compiled.object.programs[0]);
+        assert_eq!(text.matches("call bpf_get_current_pid_tgid").count(), 2);
+        assert!(text.contains("if r0 == 0 goto"), "{text}");
+    }
+
+    #[test]
+    fn reports_expressions_that_need_too_much_stack() {
+        // `1 + (1 + (...))` holds each left side in a temporary while the
+        // right side runs, so n levels need n temporaries at once.
+        let nested = |n: usize| {
+            let expr = (0..n).fold("1".to_string(), |acc, _| format!("1 + ({acc})"));
+            let source = Source::new("-e", format!("tracepoint:a:b /{expr}/ {{ }}")).unwrap();
+            let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint);
+            compile(&checked.unwrap().script)
+        };
+        assert!(nested(MAX_TEMPS).is_ok());
+        let err = nested(MAX_TEMPS + 1).unwrap_err();
+        assert_eq!(err.code, Code::ExpressionTooComplex);
+    }
+}
