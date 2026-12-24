@@ -210,12 +210,15 @@ pub struct Request {
     pub include_self: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// What to do. Only [`Action::Run`] and [`Action::Check`] use the script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     /// Compile, load, attach and report.
     Run,
     /// Compile only, and report what a run would do.
     Check,
+    /// List the probes matching `pattern`, with their arguments if `args`.
+    Probes { pattern: Option<String>, args: bool },
 }
 
 /// What the local side can send an agent after the [`Request`].
@@ -233,6 +236,8 @@ pub enum Reply {
     Diagnostic(Diagnostic),
     /// What a run would do, for [`Action::Check`].
     Plan(Plan),
+    /// The probes found, for [`Action::Probes`].
+    Probes(Vec<ProbeInfo>),
     /// A message from the run, for [`Action::Run`].
     Message(Message),
     /// The request failed. `diagnosed` is true when a [`Reply::Diagnostic`]
@@ -243,6 +248,25 @@ pub enum Reply {
         diagnosed: bool,
     },
     Done,
+}
+
+/// A probe, as a script names it, such as `tracepoint:sched:sched_switch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeInfo {
+    pub name: String,
+    /// Its arguments, when they were asked for.
+    pub args: Option<Vec<ProbeArg>>,
+}
+
+/// One argument of a probe, reached in a script as `args.NAME`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeArg {
+    pub name: String,
+    /// The C type the kernel declares.
+    pub c_type: String,
+    /// The type a script sees, such as `int` or `string[16]`, or why it
+    /// can't be read yet.
+    pub ty: String,
 }
 
 /// What `check` reports: what a run would attach and allocate.

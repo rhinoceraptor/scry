@@ -4,6 +4,7 @@ pub mod format;
 pub mod input;
 pub mod ir;
 pub mod output;
+pub mod probes;
 pub mod protocol;
 pub mod remote;
 pub mod runtime;

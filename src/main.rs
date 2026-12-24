@@ -28,6 +28,8 @@ enum Command {
     Run(CommonArgs),
     /// Check a script and show what it would trace. Loads and attaches nothing
     Check(CommonArgs),
+    /// List the probes a host has, such as `creeprs probes 'syscalls:*open*'`
+    Probes(ProbesArgs),
     /// Serve one request from stdin as the agent of a remote run
     #[command(hide = true)]
     Agent {
@@ -51,6 +53,22 @@ struct CommonArgs {
     /// trace its own output
     #[arg(long)]
     include_self: bool,
+    #[command(flatten)]
+    remote: RemoteArgs,
+}
+
+#[derive(Args)]
+struct ProbesArgs {
+    /// What to list: CATEGORY:NAME with * and ? wildcards, such as
+    /// 'syscalls:sys_enter_open*', or a word to find anywhere. All without
+    /// one
+    pattern: Option<String>,
+    /// Show each probe's arguments and their types
+    #[arg(short = 'v', long = "args")]
+    args: bool,
+    /// Print one JSON object per line instead of text
+    #[arg(long)]
+    json: bool,
     #[command(flatten)]
     remote: RemoteArgs,
 }
@@ -111,6 +129,16 @@ struct LimitArgs {
 }
 
 impl LimitArgs {
+    // The limits when there's no script to apply them to.
+    fn default_limits() -> Limits {
+        Limits {
+            duration: None,
+            map_entries: DEFAULT_MAP_ENTRIES,
+            max_map_memory: 64 << 20,
+            max_events: DEFAULT_MAX_EVENTS,
+        }
+    }
+
     fn limits(&self) -> Limits {
         Limits {
             duration: self.duration,
@@ -133,19 +161,28 @@ impl ScriptArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (action, args) = match &cli.command {
-        Command::Run(args) => (Action::Run, args),
-        Command::Check(args) => (Action::Check, args),
+    let (invocation, json) = match &cli.command {
+        Command::Run(args) => (Invocation::script(Action::Run, args), args.json),
+        Command::Check(args) => (Invocation::script(Action::Check, args), args.json),
+        Command::Probes(args) => (
+            Invocation {
+                action: Action::Probes {
+                    pattern: args.pattern.clone(),
+                    args: args.args,
+                },
+                script: None,
+                limits: LimitArgs::default_limits(),
+                include_self: false,
+                remote: &args.remote,
+            },
+            args.json,
+        ),
         Command::Agent { remove } => return agent(remove.as_deref()),
     };
-    let format = if args.json {
-        Format::Json
-    } else {
-        Format::Human
-    };
+    let format = if json { Format::Json } else { Format::Human };
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
     let mut output = Output::new(format, &mut stdout, &mut stderr);
-    match execute(action, args, &mut output) {
+    match execute(&invocation, &mut output) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
@@ -174,16 +211,41 @@ fn agent(remove: Option<&std::path::Path>) -> ExitCode {
     }
 }
 
+// What the command line asks for.
+struct Invocation<'a> {
+    action: Action,
+    script: Option<&'a ScriptArgs>,
+    limits: Limits,
+    include_self: bool,
+    remote: &'a RemoteArgs,
+}
+
+impl Invocation<'_> {
+    fn script(action: Action, args: &CommonArgs) -> Invocation<'_> {
+        Invocation {
+            action,
+            script: Some(&args.script),
+            limits: args.limits.limits(),
+            include_self: args.include_self,
+            remote: &args.remote,
+        }
+    }
+}
+
 // Runs the request here or through an agent, and presents the replies.
 // Returns whether it succeeded.
-fn execute(action: Action, args: &CommonArgs, output: &mut Output) -> Result<bool> {
-    let source = read_script(args.script.input())?;
+fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
+    let source = match invocation.script {
+        Some(script) => read_script(script.input())?,
+        None => Source::new("-", "").expect("an empty script fits"),
+    };
+    let action = invocation.action.clone();
     let request = Request {
-        action,
+        action: action.clone(),
         source_name: source.name().to_string(),
         script: source.text().to_string(),
-        limits: args.limits.limits(),
-        include_self: args.include_self,
+        limits: invocation.limits.clone(),
+        include_self: invocation.include_self,
     };
     let mut presenter = Presenter {
         output,
@@ -191,7 +253,7 @@ fn execute(action: Action, args: &CommonArgs, output: &mut Output) -> Result<boo
         succeeded: false,
         output_error: None,
     };
-    let remote = &args.remote;
+    let remote = invocation.remote;
     if let Some(command) = &remote.agent_command {
         let mut shell = std::process::Command::new("/bin/sh");
         shell.arg("-c").arg(command);
@@ -207,6 +269,9 @@ fn execute(action: Action, args: &CommonArgs, output: &mut Output) -> Result<boo
             Action::Run => format!("running on {target}"),
             Action::Check => format!(
                 "checking on {target}: this binary is sent there to compile against its kernel, but nothing is loaded or attached"
+            ),
+            Action::Probes { .. } => format!(
+                "searching on {target}: this binary is sent there to read its probes, but nothing is loaded or attached"
             ),
         })?;
         for notice in &connection.notices {
@@ -247,6 +312,7 @@ impl Presenter<'_, '_> {
                 .output
                 .diagnostic(self.source, &diagnostic.fit_to(self.source)),
             Reply::Plan(plan) => self.output.check_report(self.source.name(), &plan),
+            Reply::Probes(probes) => self.output.probes(&probes),
             Reply::Message(message) => self.output.message(&message),
             Reply::Failed {
                 code,

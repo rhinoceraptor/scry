@@ -325,6 +325,16 @@ fn clean(reply: &mut Reply) {
             text(&mut diagnostic.message);
             diagnostic.notes.iter_mut().for_each(text);
         }
+        Reply::Probes(probes) => {
+            for probe in probes {
+                text(&mut probe.name);
+                for arg in probe.args.iter_mut().flatten() {
+                    text(&mut arg.name);
+                    text(&mut arg.c_type);
+                    text(&mut arg.ty);
+                }
+            }
+        }
         Reply::Plan(plan) => {
             plan.probes.iter_mut().for_each(text);
             names(&mut plan.maps);

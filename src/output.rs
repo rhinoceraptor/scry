@@ -13,7 +13,8 @@ use serde_json::{Value as Json, json};
 
 use crate::format;
 use crate::protocol::{
-    Aggregate, Bucket, Limits, MapEntry, MapMeta, MapSnapshot, Message, Plan, StopReason, Value,
+    Aggregate, Bucket, Limits, MapEntry, MapMeta, MapSnapshot, Message, Plan, ProbeInfo,
+    StopReason, Value,
 };
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
@@ -122,6 +123,46 @@ impl<'a> Output<'a> {
                 "message": message,
             })),
         }
+    }
+
+    /// Lists the probes `creeprs probes` found. Names on `out`, one per line,
+    /// with each argument indented below when they were asked for.
+    pub fn probes(&mut self, probes: &[ProbeInfo]) -> io::Result<()> {
+        if self.format == Format::Json {
+            for probe in probes {
+                self.json_line(json!({
+                    "type": "probe",
+                    "name": probe.name,
+                    "args": probe.args.as_ref().map(|args| {
+                        args.iter()
+                            .map(|a| json!({ "name": a.name, "c_type": a.c_type, "type": a.ty }))
+                            .collect::<Vec<_>>()
+                    }),
+                }))?;
+            }
+            return Ok(());
+        }
+        if probes.is_empty() {
+            return writeln!(self.status, "No probes match.");
+        }
+        for probe in probes {
+            writeln!(self.out, "{}", probe.name)?;
+            for arg in probe.args.iter().flatten() {
+                writeln!(
+                    self.out,
+                    "    args.{}: {} ({})",
+                    arg.name, arg.ty, arg.c_type
+                )?;
+            }
+        }
+        if probes.len() == crate::probes::MAX_PROBES {
+            writeln!(
+                self.status,
+                "Showing the first {} probes; narrow the pattern to see the rest.",
+                probes.len()
+            )?;
+        }
+        Ok(())
     }
 
     /// Reports what `check` found for the script called `source`.

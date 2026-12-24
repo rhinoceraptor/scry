@@ -31,7 +31,7 @@ pub struct LocalTarget;
 const MAX_FORMAT_SIZE: u64 = 64 << 10;
 
 /// Where tracefs is usually mounted, newest location first.
-const TRACEFS_EVENTS: [&str; 2] = [
+pub const TRACEFS_EVENTS: [&str; 2] = [
     "/sys/kernel/tracing/events",
     "/sys/kernel/debug/tracing/events",
 ];
@@ -73,7 +73,8 @@ fn tracepoint_in(
     Lookup::Unknown(first_error.unwrap_or_else(|| "tracefs isn't mounted".to_string()))
 }
 
-fn read_format(path: &Path) -> io::Result<String> {
+/// Reads a tracepoint's format file, up to [`MAX_FORMAT_SIZE`].
+pub fn read_format(path: &Path) -> io::Result<String> {
     use std::io::Read;
     let mut text = String::new();
     std::fs::File::open(path)?
@@ -82,7 +83,8 @@ fn read_format(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn describe(path: &Path, err: &io::Error) -> String {
+/// Describes a failure to read `path`, suggesting root when that's why.
+pub fn describe(path: &Path, err: &io::Error) -> String {
     if err.kind() == io::ErrorKind::PermissionDenied {
         format!(
             "can't read {}: permission denied (run as root)",

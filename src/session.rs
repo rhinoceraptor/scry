@@ -7,6 +7,7 @@
 //! back over SSH.
 
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, compile};
+use crate::probes;
 use crate::protocol::{Action, MapMeta, Plan, Process, Reply, Request};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected};
 use crate::syntax::diagnostic::{Code, Diagnostic};
@@ -50,6 +51,12 @@ impl Failure {
 }
 
 fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), Failure> {
+    if let Action::Probes { pattern, args } = &request.action {
+        let probes = probes::search(pattern.as_deref(), *args)
+            .map_err(|why| Failure::new("tracefs-unreadable", why))?;
+        emit(Reply::Probes(probes));
+        return Ok(());
+    }
     let source = Source::new(request.source_name.clone(), request.script.clone())
         .map_err(|err| Failure::new("script-too-large", err.to_string()))?;
     let compiled = prepare(
@@ -59,6 +66,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
         emit,
     )?;
     match request.action {
+        Action::Probes { .. } => unreachable!("handled above"),
         Action::Check => {
             emit(Reply::Plan(plan(&compiled, request)?));
             Ok(())
