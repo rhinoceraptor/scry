@@ -1,0 +1,6 @@
+// How much memory each program asks malloc for, as a histogram. This
+// fires on every call, so expect a cost on busy hosts.
+
+uprobe:libc:malloc {
+    @bytes[comm] = hist(args.arg0);
+}

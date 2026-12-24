@@ -1,0 +1,6 @@
+// What is running on the CPUs: 99 samples a second on each, counted by
+// process, kernel stack and user stack. Idle CPUs (process 0) are left out.
+
+profile:hz:99 /pid != 0/ {
+    @[comm, kstack, ustack] = count();
+}

@@ -37,6 +37,9 @@ are printed when it stops. Scripts that print each event stop after
 | `files-read` | Bytes read, by process and file name (`fexit`, struct members) |
 | `tcp-sends` | TCP send sizes, and failed sends by error (`kprobe`, `kretprobe`) |
 | `vfs-calls` | Calls to each `vfs_*` kernel function (a kprobe wildcard) |
+| `bash-commands` | Commands typed into bash (`uretprobe`, `str(retval)`) |
+| `malloc-sizes` | Sizes asked of `malloc`, by process (`uprobe` in a library) |
+| `cpu-stacks` | What runs on the CPUs, with kernel and user stacks (`profile`, `kstack`, `ustack`) |
 
 A few things to know:
 

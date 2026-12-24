@@ -25,6 +25,10 @@ starting with `#!` is ignored, so scripts can be made executable.
 | `kprobe:FUNCTION` | When a kernel function is called |
 | `kretprobe:FUNCTION` | When a kernel function returns |
 | `fentry:FUNCTION`, `fexit:FUNCTION` | The same, through a BPF trampoline: cheaper, and `fexit` sees the arguments as well as the return value |
+| `uprobe:FILE:FUNCTION` | When a function in a program or library is called |
+| `uretprobe:FILE:FUNCTION` | When it returns |
+| `usdt:FILE:PROVIDER:NAME` | When a program passes a USDT probe it declares. `usdt:FILE:NAME` matches any provider |
+| `profile:hz:N` | N times a second on every CPU, at most 1000. Also `profile:ms:N`, `profile:us:N`, `profile:s:N` and `profile:99hz` |
 | `BEGIN` | Once, before the other probes start |
 | `END` | Once, after they stop |
 | `interval:s:N`, `interval:ms:N` | Every N seconds or milliseconds, from 10ms to 24 hours. Also written `interval:5s` |
@@ -41,6 +45,7 @@ A tracepoint can use the wildcards `*` and `?` in its category or name:
 `tracepoint:syscalls:sys_enter_open*` attaches to every match, and so can a
 kernel function: `kprobe:vfs_*`. A script may attach to 100 probes unless
 `--max-probes` allows more. The probes in one block must all be of one kind.
+So can a user function or USDT probe: `uprobe:/usr/bin/bash:read*`.
 
 `BEGIN`, `END` and `interval` blocks run in creeprs itself rather than in
 the kernel, so they can't read anything about a traced event: no `pid`,
@@ -78,7 +83,10 @@ There are two types: 64-bit integers, signed or unsigned, and strings.
 | `tid` | Its thread ID |
 | `comm` | Its name, up to 15 characters |
 | `probe` | The probe that fired, such as `tracepoint:sched:sched_switch`, or `BEGIN` |
-| `retval` | The return value, in `kretprobe` and `fexit` blocks |
+| `retval` | The return value, in `kretprobe`, `fexit` and `uretprobe` blocks |
+| `cpu` | The CPU the probe fired on |
+| `kstack` | The kernel stack, as a map key |
+| `ustack` | The user stack, as a map key |
 
 `pid` and `tid` are as the kernel's initial PID namespace sees them, which
 differs from the IDs inside a container.
@@ -131,6 +139,50 @@ fentry:vfs_open {
 - Member offsets come from the traced host's own BTF, since creeprs compiles
   on that host.
 - Bitfields aren't supported yet.
+
+### User programs
+
+`uprobe` and `uretprobe` name a file and a function. The file is an
+absolute path, a program found in `PATH` (`bash`), or a library found in
+the usual library directories (`libc`). Functions come from the file's
+symbol tables, so a stripped program offers only the functions it exports;
+`creeprs probes 'uprobe:bash:*'` lists them.
+
+User programs have no types for creeprs to read, so their arguments are
+the registers that carry them: `args.arg0` to `args.arg5` (`arg7` on
+aarch64), as unsigned 64-bit values. `retval` is a signed 64-bit value, so a
+function that returns a 32-bit `int` may need masking. `str(args.arg0)` and
+`str(retval)` read user memory.
+
+`usdt` probes are declared in a program's `.note.stapsdt` notes, as
+`sys/sdt.h` writes them; `creeprs probes 'usdt:/path/to/program'` lists
+them. Their arguments, `args.arg0` and on, have the size and signedness the
+note gives, and are read from the registers or memory it names. A probe
+written into several places in the file attaches at each. Probes guarded
+by a semaphore aren't supported yet: their code only runs while a counter
+in the process is raised, which would mean changing the process.
+
+### Stacks
+
+`kstack` and `ustack` are the stacks of the task that hit the probe, up to
+127 frames. A stack can only be a map key:
+
+```
+profile:hz:99 /pid != 0/ {
+    @[comm, kstack, ustack] = count();
+}
+```
+
+The kernel keeps each stack's frames in a map that `--map-entries` sizes; a
+stack that doesn't fit, or that the kernel couldn't walk, is printed as
+lost, with the reason. Frames are named on the traced host when the map is
+read: kernel frames from `/proc/kallsyms`, and user frames from the
+process's memory map and the symbols of its files, with Rust and C++ names
+demangled. While the run goes on, creeprs reads the memory map of each
+process with a user stack about once a second, so a process that exits
+before the end still gets names. One that lives less than that shows
+addresses. User stacks are walked through frame pointers, so code built
+without them gives short stacks.
 
 ### `str()`
 

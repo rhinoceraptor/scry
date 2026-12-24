@@ -1,0 +1,6 @@
+// Commands typed into interactive bash shells, from the line readline
+// returns.
+
+uretprobe:bash:readline /retval != 0/ {
+    printf("%-7d %s\n", pid, str(retval, 200));
+}

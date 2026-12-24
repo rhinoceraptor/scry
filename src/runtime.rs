@@ -1232,18 +1232,27 @@ mod tests {
 
     // The scripts in examples/, built into the test binary so the root tests
     // can load them inside a VM that has no copy of the source.
-    const EXAMPLES: [(&str, &str); 19] = [
+    const EXAMPLES: [(&str, &str); 22] = [
+        (
+            "bash-commands",
+            include_str!("../examples/bash-commands.trace"),
+        ),
         ("block-io", include_str!("../examples/block-io.trace")),
         (
             "context-switches",
             include_str!("../examples/context-switches.trace"),
         ),
+        ("cpu-stacks", include_str!("../examples/cpu-stacks.trace")),
         ("execs", include_str!("../examples/execs.trace")),
         (
             "failed-opens",
             include_str!("../examples/failed-opens.trace"),
         ),
         ("files-read", include_str!("../examples/files-read.trace")),
+        (
+            "malloc-sizes",
+            include_str!("../examples/malloc-sizes.trace"),
+        ),
         ("open-calls", include_str!("../examples/open-calls.trace")),
         (
             "open-processes",
