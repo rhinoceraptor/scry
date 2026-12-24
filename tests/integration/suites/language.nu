@@ -105,6 +105,22 @@ export def tests []: nothing -> list<record> {
             expect equal (value $run "@kept").count 3 "@kept"
         }}
 
+        {name: "print and clear from probes", run: { |ctx|
+            # Each read prints @n; each write clears @k. Userspace does
+            # them as it reads the ring buffer, so a print may show a later
+            # count than when it was sent.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { @n = count(); @k[1] = count(); print(@n); }
+            tracepoint:syscalls:sys_enter_write /args.count == 777/ { clear(@k); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            let prints = $run.messages | where { |m| $m.type == map and $m.name == "@n" }
+            # Three from the probe, then the results at the end.
+            expect equal ($prints | length) 4 "prints of @n"
+            expect that ($prints | all { |m| ($m.entries | get count | math sum) >= 1 }) "every print shows a count"
+            expect equal (value $run "@n").count 3 "@n at the end"
+            expect equal ($run.maps | get --optional "@k" | default []) [] "@k after clearing"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'

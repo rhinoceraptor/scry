@@ -63,6 +63,13 @@ pub const RECORD_HEADER_SIZE: u32 = 8;
 pub const RECORD_PRINTF: u32 = 1;
 /// An `exit()`.
 pub const RECORD_EXIT: u32 = 2;
+/// A record asking userspace to print map number `format`, then a `u64`:
+/// how many entries to show, or 0 for all.
+pub const RECORD_PRINT: u32 = 3;
+/// A record asking userspace to clear map number `format`.
+pub const RECORD_CLEAR: u32 = 4;
+/// A record asking userspace to print pair number `format`'s open starts.
+pub const RECORD_PRINT_OPEN: u32 = 5;
 
 /// The compiled script, plus what userspace needs to read its maps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,7 +425,19 @@ pub fn compile(
     let kernel_blocks = || script.blocks.iter().filter(|b| b.kind == BlockKind::Probe);
     let sends_events = kernel_blocks()
         .flat_map(|b| all_stmts(&b.stmts))
-        .any(|stmt| matches!(stmt, TypedStmt::Printf { .. } | TypedStmt::Exit { .. }));
+        .any(|stmt| {
+            matches!(
+                stmt,
+                TypedStmt::Printf { .. }
+                    | TypedStmt::Exit { .. }
+                    | TypedStmt::Print { .. }
+                    | TypedStmt::PrintOpen { .. }
+                    | TypedStmt::Clear { .. }
+            )
+        });
+    let prints = kernel_blocks()
+        .flat_map(|b| all_stmts(&b.stmts))
+        .any(|stmt| matches!(stmt, TypedStmt::Print { .. }));
     let ring = sends_events.then(|| {
         defs.push(MapDef {
             name: "events".to_string(),
@@ -466,7 +485,8 @@ pub fn compile(
         .iter()
         .map(|f| RECORD_HEADER_SIZE + f.args.size)
         .max()
-        .unwrap_or(RECORD_HEADER_SIZE);
+        .unwrap_or(RECORD_HEADER_SIZE)
+        .max(if prints { RECORD_HEADER_SIZE + 8 } else { 0 });
     // Keys and records are built at the start of scratch, and scratch
     // variables go after them.
     let vars_base = maps
@@ -808,10 +828,10 @@ impl Lower<'_> {
                 | TypedStmt::Let { .. }
                 | TypedStmt::Delete { .. }
                 | TypedStmt::PairStart { .. }
-                | TypedStmt::PairEnd { .. } => true,
-                TypedStmt::Print { .. } | TypedStmt::PrintOpen { .. } | TypedStmt::Clear { .. } => {
-                    unreachable!("print() and clear() only appear in userspace blocks")
-                }
+                | TypedStmt::PairEnd { .. }
+                | TypedStmt::Print { .. }
+                | TypedStmt::PrintOpen { .. }
+                | TypedStmt::Clear { .. } => true,
             });
         if uses_scratch {
             self.lookup_array(self.scratch, 0);
@@ -911,8 +931,23 @@ impl Lower<'_> {
                     // don't generate the statements after this.
                     return Ok(true);
                 }
-                TypedStmt::Print { .. } | TypedStmt::PrintOpen { .. } | TypedStmt::Clear { .. } => {
-                    unreachable!("print() and clear() only appear in userspace blocks")
+                // Userspace does these, when it reads the record.
+                TypedStmt::Print { map, top, span } => {
+                    let previous = self.b.set_span(*span);
+                    self.load_const(Reg::R1, top.unwrap_or(0));
+                    self.store_u64(Reg::R7, RECORD_HEADER_SIZE as i16, Reg::R1);
+                    self.send_record(RECORD_PRINT, map.0 as i32, RECORD_HEADER_SIZE + 8);
+                    self.b.set_span(previous);
+                }
+                TypedStmt::Clear { map, span } => {
+                    let previous = self.b.set_span(*span);
+                    self.send_record(RECORD_CLEAR, map.0 as i32, RECORD_HEADER_SIZE);
+                    self.b.set_span(previous);
+                }
+                TypedStmt::PrintOpen { pair, span } => {
+                    let previous = self.b.set_span(*span);
+                    self.send_record(RECORD_PRINT_OPEN, *pair as i32, RECORD_HEADER_SIZE);
+                    self.b.set_span(previous);
                 }
             }
         }

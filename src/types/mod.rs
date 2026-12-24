@@ -636,7 +636,8 @@ pub enum TypedStmt {
     /// `print(open(NAME))`: print pair `pair`'s open starts, with their
     /// ages. Userspace only.
     PrintOpen { pair: usize, span: Span },
-    /// `clear(@map)`: remove every entry. Userspace only, for now.
+    /// `clear(@map)`: remove every entry. A kernel probe sends it to
+    /// userspace, which does it, as for `print()`.
     Clear { map: MapId, span: Span },
 }
 
@@ -2323,12 +2324,6 @@ impl Checker<'_> {
                 Code::TypeMismatch,
                 arg.span,
                 format!("`{action}()` takes a whole map, without a key"),
-            ));
-        }
-        if !self.context.in_userspace() {
-            return Err(unsupported(
-                span,
-                format!("`{action}()` can only be used in BEGIN, END and interval blocks so far"),
             ));
         }
         let Some(index) = self.maps.iter().position(|m| &m.name == name) else {

@@ -26,7 +26,8 @@ use aya::util::nr_cpus;
 
 use crate::codegen::Program;
 use crate::codegen::lower::{
-    Compiled, CompiledFormat, RECORD_EXIT, RECORD_HEADER_SIZE, RECORD_PRINTF,
+    Compiled, CompiledFormat, RECORD_CLEAR, RECORD_EXIT, RECORD_HEADER_SIZE, RECORD_PRINT,
+    RECORD_PRINT_OPEN, RECORD_PRINTF,
 };
 use crate::elf::build_object;
 use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
@@ -197,7 +198,7 @@ pub fn run_command(
                 };
             }
             if let Some(ring) = &mut ring
-                && let Some(reason) = session.drain(ring, emit)
+                && let Some(reason) = session.drain(ring, emit)?
             {
                 break reason;
             }
@@ -251,7 +252,7 @@ pub fn run_command(
         Some(ring),
     ) = (&reason, &mut ring)
     {
-        session.drain(ring, emit);
+        session.drain(ring, emit)?;
     }
 
     // `END` runs to its end or to an `exit()`, which has nothing left to stop.
@@ -480,19 +481,40 @@ impl Session<'_> {
         &mut self,
         ring: &mut RingBuf<MapData>,
         emit: &mut dyn FnMut(Message),
-    ) -> Option<StopReason> {
+    ) -> Result<Option<StopReason>> {
         while let Some(record) = ring.next() {
-            match decode_record(&self.compiled.formats, &record, &self.shown) {
+            let action = match decode_record(&self.compiled.formats, &record, &self.shown) {
                 Some(Record::Printf { format, args }) => {
                     if let Some(reason) = self.printf(format, args, emit) {
-                        return Some(reason);
+                        return Ok(Some(reason));
                     }
+                    continue;
                 }
-                Some(Record::Exit) => return Some(StopReason::Exit),
-                None => self.malformed += 1,
+                Some(Record::Exit) => return Ok(Some(StopReason::Exit)),
+                Some(Record::Action(action)) => action,
+                None => {
+                    self.malformed += 1;
+                    continue;
+                }
+            };
+            // print() and clear() from a probe, done as a userspace block
+            // would. The index comes from the kernel, so it is checked.
+            let known = match &action {
+                TypedStmt::Print { map, .. } | TypedStmt::Clear { map, .. } => {
+                    map.0 < self.compiled.maps.len()
+                }
+                TypedStmt::PrintOpen { pair, .. } => *pair < self.compiled.pairs.len(),
+                _ => false,
+            };
+            if !known {
+                self.malformed += 1;
+                continue;
+            }
+            if let Some(reason) = self.run_stmts(&[action], &mut Vec::new(), emit)? {
+                return Ok(Some(reason));
             }
         }
-        None
+        Ok(None)
     }
 
     fn snapshot(&self, index: usize) -> Result<MapSnapshot> {
@@ -607,8 +629,13 @@ impl Session<'_> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Record {
-    Printf { format: u32, args: Vec<Value> },
+    Printf {
+        format: u32,
+        args: Vec<Value>,
+    },
     Exit,
+    /// `print()` or `clear()`, sent by a probe for userspace to do.
+    Action(TypedStmt),
 }
 
 // Decodes a record written by the code in `codegen::lower`: a `u32` kind, a
@@ -627,6 +654,22 @@ fn decode_record(formats: &[CompiledFormat], bytes: &[u8], shown: &shown::Shown)
             })
         }
         RECORD_EXIT => Some(Record::Exit),
+        RECORD_PRINT => {
+            let top = u64::from_ne_bytes(bytes.get(header..header + 8)?.try_into().ok()?);
+            Some(Record::Action(TypedStmt::Print {
+                map: crate::types::MapId(word(4)? as usize),
+                top: (top > 0).then_some(top),
+                span: Span::new(0, 0),
+            }))
+        }
+        RECORD_CLEAR => Some(Record::Action(TypedStmt::Clear {
+            map: crate::types::MapId(word(4)? as usize),
+            span: Span::new(0, 0),
+        })),
+        RECORD_PRINT_OPEN => Some(Record::Action(TypedStmt::PrintOpen {
+            pair: word(4)? as usize,
+            span: Span::new(0, 0),
+        })),
         _ => None,
     }
 }
@@ -1151,6 +1194,41 @@ mod tests {
         );
         assert_eq!(decode_record(events, &[9, 0, 0, 0, 0, 0, 0, 0]), None);
         assert_eq!(decode_record(events, &[1, 0]), None);
+        // print(@m, 5) of map 2, then clear(@m) and print(open(p)).
+        let mut print = vec![0; 16];
+        print[0..4].copy_from_slice(&RECORD_PRINT.to_ne_bytes());
+        print[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        print[8..16].copy_from_slice(&5u64.to_ne_bytes());
+        let span = crate::syntax::span::Span::new(0, 0);
+        let map = crate::types::MapId(2);
+        assert_eq!(
+            decode_record(events, &print),
+            Some(Record::Action(TypedStmt::Print {
+                map,
+                top: Some(5),
+                span
+            }))
+        );
+        assert_eq!(decode_record(events, &print[..12]), None);
+        print[8..16].copy_from_slice(&0u64.to_ne_bytes());
+        assert_eq!(
+            decode_record(events, &print),
+            Some(Record::Action(TypedStmt::Print {
+                map,
+                top: None,
+                span
+            }))
+        );
+        print[0..4].copy_from_slice(&RECORD_CLEAR.to_ne_bytes());
+        assert_eq!(
+            decode_record(events, &print[..8]),
+            Some(Record::Action(TypedStmt::Clear { map, span }))
+        );
+        print[0..4].copy_from_slice(&RECORD_PRINT_OPEN.to_ne_bytes());
+        assert_eq!(
+            decode_record(events, &print[..8]),
+            Some(Record::Action(TypedStmt::PrintOpen { pair: 2, span }))
+        );
     }
 
     // Needs root. Every system call our own process makes sends an event.

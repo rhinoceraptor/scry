@@ -500,12 +500,6 @@ impl Checker<'_> {
                 format!("there is no pair called `{name}`"),
             ));
         };
-        if !self.context.in_userspace() {
-            return Err(unsupported(
-                span,
-                "`print()` can only be used in BEGIN, END and interval blocks so far",
-            ));
-        }
         Ok(TypedStmt::PrintOpen { pair, span })
     }
 }

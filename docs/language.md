@@ -605,15 +605,22 @@ again before their end, and the starts the full map couldn't keep:
 | Action | Does |
 |---|---|
 | `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r` for `buf()`, with flags, widths and precision. Up to 16 arguments |
-| `print(@map)` | Prints a map now. In `BEGIN`, `END` and `interval` blocks |
+| `print(@map)` | Prints a map now |
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
-| `clear(@map)` | Empties a map. In `BEGIN`, `END` and `interval` blocks |
+| `clear(@map)` | Empties a map |
 | `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map with no key. For a histogram it removes every bucket of the entry: 66 deletes for `hist()`, and one per bucket for `lhist()`, so it costs more |
 | `exit()` | Stops the run, as Ctrl-C would |
 
 `printf` events are sent from the kernel through a ring buffer and formatted
 by creeprs. If the buffer fills, events are lost and the count is printed. A
-run stops after `--max-events` (10,000) events.
+run stops after `--max-events` (10,000) events, and each `print()` counts as
+one.
+
+In a kernel probe, `print()` and `clear()` are sent through the same ring
+buffer, and creeprs does them when it reads it, about every 100ms. So a
+`print()` can show updates made just after it, and a `clear()` empties what
+the map holds by then. Each print reads the whole map, so printing from a
+busy probe is slow: prefer an `interval` block.
 
 ## Limits
 

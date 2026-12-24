@@ -226,7 +226,7 @@ Conventions in `codegen/lower.rs`:
 - Scratch holds the key/record area, the lookup area, pair state, then variables (at most `MAX_VAR_BYTES` = 4 KiB per block).
 - `errors` holds one failed-update counter per map, then lost ring buffer events, then pair counters (`PAIR_COUNTERS` per pair).
 - Jumps only go forward, and the kernel rejects unreachable code, so nothing after an unconditional `exit()` is generated (with an `unreachable-code` warning).
-- Ring buffer records are a `u32` kind, a `u32` format index, then arguments laid out like keys, sent with `BPF_RB_NO_WAKEUP` to a 256 KiB ring polled every 100ms.
+- Ring buffer records are a `u32` kind, a `u32` format index (or map or pair index for `RECORD_PRINT`, `RECORD_CLEAR`, `RECORD_PRINT_OPEN`: userspace does those as a userspace block would, checking the index), then arguments laid out like keys, sent with `BPF_RB_NO_WAKEUP` to a 256 KiB ring polled every 100ms.
 - `BpfHelperFunction` is the observe-only allowlist. Add a helper only in the same change as the code that emits it. Don't add helpers the kernel refuses in tracing programs (spin locks), or helpers newer than 5.8 without a fallback.
 
 ## Platform
@@ -320,7 +320,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] `self->x` holding strings.
 - [ ] Reading pair values outside handlers.
 - [ ] Indexes that aren't constants (a bounds check against the array's length, or a cap for pointers).
-- [ ] `print`/`clear` from kernel probes (userspace blocks only now).
 
 ### Probes
 - [ ] fentry/fexit on kernel module functions (needs the module's BTF object fd at load, which aya doesn't pass).

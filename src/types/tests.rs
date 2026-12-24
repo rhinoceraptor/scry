@@ -861,11 +861,6 @@ fn checks_pairs() {
             Code::UnknownName,
             "no pair called `y`",
         ),
-        (
-            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read kprobe:vfs_write { print(open(x)); }",
-            Code::Unsupported,
-            "BEGIN, END and interval",
-        ),
     ] {
         let err = check_err(text);
         assert_eq!(err.code, code, "{text}: {}", err.message);
@@ -1885,11 +1880,6 @@ fn checks_begin_and_end_blocks() {
             Code::InvalidProbe,
             "can't have a predicate",
         ),
-        (
-            &format!("{SYS_ENTER} {{ @n = count(); print(@n); }}"),
-            Code::Unsupported,
-            "only be used in BEGIN, END and interval",
-        ),
     ] {
         let err = check_err(text);
         assert_eq!(err.code, code, "{text}");
@@ -2159,6 +2149,20 @@ fn checks_scratch_variables() {
     let mut vars = vec![Value::Int(6)];
     vars[0] = Value::Int(evaluate(value, &vars) as i64);
     assert_eq!(evaluate(&args[0], &vars), 42);
+}
+
+#[test]
+fn prints_and_clears_from_probes() {
+    let script = check_ok(&format!(
+        "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read {SYS_ENTER} {{ @n = count(); print(@n, 3); clear(@n); print(open(x)); }}"
+    ));
+    let stmts = &script.blocks[2].stmts;
+    assert!(
+        matches!(stmts[1], TypedStmt::Print { top: Some(3), .. }),
+        "{stmts:?}"
+    );
+    assert!(matches!(stmts[2], TypedStmt::Clear { .. }));
+    assert!(matches!(stmts[3], TypedStmt::PrintOpen { pair: 0, .. }));
 }
 
 #[test]
