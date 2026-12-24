@@ -93,6 +93,8 @@ pub struct Compiled {
     pub intervals: Vec<Interval>,
     /// The processes the probes leave out.
     pub excluded: Vec<Process>,
+    /// The one process kernel probes trace, from `-p`.
+    pub only: Option<u32>,
 }
 
 /// An `interval` block to run every `period` while the probes are attached.
@@ -216,6 +218,7 @@ pub fn compile(
     script: &TypedScript,
     map_entries: u32,
     exclude: &[Process],
+    only: Option<u32>,
 ) -> Result<Compiled, Diagnostic> {
     assert!(map_entries > 0, "maps need at least one entry");
     assert!(
@@ -418,6 +421,7 @@ pub fn compile(
                 lookup_base: lookup_base as i16,
                 scratch,
                 exclude: &excluded_pids,
+                only,
                 temps: 0,
             }
             .block(index, block)
@@ -457,6 +461,7 @@ pub fn compile(
             })
             .collect(),
         excluded: exclude.to_vec(),
+        only,
     })
 }
 
@@ -585,6 +590,8 @@ struct Lower<'a> {
     scratch: MapId,
     // Processes to do nothing in.
     exclude: &'a [u32],
+    // The one process to trace, if `-p` named one.
+    only: Option<u32>,
     // Temporary stack slots in use.
     temps: usize,
 }
@@ -596,13 +603,17 @@ impl Lower<'_> {
 
         // Leave out excluded processes before anything else. Process IDs are
         // at most 2^22, so they fit an immediate.
-        if !self.exclude.is_empty() {
+        if !self.exclude.is_empty() || self.only.is_some() {
             self.b
                 .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
             self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
             for &pid in self.exclude {
                 let pid = i32::try_from(pid).expect("process IDs are under 2^22");
                 self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(pid), exit);
+            }
+            if let Some(pid) = self.only {
+                let pid = i32::try_from(pid).expect("process IDs are under 2^22");
+                self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(pid), exit);
             }
         }
 
@@ -1766,7 +1777,7 @@ mod tests {
         let source = Source::new("-e", text).unwrap();
         let result = parse(&source)
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
-            .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[]));
+            .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
     }
 
@@ -2004,7 +2015,7 @@ mod tests {
             pid,
             name: Vec::new(),
         });
-        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &exclude).unwrap();
+        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &exclude, None).unwrap();
         let text = listing(&compiled.object.programs[0]);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[1].contains("call"), "{text}");
@@ -2126,7 +2137,7 @@ mod tests {
         );
         let source = Source::new("-e", &text).unwrap();
         let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
-        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[]).unwrap_err();
+        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap_err();
         assert_eq!(err.code, Code::MapKeyTooLarge);
         assert!(err.message.contains("136 bytes"), "{}", err.message);
 
@@ -2294,7 +2305,7 @@ mod tests {
             let expr = (0..n).fold("1".to_string(), |acc, _| format!("1 + ({acc})"));
             let source = Source::new("-e", format!("tracepoint:a:b /{expr}/ {{ }}")).unwrap();
             let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint);
-            compile(&checked.unwrap().script, DEFAULT_MAP_ENTRIES, &[])
+            compile(&checked.unwrap().script, DEFAULT_MAP_ENTRIES, &[], None)
         };
         assert!(nested(MAX_TEMPS).is_ok());
         let err = nested(MAX_TEMPS + 1).unwrap_err();
@@ -2309,7 +2320,7 @@ mod tests {
         )
         .unwrap();
         let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
-        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[]).unwrap_err();
+        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap_err();
         assert_eq!(err.code, Code::MapKeyTooLarge);
         assert_eq!(
             err.message,
@@ -2318,7 +2329,7 @@ mod tests {
 
         let source = Source::new("-e", "tracepoint:a:b { @[pid] = count(); }").unwrap();
         let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
-        let compiled = compile(&checked.script, 10, &[]).unwrap();
+        let compiled = compile(&checked.script, 10, &[], None).unwrap();
         assert_eq!(compiled.object.maps[0].max_entries, 10);
     }
 }

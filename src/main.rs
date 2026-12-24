@@ -57,6 +57,11 @@ struct CommonArgs {
     /// trace its own output
     #[arg(long)]
     include_self: bool,
+    /// Trace only this process: kernel probes return at once for any other.
+    /// Its ID as the traced host's initial PID namespace sees it
+    #[arg(short = 'p', long = "pid", value_name = "PID",
+          value_parser = clap::value_parser!(u32).range(1..=4_194_304))]
+    pid: Option<u32>,
     #[command(flatten)]
     remote: RemoteArgs,
 }
@@ -224,6 +229,7 @@ fn main() -> ExitCode {
                 script: None,
                 limits: LimitArgs::default_limits(),
                 include_self: false,
+                pid: None,
                 approved: None,
                 remote: &args.remote,
             },
@@ -235,6 +241,7 @@ fn main() -> ExitCode {
                 script: None,
                 limits: LimitArgs::default_limits(),
                 include_self: false,
+                pid: None,
                 approved: None,
                 remote: &args.remote,
             },
@@ -280,6 +287,7 @@ struct Invocation<'a> {
     script: Option<&'a ScriptArgs>,
     limits: Limits,
     include_self: bool,
+    pid: Option<u32>,
     approved: Option<String>,
     remote: &'a RemoteArgs,
 }
@@ -291,6 +299,7 @@ impl Invocation<'_> {
             script: Some(&args.script),
             limits: args.limits.limits(),
             include_self: args.include_self,
+            pid: args.pid,
             approved: None,
             remote: &args.remote,
         }
@@ -315,6 +324,7 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
             .unwrap_or_default(),
         limits: invocation.limits.clone(),
         include_self: invocation.include_self,
+        pid: invocation.pid,
         approved: invocation.approved.clone(),
     };
     let mut presenter = Presenter {
@@ -374,6 +384,7 @@ fn start_log(
         script: &request.script,
         limits: &request.limits,
         params: &request.params,
+        pid: request.pid,
         include_self: request.include_self,
         approved: request.approved.as_deref(),
     };

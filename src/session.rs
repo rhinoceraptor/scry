@@ -81,6 +81,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
         &request.params,
         &request.limits,
         request.include_self,
+        request.pid,
         emit,
     )?;
     match request.action {
@@ -100,6 +101,7 @@ fn prepare(
     params: &[String],
     limits: &Limits,
     include_self: bool,
+    pid: Option<u32>,
     emit: &mut dyn FnMut(Reply),
 ) -> Result<Compiled, Failure> {
     let script = parse(source).map_err(|d| script_error(d, emit))?;
@@ -116,7 +118,7 @@ fn prepare(
     } else {
         own_processes()
     };
-    compile(&checked.script, map_entries, &exclude).map_err(|d| script_error(d, emit))
+    compile(&checked.script, map_entries, &exclude, pid).map_err(|d| script_error(d, emit))
 }
 
 fn script_error(diagnostic: Diagnostic, emit: &mut dyn FnMut(Reply)) -> Failure {
@@ -178,6 +180,7 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
     let target = approval::this_target();
     Ok(Plan {
         params: request.params.clone(),
+        pid: request.pid,
         hash: plan_hash(request, &probes, &target),
         target,
         probes,
@@ -212,6 +215,7 @@ fn plan_hash(request: &Request, probes: &[String], target: &crate::protocol::Tar
     PlanIdentity {
         script: &request.script,
         params: &request.params,
+        pid: request.pid,
         limits: &request.limits,
         include_self: request.include_self,
         probes,
@@ -275,6 +279,7 @@ mod tests {
             source_name: "-e".to_string(),
             script: "BEGIN { printf(\"hi\\n\"); exit(); }".to_string(),
             params: Vec::new(),
+            pid: None,
             limits: Limits {
                 duration: None,
                 map_entries: 16,

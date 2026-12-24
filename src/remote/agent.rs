@@ -507,6 +507,7 @@ mod tests {
             source_name: "-e".to_string(),
             script: script.to_string(),
             params: Vec::new(),
+            pid: None,
             limits: Limits {
                 duration: None,
                 map_entries: 16,

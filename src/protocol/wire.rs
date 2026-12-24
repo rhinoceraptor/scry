@@ -104,6 +104,7 @@ mod tests {
             source_name: "-e".to_string(),
             script: "BEGIN { printf(\"hi\\n\"); }".to_string(),
             params: vec!["10".to_string(), "x y".to_string()],
+            pid: Some(42),
             limits: Limits {
                 duration: None,
                 map_entries: 4096,

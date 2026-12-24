@@ -22,6 +22,8 @@ pub struct PlanIdentity<'a> {
     pub script: &'a str,
     /// The script's arguments.
     pub params: &'a [String],
+    /// The process `-p` names.
+    pub pid: Option<u32>,
     pub limits: &'a Limits,
     pub include_self: bool,
     /// Every probe the run attaches to, as `tracepoint:CATEGORY:NAME`.
@@ -41,6 +43,7 @@ impl PlanIdentity<'_> {
         for param in self.params {
             hasher.field(param.as_bytes());
         }
+        hasher.field(&self.pid.map_or(0, |p| u64::from(p) + 1).to_le_bytes());
         let Limits {
             duration,
             map_entries,
@@ -153,6 +156,7 @@ mod tests {
         change(&mut script, &mut limits, &mut probes, &mut target);
         PlanIdentity {
             params: &[],
+            pid: None,
             script: &script,
             limits: &limits,
             include_self: false,
@@ -186,6 +190,7 @@ mod tests {
         }
         let include_self = PlanIdentity {
             params: &[],
+            pid: None,
             script: "tracepoint:sched:sched_switch { @ = count(); }",
             limits: &limits(),
             include_self: true,

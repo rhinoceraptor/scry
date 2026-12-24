@@ -209,6 +209,7 @@ impl<'a> Output<'a> {
                 "type": "check",
                 "source": source,
                 "params": report.params,
+                "only_pid": report.pid,
                 "probes": report.probes,
                 "intervals_ms": report.intervals.iter().map(|d| d.as_millis() as u64).collect::<Vec<_>>(),
                 "maps": report.maps.iter().map(json_map_meta).collect::<Vec<_>>(),
@@ -235,6 +236,9 @@ impl<'a> Output<'a> {
                 "  interval: every {} (in userspace)",
                 format_duration(*period)
             )?;
+        }
+        if let Some(pid) = report.pid {
+            writeln!(self.out, "process: only {pid}")?;
         }
         if !report.params.is_empty() {
             let params: Vec<String> = report
@@ -291,8 +295,14 @@ impl<'a> Output<'a> {
                 probes,
                 limits,
                 excluded,
+                only,
                 ..
             } => {
+                if let Some(pid) = only
+                    && !probes.is_empty()
+                {
+                    writeln!(self.status, "Tracing only process {pid}.")?;
+                }
                 if !excluded.is_empty() && !probes.is_empty() {
                     let list: Vec<String> = excluded
                         .iter()
@@ -442,6 +452,7 @@ impl Output<'_> {
                 limits,
                 estimated_map_memory,
                 excluded,
+                only,
                 ..
             } => json!({
                 "type": "started",
@@ -454,6 +465,7 @@ impl Output<'_> {
                     .iter()
                     .map(|p| json!({ "pid": p.pid, "name": escape(&p.name) }))
                     .collect::<Vec<_>>(),
+                "only_pid": only,
             }),
             // The text is there for convenience. The traced values are also in
             // their own fields, so a reader never has to parse them out of it.
@@ -769,6 +781,7 @@ mod tests {
                 pid: 42,
                 name: b"creeprs".to_vec(),
             }],
+            only: None,
         }
     }
 
@@ -932,6 +945,7 @@ mod tests {
             },
             estimated_map_memory,
             excluded: Vec::new(),
+            only: None,
         };
         let (_, status) = render(
             Format::Human,
@@ -1095,6 +1109,7 @@ mod tests {
                 "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864, "max_events": 10000, "max_probes": 100},
                 "estimated_map_memory": 2048,
                 "excluded": [{ "pid": 42, "name": "creeprs" }],
+                "only_pid": null,
             })
         );
         assert_eq!(

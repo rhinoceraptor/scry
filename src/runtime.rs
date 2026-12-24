@@ -109,6 +109,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         limits: limits.clone(),
         estimated_map_memory,
         excluded: compiled.excluded.clone(),
+        only: compiled.only,
     });
 
     let mut session = Session {
@@ -815,7 +816,7 @@ mod tests {
         let source = Source::new("-e", text).unwrap();
         let result = parse(&source)
             .and_then(|script| check(&source, &script, target))
-            .and_then(|checked| compile(&checked.script, map_entries, &[]));
+            .and_then(|checked| compile(&checked.script, map_entries, &[], None));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
     }
 
@@ -2286,7 +2287,7 @@ mod tests {
         let checked = check(&source, &parse(&source).unwrap(), &LocalTarget).unwrap();
         let ours = std::process::id();
         let count_ours = |exclude: &[Process]| {
-            let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, exclude).unwrap();
+            let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, exclude, None).unwrap();
             let messages = run_briefly(&compiled);
             // An empty map isn't sent, which is fine: it counted nothing.
             snapshots(&messages)
@@ -2306,6 +2307,24 @@ mod tests {
             name: b"tests".to_vec(),
         });
         assert_eq!(count_ours(&exclude), 0);
+    }
+
+    // Needs root. `-p` traces only the process it names.
+    #[test]
+    #[ignore]
+    fn traces_only_one_process() {
+        let script = "tracepoint:raw_syscalls:sys_enter { @[pid] = count(); }";
+        let source = Source::new("-e", script).unwrap();
+        let checked = check(&source, &parse(&source).unwrap(), &LocalTarget).unwrap();
+        let ours = std::process::id();
+        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], Some(ours)).unwrap();
+        let messages = run_briefly(&compiled);
+        let keys: Vec<_> = snapshots(&messages)
+            .iter()
+            .flat_map(|snapshot| &snapshot.entries)
+            .map(|e| e.key.clone())
+            .collect();
+        assert_eq!(keys, [vec![Value::Uint(ours.into())]]);
     }
 
     // Needs root. Every operator, builtin and key shape, and two blocks

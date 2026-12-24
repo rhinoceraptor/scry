@@ -35,6 +35,8 @@ pub enum Message {
         /// Processes the probes leave out: this tool and the processes that
         /// started it, so it doesn't trace its own work.
         excluded: Vec<Process>,
+        /// The one process kernel probes trace, from `-p`.
+        only: Option<u32>,
     },
     /// A `printf` ran in the kernel. `format` indexes the formats in
     /// [`Message::Started`], and there is one value per conversion.
@@ -226,6 +228,8 @@ pub struct Request {
     pub script: String,
     /// The script's arguments, `$1` and on.
     pub params: Vec<String>,
+    /// Trace only this process, from `-p`.
+    pub pid: Option<u32>,
     pub limits: Limits,
     /// Trace this tool's own processes too, which are left out by default.
     pub include_self: bool,
@@ -345,6 +349,8 @@ pub struct ProbeArg {
 pub struct Plan {
     /// The script's arguments.
     pub params: Vec<String>,
+    /// The one process kernel probes trace, from `-p`.
+    pub pid: Option<u32>,
     pub probes: Vec<String>,
     /// The period of each `interval` block.
     pub intervals: Vec<Duration>,

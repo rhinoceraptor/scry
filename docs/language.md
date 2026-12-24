@@ -95,6 +95,10 @@ There are two types: 64-bit integers, signed or unsigned, and strings.
 | `kstack` | The kernel stack, as a map key |
 | `ustack` | The user stack, as a map key |
 
+`run -p PID` (and `check -p PID`) traces only one process: every kernel
+probe returns at once for any other, before doing anything else. It is
+cheaper than a `/pid == N/` predicate and can't be forgotten in one block.
+
 `pid`, `tid` and `ppid` are as the kernel's initial PID namespace sees
 them, which differs from the IDs inside a container. `ppid` and `curtask`
 need the kernel's BTF.
