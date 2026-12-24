@@ -199,6 +199,25 @@ export def tests []: nothing -> list<record> {
             expect equal (entries $run "@r") [{key: [777], count: 5}] "the top entry"
         }}
 
+        {name: "for loops", run: { |ctx|
+            # In a kernel probe, a loop over read()'s and write()'s
+            # arguments: fd 0 or 1, the buffer's address, then 777. Other
+            # syscalls can have a stale 777 in args[2], so the number is
+            # checked too.
+            let read = if $ctx.vm.arch == "aarch64" { 63 } else { 0 }
+            let script = $"tracepoint:raw_syscalls:sys_enter /args.args[2] == 777 && \(args.id == ($read) || args.id == ($read + 1)\)/ {
+                for $i in 0..3 { @arg[$i, args.args[$i] == 777 || args.args[$i] == 0] = count\(\); }
+            }
+            BEGIN { for $i in 1..4 { for $j in 0..$i { printf\(\"%d%d\\n\", $i, $j\); } } }"
+            let run = trace $ctx $script -c (dd 2)
+            ok $run
+            expect equal ($run.printed | str join "" | lines) ["10" "20" "21" "30" "31" "32"] "nested passes in BEGIN"
+            # dd's writes to fd 1 match too, but never with 0 or 777 for
+            # the buffer.
+            let args = entries $run "@arg" | each { |e| $e.key } | sort
+            expect equal $args [[0 0] [0 1] [1 0] [2 1]] "each argument's pass"
+        }}
+
         {name: "buf() and %r", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_openat /str(args.filename) == "/etc/hostname"/ {
                 printf("%r|%r\n", buf(args.filename, 9), buf(args.filename, 14)); @[buf(args.filename, 4)] = count();

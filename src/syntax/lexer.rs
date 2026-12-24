@@ -33,6 +33,7 @@ pub enum TokenKind {
     Colon,
     Question,
     Dot,
+    DotDot,
     Arrow,
 
     Plus,
@@ -99,6 +100,7 @@ impl TokenKind {
             TokenKind::Colon => ":",
             TokenKind::Question => "?",
             TokenKind::Dot => ".",
+            TokenKind::DotDot => "..",
             TokenKind::Arrow => "->",
             TokenKind::Plus => "+",
             TokenKind::Minus => "-",
@@ -212,6 +214,7 @@ impl<'a> Lexer<'a> {
             (b'&', Some(b'&'), _) => (TokenKind::AndAnd, 2),
             (b'|', Some(b'|'), _) => (TokenKind::OrOr, 2),
             (b'-', Some(b'>'), _) => (TokenKind::Arrow, 2),
+            (b'.', Some(b'.'), _) => (TokenKind::DotDot, 2),
             (b'+', Some(b'+'), _) => (TokenKind::PlusPlus, 2),
             (b'-', Some(b'-'), _) => (TokenKind::MinusMinus, 2),
             (b'+', Some(b'='), _) => (TokenKind::PlusAssign, 2),

@@ -2610,6 +2610,63 @@ fn checks_formatted_values() {
 }
 
 #[test]
+fn unrolls_for_loops() {
+    // Each pass is the body again, with the counter a constant.
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ for $i in 0..3 {{ @[$i] = sum(args.args[$i]); }} }}"
+    ));
+    let stmts = &script.blocks[0].stmts;
+    assert_eq!(stmts.len(), 3);
+    for (i, stmt) in stmts.iter().enumerate() {
+        let TypedStmt::Update { keys, value, .. } = stmt else {
+            panic!("{stmt:?}")
+        };
+        assert_eq!(keys[0].kind, TypedExprKind::Int(i as u64));
+        let offset = 16 + 8 * i as u32;
+        assert_eq!(
+            value.as_ref().unwrap().kind,
+            TypedExprKind::Arg { offset, size: 8 }
+        );
+    }
+    // Nested, with a variable set in the body, and in a userspace block.
+    let script = check_ok(
+        "BEGIN { for $i in 1..3 { for $j in 0..$i { $x = $i * 10 + $j; printf(\"%d\\n\", $x); } } }",
+    );
+    assert_eq!(script.blocks[0].stmts.len(), 6);
+    // An empty range runs nothing.
+    let script = check_ok("BEGIN { for $i in 3..3 { printf(\"x\"); } }");
+    assert!(script.blocks[0].stmts.is_empty());
+    for (text, message) in [
+        ("BEGIN { for $i in 0..nsecs { } }", "must be constants"),
+        (
+            "BEGIN { for $i in 0..101 { printf(\"x\"); } }",
+            "at most 100",
+        ),
+        (
+            "BEGIN { for $i in 0..20 { for $j in 0..20 { printf(\"x\"); } } }",
+            "for each pass of the loops around it",
+        ),
+        ("BEGIN { for $i in 0..2 { $i = 1; } }", "can't be set"),
+        (
+            "BEGIN { for $i in 0..2 { for $i in 0..2 { } } }",
+            "already in use",
+        ),
+        ("BEGIN { $i = 1; for $i in 0..2 { } }", "already in use"),
+    ] {
+        let err = check_err(text);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    // Code after a loop whose body always exits never runs.
+    let checked = check_with(
+        "BEGIN { for $i in 0..3 { exit(); } printf(\"x\"); }",
+        &FakeTarget::new(),
+    )
+    .unwrap();
+    assert_eq!(checked.warnings[0].code, Code::UnreachableCode);
+    assert_eq!(checked.script.blocks[0].stmts.len(), 2);
+}
+
+#[test]
 fn indexes_arrays_and_pointers() {
     // A tracepoint's `unsigned long args[6]`, at offset 16.
     let script = check_ok(&format!(

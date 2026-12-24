@@ -1122,6 +1122,8 @@ pub fn check_with_params(
             })
             .collect(),
         current_pair: None,
+        counters: Vec::new(),
+        unrolled: 1,
     };
     let probes = pair_blocks(script, &LATER_PROBES)?;
     // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
@@ -1442,7 +1444,16 @@ struct Checker<'a> {
     pairs: Vec<PairState>,
     // The pair whose end handlers are being checked, if any.
     current_pair: Option<usize>,
+    // The counters of the `for` loops around the statement being checked,
+    // with their values in this pass.
+    counters: Vec<(String, u64)>,
+    // How many times the loops around it repeat their bodies, together.
+    unrolled: u64,
 }
+
+/// The most times `for` loops, nested ones multiplied, repeat a body: each
+/// pass is generated again.
+pub const MAX_UNROLLED: u64 = 100;
 
 struct VarInfo {
     name: String,
@@ -1578,13 +1589,26 @@ impl Checker<'_> {
     // Checks statements in order, warning about any after one that always
     // calls `exit()`: the kernel refuses code that can't be reached, so it
     // isn't generated.
+    // A `for` loop becomes its body's statements, once for each pass.
     fn stmts(&mut self, stmts: &[ast::Stmt]) -> Result<Vec<TypedStmt>, Diagnostic> {
-        let typed = stmts
-            .iter()
-            .map(|stmt| self.stmt(stmt))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(exit) = typed.iter().position(always_exits)
-            && exit + 1 < typed.len()
+        let mut typed = Vec::new();
+        let mut exits_after = None;
+        for (i, stmt) in stmts.iter().enumerate() {
+            match &stmt.kind {
+                StmtKind::For {
+                    var,
+                    start,
+                    end,
+                    body,
+                } => typed.extend(self.for_loop(var, start, end, body, stmt.span)?),
+                _ => typed.push(self.stmt(stmt)?),
+            }
+            if exits_after.is_none() && typed.iter().any(always_exits) {
+                exits_after = Some(i);
+            }
+        }
+        if let Some(exit) = exits_after
+            && exit + 1 < stmts.len()
         {
             self.warnings.push(Diagnostic::warning(
                 Code::UnreachableCode,
@@ -1592,6 +1616,66 @@ impl Checker<'_> {
                 "this never runs, because `exit()` comes first",
             ));
         }
+        Ok(typed)
+    }
+
+    // `for $var in start..end { body }`: the body checked once for each
+    // value, with `$var` a constant in it.
+    fn for_loop(
+        &mut self,
+        var: &str,
+        start: &ast::Expr,
+        end: &ast::Expr,
+        body: &ast::Block,
+        span: Span,
+    ) -> Result<Vec<TypedStmt>, Diagnostic> {
+        let mut bound = |expr: &ast::Expr| -> Result<i64, Diagnostic> {
+            let typed = self.expr(expr)?;
+            match typed.kind {
+                TypedExprKind::Int(value) => Ok(value as i64),
+                _ => Err(unsupported(
+                    expr.span,
+                    "a loop's first and last values must be constants, such as `0..4`",
+                )),
+            }
+        };
+        let (first, last) = (bound(start)?, bound(end)?);
+        if is_param(var)
+            || self.vars.iter().any(|v| v.name == var)
+            || self.counters.iter().any(|(name, _)| name == var)
+        {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                format!("`${var}` is already in use; name the loop's counter something else"),
+            ));
+        }
+        let passes = u64::try_from(last.saturating_sub(first)).unwrap_or(0);
+        let unrolled = self.unrolled.saturating_mul(passes);
+        if unrolled > MAX_UNROLLED {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                start.span.to(end.span),
+                format!(
+                    "this loop repeats its body {passes} times{}, but at most {MAX_UNROLLED} are allowed",
+                    if self.unrolled > 1 { " for each pass of the loops around it" } else { "" }
+                ),
+            )
+            .with_note("each pass is generated as code of its own, since the kernel's verifier must see every loop end"));
+        }
+        let outer = self.unrolled;
+        self.unrolled = unrolled.max(outer);
+        let mut typed = Vec::new();
+        for value in first..last.max(first) {
+            self.counters.push((var.to_string(), value as u64));
+            let pass = self.stmts(&body.stmts);
+            self.counters.pop();
+            typed.extend(pass?);
+            if typed.iter().any(always_exits) {
+                break;
+            }
+        }
+        self.unrolled = outer;
         Ok(typed)
     }
 
@@ -1642,6 +1726,7 @@ impl Checker<'_> {
                 return self.pair_end(*pair, handlers, stmt.span);
             }
             StmtKind::Assign { target, op, value } => (target, op, value),
+            StmtKind::For { .. } => unreachable!("stmts() unrolls loops"),
             StmtKind::If {
                 cond,
                 then,
@@ -1679,6 +1764,13 @@ impl Checker<'_> {
 
         let (name, keys, span) = match target {
             Place::Map { name, keys, span } => (name, keys, span),
+            Place::Var { name, span } if self.counters.iter().any(|(c, _)| c == name) => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    *span,
+                    format!("`${name}` counts the loop's passes, so it can't be set"),
+                ));
+            }
             Place::Var { name, span } => return self.set_var(name, *span, *op, value, stmt.span),
         };
         if *op != AssignOp::Assign {
@@ -3361,6 +3453,16 @@ impl Checker<'_> {
                         typed.ty = Type::I64;
                         typed
                     });
+            }
+            ExprKind::Var(name) if self.counters.iter().any(|(c, _)| c == name) => {
+                let value = self
+                    .counters
+                    .iter()
+                    .rev()
+                    .find(|(c, _)| c == name)
+                    .map(|(_, v)| *v)
+                    .expect("checked above");
+                (TypedExprKind::Int(value), Type::I64)
             }
             ExprKind::Var(name) => match self.vars.iter().position(|v| v.name == *name) {
                 Some(id) if !self.vars[id].set => {

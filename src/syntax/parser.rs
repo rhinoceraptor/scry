@@ -242,10 +242,10 @@ impl Parser<'_> {
                 }
                 _ => {
                     let stmt = self.stmt()?;
-                    let is_if = matches!(stmt.kind, StmtKind::If { .. });
+                    let braced = matches!(stmt.kind, StmtKind::If { .. } | StmtKind::For { .. });
                     stmts.push(stmt);
-                    // An `if` ends with its `}`, so it needs no `;`.
-                    if is_if {
+                    // An `if` or `for` ends with its `}`, so it needs no `;`.
+                    if braced {
                         continue;
                     }
                     let next = self.peek()?;
@@ -264,6 +264,11 @@ impl Parser<'_> {
         {
             return self.if_stmt();
         }
+        if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "for")
+            && matches!(self.peek2()?.kind, TokenKind::Var(_))
+        {
+            return self.for_stmt();
+        }
         let expr = self.expr()?;
         let Some(op) = assign_op(&self.peek()?.kind) else {
             let span = expr.span;
@@ -278,6 +283,36 @@ impl Parser<'_> {
         let span = target.span().to(value.span);
         Ok(Stmt {
             kind: StmtKind::Assign { target, op, value },
+            span,
+        })
+    }
+
+    // `for $i in 0..4 { ... }`.
+    fn for_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start_span = self.bump()?.span;
+        let token = self.bump()?;
+        let TokenKind::Var(var) = token.kind else {
+            unreachable!("checked by the caller")
+        };
+        let word = self.bump()?;
+        if !matches!(&word.kind, TokenKind::Ident(w) if w == "in") {
+            return Err(self.unexpected(&word, "`in`, as in `for $i in 0..4`"));
+        }
+        let start = self.expr()?;
+        self.expect(
+            TokenKind::DotDot,
+            "`..` between the loop's first and last values",
+        )?;
+        let end = self.expr()?;
+        let body = self.block_after("`{` to start the loop's body")?;
+        let span = start_span.to(body.span);
+        Ok(Stmt {
+            kind: StmtKind::For {
+                var,
+                start,
+                end,
+                body,
+            },
             span,
         })
     }
@@ -786,6 +821,17 @@ mod tests {
                 };
                 format!("({op:?} {target} {})", expr(value))
             }
+            StmtKind::For {
+                var,
+                start,
+                end,
+                body,
+            } => format!(
+                "(for ${var} {} {} [{}])",
+                expr(start),
+                expr(end),
+                block(body)
+            ),
             StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
                 unreachable!("the parser doesn't make these")
             }
@@ -1067,6 +1113,25 @@ mod tests {
         assert_eq!(
             parse_err("BEGIN { count() = 1 }").code,
             Code::InvalidAssignTarget
+        );
+    }
+
+    #[test]
+    fn parses_for_loops() {
+        let text = parse_ok("BEGIN { for $i in 0..$1 + 1 { @[$i] = 1; } @ = for }");
+        assert!(
+            text.contains("(for $i 0 (+ $1 1) [(Assign @[$i] 1)])"),
+            "{text}"
+        );
+        // `for` without a variable after it is still an ordinary name.
+        assert!(text.contains("(Assign @ for)"), "{text}");
+        assert_eq!(
+            parse_err("BEGIN { for $i 0..2 { } }").message,
+            "expected `in`, as in `for $i in 0..4`, found `0`"
+        );
+        assert_eq!(
+            parse_err("BEGIN { for $i in 0, 2 { } }").message,
+            "expected `..` between the loop's first and last values, found `,`"
         );
     }
 

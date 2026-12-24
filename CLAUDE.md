@@ -76,6 +76,7 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 
 ### Other decisions
 
+- **Loops are unrolled in the checker:** `for $i in A..B` (constant bounds, `MAX_UNROLLED` = 100 passes including nesting) checks the body once per value with `$i` a constant, flattened into the statement list, so codegen and userspace blocks need nothing. Jumps stay forward only.
 - **Hand-written parser**, no parser crates. The parser drives the lexer: `next_token()` for ordinary tokens, `probe_spec()` only where a probe can start, so probe names need no lexer modes. A predicate's closing `/` is the one followed by `{`. Nesting is capped at 64.
 - **Diagnostics are data:** a stable kebab-case `Code`, a byte `Span`, a message and notes. `render()` is separate, so `--json` reuses them. Error codes are part of the JSON interface; don't rename them.
 - **Signedness:** each value keeps its own, and signed wins when they mix. Tracepoint fields keep their declared signedness, `pid`/`tid`/counts are unsigned, literals are signed (unsigned past `i64::MAX`). Shifts follow the left side. Signed `/` and `%` are emulated, since `sdiv` needs 6.6.
@@ -311,7 +312,7 @@ Test environment:
 Pick from this list rather than doing it in order. Leave out anything that only exists for compatibility. Never, by design (observe only): `system()`, `signal()`, `override()`, `cat()` of arbitrary files, DTrace destructive actions (`-w`).
 
 ### Language
-- [ ] Bounded loops: `unroll(N)`, or a bounded `for`/`while` the verifier can prove.
+- [ ] Loops with bounds known only at run time (verifier-checked bounded loops, 5.3+), and `break`.
 - [ ] More aggregates and printing: `zero(@m)`, `normalize()`/`trunc()`, DTrace's `llquantize` and `printa` formats.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
 - [ ] Map values: strings as values, reads in userspace blocks, reads nested in read keys, reading aggregates in expressions.

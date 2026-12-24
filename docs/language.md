@@ -80,6 +80,23 @@ kretprobe:vfs_read {
 The braces are required. A variable set on only one side of an `if` can't
 be read after it, unless the other side always calls `exit()`.
 
+`for $i in START..END { ... }` runs its body once for each value from
+`START` up to, but not including, `END`:
+
+```
+// read() on x86_64: the fd, the buffer and the count
+tracepoint:raw_syscalls:sys_enter /args.id == 0/ {
+    for $i in 0..3 { @args[$i] = hist(args.args[$i]); }
+}
+```
+
+`START` and `END` must be constants, such as numbers or script arguments.
+Each pass is generated as code of its own, because the kernel's verifier
+must see that every loop ends, so a loop, with any loops inside it
+multiplied, runs its body at most 100 times. `$i` is a constant in each
+pass, so it can index an array, and it can't be set. There is no `break`;
+`if` and `exit()` work as anywhere else.
+
 A block with no predicate on a probe that fires very often, such as
 `raw_syscalls:sys_enter`, `sched:sched_switch` or `kprobe:kfree`, gets a
 `busy-probe` warning: it runs on every event across the host. A predicate,
