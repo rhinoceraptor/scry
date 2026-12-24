@@ -1,7 +1,7 @@
 //! Errors about a script, kept as data so the same error can be rendered for
 //! a terminal or sent as JSON.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use super::span::{Source, Span};
 
@@ -116,6 +116,23 @@ impl Diagnostic {
         out
     }
 }
+
+/// A [`Diagnostic`] together with the script it is about, so it can travel
+/// as an ordinary error (through `anyhow`, for example) and still render
+/// with its source line.
+#[derive(Debug)]
+pub struct ScriptError {
+    pub source: Source,
+    pub diagnostic: Diagnostic,
+}
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.diagnostic.render(&self.source).trim_end())
+    }
+}
+
+impl std::error::Error for ScriptError {}
 
 #[cfg(test)]
 mod tests {
