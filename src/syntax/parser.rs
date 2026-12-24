@@ -1,0 +1,686 @@
+//! A hand-written recursive descent parser, with Pratt parsing for binary
+//! operators.
+//!
+//! The parser drives the [`Lexer`]: it asks for a probe where one can start,
+//! and for an ordinary token everywhere else. It stops at the first error.
+
+use std::collections::VecDeque;
+
+use super::ast::*;
+use super::diagnostic::{Code, Diagnostic};
+use super::lexer::{Lexer, Token, TokenKind};
+use super::span::{Source, Span};
+
+/// How deeply parentheses and unary operators may nest. Real scripts stay far
+/// below this. The cap stops input like `((((...` from overflowing the stack.
+const MAX_DEPTH: usize = 64;
+
+/// Parses a whole script.
+pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
+    Parser {
+        source,
+        lexer: Lexer::new(source),
+        peeked: VecDeque::new(),
+        depth: 0,
+    }
+    .script()
+}
+
+struct Parser<'a> {
+    source: &'a Source,
+    lexer: Lexer<'a>,
+    // Tokens read ahead but not yet consumed. Never more than two.
+    peeked: VecDeque<Token>,
+    depth: usize,
+}
+
+impl Parser<'_> {
+    fn script(&mut self) -> Result<Script, Diagnostic> {
+        let mut probes = Vec::new();
+        loop {
+            let token = self.probe_token()?;
+            if token.kind == TokenKind::Eof {
+                break;
+            }
+            probes.push(self.probe_block(token)?);
+        }
+        if probes.is_empty() {
+            let end = self.source.text().len();
+            return Err(Diagnostic::new(
+                Code::EmptyScript,
+                Span::new(end, end),
+                "the script has no probes",
+            )
+            .with_note("for example: tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }"));
+        }
+        Ok(Script { probes })
+    }
+
+    fn probe_block(&mut self, first: Token) -> Result<ProbeBlock, Diagnostic> {
+        let mut probes = vec![probe(first)];
+        while self.peek()?.kind == TokenKind::Comma {
+            let comma = self.bump()?;
+            let token = self.probe_token()?;
+            if token.kind == TokenKind::Eof {
+                return Err(Diagnostic::new(
+                    Code::ExpectedProbe,
+                    token.span,
+                    "expected another probe after `,`",
+                )
+                .with_note(format!("the `,` is on line {}", self.line(comma.span))));
+            }
+            probes.push(probe(token));
+        }
+
+        let predicate = if self.peek()?.kind == TokenKind::Slash {
+            self.bump()?;
+            let predicate = self.expr()?;
+            self.expect(TokenKind::Slash, "`/` to end the predicate")?;
+            Some(predicate)
+        } else {
+            None
+        };
+
+        let body = self.block()?;
+        let span = probes[0].span.to(body.span);
+        Ok(ProbeBlock {
+            probes,
+            predicate,
+            body,
+            span,
+        })
+    }
+
+    fn block(&mut self) -> Result<Block, Diagnostic> {
+        let open = self.expect(TokenKind::LBrace, "`{` to start the probe's actions")?;
+        let mut stmts = Vec::new();
+        loop {
+            let token = self.peek()?;
+            match token.kind {
+                TokenKind::RBrace => {
+                    let close = self.bump()?;
+                    return Ok(Block {
+                        stmts,
+                        span: open.span.to(close.span),
+                    });
+                }
+                TokenKind::Semi => {
+                    self.bump()?;
+                }
+                TokenKind::Eof => {
+                    let token = token.clone();
+                    return Err(self
+                        .unexpected(&token, "`}` to close the block")
+                        .with_note(format!("the block starts on line {}", self.line(open.span))));
+                }
+                _ => {
+                    stmts.push(self.stmt()?);
+                    let next = self.peek()?;
+                    if !matches!(next.kind, TokenKind::Semi | TokenKind::RBrace) {
+                        let next = next.clone();
+                        return Err(self.unexpected(&next, "`;` or `}` after the statement"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let expr = self.expr()?;
+        let Some(op) = assign_op(&self.peek()?.kind) else {
+            let span = expr.span;
+            return Ok(Stmt {
+                kind: StmtKind::Expr(expr),
+                span,
+            });
+        };
+        self.bump()?;
+        let target = place(expr)?;
+        let value = self.expr()?;
+        let span = target.span().to(value.span);
+        Ok(Stmt {
+            kind: StmtKind::Assign { target, op, value },
+            span,
+        })
+    }
+
+    fn expr(&mut self) -> Result<Expr, Diagnostic> {
+        self.binary(0)
+    }
+
+    // Pratt parsing: keep folding operators into `lhs` while they bind at
+    // least as tightly as `min_power`. The right side is parsed one level
+    // tighter, which makes every operator left-associative.
+    fn binary(&mut self, min_power: u8) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.unary()?;
+        while let Some((op, power)) = binary_op(&self.peek()?.kind) {
+            if power < min_power {
+                break;
+            }
+            // A `/` followed by `{` ends a predicate. It can't be division,
+            // because no expression starts with `{`.
+            if op == BinaryOp::Div && self.peek2()?.kind == TokenKind::LBrace {
+                break;
+            }
+            self.bump()?;
+            let rhs = self.binary(power + 1)?;
+            let span = lhs.span.to(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn unary(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.peek()?.span;
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(Diagnostic::new(
+                Code::NestingTooDeep,
+                start,
+                format!("expression is nested more than {MAX_DEPTH} levels deep"),
+            ));
+        }
+
+        let op = match self.peek()?.kind {
+            TokenKind::Minus => Some(UnaryOp::Neg),
+            TokenKind::Bang => Some(UnaryOp::Not),
+            TokenKind::Tilde => Some(UnaryOp::BitNot),
+            _ => None,
+        };
+        let expr = match op {
+            Some(op) => {
+                self.bump()?;
+                let operand = self.unary()?;
+                let span = start.to(operand.span);
+                Expr {
+                    kind: ExprKind::Unary {
+                        op,
+                        operand: Box::new(operand),
+                    },
+                    span,
+                }
+            }
+            None => self.postfix()?,
+        };
+
+        self.depth -= 1;
+        Ok(expr)
+    }
+
+    fn postfix(&mut self) -> Result<Expr, Diagnostic> {
+        let mut expr = self.primary()?;
+        loop {
+            match self.peek()?.kind {
+                TokenKind::Dot => {
+                    self.bump()?;
+                    let token = self.bump()?;
+                    let TokenKind::Ident(field) = token.kind else {
+                        return Err(self.unexpected(&token, "a field name after `.`"));
+                    };
+                    let span = expr.span.to(token.span);
+                    expr = Expr {
+                        kind: ExprKind::Field {
+                            base: Box::new(expr),
+                            field,
+                        },
+                        span,
+                    };
+                }
+                TokenKind::LBracket => {
+                    let bracket = self.bump()?;
+                    return Err(Diagnostic::new(
+                        Code::UnexpectedToken,
+                        bracket.span,
+                        "only maps can be indexed with `[...]`",
+                    ));
+                }
+                _ => return Ok(expr),
+            }
+        }
+    }
+
+    fn primary(&mut self) -> Result<Expr, Diagnostic> {
+        let token = self.bump()?;
+        let (kind, span) = match token.kind {
+            TokenKind::Int(value) => (ExprKind::Int(value), token.span),
+            TokenKind::Str(value) => (ExprKind::Str(value), token.span),
+            TokenKind::Var(name) => (ExprKind::Var(name), token.span),
+            TokenKind::Ident(name) if self.peek()?.kind == TokenKind::LParen => {
+                self.bump()?;
+                let (args, close) = self.list(TokenKind::RParen, "`)` to end the arguments")?;
+                (ExprKind::Call { name, args }, token.span.to(close))
+            }
+            TokenKind::Ident(name) => (ExprKind::Ident(name), token.span),
+            TokenKind::Map(name) if self.peek()?.kind == TokenKind::LBracket => {
+                self.bump()?;
+                if self.peek()?.kind == TokenKind::RBracket {
+                    let close = self.peek()?.clone();
+                    return Err(self.unexpected(&close, "a map key"));
+                }
+                let (keys, close) = self.list(TokenKind::RBracket, "`]` to end the map key")?;
+                (ExprKind::Map { name, keys }, token.span.to(close))
+            }
+            TokenKind::Map(name) => (
+                ExprKind::Map {
+                    name,
+                    keys: Vec::new(),
+                },
+                token.span,
+            ),
+            TokenKind::LParen => {
+                let inner = self.expr()?;
+                let close = self.expect(TokenKind::RParen, "`)` to close the `(`")?;
+                (inner.kind, token.span.to(close.span))
+            }
+            _ => return Err(self.unexpected(&token, "an expression")),
+        };
+        Ok(Expr { kind, span })
+    }
+
+    // Parses comma-separated expressions up to and including `close`, after
+    // the opening bracket has been consumed. Returns them and the closing
+    // token's span.
+    fn list(&mut self, close: TokenKind, expected: &str) -> Result<(Vec<Expr>, Span), Diagnostic> {
+        let mut items = Vec::new();
+        if self.peek()?.kind == close {
+            return Ok((items, self.bump()?.span));
+        }
+        loop {
+            items.push(self.expr()?);
+            let token = self.bump()?;
+            if token.kind == close {
+                return Ok((items, token.span));
+            }
+            if token.kind != TokenKind::Comma {
+                return Err(self.unexpected(&token, &format!("`,` or {expected}")));
+            }
+        }
+    }
+
+    // Reads a probe. Must only be called with nothing read ahead, because the
+    // lexer reads probes differently from ordinary tokens.
+    fn probe_token(&mut self) -> Result<Token, Diagnostic> {
+        assert!(
+            self.peeked.is_empty(),
+            "probe_token called after reading ahead {:?}",
+            self.peeked
+        );
+        self.lexer.probe_spec()
+    }
+
+    fn peek(&mut self) -> Result<&Token, Diagnostic> {
+        self.fill(1)?;
+        Ok(&self.peeked[0])
+    }
+
+    fn peek2(&mut self) -> Result<&Token, Diagnostic> {
+        self.fill(2)?;
+        Ok(&self.peeked[1])
+    }
+
+    fn fill(&mut self, n: usize) -> Result<(), Diagnostic> {
+        while self.peeked.len() < n {
+            let token = self.lexer.next_token()?;
+            self.peeked.push_back(token);
+        }
+        Ok(())
+    }
+
+    fn bump(&mut self) -> Result<Token, Diagnostic> {
+        self.fill(1)?;
+        Ok(self.peeked.pop_front().expect("fill(1) read a token"))
+    }
+
+    fn expect(&mut self, kind: TokenKind, expected: &str) -> Result<Token, Diagnostic> {
+        let token = self.bump()?;
+        if token.kind == kind {
+            Ok(token)
+        } else {
+            Err(self.unexpected(&token, expected))
+        }
+    }
+
+    fn unexpected(&self, token: &Token, expected: &str) -> Diagnostic {
+        Diagnostic::new(
+            Code::UnexpectedToken,
+            token.span,
+            format!("expected {expected}, found {}", token.kind.describe()),
+        )
+    }
+
+    fn line(&self, span: Span) -> usize {
+        self.source.line_col(span.start).0
+    }
+}
+
+impl Place {
+    pub fn span(&self) -> Span {
+        match self {
+            Place::Map { span, .. } | Place::Var { span, .. } => *span,
+        }
+    }
+}
+
+fn probe(token: Token) -> Probe {
+    let TokenKind::Probe(spec) = token.kind else {
+        unreachable!("probe_spec returned {:?}", token.kind);
+    };
+    Probe {
+        parts: spec.split(':').map(str::to_string).collect(),
+        span: token.span,
+    }
+}
+
+fn place(expr: Expr) -> Result<Place, Diagnostic> {
+    match expr.kind {
+        ExprKind::Map { name, keys } => Ok(Place::Map {
+            name,
+            keys,
+            span: expr.span,
+        }),
+        ExprKind::Var(name) => Ok(Place::Var {
+            name,
+            span: expr.span,
+        }),
+        _ => Err(Diagnostic::new(
+            Code::InvalidAssignTarget,
+            expr.span,
+            "can't assign to this expression",
+        )
+        .with_note("assign to a map such as `@counts[pid]` or a variable such as `$x`")),
+    }
+}
+
+fn assign_op(kind: &TokenKind) -> Option<AssignOp> {
+    Some(match kind {
+        TokenKind::Assign => AssignOp::Assign,
+        TokenKind::PlusAssign => AssignOp::Add,
+        TokenKind::MinusAssign => AssignOp::Sub,
+        TokenKind::StarAssign => AssignOp::Mul,
+        TokenKind::SlashAssign => AssignOp::Div,
+        TokenKind::PercentAssign => AssignOp::Mod,
+        _ => return None,
+    })
+}
+
+// Binary operators and their binding power. Higher binds tighter. The order
+// follows C.
+fn binary_op(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
+    Some(match kind {
+        TokenKind::OrOr => (BinaryOp::Or, 1),
+        TokenKind::AndAnd => (BinaryOp::And, 2),
+        TokenKind::Pipe => (BinaryOp::BitOr, 3),
+        TokenKind::Caret => (BinaryOp::BitXor, 4),
+        TokenKind::Amp => (BinaryOp::BitAnd, 5),
+        TokenKind::EqEq => (BinaryOp::Eq, 6),
+        TokenKind::NotEq => (BinaryOp::Ne, 6),
+        TokenKind::Lt => (BinaryOp::Lt, 7),
+        TokenKind::Le => (BinaryOp::Le, 7),
+        TokenKind::Gt => (BinaryOp::Gt, 7),
+        TokenKind::Ge => (BinaryOp::Ge, 7),
+        TokenKind::Shl => (BinaryOp::Shl, 8),
+        TokenKind::Shr => (BinaryOp::Shr, 8),
+        TokenKind::Plus => (BinaryOp::Add, 9),
+        TokenKind::Minus => (BinaryOp::Sub, 9),
+        TokenKind::Star => (BinaryOp::Mul, 10),
+        TokenKind::Slash => (BinaryOp::Div, 10),
+        TokenKind::Percent => (BinaryOp::Mod, 10),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    // Prints a script as compact S-expressions, so tests can state the tree's
+    // shape in one line.
+    fn sexpr(script: &Script) -> String {
+        let mut out = String::new();
+        for block in &script.probes {
+            let probes: Vec<_> = block.probes.iter().map(|p| p.parts.join(":")).collect();
+            write!(out, "(probe [{}]", probes.join(" ")).unwrap();
+            if let Some(predicate) = &block.predicate {
+                write!(out, " /{}/", expr(predicate)).unwrap();
+            }
+            for stmt in &block.body.stmts {
+                out.push(' ');
+                out.push_str(&match &stmt.kind {
+                    StmtKind::Expr(e) => expr(e),
+                    StmtKind::Assign { target, op, value } => {
+                        let target = match target {
+                            Place::Map { name, keys, .. } => map(name, keys),
+                            Place::Var { name, .. } => format!("${name}"),
+                        };
+                        format!("({op:?} {target} {})", expr(value))
+                    }
+                });
+            }
+            out.push(')');
+        }
+        out
+    }
+
+    fn expr(e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Int(v) => v.to_string(),
+            ExprKind::Str(s) => format!("{s:?}"),
+            ExprKind::Ident(name) => name.clone(),
+            ExprKind::Var(name) => format!("${name}"),
+            ExprKind::Map { name, keys } => map(name, keys),
+            ExprKind::Call { name, args } => {
+                let args: Vec<_> = args.iter().map(expr).collect();
+                format!("({name} {})", args.join(" ")).replace(" )", ")")
+            }
+            ExprKind::Field { base, field } => format!("(. {} {field})", expr(base)),
+            ExprKind::Unary { op, operand } => format!("({op:?} {})", expr(operand)),
+            ExprKind::Binary { op, lhs, rhs } => {
+                format!("({} {} {})", op.as_str(), expr(lhs), expr(rhs))
+            }
+        }
+    }
+
+    fn map(name: &Option<String>, keys: &[Expr]) -> String {
+        let name = format!("@{}", name.as_deref().unwrap_or(""));
+        if keys.is_empty() {
+            return name;
+        }
+        let keys: Vec<_> = keys.iter().map(expr).collect();
+        format!("{name}[{}]", keys.join(" "))
+    }
+
+    fn parse_ok(text: &str) -> String {
+        let source = Source::new("-e", text).unwrap();
+        match parse(&source) {
+            Ok(script) => sexpr(&script),
+            Err(err) => panic!("{}", err.render(&source)),
+        }
+    }
+
+    fn parse_err(text: &str) -> Diagnostic {
+        let source = Source::new("-e", text).unwrap();
+        parse(&source).expect_err("parsing should have failed")
+    }
+
+    // Parses a lone expression by wrapping it in a probe body.
+    fn parse_expr(text: &str) -> String {
+        let out = parse_ok(&format!("BEGIN {{ {text} }}"));
+        out.strip_prefix("(probe [BEGIN] ")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn parses_the_milestone_one_script() {
+        assert_eq!(
+            parse_ok("tracepoint:raw_syscalls:sys_enter /pid != 0/ { @[comm] = count(); }"),
+            "(probe [tracepoint:raw_syscalls:sys_enter] /(!= pid 0)/ (Assign @[comm] (count)))"
+        );
+    }
+
+    #[test]
+    fn parses_several_blocks_and_probe_lists() {
+        assert_eq!(
+            parse_ok("BEGIN { 1 }\nkprobe:a, kprobe:b* { @x += 2; $y = @x; }"),
+            "(probe [BEGIN] 1)(probe [kprobe:a kprobe:b*] (Add @x 2) (Assign $y @x))"
+        );
+    }
+
+    #[test]
+    fn splits_probes_at_colons() {
+        let source = Source::new("-e", "tracepoint:raw_syscalls:sys_enter {}").unwrap();
+        let script = parse(&source).unwrap();
+        assert_eq!(
+            script.probes[0].probes[0].parts,
+            ["tracepoint", "raw_syscalls", "sys_enter"]
+        );
+    }
+
+    #[test]
+    fn allows_optional_semicolons() {
+        assert_eq!(parse_ok("BEGIN { }"), "(probe [BEGIN])");
+        assert_eq!(parse_ok("BEGIN { ;1;; 2; }"), "(probe [BEGIN] 1 2)");
+        let err = parse_err("BEGIN { 1 2 }");
+        assert_eq!(
+            err.message,
+            "expected `;` or `}` after the statement, found `2`"
+        );
+    }
+
+    #[test]
+    fn follows_c_precedence() {
+        assert_eq!(parse_expr("1 + 2 * 3"), "(+ 1 (* 2 3))");
+        assert_eq!(parse_expr("1 - 2 - 3"), "(- (- 1 2) 3)");
+        assert_eq!(
+            parse_expr("a || b && c | d ^ e & f == g < h << i + j * k"),
+            "(|| a (&& b (| c (^ d (& e (== f (< g (<< h (+ i (* j k))))))))))"
+        );
+        assert_eq!(parse_expr("(1 + 2) * 3"), "(* (+ 1 2) 3)");
+        assert_eq!(parse_expr("-a * !b"), "(* (Neg a) (Not b))");
+        assert_eq!(parse_expr("~~x"), "(BitNot (BitNot x))");
+    }
+
+    #[test]
+    fn parses_calls_fields_and_maps() {
+        assert_eq!(
+            parse_expr(r#"printf("%d %s\n", pid, comm)"#),
+            r#"(printf "%d %s\n" pid comm)"#
+        );
+        assert_eq!(
+            parse_expr("hist(args.bytes / 1024)"),
+            "(hist (/ (. args bytes) 1024))"
+        );
+        assert_eq!(parse_expr("@lat[pid, comm]"), "@lat[pid comm]");
+        assert_eq!(parse_expr("a.b.c"), "(. (. a b) c)");
+    }
+
+    #[test]
+    fn slash_brace_ends_the_predicate() {
+        assert_eq!(
+            parse_ok("BEGIN /a / 2 == 1/ { }"),
+            "(probe [BEGIN] /(== (/ a 2) 1)/)"
+        );
+        assert_eq!(parse_ok("BEGIN /(a / b)/{}"), "(probe [BEGIN] /(/ a b)/)");
+    }
+
+    #[test]
+    fn reports_an_unclosed_predicate() {
+        let err = parse_err("BEGIN /pid == 1 { }");
+        assert_eq!(err.code, Code::UnexpectedToken);
+        assert_eq!(err.message, "expected `/` to end the predicate, found `{`");
+    }
+
+    #[test]
+    fn reports_an_unclosed_block() {
+        let err = parse_err("BEGIN {\n  @x = count();\n");
+        assert_eq!(
+            err.message,
+            "expected `}` to close the block, found the end of the script"
+        );
+        assert_eq!(err.notes, ["the block starts on line 1"]);
+    }
+
+    #[test]
+    fn reports_empty_scripts_and_missing_probes() {
+        assert_eq!(parse_err("  // nothing here\n").code, Code::EmptyScript);
+        assert_eq!(parse_err("{ @x = 1; }").code, Code::ExpectedProbe);
+        let err = parse_err("BEGIN, { }");
+        assert_eq!(err.code, Code::ExpectedProbe);
+        let err = parse_err("BEGIN,");
+        assert_eq!(err.message, "expected another probe after `,`");
+    }
+
+    #[test]
+    fn reports_bad_assignments() {
+        let err = parse_err("BEGIN { pid = 1 }");
+        assert_eq!(err.code, Code::InvalidAssignTarget);
+        assert_eq!(err.span, Span::new(8, 11));
+        assert_eq!(
+            parse_err("BEGIN { count() = 1 }").code,
+            Code::InvalidAssignTarget
+        );
+    }
+
+    #[test]
+    fn reports_bad_indexing_and_keys() {
+        assert_eq!(
+            parse_err("BEGIN { @x[] = 1 }").message,
+            "expected a map key, found `]`"
+        );
+        assert_eq!(
+            parse_err("BEGIN { pid[0] }").message,
+            "only maps can be indexed with `[...]`"
+        );
+        assert_eq!(
+            parse_err("BEGIN { f(1 2) }").message,
+            "expected `,` or `)` to end the arguments, found `2`"
+        );
+    }
+
+    #[test]
+    fn spans_cover_each_node() {
+        let text = "BEGIN /pid/ { @x[comm] = 1 + 2 }";
+        let source = Source::new("-e", text).unwrap();
+        let script = parse(&source).unwrap();
+        let block = &script.probes[0];
+        assert_eq!(&text[block.span.range()], text);
+        assert_eq!(&text[block.body.span.range()], "{ @x[comm] = 1 + 2 }");
+        let stmt = &block.body.stmts[0];
+        assert_eq!(&text[stmt.span.range()], "@x[comm] = 1 + 2");
+        let StmtKind::Assign { target, value, .. } = &stmt.kind else {
+            panic!("{stmt:?}");
+        };
+        assert_eq!(&text[target.span().range()], "@x[comm]");
+        assert_eq!(&text[value.span.range()], "1 + 2");
+    }
+
+    #[test]
+    fn caps_nesting_depth() {
+        let ok = format!(
+            "{}1{}",
+            "(".repeat(MAX_DEPTH - 1),
+            ")".repeat(MAX_DEPTH - 1)
+        );
+        parse_expr(&ok);
+        let deep = format!("{}1{}", "(".repeat(MAX_DEPTH), ")".repeat(MAX_DEPTH));
+        assert_eq!(
+            parse_err(&format!("BEGIN {{ {deep} }}")).code,
+            Code::NestingTooDeep
+        );
+        let unary = "!".repeat(10_000);
+        assert_eq!(
+            parse_err(&format!("BEGIN {{ {unary}1 }}")).code,
+            Code::NestingTooDeep
+        );
+    }
+}

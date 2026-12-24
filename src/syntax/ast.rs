@@ -1,0 +1,178 @@
+//! The syntax tree the parser builds. Every node keeps the span it came from.
+//!
+//! The tree records what the script says, not whether it makes sense: the type
+//! checker decides whether a probe exists, a builtin is known, or a function
+//! got the right arguments.
+
+use super::span::Span;
+
+/// A whole script: one or more probe blocks, in source order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    pub probes: Vec<ProbeBlock>,
+}
+
+/// One or more probes sharing an optional predicate and a body, as in
+/// `kprobe:a, kprobe:b /pid == 1/ { ... }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeBlock {
+    pub probes: Vec<Probe>,
+    pub predicate: Option<Expr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// A probe such as `tracepoint:raw_syscalls:sys_enter`, split at its colons
+/// into `["tracepoint", "raw_syscalls", "sys_enter"]`. `BEGIN` has one part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub parts: Vec<String>,
+    pub span: Span,
+}
+
+/// Statements between `{` and `}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StmtKind {
+    /// An expression run for its effect, such as `printf(...)`.
+    Expr(Expr),
+    /// `target = value`, or a compound form such as `target += value`.
+    Assign {
+        target: Place,
+        op: AssignOp,
+        value: Expr,
+    },
+}
+
+/// Something that can be assigned to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// `@name[keys]`. `name` is `None` for the anonymous map `@`, and `keys`
+    /// is empty when there are no brackets.
+    Map {
+        name: Option<String>,
+        keys: Vec<Expr>,
+        span: Span,
+    },
+    /// `$name`
+    Var { name: String, span: Span },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprKind {
+    Int(u64),
+    Str(String),
+    /// A bare name such as `pid` or `comm`. The type checker resolves it.
+    Ident(String),
+    /// `$name`
+    Var(String),
+    /// `@name[keys]`, read as a value. See [`Place::Map`].
+    Map {
+        name: Option<String>,
+        keys: Vec<Expr>,
+    },
+    /// `name(args)`, such as `count()` or `printf("%d\n", pid)`.
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    /// `base.field`, such as `args.fd`.
+    Field {
+        base: Box<Expr>,
+        field: String,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// `-x`
+    Neg,
+    /// `!x`
+    Not,
+    /// `~x`
+    BitNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Mul,
+    Div,
+    Mod,
+    Add,
+    Sub,
+    Shl,
+    Shr,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    BitAnd,
+    BitXor,
+    BitOr,
+    And,
+    Or,
+}
+
+impl BinaryOp {
+    /// The operator as written in a script, for error messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Mod => "%",
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
+            BinaryOp::Lt => "<",
+            BinaryOp::Le => "<=",
+            BinaryOp::Gt => ">",
+            BinaryOp::Ge => ">=",
+            BinaryOp::Eq => "==",
+            BinaryOp::Ne => "!=",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitXor => "^",
+            BinaryOp::BitOr => "|",
+            BinaryOp::And => "&&",
+            BinaryOp::Or => "||",
+        }
+    }
+}

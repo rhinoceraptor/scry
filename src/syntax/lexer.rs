@@ -68,6 +68,77 @@ pub enum TokenKind {
     Eof,
 }
 
+impl TokenKind {
+    /// Describes the token for an error message, as in "expected `;`, found
+    /// `}`". Only tokens made of ASCII letters, digits and symbols are quoted
+    /// back, so a message never echoes arbitrary text from the script.
+    pub fn describe(&self) -> String {
+        match self {
+            TokenKind::Ident(name) => format!("`{name}`"),
+            TokenKind::Map(Some(name)) => format!("`@{name}`"),
+            TokenKind::Map(None) => "`@`".to_string(),
+            TokenKind::Var(name) => format!("`${name}`"),
+            TokenKind::Int(value) => format!("`{value}`"),
+            TokenKind::Str(_) => "a string".to_string(),
+            TokenKind::Probe(spec) => format!("probe `{spec}`"),
+            TokenKind::Eof => "the end of the script".to_string(),
+            symbol => format!("`{}`", symbol.symbol()),
+        }
+    }
+
+    fn symbol(&self) -> &'static str {
+        match self {
+            TokenKind::LBrace => "{",
+            TokenKind::RBrace => "}",
+            TokenKind::LParen => "(",
+            TokenKind::RParen => ")",
+            TokenKind::LBracket => "[",
+            TokenKind::RBracket => "]",
+            TokenKind::Comma => ",",
+            TokenKind::Semi => ";",
+            TokenKind::Colon => ":",
+            TokenKind::Question => "?",
+            TokenKind::Dot => ".",
+            TokenKind::Arrow => "->",
+            TokenKind::Plus => "+",
+            TokenKind::Minus => "-",
+            TokenKind::Star => "*",
+            TokenKind::Slash => "/",
+            TokenKind::Percent => "%",
+            TokenKind::Bang => "!",
+            TokenKind::Tilde => "~",
+            TokenKind::Amp => "&",
+            TokenKind::Pipe => "|",
+            TokenKind::Caret => "^",
+            TokenKind::Shl => "<<",
+            TokenKind::Shr => ">>",
+            TokenKind::AndAnd => "&&",
+            TokenKind::OrOr => "||",
+            TokenKind::EqEq => "==",
+            TokenKind::NotEq => "!=",
+            TokenKind::Lt => "<",
+            TokenKind::Le => "<=",
+            TokenKind::Gt => ">",
+            TokenKind::Ge => ">=",
+            TokenKind::Assign => "=",
+            TokenKind::PlusAssign => "+=",
+            TokenKind::MinusAssign => "-=",
+            TokenKind::StarAssign => "*=",
+            TokenKind::SlashAssign => "/=",
+            TokenKind::PercentAssign => "%=",
+            TokenKind::PlusPlus => "++",
+            TokenKind::MinusMinus => "--",
+            TokenKind::Ident(_)
+            | TokenKind::Map(_)
+            | TokenKind::Var(_)
+            | TokenKind::Int(_)
+            | TokenKind::Str(_)
+            | TokenKind::Probe(_)
+            | TokenKind::Eof => unreachable!("{self:?} is not a symbol"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,

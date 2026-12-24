@@ -16,6 +16,10 @@ pub enum Code {
     InvalidInteger,
     IntegerTooLarge,
     ExpectedProbe,
+    UnexpectedToken,
+    EmptyScript,
+    NestingTooDeep,
+    InvalidAssignTarget,
 }
 
 impl Code {
@@ -29,6 +33,10 @@ impl Code {
             Code::InvalidInteger => "invalid-integer",
             Code::IntegerTooLarge => "integer-too-large",
             Code::ExpectedProbe => "expected-probe",
+            Code::UnexpectedToken => "unexpected-token",
+            Code::EmptyScript => "empty-script",
+            Code::NestingTooDeep => "nesting-too-deep",
+            Code::InvalidAssignTarget => "invalid-assign-target",
         }
     }
 }
