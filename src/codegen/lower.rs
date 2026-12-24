@@ -300,6 +300,9 @@ impl Lower<'_> {
                     self.send_record(RECORD_EXIT, 0, RECORD_HEADER_SIZE);
                     self.b.jump(exit);
                     self.b.set_span(previous);
+                    // The kernel rejects programs with unreachable code, so
+                    // don't generate the statements after this.
+                    break;
                 }
             }
         }
@@ -1005,6 +1008,8 @@ mod tests {
         assert_eq!(text.matches("call bpf_ringbuf_output").count(), 2, "{text}");
         assert!(text.contains("*(u32 *)(r7 + 0) = 2"), "{text}");
         assert!(text.contains("r3 = 8"), "{text}");
+        // Nothing after exit() is generated: @x is map#0.
+        assert!(!text.contains("map#0"), "{text}");
     }
 
     #[test]

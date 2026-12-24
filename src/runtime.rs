@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use aya::Ebpf;
-use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap};
+use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya::programs::{ProgramError, TracePoint};
 use aya::util::nr_cpus;
 
 use crate::codegen::Program;
-use crate::codegen::lower::{Compiled, CompiledMap, KeyLayout, MAX_KEY_SIZE};
+use crate::codegen::lower::{
+    Compiled, CompiledMap, Events, KeyLayout, MAX_KEY_SIZE, RECORD_EXIT, RECORD_HEADER_SIZE,
+    RECORD_PRINTF,
+};
 use crate::elf::build_object;
 use crate::protocol::{self, Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::syntax::span::Span;
@@ -31,6 +34,14 @@ pub const MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The map memory a run may use unless the user raises it, in bytes.
 pub const DEFAULT_MAX_MAP_MEMORY: u64 = 64 << 20;
+
+/// How many `printf` events a run prints, unless the user says otherwise,
+/// before it stops.
+pub const DEFAULT_MAX_EVENTS: u64 = 10_000;
+
+/// How often the ring buffer is read. The kernel side doesn't wake us for
+/// each event, so this bounds how late output appears.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Runs `compiled` until `limits.duration` passes or a signal (SIGINT,
 /// SIGTERM or SIGHUP) asks it to stop, then reports each map's contents.
@@ -57,6 +68,13 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
     }
     let errors = take_map(&mut ebpf, compiled, compiled.errors.0)?;
+    let mut ring = match &compiled.events {
+        Some(events) => {
+            let map = take_map(&mut ebpf, compiled, events.ring.0)?;
+            Some((events, RingBuf::try_from(map)?))
+        }
+        None => None,
+    };
 
     emit(Message::Started {
         version: protocol::VERSION,
@@ -75,24 +93,56 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
                 key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
             })
             .collect(),
+        formats: compiled
+            .events
+            .iter()
+            .flat_map(|e| &e.formats)
+            .map(|f| f.text.clone())
+            .collect(),
         limits: limits.clone(),
         estimated_map_memory,
     });
 
     let started = Instant::now();
-    let reason = match signals
-        .wait(limits.duration)
-        .context("waiting for signals failed")?
-    {
-        Some(signal) => StopReason::Signal {
-            name: signals::name(signal).to_string(),
-        },
-        None => StopReason::TimeLimit,
+    let deadline = started + limits.duration;
+    let mut reader = EventReader {
+        limits,
+        printed: 0,
+        malformed: 0,
+    };
+    let reason = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break StopReason::TimeLimit;
+        }
+        let wait = if ring.is_some() {
+            remaining.min(POLL_INTERVAL)
+        } else {
+            remaining
+        };
+        if let Some(signal) = signals.wait(wait).context("waiting for signals failed")? {
+            break StopReason::Signal {
+                name: signals::name(signal).to_string(),
+            };
+        }
+        if let Some((events, ring)) = &mut ring
+            && let Some(reason) = reader.drain(events, ring, emit)
+        {
+            break reason;
+        }
     };
     let elapsed = started.elapsed();
 
     // Detach and unload the programs. The maps live on in `maps`.
     drop(ebpf);
+
+    // Print what was sent before the probes were detached, unless the script
+    // already asked to stop.
+    if let (StopReason::TimeLimit | StopReason::Signal { .. }, Some((events, ring))) =
+        (&reason, &mut ring)
+    {
+        reader.drain(events, ring, emit);
+    }
 
     let errors: PerCpuArray<&MapData, u64> = (&errors).try_into()?;
     for (index, (compiled_map, map)) in compiled.maps.iter().zip(&maps).enumerate() {
@@ -105,8 +155,75 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         }));
     }
 
-    emit(Message::Finished { reason, elapsed });
+    let lost_events = sum(&errors.get(&compiled.lost_events_index(), 0)?) + reader.malformed;
+    emit(Message::Finished {
+        reason,
+        elapsed,
+        lost_events,
+    });
     Ok(())
+}
+
+// Turns ring buffer records into messages, and stops the run when the
+// script calls `exit()` or has printed too much.
+struct EventReader<'a> {
+    limits: &'a Limits,
+    printed: u64,
+    // Records too short for their format, which would be a bug. They are
+    // reported as lost rather than ending the run.
+    malformed: u64,
+}
+
+impl EventReader<'_> {
+    // Reads every record now in the ring buffer. Returns why to stop, if a
+    // record says to.
+    fn drain(
+        &mut self,
+        events: &Events,
+        ring: &mut RingBuf<MapData>,
+        emit: &mut dyn FnMut(Message),
+    ) -> Option<StopReason> {
+        while let Some(record) = ring.next() {
+            match decode_record(events, &record) {
+                Some(Record::Printf { format, args }) => {
+                    emit(Message::Printf { format, args });
+                    self.printed += 1;
+                    if self.printed >= self.limits.max_events {
+                        return Some(StopReason::EventLimit);
+                    }
+                }
+                Some(Record::Exit) => return Some(StopReason::Exit),
+                None => self.malformed += 1,
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Record {
+    Printf { format: u32, args: Vec<Value> },
+    Exit,
+}
+
+// Decodes a record written by the code in `codegen::lower`: a `u32` kind, a
+// `u32` format index, and then the arguments.
+fn decode_record(events: &Events, bytes: &[u8]) -> Option<Record> {
+    let header = RECORD_HEADER_SIZE as usize;
+    let word = |at: usize| Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    match word(0)? {
+        RECORD_PRINTF => {
+            let format = word(4)?;
+            let layout = &events.formats.get(format as usize)?.args;
+            let args = bytes.get(header..header + layout.size as usize)?;
+            Some(Record::Printf {
+                format,
+                args: decode_key(layout, args),
+            })
+        }
+        RECORD_EXIT => Some(Record::Exit),
+        _ => None,
+    }
 }
 
 /// Estimates the map memory `compiled` needs on `cpus` possible CPUs, and
@@ -441,6 +558,7 @@ mod tests {
             duration,
             map_entries: DEFAULT_MAP_ENTRIES,
             max_map_memory: DEFAULT_MAX_MAP_MEMORY,
+            max_events: DEFAULT_MAX_EVENTS,
         }
     }
 
@@ -488,6 +606,12 @@ mod tests {
     // Runs `compiled` for a moment while a thread named "syscaller" makes
     // syscalls, and returns every message.
     fn run_briefly(compiled: &Compiled) -> Vec<Message> {
+        run_briefly_with(compiled, &limits(Duration::from_millis(400)))
+    }
+
+    // Runs `compiled` while a thread called "syscaller" makes system calls
+    // for 300ms.
+    fn run_briefly_with(compiled: &Compiled, limits: &Limits) -> Vec<Message> {
         let worker = thread::Builder::new()
             .name("syscaller".to_string())
             .spawn(|| {
@@ -498,12 +622,126 @@ mod tests {
             })
             .unwrap();
         let mut messages = Vec::new();
-        let result = run(compiled, &limits(Duration::from_millis(400)), &mut |m| {
-            messages.push(m)
-        });
+        let result = run(compiled, limits, &mut |m| messages.push(m));
         worker.join().unwrap();
         result.unwrap_or_else(|err| panic!("{err:#}"));
         messages
+    }
+
+    fn finished(messages: &[Message]) -> (&StopReason, Duration, u64) {
+        match messages.last() {
+            Some(Message::Finished {
+                reason,
+                elapsed,
+                lost_events,
+            }) => (reason, *elapsed, *lost_events),
+            other => panic!("the last message should be Finished: {other:?}"),
+        }
+    }
+
+    fn printfs(messages: &[Message]) -> Vec<&[Value]> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Printf { args, .. } => Some(&args[..]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decodes_records() {
+        let compiled = compile_with(
+            r#"tracepoint:a:b { printf("%d %s", -5, comm); exit(); }"#,
+            &EveryTracepoint,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let events = compiled.events.as_ref().unwrap();
+        let mut record = vec![0; 32];
+        record[0..4].copy_from_slice(&RECORD_PRINTF.to_ne_bytes());
+        record[8..16].copy_from_slice(&(-5i64).to_ne_bytes());
+        record[16..20].copy_from_slice(b"bash");
+        assert_eq!(
+            decode_record(events, &record),
+            Some(Record::Printf {
+                format: 0,
+                args: vec![Value::Int(-5), Value::Str(b"bash".to_vec())],
+            })
+        );
+        // Too short for its format, or an unknown format or kind.
+        assert_eq!(decode_record(events, &record[..24]), None);
+        record[4] = 7;
+        assert_eq!(decode_record(events, &record), None);
+        let exit = RECORD_EXIT.to_ne_bytes();
+        assert_eq!(
+            decode_record(events, &[&exit[..], &[0; 4]].concat()),
+            Some(Record::Exit)
+        );
+        assert_eq!(decode_record(events, &[9, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(decode_record(events, &[1, 0]), None);
+    }
+
+    // Needs root. Every system call our own process makes sends an event.
+    #[test]
+    #[ignore]
+    fn sends_printf_events_to_userspace() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                r#"tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{ printf("%d %s\n", pid, comm); }}"#
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let messages = run_briefly(&compiled);
+        let events = printfs(&messages);
+        assert!(events.len() > 100, "only {} events", events.len());
+        let syscaller = Value::Str(b"syscaller".to_vec());
+        assert!(
+            events.iter().all(|args| args[0] == Value::Uint(pid.into())),
+            "{events:?}"
+        );
+        assert!(events.iter().any(|args| args[1] == syscaller), "{events:?}");
+        // No check on lost events: the syscaller makes far more calls than a
+        // 256 KiB ring buffer read every 100ms can hold.
+    }
+
+    // Needs root. exit() ends a run long before its time limit.
+    #[test]
+    #[ignore]
+    fn exit_stops_the_run() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                r#"tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{ @n = count(); exit(); printf("unreachable"); }}"#
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let messages = run_briefly_with(&compiled, &limits(Duration::from_secs(20)));
+        let (reason, elapsed, _) = finished(&messages);
+        assert_eq!(*reason, StopReason::Exit);
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(printfs(&messages).is_empty(), "code after exit() ran");
+        assert!(snapshots(&messages)[0].entries[0].count > 0);
+    }
+
+    // Needs root. The run stops after printing exactly `max_events`.
+    #[test]
+    #[ignore]
+    fn stops_at_the_event_limit() {
+        let compiled = compile_with(
+            r#"tracepoint:raw_syscalls:sys_enter { printf("%d\n", tid); }"#,
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let limits = Limits {
+            max_events: 5,
+            ..limits(Duration::from_secs(20))
+        };
+        let messages = run_briefly_with(&compiled, &limits);
+        assert_eq!(*finished(&messages).0, StopReason::EventLimit);
+        assert_eq!(printfs(&messages).len(), 5);
     }
 
     fn snapshots(messages: &[Message]) -> Vec<&MapSnapshot> {

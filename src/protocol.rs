@@ -21,16 +21,25 @@ pub enum Message {
         /// Each probe, written as in a script: `tracepoint:CATEGORY:NAME`.
         probes: Vec<String>,
         maps: Vec<MapMeta>,
+        /// The script's `printf` formats. [`Message::Printf`] indexes into
+        /// this.
+        formats: Vec<String>,
         limits: Limits,
         /// The kernel memory the maps were estimated to take, in bytes.
         estimated_map_memory: u64,
     },
+    /// A `printf` ran in the kernel. `format` indexes the formats in
+    /// [`Message::Started`], and there is one value per conversion.
+    Printf { format: u32, args: Vec<Value> },
     /// A map's contents after the probes were detached.
     Map(MapSnapshot),
     /// The run is over.
     Finished {
         reason: StopReason,
         elapsed: Duration,
+        /// Events (`printf` or `exit()`) that were lost because the ring
+        /// buffer was full.
+        lost_events: u64,
     },
 }
 
@@ -84,6 +93,8 @@ pub struct Limits {
     /// The run is refused if the maps are estimated to need more kernel
     /// memory than this, in bytes.
     pub max_map_memory: u64,
+    /// The run stops after printing this many `printf` events.
+    pub max_events: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,4 +104,8 @@ pub enum StopReason {
     TimeLimit,
     /// A signal asked us to stop, such as SIGINT from Ctrl-C.
     Signal { name: String },
+    /// The script called `exit()`.
+    Exit,
+    /// The script printed `Limits::max_events` events.
+    EventLimit,
 }

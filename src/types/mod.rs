@@ -267,12 +267,25 @@ impl Checker<'_> {
             Some(expr) => Some(self.int_expr(expr, "a predicate")?),
             None => None,
         };
-        let stmts = block
+        let stmts: Vec<TypedStmt> = block
             .body
             .stmts
             .iter()
             .map(|stmt| self.stmt(stmt))
             .collect::<Result<_, _>>()?;
+        if let Some(exit) = stmts
+            .iter()
+            .position(|s| matches!(s, TypedStmt::Exit { .. }))
+            && exit + 1 < stmts.len()
+        {
+            let first = &block.body.stmts[exit + 1];
+            let last = &block.body.stmts[stmts.len() - 1];
+            self.warnings.push(Diagnostic::warning(
+                Code::UnreachableCode,
+                first.span.to(last.span),
+                "this never runs, because `exit()` comes first",
+            ));
+        }
         Ok(TypedBlock {
             attach,
             predicate,
@@ -1036,6 +1049,17 @@ mod tests {
         let format = "%d".repeat(MAX_PRINTF_ARGS + 1);
         let err = check_err(&format!("{SYS_ENTER} {{ printf(\"{format}\", {many}); }}"));
         assert!(err.message.contains("at most 16"), "{}", err.message);
+    }
+
+    #[test]
+    fn warns_about_statements_after_exit() {
+        let text = format!("{SYS_ENTER} {{ exit(); @a = count(); @b = count(); }}");
+        let checked = check_with(&text, &FakeTarget::new()).unwrap();
+        let [warning] = &checked.warnings[..] else {
+            panic!("{:?}", checked.warnings)
+        };
+        assert_eq!(warning.code, Code::UnreachableCode);
+        assert_eq!(&text[warning.span.range()], "@a = count(); @b = count()");
     }
 
     #[test]

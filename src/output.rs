@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
+use crate::format;
 use crate::protocol::{Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
@@ -46,6 +47,9 @@ pub struct Output<'a> {
     format: Format,
     out: &'a mut dyn Write,
     status: &'a mut dyn Write,
+    // From `Message::Started`, to format `printf` events and explain limits.
+    formats: Vec<Option<format::Format>>,
+    max_events: u64,
 }
 
 impl<'a> Output<'a> {
@@ -54,14 +58,34 @@ impl<'a> Output<'a> {
             format,
             out,
             status,
+            formats: Vec::new(),
+            max_events: 0,
         }
     }
 
     pub fn message(&mut self, message: &Message) -> io::Result<()> {
+        if let Message::Started {
+            formats, limits, ..
+        } = message
+        {
+            // The runtime only sends formats that passed the type checker,
+            // but a remote peer could send anything.
+            self.formats = formats.iter().map(|f| format::parse(f).ok()).collect();
+            self.max_events = limits.max_events;
+        }
         match self.format {
             Format::Human => self.human_message(message),
-            Format::Json => self.json_line(json_message(message)),
+            Format::Json => {
+                let json = self.json_message(message);
+                self.json_line(json)
+            }
         }
+    }
+
+    // A `printf` event as text, or `None` if its format is unknown.
+    fn render_printf(&self, format: u32, args: &[Value]) -> Option<String> {
+        let format = self.formats.get(format as usize)?.as_ref()?;
+        Some(format.render(args))
     }
 
     /// Reports an error or warning about the script.
@@ -123,8 +147,9 @@ impl<'a> Output<'a> {
         let limits = &report.limits;
         writeln!(
             self.out,
-            "limits: stop after {}, {} entries per map, {} of map memory",
+            "limits: stop after {} or {} printf events, {} entries per map, {} of map memory",
             format_duration(limits.duration),
+            limits.max_events,
             limits.map_entries,
             format_bytes(limits.max_map_memory),
         )?;
@@ -153,12 +178,32 @@ impl<'a> Output<'a> {
                     format_duration(limits.duration),
                 )
             }
+            Message::Printf { format, args } => match self.render_printf(*format, args) {
+                Some(text) => self.out.write_all(text.as_bytes()),
+                None => writeln!(self.out, "(an event with unknown format {format})"),
+            },
             Message::Map(snapshot) => self.human_map(snapshot),
-            Message::Finished { reason, elapsed } => {
+            Message::Finished {
+                reason,
+                elapsed,
+                lost_events,
+            } => {
+                if *lost_events > 0 {
+                    writeln!(
+                        self.status,
+                        "Lost {lost_events} events because the ring buffer was full. \
+                         Print less, or filter with a predicate."
+                    )?;
+                }
                 let why = match reason {
                     StopReason::TimeLimit => "the time limit was reached".to_string(),
                     StopReason::Signal { name } if name == "SIGINT" => "Ctrl-C".to_string(),
                     StopReason::Signal { name } => format!("received {name}"),
+                    StopReason::Exit => "the script called exit()".to_string(),
+                    StopReason::EventLimit => format!(
+                        "printed {} events, the limit; raise it with --max-events",
+                        self.max_events
+                    ),
                 };
                 writeln!(
                     self.status,
@@ -215,45 +260,64 @@ impl<'a> Output<'a> {
     }
 }
 
-fn json_message(message: &Message) -> Json {
-    match message {
-        Message::Started {
-            probes,
-            maps,
-            limits,
-            estimated_map_memory,
-            ..
-        } => json!({
-            "type": "started",
-            "probes": probes,
-            "maps": maps.iter().map(json_map_meta).collect::<Vec<_>>(),
-            "limits": json_limits(limits),
-            "estimated_map_memory": estimated_map_memory,
-        }),
-        Message::Map(snapshot) => {
-            let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
-            entries.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
-            json!({
-                "type": "map",
-                "name": snapshot.name,
-                "entries": entries.iter().map(|e| json!({
-                    "key": e.key.iter().map(json_value).collect::<Vec<_>>(),
-                    "count": e.count,
-                })).collect::<Vec<_>>(),
-                "failed_updates": snapshot.failed_updates,
-            })
-        }
-        Message::Finished { reason, elapsed } => {
-            let (reason, signal) = match reason {
-                StopReason::TimeLimit => ("time_limit", None),
-                StopReason::Signal { name } => ("signal", Some(name)),
-            };
-            json!({
-                "type": "finished",
-                "reason": reason,
-                "signal": signal,
-                "elapsed_ms": elapsed.as_millis() as u64,
-            })
+impl Output<'_> {
+    fn json_message(&self, message: &Message) -> Json {
+        match message {
+            Message::Started {
+                probes,
+                maps,
+                formats,
+                limits,
+                estimated_map_memory,
+                ..
+            } => json!({
+                "type": "started",
+                "probes": probes,
+                "maps": maps.iter().map(json_map_meta).collect::<Vec<_>>(),
+                "formats": formats,
+                "limits": json_limits(limits),
+                "estimated_map_memory": estimated_map_memory,
+            }),
+            // The text is there for convenience. The traced values are also in
+            // their own fields, so a reader never has to parse them out of it.
+            Message::Printf { format, args } => json!({
+                "type": "printf",
+                "format": format,
+                "text": self.render_printf(*format, args),
+                "args": args.iter().map(json_value).collect::<Vec<_>>(),
+            }),
+            Message::Map(snapshot) => {
+                let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
+                entries.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+                json!({
+                    "type": "map",
+                    "name": snapshot.name,
+                    "entries": entries.iter().map(|e| json!({
+                        "key": e.key.iter().map(json_value).collect::<Vec<_>>(),
+                        "count": e.count,
+                    })).collect::<Vec<_>>(),
+                    "failed_updates": snapshot.failed_updates,
+                })
+            }
+            Message::Finished {
+                reason,
+                elapsed,
+                lost_events,
+            } => {
+                let (reason, signal) = match reason {
+                    StopReason::TimeLimit => ("time_limit", None),
+                    StopReason::Signal { name } => ("signal", Some(name)),
+                    StopReason::Exit => ("exit", None),
+                    StopReason::EventLimit => ("event_limit", None),
+                };
+                json!({
+                    "type": "finished",
+                    "reason": reason,
+                    "signal": signal,
+                    "elapsed_ms": elapsed.as_millis() as u64,
+                    "lost_events": lost_events,
+                })
+            }
         }
     }
 }
@@ -267,6 +331,7 @@ fn json_limits(limits: &Limits) -> Json {
         "duration_ms": limits.duration.as_millis() as u64,
         "map_entries": limits.map_entries,
         "max_map_memory": limits.max_map_memory,
+        "max_events": limits.max_events,
     })
 }
 
@@ -371,6 +436,7 @@ mod tests {
             duration: Duration::from_secs(30),
             map_entries: 4096,
             max_map_memory: 64 << 20,
+            max_events: 10_000,
         }
     }
 
@@ -382,6 +448,7 @@ mod tests {
                 name: "@".to_string(),
                 key_types: vec!["string[16]".to_string()],
             }],
+            formats: vec!["%s: %d\n".to_string()],
             limits: limits(),
             estimated_map_memory: 2048,
         }
@@ -402,7 +469,67 @@ mod tests {
         Message::Finished {
             reason,
             elapsed: Duration::from_millis(4210),
+            lost_events: 0,
         }
+    }
+
+    fn printf(comm: &[u8], n: i64) -> Message {
+        Message::Printf {
+            format: 0,
+            args: vec![Value::Str(comm.to_vec()), Value::Int(n)],
+        }
+    }
+
+    #[test]
+    fn prints_printf_events_and_why_the_run_stopped() {
+        let (out, status) = render(
+            Format::Human,
+            &[
+                started(),
+                printf(b"bash", -1),
+                printf(b"\x1b[2Jevil", 2),
+                Message::Printf {
+                    format: 9,
+                    args: vec![],
+                },
+                Message::Finished {
+                    reason: StopReason::EventLimit,
+                    elapsed: Duration::from_secs(1),
+                    lost_events: 3,
+                },
+            ],
+        );
+        assert_eq!(
+            out,
+            "bash: -1\n\\x1b[2Jevil: 2\n(an event with unknown format 9)\n"
+        );
+        assert!(status.ends_with(
+            "Lost 3 events because the ring buffer was full. Print less, or filter with a predicate.\n\
+             Stopped after 1.0s (printed 10000 events, the limit; raise it with --max-events).\n"
+        ), "{status}");
+        let (_, status) = render(Format::Human, &[started(), finished(StopReason::Exit)]);
+        assert!(
+            status.ends_with("(the script called exit()).\n"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn writes_printf_events_as_json() {
+        let (out, _) = render(
+            Format::Json,
+            &[started(), printf(b"bash", 7), finished(StopReason::Exit)],
+        );
+        let lines: Vec<Json> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            lines[1],
+            json!({"schema": 1, "type": "printf", "format": 0, "text": "bash: 7\n", "args": ["bash", 7]})
+        );
+        assert_eq!(lines[2]["reason"], "exit");
+        assert_eq!(lines[2]["lost_events"], 0);
     }
 
     fn render(format: Format, messages: &[Message]) -> (String, String) {
@@ -522,7 +649,8 @@ mod tests {
                 "type": "started",
                 "probes": ["tracepoint:raw_syscalls:sys_enter"],
                 "maps": [{"name": "@", "key_types": ["string[16]"]}],
-                "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864},
+                "formats": ["%s: %d\n"],
+                "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864, "max_events": 10000},
                 "estimated_map_memory": 2048,
             })
         );
@@ -541,7 +669,7 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "elapsed_ms": 4210})
+            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "elapsed_ms": 4210, "lost_events": 0})
         );
         assert!(out.lines().all(|line| line.starts_with("{\"schema\":1,")));
         assert!(!out.contains('\u{1b}'), "JSON escapes control characters");

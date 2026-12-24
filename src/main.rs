@@ -10,7 +10,7 @@ use creeprs::codegen::lower::{Compiled, DEFAULT_MAP_ENTRIES, compile};
 use creeprs::input::{ScriptInput, read_script};
 use creeprs::output::{CheckReport, Format, Output};
 use creeprs::protocol::{Limits, MapMeta};
-use creeprs::runtime::{self, MAX_DURATION, MapMemoryLimit, VerifierRejected};
+use creeprs::runtime::{self, DEFAULT_MAX_EVENTS, MAX_DURATION, MapMemoryLimit, VerifierRejected};
 use creeprs::syntax::diagnostic::{Code, ScriptError};
 use creeprs::syntax::parser::parse;
 use creeprs::syntax::span::Source;
@@ -70,6 +70,10 @@ struct LimitArgs {
     /// such as 64M or 1G
     #[arg(long, value_name = "SIZE", default_value = "64M", value_parser = parse_size)]
     max_map_memory: u64,
+    /// Stop after printing this many printf events
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_EVENTS,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    max_events: u64,
 }
 
 impl LimitArgs {
@@ -78,6 +82,7 @@ impl LimitArgs {
             duration: self.duration,
             map_entries: self.map_entries,
             max_map_memory: self.max_map_memory,
+            max_events: self.max_events,
         }
     }
 }
@@ -309,6 +314,7 @@ mod tests {
         assert_eq!(args.limits.duration, DEFAULT_DURATION);
         assert_eq!(args.limits.max_map_memory, DEFAULT_MAX_MAP_MEMORY);
         assert_eq!(args.limits.map_entries, DEFAULT_MAP_ENTRIES);
+        assert_eq!(args.limits.max_events, DEFAULT_MAX_EVENTS);
     }
 
     #[test]
