@@ -22,6 +22,7 @@ use crate::types::{
     BlockKind, Builtin, MapInfo, MapValue, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
     TypedStmt, operation_is_signed,
 };
+use std::time::Duration;
 
 /// How many entries each keyed map holds unless the user says otherwise. Hash
 /// maps are preallocated, so this is memory spent up front. See
@@ -80,6 +81,15 @@ pub struct Compiled {
     pub begin: Vec<TypedStmt>,
     /// The same for `END`, run after the probes are detached.
     pub end: Vec<TypedStmt>,
+    /// The `interval` blocks, which userspace runs on a timer for now.
+    pub intervals: Vec<Interval>,
+}
+
+/// An `interval` block to run every `period` while the probes are attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interval {
+    pub period: Duration,
+    pub stmts: Vec<TypedStmt>,
 }
 
 impl Compiled {
@@ -328,6 +338,17 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         ring,
         begin: userspace(BlockKind::Begin),
         end: userspace(BlockKind::End),
+        intervals: script
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::Interval { period } => Some(Interval {
+                    period,
+                    stmts: b.stmts.clone(),
+                }),
+                _ => None,
+            })
+            .collect(),
     })
 }
 

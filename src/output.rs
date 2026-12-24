@@ -39,6 +39,8 @@ pub enum Format {
 pub struct CheckReport<'a> {
     pub source: &'a str,
     pub probes: Vec<String>,
+    /// The period of each `interval` block.
+    pub intervals: Vec<Duration>,
     pub maps: Vec<MapMeta>,
     pub limits: Limits,
     pub estimated_map_memory: u64,
@@ -128,6 +130,7 @@ impl<'a> Output<'a> {
                 "type": "check",
                 "source": report.source,
                 "probes": report.probes,
+                "intervals_ms": report.intervals.iter().map(|d| d.as_millis() as u64).collect::<Vec<_>>(),
                 "maps": report.maps.iter().map(json_map_meta).collect::<Vec<_>>(),
                 "limits": json_limits(&report.limits),
                 "estimated_map_memory": report.estimated_map_memory,
@@ -140,6 +143,13 @@ impl<'a> Output<'a> {
         for probe in &report.probes {
             writeln!(self.out, "  {probe}")?;
         }
+        for period in &report.intervals {
+            writeln!(
+                self.out,
+                "  interval: every {} (in userspace)",
+                format_duration(*period)
+            )?;
+        }
         if !report.maps.is_empty() {
             writeln!(self.out, "maps:")?;
             for map in &report.maps {
@@ -149,7 +159,7 @@ impl<'a> Output<'a> {
         let limits = &report.limits;
         writeln!(
             self.out,
-            "limits: stop after {} or {} printf events, {} entries per map, {} of map memory",
+            "limits: stop after {} or {} printf and print events, {} entries per map, {} of map memory",
             format_duration(limits.duration),
             limits.max_events,
             limits.map_entries,

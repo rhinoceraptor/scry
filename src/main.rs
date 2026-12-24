@@ -70,7 +70,7 @@ struct LimitArgs {
     /// such as 64M or 1G
     #[arg(long, value_name = "SIZE", default_value = "64M", value_parser = parse_size)]
     max_map_memory: u64,
-    /// Stop after printing this many printf events
+    /// Stop after this many printf events and map prints
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_EVENTS,
           value_parser = clap::value_parser!(u64).range(1..))]
     max_events: u64,
@@ -187,6 +187,7 @@ fn check(args: &CommonArgs, output: &mut Output) -> Result<()> {
             format!("tracepoint:{category}:{name}")
         })
         .collect();
+    let intervals = compiled.intervals.iter().map(|i| i.period).collect();
     let maps = compiled
         .maps
         .iter()
@@ -199,6 +200,7 @@ fn check(args: &CommonArgs, output: &mut Output) -> Result<()> {
     output.check_report(&CheckReport {
         source: source.name(),
         probes,
+        intervals,
         maps,
         limits: args.limits.limits(),
         estimated_map_memory: compiled.object.estimated_memory(cpus),

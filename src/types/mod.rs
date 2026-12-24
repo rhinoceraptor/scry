@@ -8,6 +8,8 @@
 pub mod target;
 pub mod tracepoint;
 
+use std::time::Duration;
+
 use crate::format;
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
@@ -62,13 +64,23 @@ pub enum BlockKind {
     /// In userspace, after the probes are detached and before the maps are
     /// printed.
     End,
+    /// Every `period`, while the probes are attached.
+    Interval { period: Duration },
 }
 
 impl BlockKind {
+    /// Whether the block runs in userspace, which limits what it can use.
+    /// `BEGIN` and `END` always will. `interval` blocks do for now, but
+    /// could become kernel timers without changing what scripts mean.
     pub fn in_userspace(self) -> bool {
         self != BlockKind::Probe
     }
 }
+
+/// The shortest period an `interval` probe can have.
+pub const MIN_INTERVAL: Duration = Duration::from_millis(10);
+/// The longest, which is also the longest a run can last.
+pub const MAX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Where a block's program gets attached.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,7 +338,7 @@ const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 /// be told to read.
 pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
-const LATER_PROBES: [&str; 5] = ["interval", "kprobe", "kretprobe", "fentry", "fexit"];
+const LATER_PROBES: [&str; 4] = ["kprobe", "kretprobe", "fentry", "fexit"];
 
 /// The result of a successful check: the typed script, plus any warnings to
 /// show the user.
@@ -405,19 +417,70 @@ struct ProbeArgs {
     fields: Result<Vec<Field>, String>,
 }
 
-// `BEGIN` or `END` alone makes a userspace block. Mixing them with other
-// probes is an error the checker reports.
+// `BEGIN`, `END` or an `interval` probe alone makes a userspace block.
+// Mixing them with other probes is an error the checker reports. An
+// interval's period is filled in by `Checker::block`.
 fn block_kind(block: &ast::ProbeBlock) -> BlockKind {
     match block.probes[0].parts.as_slice() {
         [name] if name == "BEGIN" => BlockKind::Begin,
         [name] if name == "END" => BlockKind::End,
+        [name, ..] if name == "interval" => BlockKind::Interval {
+            period: Duration::ZERO,
+        },
         _ => BlockKind::Probe,
     }
 }
 
+// The period of `interval:s:N`, `interval:ms:N`, `interval:Ns` or
+// `interval:Nms`.
+fn interval_period(probe: &ast::Probe) -> Result<Duration, Diagnostic> {
+    let invalid = |message: String| {
+        Diagnostic::new(Code::InvalidProbe, probe.span, message)
+            .with_note("an interval looks like interval:s:1 or interval:100ms")
+    };
+    let (unit, count) = match probe.parts.as_slice() {
+        [_, unit, count] => (unit.as_str(), count.as_str()),
+        [_, spec] => {
+            let digits = spec
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(spec.len());
+            (&spec[digits..], &spec[..digits])
+        }
+        _ => {
+            return Err(invalid(format!(
+                "`{}` isn't a valid interval",
+                probe.parts.join(":")
+            )));
+        }
+    };
+    let count: u64 = count
+        .parse()
+        .map_err(|_| invalid(format!("`{count}` isn't a whole number")))?;
+    let period = match unit {
+        "s" => Duration::from_secs(count),
+        "ms" => Duration::from_millis(count),
+        _ => {
+            return Err(invalid(format!(
+                "unknown interval unit `{unit}`, expected `s` or `ms`"
+            )));
+        }
+    };
+    if !(MIN_INTERVAL..=MAX_INTERVAL).contains(&period) {
+        return Err(invalid(format!(
+            "an interval must be between {}ms and {}h",
+            MIN_INTERVAL.as_millis(),
+            MAX_INTERVAL.as_secs() / 3600
+        )));
+    }
+    Ok(period)
+}
+
 impl Checker<'_> {
     fn block(&mut self, block: &ast::ProbeBlock) -> Result<TypedBlock, Diagnostic> {
-        let kind = block_kind(block);
+        let mut kind = block_kind(block);
+        if let BlockKind::Interval { period } = &mut kind {
+            *period = interval_period(&block.probes[0])?;
+        }
         self.context = kind;
         self.probes.clear();
         self.vars.clear();
@@ -483,7 +546,7 @@ impl Checker<'_> {
         // the lexer, so it's safe to quote in messages.
         let spec = probe.parts.join(":");
         let kind = probe.parts[0].as_str();
-        if kind == "BEGIN" || kind == "END" {
+        if kind == "BEGIN" || kind == "END" || kind == "interval" {
             return Err(Diagnostic::new(
                 Code::InvalidProbe,
                 probe.span,
@@ -500,7 +563,7 @@ impl Checker<'_> {
                 (Code::InvalidProbe, format!("unknown probe type `{kind}`"))
             };
             return Err(Diagnostic::new(code, probe.span, message)
-                .with_note("this version supports tracepoint, BEGIN and END probes"));
+                .with_note("this version supports tracepoint, interval, BEGIN and END probes"));
         }
 
         let [_, category, name] = probe.parts.as_slice() else {
@@ -781,7 +844,7 @@ impl Checker<'_> {
         if !self.context.in_userspace() {
             return Err(unsupported(
                 span,
-                format!("`{action}()` can only be used in BEGIN and END blocks so far"),
+                format!("`{action}()` can only be used in BEGIN, END and interval blocks so far"),
             ));
         }
         let Some(index) = self.maps.iter().position(|m| &m.name == name) else {
@@ -876,7 +939,7 @@ impl Checker<'_> {
             return Err(Diagnostic::new(
                 Code::Unsupported,
                 span,
-                "`args` describes the traced event, so BEGIN and END blocks don't have it",
+                "`args` describes the traced event, so BEGIN, END and interval blocks don't have it",
             ));
         }
         let mut found: Option<Field> = None;
@@ -1241,7 +1304,7 @@ impl Checker<'_> {
                         Code::Unsupported,
                         expr.span,
                         format!(
-                            "`{name}` describes the traced event, so BEGIN and END blocks don't have it"
+                            "`{name}` describes the traced event, so BEGIN, END and interval blocks don't have it"
                         ),
                     ));
                 }
@@ -1668,7 +1731,14 @@ mod tests {
             ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
             ("tracepoint:raw_syscalls:sys_* { }", Code::UnsupportedProbe),
             ("kprobe:vfs_read { }", Code::UnsupportedProbe),
-            ("interval:s:1 { }", Code::UnsupportedProbe),
+            ("interval:s:0 { }", Code::InvalidProbe),
+            ("interval:h:1 { }", Code::InvalidProbe),
+            ("interval:5ms { }", Code::InvalidProbe),
+            ("interval:s { }", Code::InvalidProbe),
+            ("interval:s:x { }", Code::InvalidProbe),
+            ("interval:s:86401 { }", Code::InvalidProbe),
+            ("interval:s:1, tracepoint:a:b { }", Code::InvalidProbe),
+            ("interval:s:1 /1/ { }", Code::InvalidProbe),
             ("tracepint:a:b { }", Code::InvalidProbe),
         ] {
             let err = check_with(text, &target).expect_err(text);
@@ -1874,7 +1944,7 @@ mod tests {
             (
                 "BEGIN { printf(\"%d\", pid); }",
                 Code::Unsupported,
-                "BEGIN and END blocks don't have it",
+                "BEGIN, END and interval blocks don't have it",
             ),
             (
                 "BEGIN { @x = count(); }",
@@ -1906,7 +1976,7 @@ mod tests {
             (
                 &format!("{SYS_ENTER} {{ @n = count(); print(@n); }}"),
                 Code::Unsupported,
-                "only be used in BEGIN and END",
+                "only be used in BEGIN, END and interval",
             ),
         ] {
             let err = check_err(text);
@@ -1990,7 +2060,7 @@ mod tests {
             (
                 "BEGIN { printf(\"%d\", args.x); }",
                 Code::Unsupported,
-                "BEGIN and END blocks don't have it",
+                "BEGIN, END and interval blocks don't have it",
             ),
             (
                 "tracepoint:sched:sched_switch, tracepoint:sched:sched_process_exec { @[args.prev_pid] = count(); }",
@@ -2232,6 +2302,45 @@ mod tests {
             "{SYS_ENTER} {{ @x[1] = count(); }} END {{ delete(@x[1]); }}"
         ));
         assert_eq!(err.code, Code::Unsupported);
+    }
+
+    #[test]
+    fn checks_interval_probes() {
+        let script = check_ok(&format!(
+            "interval:s:2 {{ print(@n); clear(@n); }} interval:250ms {{ $x = 1; printf(\"%d\\n\", $x); }} interval:ms:10 {{ exit(); }} {SYS_ENTER} {{ @n = count(); }}"
+        ));
+        let periods: Vec<_> = script
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::Interval { period } => Some(period),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            periods,
+            [
+                Duration::from_secs(2),
+                Duration::from_millis(250),
+                Duration::from_millis(10)
+            ]
+        );
+        // Like BEGIN and END, interval blocks don't describe an event.
+        let err = check_err("interval:s:1 { printf(\"%d\", pid); }");
+        assert!(
+            err.message.contains("interval blocks don't have it"),
+            "{}",
+            err.message
+        );
+        let err = check_err("interval:s:1 { @x = count(); }");
+        assert_eq!(err.code, Code::Unsupported);
+        let err = check_err(&format!("{SYS_ENTER}, interval:s:1 {{ }}"));
+        assert_eq!(err.code, Code::InvalidProbe);
+        assert!(
+            err.message.contains("only probe in its block"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

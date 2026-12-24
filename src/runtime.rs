@@ -107,19 +107,28 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     };
     let started = Instant::now();
     let deadline = started + limits.duration;
+    // When each `interval` block runs next.
+    let mut next_runs: Vec<Instant> = compiled
+        .intervals
+        .iter()
+        .map(|interval| started + interval.period)
+        .collect();
     let begin = session.run_userspace(&compiled.begin, emit)?;
     let reason = match begin {
         Some(reason) => reason,
-        None => loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+        None => 'run: loop {
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
                 break StopReason::TimeLimit;
             }
-            let wait = if ring.is_some() {
-                remaining.min(POLL_INTERVAL)
-            } else {
-                remaining
-            };
+            let mut wait = remaining;
+            if ring.is_some() {
+                wait = wait.min(POLL_INTERVAL);
+            }
+            if let Some(next) = next_runs.iter().min() {
+                wait = wait.min(next.saturating_duration_since(now));
+            }
             if let Some(signal) = signals.wait(wait).context("waiting for signals failed")? {
                 break StopReason::Signal {
                     name: signals::name(signal).to_string(),
@@ -129,6 +138,20 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
                 && let Some(reason) = session.drain(ring, emit)
             {
                 break reason;
+            }
+            // Run the intervals that are due, in script order. Runs missed
+            // while we were busy are skipped rather than run back to back.
+            let now = Instant::now();
+            for (interval, next) in compiled.intervals.iter().zip(&mut next_runs) {
+                if *next > now {
+                    continue;
+                }
+                while *next <= now {
+                    *next += interval.period;
+                }
+                if let Some(reason) = session.run_userspace(&interval.stmts, emit)? {
+                    break 'run reason;
+                }
             }
         },
     };
@@ -220,7 +243,15 @@ impl Session<'_> {
                         return Ok(Some(reason));
                     }
                 }
-                TypedStmt::Print { map, .. } => emit(Message::Map(self.snapshot(map.0)?)),
+                TypedStmt::Print { map, .. } => {
+                    emit(Message::Map(self.snapshot(map.0)?));
+                    // A print counts toward the event limit like a printf,
+                    // so an interval that prints a map stays bounded.
+                    self.printed += 1;
+                    if self.printed >= self.limits.max_events {
+                        return Ok(Some(StopReason::EventLimit));
+                    }
+                }
                 TypedStmt::Clear { map, .. } => self.clear(map.0)?,
                 TypedStmt::Exit { .. } => return Ok(Some(StopReason::Exit)),
                 TypedStmt::Update { .. } | TypedStmt::Delete { .. } => {
@@ -922,6 +953,39 @@ mod tests {
             .collect();
         assert!(keys.len() > 1, "{keys:?}");
         assert!(!keys.contains(&&vec![Value::Int(getppid)]), "{keys:?}");
+    }
+
+    // Needs root. Runs interval blocks on their timers while the probes are
+    // attached, until one calls exit().
+    #[test]
+    #[ignore]
+    fn runs_interval_blocks() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "interval:ms:100 {{ $tick = 1; printf(\"%d\\n\", $tick); }}
+                 interval:ms:450 {{ print(@n); exit(); }}
+                 tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{ @n = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let messages = run_briefly_with(&compiled, &limits(Duration::from_secs(5)));
+        let (reason, elapsed, _) = finished(&messages);
+        assert_eq!(*reason, StopReason::Exit);
+        assert!(
+            Duration::from_millis(440) <= elapsed && elapsed < Duration::from_millis(1000),
+            "{elapsed:?}"
+        );
+        // Ticks at 100, 200, 300 and 400ms. Allow one fewer on a slow host.
+        let ticks = printfs(&messages).len();
+        assert!((3..=4).contains(&ticks), "{messages:?}");
+        // `print(@n)` from the interval, then `@n` again at the end.
+        let prints = snapshots(&messages)
+            .iter()
+            .filter(|s| s.name == "@n")
+            .count();
+        assert_eq!(prints, 2, "{messages:?}");
     }
 
     // Needs root. Reads char[16] and int arguments: when a thread is switched
