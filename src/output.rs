@@ -296,6 +296,10 @@ impl<'a> Output<'a> {
                 None => writeln!(self.out, "(an event with unknown format {format})"),
             },
             Message::Map(snapshot) => self.human_map(snapshot),
+            Message::Detaching { probes } => writeln!(
+                self.status,
+                "Detaching {probes} probes; the kernel takes a moment for each."
+            ),
             Message::Finished {
                 reason,
                 elapsed,
@@ -420,6 +424,10 @@ impl Output<'_> {
                 "format": format,
                 "text": self.render_printf(*format, args),
                 "args": args.iter().map(json_value).collect::<Vec<_>>(),
+            }),
+            Message::Detaching { probes } => json!({
+                "type": "detaching",
+                "probes": probes,
             }),
             Message::Map(snapshot) => {
                 let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
@@ -766,6 +774,21 @@ mod tests {
         assert!(
             status.ends_with("(the script called exit()).\n"),
             "{status}"
+        );
+    }
+
+    #[test]
+    fn says_when_detaching_takes_a_while() {
+        let detaching = Message::Detaching { probes: 358 };
+        let (_, status) = render(Format::Human, &[started(), detaching.clone()]);
+        assert!(
+            status.ends_with("Detaching 358 probes; the kernel takes a moment for each.\n"),
+            "{status}"
+        );
+        let (out, _) = render(Format::Json, &[detaching]);
+        assert_eq!(
+            out,
+            "{\"schema\":1,\"type\":\"detaching\",\"probes\":358}\n"
         );
     }
 

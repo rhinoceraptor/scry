@@ -39,6 +39,9 @@ pub enum Message {
     /// A `printf` ran in the kernel. `format` indexes the formats in
     /// [`Message::Started`], and there is one value per conversion.
     Printf { format: u32, args: Vec<Value> },
+    /// The probes are being detached, which takes the kernel a moment for
+    /// each. Only sent when there are enough of them for the wait to show.
+    Detaching { probes: u32 },
     /// A map's contents after the probes were detached.
     Map(MapSnapshot),
     /// The run is over.

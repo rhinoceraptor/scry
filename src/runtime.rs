@@ -31,6 +31,9 @@ pub const DEFAULT_MAX_MAP_MEMORY: u64 = 64 << 20;
 /// How many `printf` events a run prints, unless the user says otherwise,
 /// before it stops.
 pub const DEFAULT_MAX_EVENTS: u64 = 10_000;
+/// From how many probes a run says that it is detaching them.
+const DETACH_NOTICE_PROBES: usize = 20;
+
 /// The most probes a script may attach to unless `--max-probes` says more.
 pub const DEFAULT_MAX_PROBES: u32 = 100;
 
@@ -164,7 +167,20 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     };
     let elapsed = started.elapsed();
 
-    // Detach and unload the programs. The maps live on in `session`.
+    // Detach and unload the programs. The maps live on in `session`. The
+    // kernel takes about 50ms per tracepoint, one at a time, so say why
+    // there's a wait when there are many.
+    let probes = compiled
+        .object
+        .programs
+        .iter()
+        .map(|p| p.attach.len())
+        .sum::<usize>();
+    if probes >= DETACH_NOTICE_PROBES {
+        emit(Message::Detaching {
+            probes: probes as u32,
+        });
+    }
     drop(ebpf);
 
     // Print what was sent before the probes were detached, unless the script
@@ -791,6 +807,7 @@ mod tests {
             .iter()
             .map(|m| match m {
                 Message::Started { .. } => "started".to_string(),
+                Message::Detaching { .. } => "detaching".to_string(),
                 Message::Printf { format, .. } => format!("printf {format}"),
                 Message::Map(snapshot) => format!("map {}", snapshot.name),
                 Message::Finished { .. } => "finished".to_string(),
