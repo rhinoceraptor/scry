@@ -1,0 +1,7 @@
+// Which open system calls each process uses: open, openat, openat2 and the
+// rest. The wildcard attaches to every sys_enter_open* tracepoint, and
+// `probe` names the one that fired.
+
+tracepoint:syscalls:sys_enter_open* {
+    @[probe, comm] = count();
+}

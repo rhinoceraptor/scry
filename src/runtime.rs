@@ -1046,7 +1046,7 @@ mod tests {
 
     // The scripts in examples/, built into the test binary so the root tests
     // can load them inside a VM that has no copy of the source.
-    const EXAMPLES: [(&str, &str); 15] = [
+    const EXAMPLES: [(&str, &str); 16] = [
         ("block-io", include_str!("../examples/block-io.trace")),
         (
             "context-switches",
@@ -1057,6 +1057,7 @@ mod tests {
             "failed-opens",
             include_str!("../examples/failed-opens.trace"),
         ),
+        ("open-calls", include_str!("../examples/open-calls.trace")),
         (
             "open-processes",
             include_str!("../examples/open-processes.trace"),

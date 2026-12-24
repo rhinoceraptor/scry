@@ -321,21 +321,31 @@ pub enum Builtin {
     Tid,
     /// The thread's name, up to 16 bytes.
     Comm,
+    /// The probe that fired, as the script would name it, such as
+    /// `tracepoint:sched:sched_switch`. The checker replaces it with a
+    /// string constant, splitting a block with several probes into one per
+    /// probe, so later stages never see it.
+    Probe,
 }
+
+/// The length of `probe`'s string type, NUL included. Real tracepoint names
+/// are at most about 60 bytes; longer ones are refused.
+pub const PROBE_LEN: usize = 64;
 
 /// The length of `comm`, the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
 
-const BUILTINS: [(&str, Builtin, Type); 3] = [
+const BUILTINS: [(&str, Builtin, Type); 4] = [
     ("pid", Builtin::Pid, Type::U64),
     ("tid", Builtin::Tid, Type::U64),
     ("comm", Builtin::Comm, Type::Str { len: COMM_LEN }),
+    ("probe", Builtin::Probe, Type::Str { len: PROBE_LEN }),
 ];
 
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
-const LATER_BUILTINS: [&str; 9] = [
-    "uid", "gid", "nsecs", "cpu", "retval", "probe", "func", "kstack", "ustack",
+const LATER_BUILTINS: [&str; 8] = [
+    "uid", "gid", "nsecs", "cpu", "retval", "func", "kstack", "ustack",
 ];
 // Functions that are statements of their own, and give no value.
 const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
@@ -402,15 +412,16 @@ pub fn check(
     };
     // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
     // a map that a later probe creates.
-    let mut blocks: Vec<Option<TypedBlock>> = vec![None; script.probes.len()];
+    let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; script.probes.len()];
     for userspace in [false, true] {
         for (index, block) in script.probes.iter().enumerate() {
             if block_kind(block).in_userspace() == userspace {
-                blocks[index] = Some(checker.block(block)?);
+                let typed = checker.block(block)?;
+                blocks[index] = Some(split_by_probe(typed, block)?);
             }
         }
     }
-    let blocks = blocks.into_iter().map(Option::unwrap).collect();
+    let blocks = blocks.into_iter().flat_map(Option::unwrap).collect();
     Ok(Checked {
         script: TypedScript {
             blocks,
@@ -419,6 +430,94 @@ pub fn check(
         },
         warnings: checker.warnings,
     })
+}
+
+// Replaces `probe` in a block with the name of its probe. A kernel block
+// with several probes that uses `probe` becomes one block per probe.
+fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedBlock>, Diagnostic> {
+    let mut uses_probe = false;
+    let mut block = block;
+    for_each_expr(&mut block, &mut |expr| {
+        uses_probe |= expr.kind == TypedExprKind::Builtin(Builtin::Probe);
+    });
+    if !uses_probe {
+        return Ok(vec![block]);
+    }
+    let named = |name: String, mut block: TypedBlock| {
+        if name.len() >= PROBE_LEN {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                block.span,
+                format!(
+                    "`probe` can't hold `{name}`, which is over {} bytes",
+                    PROBE_LEN - 1
+                ),
+            ));
+        }
+        for_each_expr(&mut block, &mut |expr| {
+            if expr.kind == TypedExprKind::Builtin(Builtin::Probe) {
+                expr.kind = TypedExprKind::Str(name.as_bytes().to_vec());
+            }
+        });
+        Ok(block)
+    };
+    if block.kind.in_userspace() {
+        // As written: `BEGIN`, `END` or `interval:s:1`.
+        let name = ast.probes[0].parts.join(":");
+        return Ok(vec![named(name, block)?]);
+    }
+    let attach = std::mem::take(&mut block.attach);
+    attach
+        .into_iter()
+        .map(|point| {
+            let AttachPoint::Tracepoint { category, name, .. } = &point;
+            let full = format!("tracepoint:{category}:{name}");
+            named(
+                full,
+                TypedBlock {
+                    attach: vec![point],
+                    ..block.clone()
+                },
+            )
+        })
+        .collect()
+}
+
+// Calls `f` on every expression in a block, outer ones first.
+fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
+    fn walk(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
+        f(expr);
+        match &mut expr.kind {
+            TypedExprKind::ReadStr { ptr, .. } => walk(ptr, f),
+            TypedExprKind::Unary { operand, .. } => walk(operand, f),
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                walk(lhs, f);
+                walk(rhs, f);
+            }
+            TypedExprKind::Int(_)
+            | TypedExprKind::Str(_)
+            | TypedExprKind::Builtin(_)
+            | TypedExprKind::Arg { .. }
+            | TypedExprKind::CharArrayArg { .. }
+            | TypedExprKind::Var(_) => {}
+        }
+    }
+    if let Some(predicate) = &mut block.predicate {
+        walk(predicate, f);
+    }
+    for stmt in &mut block.stmts {
+        match stmt {
+            TypedStmt::Update { keys, value, .. } => {
+                keys.iter_mut()
+                    .chain(value.iter_mut())
+                    .for_each(|e| walk(e, f));
+            }
+            TypedStmt::Delete { keys, .. } => keys.iter_mut().for_each(|e| walk(e, f)),
+            TypedStmt::Let { value, .. } => walk(value, f),
+            TypedStmt::Printf { args, .. } => args.iter_mut().for_each(|e| walk(e, f)),
+            TypedStmt::Exit { .. } | TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {}
+        }
+    }
 }
 
 struct Checker<'a> {
@@ -1404,9 +1503,9 @@ impl Checker<'_> {
                         expr.span,
                         format!("unknown name `{name}`"),
                     )
-                    .with_note("the builtins are pid, tid and comm"));
+                    .with_note("the builtins are pid, tid, comm and probe"));
                 };
-                if self.context.in_userspace() {
+                if self.context.in_userspace() && builtin != Builtin::Probe {
                     return Err(Diagnostic::new(
                         Code::Unsupported,
                         expr.span,
@@ -1946,6 +2045,57 @@ mod tests {
         // An argument every match has, at the same place.
         let script = check_ok("tracepoint:s*:sys_enter_open* { @[args.dfd] = count(); }");
         assert_eq!(attached(&script), ["syscalls:sys_enter_openat"]);
+    }
+
+    #[test]
+    fn names_the_probe_that_fired() {
+        let script = check_ok(
+            r#"tracepoint:sched:sched_s*, tracepoint:sched:sched_wakeup { @[probe] = count(); }
+               tracepoint:raw_syscalls:sys_enter /probe != "x"/ { @[probe] = count(); }
+               BEGIN { printf("%s\n", probe); }"#,
+        );
+        let probes: Vec<_> = script
+            .blocks
+            .iter()
+            .map(|block| {
+                let attach = block.attach.len();
+                let name = match &block.stmts[0] {
+                    TypedStmt::Update { keys, .. } => &keys[0],
+                    TypedStmt::Printf { args, .. } => &args[0],
+                    other => panic!("{other:?}"),
+                };
+                let TypedExprKind::Str(bytes) = &name.kind else {
+                    panic!("{name:?}");
+                };
+                assert_eq!(name.ty, Type::Str { len: PROBE_LEN });
+                (attach, String::from_utf8(bytes.clone()).unwrap())
+            })
+            .collect();
+        assert_eq!(
+            probes,
+            [
+                (1, "tracepoint:sched:sched_switch".to_string()),
+                (1, "tracepoint:sched:sched_wakeup".to_string()),
+                (1, "tracepoint:raw_syscalls:sys_enter".to_string()),
+                (0, "BEGIN".to_string()),
+            ]
+        );
+        // One map, keyed the same way from every block.
+        assert_eq!(script.maps.len(), 1);
+        // The predicate's `probe` was replaced too.
+        let Some(predicate) = &script.blocks[2].predicate else {
+            panic!()
+        };
+        let TypedExprKind::Binary { lhs, .. } = &predicate.kind else {
+            panic!("{predicate:?}")
+        };
+        assert_eq!(
+            lhs.kind,
+            TypedExprKind::Str(b"tracepoint:raw_syscalls:sys_enter".to_vec())
+        );
+        // A block that doesn't use `probe` isn't split.
+        let script = check_ok("tracepoint:sched:* { @[comm] = count(); }");
+        assert_eq!(script.blocks.len(), 1);
     }
 
     #[test]

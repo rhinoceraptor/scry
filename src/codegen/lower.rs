@@ -1158,6 +1158,9 @@ impl Lower<'_> {
             | TypedExprKind::ReadStr { .. } => {
                 unreachable!("the type checker keeps strings out of integer expressions")
             }
+            TypedExprKind::Builtin(Builtin::Probe) => {
+                unreachable!("the type checker replaces `probe` with its name")
+            }
             TypedExprKind::Unary { op, operand } => {
                 self.expr(operand)?;
                 match op {

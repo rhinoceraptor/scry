@@ -21,6 +21,7 @@ are printed when it stops. Scripts that print each event stop after
 | `syscalls-by-process` | System calls by process name |
 | `syscalls-per-second` | The same, printed and cleared every second, for ten seconds (`interval`, `print`, `clear`, `exit`) |
 | `opens` | Every file opened with `openat`, with the process (`printf`, `str`) |
+| `open-calls` | Which open system calls each process uses (a wildcard probe, `probe`) |
 | `path-opened` | Who opens `/etc/passwd` (string comparison in a predicate) |
 | `failed-opens` | Failed opens by process and errno |
 | `execs` | Programs as they start |
@@ -36,8 +37,13 @@ are printed when it stops. Scripts that print each event stop after
 
 A few things to know:
 
-- Tracing a busy probe with no predicate, such as `raw_syscalls:sys_enter`,
-  also traces creeprs itself and your SSH session.
+- creeprs leaves itself out of what it traces, and over SSH the session that
+  started it too, so tracing a busy probe doesn't mostly show creeprs's own
+  output. It says which processes it left out; `--include-self` traces them.
+- A wildcard such as `tracepoint:syscalls:sys_enter_open*` attaches to every
+  match (`creeprs probes` shows what it matches). A script may attach to 100
+  probes unless `--max-probes` allows more. Detaching takes the kernel a
+  moment per probe, so a run with hundreds of them takes a while to stop.
 - `str()` of a user pointer read when a system call starts can come back
   empty if the page hasn't been touched yet. You'll see the odd blank path
   in `opens`.
