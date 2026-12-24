@@ -50,6 +50,9 @@ pub struct MapMeta {
     pub name: String,
     /// One per key part, such as `int` or `string[16]`.
     pub key_types: Vec<String>,
+    /// What the values hold, as written in a script: `count()`, `sum(int)`,
+    /// `min(uint)` and so on.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,12 +64,43 @@ pub struct MapSnapshot {
     pub failed_updates: u64,
 }
 
-/// One key and its count, summed across CPUs.
+/// One key and its value, merged across CPUs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapEntry {
     /// One value per key part. Empty for a map with no key.
     pub key: Vec<Value>,
-    pub count: u64,
+    pub value: Aggregate,
+}
+
+/// A map value. Every entry of a map has the same kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Aggregate {
+    Count(u64),
+    Sum(Value),
+    Min(Value),
+    Max(Value),
+    /// The mean, rounded toward zero, and how many values it is over.
+    Avg {
+        average: Value,
+        count: u64,
+    },
+}
+
+impl Aggregate {
+    /// The number to sort entries by.
+    pub fn magnitude(&self) -> i128 {
+        let value = match self {
+            Aggregate::Count(n) => return i128::from(*n),
+            Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) => v,
+            Aggregate::Avg { average, .. } => average,
+        };
+        match value {
+            Value::Int(n) => i128::from(*n),
+            Value::Uint(n) => i128::from(*n),
+            Value::Str(_) => 0,
+        }
+    }
 }
 
 /// A value read from the kernel. Strings are raw bytes: they come from

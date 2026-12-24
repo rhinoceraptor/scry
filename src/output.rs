@@ -12,7 +12,9 @@ use std::time::Duration;
 use serde_json::{Value as Json, json};
 
 use crate::format;
-use crate::protocol::{Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value};
+use crate::protocol::{
+    Aggregate, Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value,
+};
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
 use crate::syntax::span::Source;
@@ -141,7 +143,7 @@ impl<'a> Output<'a> {
         if !report.maps.is_empty() {
             writeln!(self.out, "maps:")?;
             for map in &report.maps {
-                writeln!(self.out, "  {} = count()", describe_map(map))?;
+                writeln!(self.out, "  {} = {}", describe_map(map), map.value)?;
             }
         }
         let limits = &report.limits;
@@ -226,24 +228,26 @@ impl<'a> Output<'a> {
         if entries.is_empty() {
             writeln!(self.out, "{}: (empty)", snapshot.name)?;
         }
-        // Largest counts last, where they stay on screen. Ties are ordered by
+        // Largest values last, where they stay on screen. Ties are ordered by
         // key so the output is stable.
-        entries.sort_by(|a, b| a.count.cmp(&b.count).then_with(|| a.key.cmp(&b.key)));
+        entries.sort_by(|a, b| {
+            (a.value.magnitude().cmp(&b.value.magnitude())).then_with(|| a.key.cmp(&b.key))
+        });
         let hidden = entries.len().saturating_sub(MAX_PRINTED_ENTRIES);
         if hidden > 0 {
             writeln!(
                 self.out,
-                "{}: {hidden} entries with smaller counts not shown",
+                "{}: {hidden} entries with smaller values not shown",
                 snapshot.name
             )?;
         }
         for entry in &entries[hidden..] {
-            writeln!(
-                self.out,
-                "{}: {}",
-                entry_name(&snapshot.name, entry),
-                entry.count
-            )?;
+            let value = match &entry.value {
+                Aggregate::Count(n) => n.to_string(),
+                Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) => value_text(v),
+                Aggregate::Avg { average, .. } => value_text(average),
+            };
+            writeln!(self.out, "{}: {value}", entry_name(&snapshot.name, entry))?;
         }
         if snapshot.failed_updates > 0 {
             writeln!(
@@ -295,14 +299,13 @@ impl Output<'_> {
             }),
             Message::Map(snapshot) => {
                 let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
-                entries.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+                entries.sort_by(|a, b| {
+                    (b.value.magnitude().cmp(&a.value.magnitude())).then_with(|| a.key.cmp(&b.key))
+                });
                 json!({
                     "type": "map",
                     "name": snapshot.name,
-                    "entries": entries.iter().map(|e| json!({
-                        "key": e.key.iter().map(json_value).collect::<Vec<_>>(),
-                        "count": e.count,
-                    })).collect::<Vec<_>>(),
+                    "entries": entries.iter().map(|e| json_entry(e)).collect::<Vec<_>>(),
                     "failed_updates": snapshot.failed_updates,
                 })
             }
@@ -330,7 +333,22 @@ impl Output<'_> {
 }
 
 fn json_map_meta(map: &MapMeta) -> Json {
-    json!({ "name": map.name, "key_types": map.key_types })
+    json!({ "name": map.name, "key_types": map.key_types, "value": map.value })
+}
+
+// An entry's key, and its value under the aggregate's name: `"count": 3`,
+// `"sum": -4`, or `"avg": 2, "count": 5`.
+fn json_entry(entry: &MapEntry) -> Json {
+    let key = entry.key.iter().map(json_value).collect::<Vec<_>>();
+    match &entry.value {
+        Aggregate::Count(n) => json!({ "key": key, "count": n }),
+        Aggregate::Sum(v) => json!({ "key": key, "sum": json_value(v) }),
+        Aggregate::Min(v) => json!({ "key": key, "min": json_value(v) }),
+        Aggregate::Max(v) => json!({ "key": key, "max": json_value(v) }),
+        Aggregate::Avg { average, count } => {
+            json!({ "key": key, "avg": json_value(average), "count": count })
+        }
+    }
 }
 
 fn json_limits(limits: &Limits) -> Json {
@@ -356,6 +374,15 @@ fn describe_map(map: &MapMeta) -> String {
         map.name.clone()
     } else {
         format!("{}[{}]", map.name, map.key_types.join(", "))
+    }
+}
+
+// An integer value as text. Strings don't appear as map values.
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::Int(n) => n.to_string(),
+        Value::Uint(n) => n.to_string(),
+        Value::Str(bytes) => escape(bytes),
     }
 }
 
@@ -454,6 +481,7 @@ mod tests {
             maps: vec![MapMeta {
                 name: "@".to_string(),
                 key_types: vec!["string[16]".to_string()],
+                value: "count()".to_string(),
             }],
             formats: vec!["%s: %d\n".to_string()],
             limits: limits(),
@@ -466,7 +494,10 @@ mod tests {
             name: "@".to_string(),
             entries: entries
                 .into_iter()
-                .map(|(key, count)| MapEntry { key, count })
+                .map(|(key, count)| MapEntry {
+                    key,
+                    value: Aggregate::Count(count),
+                })
                 .collect(),
             failed_updates,
         })
@@ -584,7 +615,7 @@ mod tests {
                     name: "@total".to_string(),
                     entries: vec![MapEntry {
                         key: Vec::new(),
-                        count: 7,
+                        value: Aggregate::Count(7),
                     }],
                     failed_updates: 0,
                 }),
@@ -614,7 +645,7 @@ mod tests {
             .collect();
         let (out, _) = render(Format::Human, &[snapshot(entries, 0)]);
         let lines: Vec<_> = out.lines().collect();
-        assert_eq!(lines[0], "@: 5 entries with smaller counts not shown");
+        assert_eq!(lines[0], "@: 5 entries with smaller values not shown");
         assert_eq!(lines[1], "@[5]: 5");
         assert_eq!(lines[MAX_PRINTED_ENTRIES], "@[1004]: 1004");
     }
@@ -655,7 +686,7 @@ mod tests {
                 "schema": 1,
                 "type": "started",
                 "probes": ["tracepoint:raw_syscalls:sys_enter"],
-                "maps": [{"name": "@", "key_types": ["string[16]"]}],
+                "maps": [{"name": "@", "key_types": ["string[16]"], "value": "count()"}],
                 "formats": ["%s: %d\n"],
                 "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864, "max_events": 10000},
                 "estimated_map_memory": 2048,

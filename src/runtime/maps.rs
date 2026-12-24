@@ -1,0 +1,271 @@
+//! Reading and clearing the script's maps from userspace.
+//!
+//! aya's typed maps need key and value types whose sizes are known at
+//! compile time, but a script's key and value sizes are only known when it
+//! is compiled. aya implements its `Pod` trait for arrays, so the code here
+//! picks the array type that matches each map's sizes.
+
+use anyhow::Result;
+use aya::Pod;
+use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues};
+
+use crate::codegen::lower::{CompiledMap, KeyLayout, MAX_KEY_SIZE, value_size};
+use crate::protocol::{Aggregate, MapEntry, Value};
+use crate::types::{MapValue, Type};
+
+/// One CPU's value: one `u64`, or two for `min`, `max` and `avg`.
+trait Slot: Pod {
+    fn words(&self) -> [u64; 2];
+}
+
+impl Slot for u64 {
+    fn words(&self) -> [u64; 2] {
+        [*self, 0]
+    }
+}
+
+impl Slot for [u64; 2] {
+    fn words(&self) -> [u64; 2] {
+        *self
+    }
+}
+
+// Each key and its per-CPU values.
+type Raw = Vec<(Vec<u8>, Vec<[u64; 2]>)>;
+
+// Calls `$f::<N, V>($arg)`, with N the map's key size and V its value type.
+macro_rules! dispatch {
+    ($compiled:expr, $f:ident, $arg:expr) => {
+        dispatch!(@sizes $compiled, $f, $arg; 8 16 24 32 40 48 56 64 72 80 88 96 104 112 120 128)
+    };
+    (@sizes $compiled:expr, $f:ident, $arg:expr; $($size:literal)*) => {
+        match ($compiled.key.size, value_size($compiled.info.value) == 16) {
+            $(($size, false) => $f::<$size, u64>($arg),
+              ($size, true) => $f::<$size, [u64; 2]>($arg),)*
+            (size, _) => unreachable!("key size {size} isn't a multiple of 8 up to {MAX_KEY_SIZE}"),
+        }
+    };
+}
+
+/// Reads every entry of a map and merges each across CPUs.
+pub fn read_map(compiled: &CompiledMap, map: &Map) -> Result<Vec<MapEntry>> {
+    let raw = if compiled.key.fields.is_empty() {
+        if value_size(compiled.info.value) == 16 {
+            read_array::<[u64; 2]>(map)?
+        } else {
+            read_array::<u64>(map)?
+        }
+    } else {
+        dispatch!(compiled, read_hash, map)?
+    };
+    Ok(raw
+        .into_iter()
+        .filter_map(|(key, cpus)| {
+            Some(MapEntry {
+                key: decode_key(&compiled.key, &key),
+                value: merge(compiled.info.value, &cpus)?,
+            })
+        })
+        .collect())
+}
+
+/// Removes every entry of a map. A map with no key is a one-entry array,
+/// which is zeroed instead.
+pub fn clear_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
+    if compiled.key.fields.is_empty() {
+        if value_size(compiled.info.value) == 16 {
+            zero_array::<[u64; 2]>(map, 0, cpus)
+        } else {
+            zero_array::<u64>(map, 0, cpus)
+        }
+    } else {
+        dispatch!(compiled, clear_hash, map)
+    }
+}
+
+/// Zeroes entry `index` of a per-CPU array of `V`.
+fn zero_array<V: Slot + Default + Clone>(map: &mut Map, index: u32, cpus: usize) -> Result<()> {
+    let mut array: PerCpuArray<&mut MapData, V> = map.try_into()?;
+    array.set(index, PerCpuValues::try_from(vec![V::default(); cpus])?, 0)?;
+    Ok(())
+}
+
+/// Zeroes one slot of the errors map.
+pub fn zero_counter(map: &mut Map, index: u32, cpus: usize) -> Result<()> {
+    zero_array::<u64>(map, index, cpus)
+}
+
+/// Sums one slot of the errors map across CPUs.
+pub fn read_counter(map: &Map, index: u32) -> Result<u64> {
+    let array: PerCpuArray<&MapData, u64> = map.try_into()?;
+    Ok(sum(&array.get(&index, 0)?))
+}
+
+fn read_array<V: Slot>(map: &Map) -> Result<Raw> {
+    let array: PerCpuArray<&MapData, V> = map.try_into()?;
+    let values = array.get(&0, 0)?;
+    Ok(vec![(Vec::new(), values.iter().map(Slot::words).collect())])
+}
+
+fn read_hash<const N: usize, V: Slot>(map: &Map) -> Result<Raw> {
+    let hash: PerCpuHashMap<&MapData, [u8; N], V> = map.try_into()?;
+    hash.iter()
+        .map(|entry| {
+            let (key, values) = entry?;
+            Ok((key.to_vec(), values.iter().map(Slot::words).collect()))
+        })
+        .collect()
+}
+
+fn clear_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
+    let mut hash: PerCpuHashMap<&mut MapData, [u8; N], V> = map.try_into()?;
+    // Collect the keys first: removing while iterating could skip some.
+    let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
+    for key in keys {
+        // A key can't vanish under us, since only we remove keys.
+        hash.remove(&key)?;
+    }
+    Ok(())
+}
+
+/// Merges one entry's per-CPU values. Returns `None` for an entry with
+/// nothing in it: a `min` or `max` no CPU has set, or an `avg` of nothing.
+fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
+    let int = |n: u64, signed: bool| {
+        if signed {
+            Value::Int(n as i64)
+        } else {
+            Value::Uint(n)
+        }
+    };
+    let total = |word: usize| cpus.iter().fold(0u64, |t, v| t.wrapping_add(v[word]));
+    Some(match value {
+        MapValue::Count => Aggregate::Count(cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]))),
+        MapValue::Sum { signed } => Aggregate::Sum(int(total(0), signed)),
+        MapValue::Min { signed } | MapValue::Max { signed } => {
+            let set = cpus.iter().filter(|v| v[1] != 0).map(|v| v[0]);
+            let best = match (value, signed) {
+                (MapValue::Min { .. }, false) => set.min(),
+                (MapValue::Min { .. }, true) => set.map(|n| n as i64).min().map(|n| n as u64),
+                (_, false) => set.max(),
+                (_, true) => set.map(|n| n as i64).max().map(|n| n as u64),
+            }?;
+            if let MapValue::Min { .. } = value {
+                Aggregate::Min(int(best, signed))
+            } else {
+                Aggregate::Max(int(best, signed))
+            }
+        }
+        MapValue::Avg { signed } => {
+            let (sum, count) = (total(0), total(1));
+            if count == 0 {
+                return None;
+            }
+            let average = if signed {
+                (sum as i64).wrapping_div(count as i64) as u64
+            } else {
+                sum / count
+            };
+            Aggregate::Avg {
+                average: int(average, signed),
+                count,
+            }
+        }
+    })
+}
+
+pub fn sum(values: &[u64]) -> u64 {
+    values.iter().fold(0, |sum, n| sum.saturating_add(*n))
+}
+
+/// Splits key or record bytes into values, as laid out by `layout`.
+pub fn decode_key(layout: &KeyLayout, bytes: &[u8]) -> Vec<Value> {
+    layout
+        .fields
+        .iter()
+        .map(|&(ty, offset)| {
+            let offset = offset as usize;
+            match ty {
+                Type::Int { signed } => {
+                    let mut int = [0; 8];
+                    int.copy_from_slice(&bytes[offset..offset + 8]);
+                    if signed {
+                        Value::Int(i64::from_le_bytes(int))
+                    } else {
+                        Value::Uint(u64::from_le_bytes(int))
+                    }
+                }
+                Type::Str { len } => {
+                    let field = &bytes[offset..offset + len];
+                    let end = field.iter().position(|&b| b == 0).unwrap_or(len);
+                    Value::Str(field[..end].to_vec())
+                }
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_keys() {
+        let layout = KeyLayout::new(&[Type::U64, Type::Str { len: 16 }, Type::I64]);
+        let mut bytes = vec![0; 32];
+        bytes[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[8..12].copy_from_slice(b"bash");
+        bytes[24..].copy_from_slice(&(-2i64).to_le_bytes());
+        assert_eq!(
+            decode_key(&layout, &bytes),
+            [
+                Value::Uint(u64::MAX),
+                Value::Str(b"bash".to_vec()),
+                Value::Int(-2)
+            ]
+        );
+        bytes[8..24].copy_from_slice(b"sixteen-byte-nam");
+        assert_eq!(
+            decode_key(&layout, &bytes)[1],
+            Value::Str(b"sixteen-byte-nam".to_vec())
+        );
+    }
+
+    #[test]
+    fn merges_values_across_cpus() {
+        let neg = |n: i64| n as u64;
+        let cpus = [[5, 1], [0, 0], [neg(-3), 1]];
+        assert_eq!(
+            merge(MapValue::Count, &[[2, 0], [u64::MAX, 0]]),
+            Some(Aggregate::Count(u64::MAX))
+        );
+        assert_eq!(
+            merge(MapValue::Sum { signed: true }, &cpus),
+            Some(Aggregate::Sum(Value::Int(2)))
+        );
+        // The CPU that never set a value is left out, so 0 doesn't win.
+        assert_eq!(
+            merge(MapValue::Min { signed: true }, &cpus),
+            Some(Aggregate::Min(Value::Int(-3)))
+        );
+        assert_eq!(
+            merge(MapValue::Max { signed: true }, &cpus),
+            Some(Aggregate::Max(Value::Int(5)))
+        );
+        assert_eq!(
+            merge(MapValue::Min { signed: false }, &cpus),
+            Some(Aggregate::Min(Value::Uint(5)))
+        );
+        assert_eq!(merge(MapValue::Max { signed: false }, &[[0, 0]]), None);
+        // avg: (10 + -17) / (2 + 1), rounded toward zero.
+        let avg = [[10, 2], [neg(-17), 1]];
+        assert_eq!(
+            merge(MapValue::Avg { signed: true }, &avg),
+            Some(Aggregate::Avg {
+                average: Value::Int(-2),
+                count: 3
+            })
+        );
+        assert_eq!(merge(MapValue::Avg { signed: false }, &[[0, 0]]), None);
+    }
+}

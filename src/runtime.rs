@@ -3,6 +3,7 @@
 //! The runtime never prints. It reports through [`protocol::Message`]s, so the
 //! same code can serve a local terminal and, later, a remote agent.
 
+mod maps;
 mod signals;
 
 use std::fmt;
@@ -10,19 +11,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use aya::Ebpf;
-use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues, RingBuf};
+use aya::maps::{Map, MapData, RingBuf};
 use aya::programs::{ProgramError, TracePoint};
 use aya::util::nr_cpus;
 
 use crate::codegen::Program;
 use crate::codegen::lower::{
-    Compiled, CompiledFormat, CompiledMap, KeyLayout, MAX_KEY_SIZE, RECORD_EXIT,
-    RECORD_HEADER_SIZE, RECORD_PRINTF,
+    Compiled, CompiledFormat, RECORD_EXIT, RECORD_HEADER_SIZE, RECORD_PRINTF,
 };
 use crate::elf::build_object;
-use crate::protocol::{self, Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value};
+use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::syntax::span::Span;
-use crate::types::{AttachPoint, Type, TypedStmt, evaluate};
+use crate::types::{AttachPoint, TypedStmt, evaluate};
 use signals::StopSignals;
 
 /// How long a run lasts unless the user says otherwise.
@@ -88,6 +88,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
             .map(|m| MapMeta {
                 name: m.info.display_name(),
                 key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
+                value: m.info.value.name(),
             })
             .collect(),
         formats: compiled.formats.iter().map(|f| f.text.clone()).collect(),
@@ -149,7 +150,14 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     // skipped, as is one no probe ever updated.
     for index in 0..compiled.maps.len() {
         let snapshot = session.snapshot(index)?;
-        let empty = snapshot.entries.iter().all(|e| e.count == 0);
+        // A map with no key always has its one entry, so a zero count or sum
+        // there means nothing was recorded.
+        let empty = snapshot.entries.iter().all(|e| {
+            matches!(
+                e.value,
+                Aggregate::Count(0) | Aggregate::Sum(Value::Int(0) | Value::Uint(0))
+            )
+        });
         if !empty || snapshot.failed_updates > 0 {
             emit(Message::Map(snapshot));
         }
@@ -206,7 +214,7 @@ impl Session<'_> {
                 TypedStmt::Print { map, .. } => emit(Message::Map(self.snapshot(map.0)?)),
                 TypedStmt::Clear { map, .. } => self.clear(map.0)?,
                 TypedStmt::Exit { .. } => return Ok(Some(StopReason::Exit)),
-                TypedStmt::Count { .. } => {
+                TypedStmt::Update { .. } => {
                     unreachable!("the type checker keeps map updates out of userspace")
                 }
             }
@@ -251,7 +259,7 @@ impl Session<'_> {
         let compiled_map = &self.compiled.maps[index];
         let name = compiled_map.info.display_name();
         Ok(MapSnapshot {
-            entries: read_map(compiled_map, &self.maps[index])
+            entries: maps::read_map(compiled_map, &self.maps[index])
                 .with_context(|| format!("reading {name} failed"))?,
             failed_updates: self.read_errors(index as u32)?,
             name,
@@ -260,43 +268,14 @@ impl Session<'_> {
 
     // Removes every entry of a map, and zeroes its count of failed updates.
     fn clear(&mut self, index: usize) -> Result<()> {
-        let compiled_map = &self.compiled.maps[index];
-        let map = &mut self.maps[index];
-        if compiled_map.key.fields.is_empty() {
-            let mut array: PerCpuArray<&mut MapData, u64> = map.try_into()?;
-            array.set(0, PerCpuValues::try_from(vec![0; self.cpus])?, 0)?;
-        } else {
-            macro_rules! clear_sized {
-                ($($size:literal)*) => {
-                    match compiled_map.key.size {
-                        $($size => clear_hash::<$size>(map)?,)*
-                        size => unreachable!("key size {size} isn't a multiple of 8 up to {MAX_KEY_SIZE}"),
-                    }
-                };
-            }
-            clear_sized!(8 16 24 32 40 48 56 64 72 80 88 96 104 112 120 128);
-        }
-        let mut errors: PerCpuArray<&mut MapData, u64> = (&mut self.errors).try_into()?;
-        errors.set(index as u32, PerCpuValues::try_from(vec![0; self.cpus])?, 0)?;
-        Ok(())
+        maps::clear_map(&self.compiled.maps[index], &mut self.maps[index], self.cpus)?;
+        maps::zero_counter(&mut self.errors, index as u32, self.cpus)
     }
 
     // Sums one slot of the errors map across CPUs.
     fn read_errors(&self, index: u32) -> Result<u64> {
-        let errors: PerCpuArray<&MapData, u64> = (&self.errors).try_into()?;
-        Ok(sum(&errors.get(&index, 0)?))
+        maps::read_counter(&self.errors, index)
     }
-}
-
-fn clear_hash<const N: usize>(map: &mut Map) -> Result<()> {
-    let mut hash: PerCpuHashMap<&mut MapData, [u8; N], u64> = map.try_into()?;
-    // Collect the keys first: removing while iterating could skip some.
-    let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
-    for key in keys {
-        // A key can't vanish under us, since only we remove keys.
-        hash.remove(&key)?;
-    }
-    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -317,7 +296,7 @@ fn decode_record(formats: &[CompiledFormat], bytes: &[u8]) -> Option<Record> {
             let args = bytes.get(header..header + layout.size as usize)?;
             Some(Record::Printf {
                 format,
-                args: decode_key(layout, args),
+                args: maps::decode_key(layout, args),
             })
         }
         RECORD_EXIT => Some(Record::Exit),
@@ -461,76 +440,6 @@ fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
         .with_context(|| format!("map {name:?} is missing from the object"))
 }
 
-fn read_map(compiled: &CompiledMap, map: &Map) -> Result<Vec<MapEntry>> {
-    if compiled.key.fields.is_empty() {
-        let array: PerCpuArray<&MapData, u64> = map.try_into()?;
-        let count = sum(&array.get(&0, 0)?);
-        return Ok(vec![MapEntry {
-            key: Vec::new(),
-            count,
-        }]);
-    }
-
-    // aya reads keys through fixed-size arrays, so pick the array type that
-    // matches this map's key size.
-    macro_rules! read_sized {
-        ($($size:literal)*) => {
-            match compiled.key.size {
-                $($size => read_hash::<$size>(map)?,)*
-                size => unreachable!("key size {size} isn't a multiple of 8 up to {MAX_KEY_SIZE}"),
-            }
-        };
-    }
-    let raw = read_sized!(8 16 24 32 40 48 56 64 72 80 88 96 104 112 120 128);
-    Ok(raw
-        .into_iter()
-        .map(|(key, count)| MapEntry {
-            key: decode_key(&compiled.key, &key),
-            count,
-        })
-        .collect())
-}
-
-fn read_hash<const N: usize>(map: &Map) -> Result<Vec<(Vec<u8>, u64)>> {
-    let hash: PerCpuHashMap<&MapData, [u8; N], u64> = map.try_into()?;
-    hash.iter()
-        .map(|entry| {
-            let (key, values) = entry?;
-            Ok((key.to_vec(), sum(&values)))
-        })
-        .collect()
-}
-
-fn sum(values: &[u64]) -> u64 {
-    values.iter().fold(0, |sum, n| sum.saturating_add(*n))
-}
-
-fn decode_key(layout: &KeyLayout, bytes: &[u8]) -> Vec<Value> {
-    layout
-        .fields
-        .iter()
-        .map(|&(ty, offset)| {
-            let offset = offset as usize;
-            match ty {
-                Type::Int { signed } => {
-                    let mut int = [0; 8];
-                    int.copy_from_slice(&bytes[offset..offset + 8]);
-                    if signed {
-                        Value::Int(i64::from_le_bytes(int))
-                    } else {
-                        Value::Uint(u64::from_le_bytes(int))
-                    }
-                }
-                Type::Str { len } => {
-                    let field = &bytes[offset..offset + len];
-                    let end = field.iter().position(|&b| b == 0).unwrap_or(len);
-                    Value::Str(field[..end].to_vec())
-                }
-            }
-        })
-        .collect()
-}
-
 fn describe_probe(attach: &AttachPoint) -> String {
     let AttachPoint::Tracepoint { category, name, .. } = attach;
     format!("tracepoint:{category}:{name}")
@@ -564,28 +473,6 @@ mod tests {
     use crate::syntax::span::Source;
     use crate::types::check;
     use crate::types::target::{EveryTracepoint, LocalTarget, Lookup, Target};
-
-    #[test]
-    fn decodes_keys() {
-        let layout = KeyLayout::new(&[Type::U64, Type::Str { len: 16 }, Type::I64]);
-        let mut bytes = vec![0; 32];
-        bytes[..8].copy_from_slice(&u64::MAX.to_le_bytes());
-        bytes[8..12].copy_from_slice(b"bash");
-        bytes[24..].copy_from_slice(&(-2i64).to_le_bytes());
-        assert_eq!(
-            decode_key(&layout, &bytes),
-            [
-                Value::Uint(u64::MAX),
-                Value::Str(b"bash".to_vec()),
-                Value::Int(-2)
-            ]
-        );
-        bytes[8..24].copy_from_slice(b"sixteen-byte-nam");
-        assert_eq!(
-            decode_key(&layout, &bytes)[1],
-            Value::Str(b"sixteen-byte-nam".to_vec())
-        );
-    }
 
     #[test]
     fn finds_the_failing_instruction_in_a_verifier_log() {
@@ -814,7 +701,7 @@ mod tests {
         assert_eq!(*reason, StopReason::Exit);
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert!(printfs(&messages).is_empty(), "code after exit() ran");
-        assert!(snapshots(&messages)[0].entries[0].count > 0);
+        assert!(snapshots(&messages)[0].entries[0].value.magnitude() > 0);
     }
 
     // Needs root. The run stops after printing exactly `max_events`.
@@ -870,7 +757,7 @@ mod tests {
             printfs(&messages)[0],
             [Value::Int(3), Value::Uint(u64::MAX)]
         );
-        assert!(snapshots(&messages)[0].entries[0].count > 0);
+        assert!(snapshots(&messages)[0].entries[0].value.magnitude() > 0);
     }
 
     // Needs root. A script that is only BEGIN and exit() attaches nothing and
@@ -985,6 +872,60 @@ mod tests {
         }
     }
 
+    // Needs root. Aggregates over our own system call numbers. Exact values
+    // vary, but they must agree with each other.
+    #[test]
+    #[ignore]
+    fn aggregates_values_in_the_kernel() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{
+                     @count = count(); @ones = sum(1); @sum = sum(args.id);
+                     @min = min(args.id); @max = max(args.id); @neg = min(-args.id);
+                     @avg = avg(args.id); @umax = max(tid - tid); @by_tid[tid] = max(args.id);
+                 }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let messages = run_briefly(&compiled);
+        let value = |name: &str| -> Aggregate {
+            let snapshot = snapshots(&messages)
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("no {name} in {messages:?}"));
+            snapshot.entries[0].value.clone()
+        };
+        let Aggregate::Count(count) = value("@count") else {
+            panic!()
+        };
+        assert!(count > 100, "{count}");
+        assert_eq!(value("@ones"), Aggregate::Sum(Value::Int(count as i64)));
+        let (Aggregate::Min(Value::Int(min)), Aggregate::Max(Value::Int(max))) =
+            (value("@min"), value("@max"))
+        else {
+            panic!()
+        };
+        assert!(0 <= min && min < max && max < 1000, "{min} {max}");
+        assert_eq!(value("@neg"), Aggregate::Min(Value::Int(-max)));
+        let Aggregate::Avg {
+            average: Value::Int(avg),
+            count: avg_count,
+        } = value("@avg")
+        else {
+            panic!()
+        };
+        assert!(min <= avg && avg <= max, "{min} {avg} {max}");
+        assert_eq!(avg_count, count);
+        let Aggregate::Sum(Value::Int(sum)) = value("@sum") else {
+            panic!()
+        };
+        assert_eq!(sum / count as i64, avg);
+        assert_eq!(value("@umax"), Aggregate::Max(Value::Uint(0)));
+        assert!(matches!(value("@by_tid"), Aggregate::Max(Value::Int(n)) if n <= max));
+    }
+
     fn snapshots(messages: &[Message]) -> Vec<&MapSnapshot> {
         messages
             .iter()
@@ -1026,7 +967,7 @@ mod tests {
             .entries
             .iter()
             .find(|e| e.key == [Value::Str(b"syscaller".to_vec())])
-            .map_or(0, |e| e.count);
+            .map_or(0, |e| e.value.magnitude());
         assert!(ours >= 1000, "counted {ours} syscalls from our own thread");
     }
 
@@ -1052,7 +993,7 @@ mod tests {
         let snapshots = snapshots(&messages);
         assert_eq!(snapshots.len(), 4);
         for snapshot in snapshots {
-            let total: u64 = snapshot.entries.iter().map(|e| e.count).sum();
+            let total: i128 = snapshot.entries.iter().map(|e| e.value.magnitude()).sum();
             assert!(total > 0, "{} counted nothing", snapshot.name);
             assert_eq!(snapshot.failed_updates, 0, "{}", snapshot.name);
         }

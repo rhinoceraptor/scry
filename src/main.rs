@@ -193,6 +193,7 @@ fn check(args: &CommonArgs, output: &mut Output) -> Result<()> {
         .map(|m| MapMeta {
             name: m.info.display_name(),
             key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
+            value: m.info.value.name(),
         })
         .collect();
     output.check_report(&CheckReport {

@@ -14,12 +14,12 @@
 
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
 use super::{MapDef, MapType, Object, Program};
-use crate::ir::Builder;
+use crate::ir::{Builder, Label};
 use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    BlockKind, Builtin, MapInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
+    BlockKind, Builtin, MapInfo, MapValue, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
     TypedStmt, operation_is_signed,
 };
 
@@ -36,10 +36,11 @@ pub const MAX_KEY_SIZE: u32 = 128;
 const STACK_SIZE: i16 = 512;
 /// A u32 key for array lookups.
 const ARRAY_KEY: i16 = -8;
-/// The value 1, used to insert a new count.
-const ONE: i16 = -16;
+/// 16 bytes for a map update: the aggregate's argument, then the value a new
+/// entry starts with.
+const UPDATE: i16 = -24;
 /// Temporary values for expressions start here and grow down.
-const TEMPS: i16 = -24;
+const TEMPS: i16 = -32;
 const MAX_TEMPS: usize = ((STACK_SIZE + TEMPS) / 8 + 1) as usize;
 
 /// `bpf_map_update_elem` flag: create the entry or replace it.
@@ -130,6 +131,17 @@ impl KeyLayout {
     }
 }
 
+/// The bytes of one CPU's value for a map. `count()` and `sum()` keep a
+/// `u64`. `min()` and `max()` keep the value and a flag saying it is set,
+/// since a per-CPU entry created on one CPU reads as zero on the others.
+/// `avg()` keeps the sum and the count.
+pub fn value_size(value: MapValue) -> u32 {
+    match value {
+        MapValue::Count | MapValue::Sum { .. } => 8,
+        MapValue::Min { .. } | MapValue::Max { .. } | MapValue::Avg { .. } => 16,
+    }
+}
+
 /// Compiles `script` into an [`Object`] ready for the ELF builder. Each keyed
 /// map holds up to `map_entries` entries.
 pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagnostic> {
@@ -150,12 +162,13 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
             )
             .with_note("integers take 8 bytes and `comm` takes 16"));
         }
+        let value_size = value_size(info.value);
         defs.push(if key.fields.is_empty() {
             MapDef {
                 name: format!("m{index}"),
                 kind: MapType::PerCpuArray,
                 key_size: 4,
-                value_size: 8,
+                value_size,
                 max_entries: 1,
             }
         } else {
@@ -163,7 +176,7 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
                 name: format!("m{index}"),
                 kind: MapType::PerCpuHash,
                 key_size: key.size,
-                value_size: 8,
+                value_size,
                 max_entries: map_entries,
             }
         });
@@ -283,7 +296,7 @@ impl Lower<'_> {
         self.mov(Reg::R6, Operand::Reg(Reg::R1));
 
         let uses_scratch = block.stmts.iter().any(|stmt| match stmt {
-            TypedStmt::Count { keys, .. } => !keys.is_empty(),
+            TypedStmt::Update { keys, .. } => !keys.is_empty(),
             TypedStmt::Printf { .. } | TypedStmt::Exit { .. } => true,
             TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
                 unreachable!("print() and clear() only appear in userspace blocks")
@@ -303,7 +316,12 @@ impl Lower<'_> {
         let maps = self.maps;
         for stmt in &block.stmts {
             match stmt {
-                TypedStmt::Count { map, keys, span } => self.count(&maps[map.0], keys, *span)?,
+                TypedStmt::Update {
+                    map,
+                    keys,
+                    value,
+                    span,
+                } => self.update(&maps[map.0], keys, value.as_ref(), *span)?,
                 TypedStmt::Printf { format, args, span } => self.printf(*format, args, *span)?,
                 TypedStmt::Exit { span } => {
                     let previous = self.b.set_span(*span);
@@ -334,22 +352,32 @@ impl Lower<'_> {
         })
     }
 
-    // `@map[keys] = count()`: add 1 to this CPU's value for the key, or
-    // insert 1 if the key is new.
-    fn count(
+    // `@map[keys] = count()`, `sum(value)` and the like: update this CPU's
+    // value for the key, or insert a starting value if the key is new.
+    fn update(
         &mut self,
         map: &CompiledMap,
         keys: &[TypedExpr],
+        value: Option<&TypedExpr>,
         span: Span,
     ) -> Result<(), Diagnostic> {
         let previous = self.b.set_span(span);
         let done = self.b.label();
+        let aggregate = map.info.value;
+
+        // The argument goes on the stack, where it survives the helper calls
+        // that build the key.
+        if let Some(value) = value {
+            self.expr(value)?;
+            self.b.set_span(span);
+            self.store_u64(Reg::R10, UPDATE, Reg::R0);
+        }
 
         if keys.is_empty() {
             // A one-entry array: the entry always exists.
             self.lookup_array(map.map, 0);
             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
-            self.increment_r0();
+            self.apply(aggregate, done);
             self.b.bind(done);
             self.b.set_span(previous);
             return Ok(());
@@ -366,26 +394,37 @@ impl Lower<'_> {
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), insert);
-        self.increment_r0();
+        self.apply(aggregate, done);
         self.b.jump(done);
 
-        // Insert 1. BPF_ANY rather than BPF_NOEXIST: if another CPU inserted
-        // the key since our lookup, this sets only our CPU's value, which is
-        // still the right count.
+        // Insert the starting value: 1 for a count, the argument for a sum,
+        // or the argument and 1 (set, or one value seen) for the others.
+        // BPF_ANY rather than BPF_NOEXIST: if another CPU inserted the key
+        // since our lookup, this sets only our CPU's value, which is still
+        // right.
         self.b.bind(insert);
-        self.b.emit(Insn::StoreImm {
-            size: Size::U64,
-            dst: Reg::R10,
-            off: ONE,
-            imm: 1,
-        });
+        let (first, second) = match aggregate {
+            MapValue::Count => (Some(1), None),
+            MapValue::Sum { .. } => (None, None),
+            MapValue::Min { .. } | MapValue::Max { .. } | MapValue::Avg { .. } => (None, Some(1)),
+        };
+        for (off, imm) in [(UPDATE, first), (UPDATE + 8, second)] {
+            if let Some(imm) = imm {
+                self.b.emit(Insn::StoreImm {
+                    size: Size::U64,
+                    dst: Reg::R10,
+                    off,
+                    imm,
+                });
+            }
+        }
         self.b.emit(Insn::LoadMap {
             dst: Reg::R1,
             map: map.map,
         });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.mov(Reg::R3, Operand::Reg(Reg::R10));
-        self.alu(AluOp::Add, Reg::R3, Operand::Imm(ONE.into()));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(UPDATE.into()));
         self.mov(Reg::R4, Operand::Imm(BPF_ANY));
         self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
@@ -398,6 +437,61 @@ impl Lower<'_> {
         self.b.bind(done);
         self.b.set_span(previous);
         Ok(())
+    }
+
+    // Updates the value r0 points to, with the argument from the stack.
+    // Clobbers r1 and r2.
+    fn apply(&mut self, aggregate: MapValue, done: Label) {
+        let load = |b: &mut Builder, dst, src, off| {
+            b.emit(Insn::Load {
+                size: Size::U64,
+                dst,
+                src,
+                off,
+            })
+        };
+        match aggregate {
+            MapValue::Count => self.increment_r0(),
+            MapValue::Sum { .. } => {
+                load(&mut self.b, Reg::R1, Reg::R0, 0);
+                load(&mut self.b, Reg::R2, Reg::R10, UPDATE);
+                self.alu(AluOp::Add, Reg::R1, Operand::Reg(Reg::R2));
+                self.store_u64(Reg::R0, 0, Reg::R1);
+            }
+            MapValue::Avg { .. } => {
+                load(&mut self.b, Reg::R1, Reg::R0, 0);
+                load(&mut self.b, Reg::R2, Reg::R10, UPDATE);
+                self.alu(AluOp::Add, Reg::R1, Operand::Reg(Reg::R2));
+                self.store_u64(Reg::R0, 0, Reg::R1);
+                load(&mut self.b, Reg::R1, Reg::R0, 8);
+                self.alu(AluOp::Add, Reg::R1, Operand::Imm(1));
+                self.store_u64(Reg::R0, 8, Reg::R1);
+            }
+            MapValue::Min { signed } | MapValue::Max { signed } => {
+                // Keep the current value if it is set and the new one doesn't
+                // beat it.
+                let keep = match (aggregate, signed) {
+                    (MapValue::Min { .. }, false) => JmpOp::Ge,
+                    (MapValue::Min { .. }, true) => JmpOp::Sge,
+                    (_, false) => JmpOp::Le,
+                    (_, true) => JmpOp::Sle,
+                };
+                let set = self.b.label();
+                load(&mut self.b, Reg::R2, Reg::R10, UPDATE);
+                load(&mut self.b, Reg::R1, Reg::R0, 8);
+                self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), set);
+                load(&mut self.b, Reg::R1, Reg::R0, 0);
+                self.b.jump_if(keep, Reg::R2, Operand::Reg(Reg::R1), done);
+                self.b.bind(set);
+                self.store_u64(Reg::R0, 0, Reg::R2);
+                self.b.emit(Insn::StoreImm {
+                    size: Size::U64,
+                    dst: Reg::R0,
+                    off: 8,
+                    imm: 1,
+                });
+            }
+        }
     }
 
     // `printf(format, args)`: build a record in scratch and copy it into the
@@ -846,9 +940,9 @@ mod tests {
   8: r7 = r0
   9: call bpf_get_current_pid_tgid
  10: r0 >>= 32
- 11: *(u64 *)(r10 - 24) = r0
+ 11: *(u64 *)(r10 - 32) = r0
  12: r0 = 0
- 13: r1 = *(u64 *)(r10 - 24)
+ 13: r1 = *(u64 *)(r10 - 32)
  14: r2 = r0
  15: r0 = 1
  16: if r1 != r2 goto +1
@@ -868,11 +962,11 @@ mod tests {
  31: r1 += 1
  32: *(u64 *)(r0 + 0) = r1
  33: goto +19
- 34: *(u64 *)(r10 - 16) = 1
+ 34: *(u64 *)(r10 - 24) = 1
  35: r1 = map#0 ll
  37: r2 = r7
  38: r3 = r10
- 39: r3 += -16
+ 39: r3 += -24
  40: r4 = 0
  41: call bpf_map_update_elem
  42: if r0 == 0 goto +10
@@ -1008,7 +1102,7 @@ mod tests {
         // r1 = pid, r0 = -2 at this point.
         let division = text
             .lines()
-            .skip_while(|line| !line.contains("r1 = *(u64 *)(r10 - 24)"))
+            .skip_while(|line| !line.contains("r1 = *(u64 *)(r10 - 32)"))
             .skip(1)
             .take(11)
             .map(|line| line.split_once(": ").unwrap().1)
@@ -1116,9 +1210,9 @@ mod tests {
         // 8-byte ones aren't.
         for expected in [
             ["r0 = *(u32 *)(r6 + 8)", "r0 <<= 32", "r0 s>>= 32"].as_slice(),
-            &["r0 = *(u8 *)(r6 + 12)", "r1 = *(u64 *)(r10 - 24)"],
+            &["r0 = *(u8 *)(r6 + 12)", "r1 = *(u64 *)(r10 - 32)"],
             &["r0 = *(u16 *)(r6 + 14)", "r0 <<= 48", "r0 s>>= 48"],
-            &["r0 = *(u64 *)(r6 + 40)", "r1 = *(u64 *)(r10 - 24)"],
+            &["r0 = *(u64 *)(r6 + 40)", "r1 = *(u64 *)(r10 - 32)"],
             // char name[13] at 16: copied in aligned pieces of 8, 4 and 1.
             &[
                 "r0 = *(u64 *)(r6 + 16)",

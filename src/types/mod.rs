@@ -102,6 +102,53 @@ impl MapInfo {
 pub enum MapValue {
     /// The number of times the statement ran, from `count()`.
     Count,
+    /// The total of the values, from `sum(x)`.
+    Sum { signed: bool },
+    /// The smallest value, from `min(x)`.
+    Min { signed: bool },
+    /// The largest value, from `max(x)`.
+    Max { signed: bool },
+    /// The mean of the values, rounded toward zero, from `avg(x)`.
+    Avg { signed: bool },
+}
+
+impl MapValue {
+    /// How the value is written in a script, such as `count()` or
+    /// `sum(int)`.
+    pub fn name(self) -> String {
+        let (function, signed) = match self {
+            MapValue::Count => return "count()".to_string(),
+            MapValue::Sum { signed } => ("sum", signed),
+            MapValue::Min { signed } => ("min", signed),
+            MapValue::Max { signed } => ("max", signed),
+            MapValue::Avg { signed } => ("avg", signed),
+        };
+        format!("{function}({})", Type::Int { signed }.name())
+    }
+
+    /// Whether the values are signed. Counts aren't.
+    pub fn is_signed(self) -> bool {
+        match self {
+            MapValue::Count => false,
+            MapValue::Sum { signed }
+            | MapValue::Min { signed }
+            | MapValue::Max { signed }
+            | MapValue::Avg { signed } => signed,
+        }
+    }
+
+    // The same function with values of both signednesses becomes signed.
+    fn unify(self, other: MapValue) -> Option<MapValue> {
+        use MapValue::*;
+        Some(match (self, other) {
+            (Count, Count) => Count,
+            (Sum { signed: a }, Sum { signed: b }) => Sum { signed: a || b },
+            (Min { signed: a }, Min { signed: b }) => Min { signed: a || b },
+            (Max { signed: a }, Max { signed: b }) => Max { signed: a || b },
+            (Avg { signed: a }, Avg { signed: b }) => Avg { signed: a || b },
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,10 +204,12 @@ impl Type {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedStmt {
-    /// `@map[keys] = count()`
-    Count {
+    /// `@map[keys] = count()`, or `sum(value)` and the like. The map's
+    /// [`MapValue`] says which. `value` is `None` for `count()`.
+    Update {
         map: MapId,
         keys: Vec<TypedExpr>,
+        value: Option<TypedExpr>,
         span: Span,
     },
     /// `printf("format", args...)`. `format` indexes
@@ -244,7 +293,7 @@ const BUILTINS: [(&str, Builtin, Type); 3] = [
 const LATER_BUILTINS: [&str; 9] = [
     "uid", "gid", "nsecs", "cpu", "retval", "probe", "func", "kstack", "ustack",
 ];
-const LATER_FUNCTIONS: [&str; 6] = ["sum", "min", "max", "avg", "hist", "delete"];
+const LATER_FUNCTIONS: [&str; 2] = ["hist", "delete"];
 
 /// How many bytes `str()` reads unless told otherwise, and the most it can
 /// be told to read.
@@ -488,8 +537,8 @@ impl Checker<'_> {
                         }
                         _ => {}
                     }
-                    if name == "count" {
-                        return Err(count_outside_assignment(expr.span));
+                    if AGGREGATES.contains(&name.as_str()) {
+                        return Err(aggregate_outside_assignment(name, expr.span));
                     }
                     if LATER_FUNCTIONS.contains(&name.as_str()) {
                         return Err(unsupported(
@@ -518,27 +567,48 @@ impl Checker<'_> {
                 "compound assignment such as `+=` isn't supported yet",
             ));
         }
-        match &value.kind {
-            ExprKind::Call { name, args } if name == "count" => {
-                if let Some(arg) = args.first() {
-                    return Err(Diagnostic::new(
-                        Code::WrongArgCount,
-                        arg.span.to(args[args.len() - 1].span),
-                        "`count()` takes no arguments",
-                    ));
-                }
-            }
-            ExprKind::Call { name, .. } if LATER_FUNCTIONS.contains(&name.as_str()) => {
-                return Err(unsupported(
-                    value.span,
-                    format!("`{name}()` isn't supported yet"),
-                ));
-            }
+        let (function, args) = match &value.kind {
+            ExprKind::Call { name, args } => (name.as_str(), args),
             _ => {
                 return Err(Diagnostic::new(
                     Code::Unsupported,
                     value.span,
-                    "maps can only hold `count()` so far",
+                    "maps can only hold aggregates so far, such as `count()` or `sum(x)`",
+                ));
+            }
+        };
+        if LATER_FUNCTIONS.contains(&function) {
+            return Err(unsupported(
+                value.span,
+                format!("`{function}()` isn't supported yet"),
+            ));
+        }
+        let wants_value = match function {
+            "count" => false,
+            "sum" | "min" | "max" | "avg" => true,
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::UnknownFunction,
+                    value.span,
+                    format!("`{function}()` isn't an aggregate"),
+                )
+                .with_note("maps hold count(), sum(x), min(x), max(x) or avg(x)"));
+            }
+        };
+        match (wants_value, args.as_slice()) {
+            (false, []) | (true, [_]) => {}
+            (false, [first, .., last]) | (false, [first @ last]) => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    first.span.to(last.span),
+                    "`count()` takes no arguments",
+                ));
+            }
+            (true, _) => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    value.span,
+                    format!("`{function}()` takes one integer"),
                 ));
             }
         }
@@ -553,10 +623,23 @@ impl Checker<'_> {
             .iter()
             .map(|key| self.expr(key))
             .collect::<Result<Vec<_>, _>>()?;
-        let map = self.map(name, &keys, *span)?;
-        Ok(TypedStmt::Count {
+        let argument = match args.first() {
+            Some(arg) => Some(self.int_expr(arg, &format!("the argument of `{function}()`"))?),
+            None => None,
+        };
+        let signed = argument.as_ref().is_some_and(|a| a.ty.is_signed());
+        let map_value = match function {
+            "sum" => MapValue::Sum { signed },
+            "min" => MapValue::Min { signed },
+            "max" => MapValue::Max { signed },
+            "avg" => MapValue::Avg { signed },
+            _ => MapValue::Count,
+        };
+        let map = self.map(name, &keys, map_value, *span, value.span)?;
+        Ok(TypedStmt::Update {
             map,
             keys,
+            value: argument,
             span: stmt.span,
         })
     }
@@ -851,7 +934,9 @@ impl Checker<'_> {
         &mut self,
         name: &Option<String>,
         keys: &[TypedExpr],
+        value: MapValue,
         span: Span,
+        value_span: Span,
     ) -> Result<MapId, Diagnostic> {
         let key: Vec<Type> = keys.iter().map(|k| k.ty).collect();
         if let Some(index) = self.maps.iter().position(|m| &m.name == name) {
@@ -882,13 +967,28 @@ impl Checker<'_> {
                     describe_key(&existing.key),
                 )));
             };
+            let Some(unified_value) = existing.value.unify(value) else {
+                let (line, _) = self.source.line_col(existing.span.start);
+                return Err(Diagnostic::new(
+                    Code::MapValueMismatch,
+                    value_span,
+                    format!(
+                        "`{}` holds {} values, so it can't take {} here",
+                        existing.display_name(),
+                        aggregate_name(existing.value),
+                        aggregate_name(value),
+                    ),
+                )
+                .with_note(format!("its values were set by line {line}")));
+            };
             self.maps[index].key = unified;
+            self.maps[index].value = unified_value;
             return Ok(MapId(index));
         }
         self.maps.push(MapInfo {
             name: name.clone(),
             key,
-            value: MapValue::Count,
+            value,
             span,
         });
         Ok(MapId(self.maps.len() - 1))
@@ -1009,8 +1109,8 @@ impl Checker<'_> {
                     ty,
                 )
             }
-            ExprKind::Call { name, .. } if name == "count" => {
-                return Err(count_outside_assignment(expr.span));
+            ExprKind::Call { name, .. } if AGGREGATES.contains(&name.as_str()) => {
+                return Err(aggregate_outside_assignment(name, expr.span));
             }
             ExprKind::Call { name, .. } if LATER_FUNCTIONS.contains(&name.as_str()) => {
                 return Err(unsupported(
@@ -1147,12 +1247,27 @@ fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Code::Unsupported, span, message)
 }
 
-fn count_outside_assignment(span: Span) -> Diagnostic {
+// The functions whose results only a map can hold.
+const AGGREGATES: [&str; 5] = ["count", "sum", "min", "max", "avg"];
+
+fn aggregate_outside_assignment(name: &str, span: Span) -> Diagnostic {
+    let example = if name == "count" { "" } else { "x" };
     Diagnostic::new(
         Code::Unsupported,
         span,
-        "`count()` can only be assigned to a map, as in `@[comm] = count()`",
+        format!("`{name}()` can only be assigned to a map, as in `@[comm] = {name}({example})`"),
     )
+}
+
+// The function's name alone, such as `sum()`, for messages.
+fn aggregate_name(value: MapValue) -> &'static str {
+    match value {
+        MapValue::Count => "`count()`",
+        MapValue::Sum { .. } => "`sum()`",
+        MapValue::Min { .. } => "`min()`",
+        MapValue::Max { .. } => "`max()`",
+        MapValue::Avg { .. } => "`avg()`",
+    }
 }
 
 fn map_name(name: &Option<String>) -> String {
@@ -1288,7 +1403,7 @@ mod tests {
         assert_eq!(*op, BinaryOp::Ne);
         assert_eq!(lhs.kind, TypedExprKind::Builtin(Builtin::Pid));
         assert_eq!(rhs.kind, TypedExprKind::Int(0));
-        let [TypedStmt::Count { map, keys, .. }] = block.stmts.as_slice() else {
+        let [TypedStmt::Update { map, keys, .. }] = block.stmts.as_slice() else {
             panic!("{:?}", block.stmts);
         };
         assert_eq!(*map, MapId(0));
@@ -1304,7 +1419,7 @@ mod tests {
         let names: Vec<_> = script.maps.iter().map(MapInfo::display_name).collect();
         assert_eq!(names, ["@a", "@b"]);
         assert_eq!(script.maps[1].key, []);
-        let TypedStmt::Count { map, .. } = &script.blocks[1].stmts[0] else {
+        let TypedStmt::Update { map, .. } = &script.blocks[1].stmts[0] else {
             panic!()
         };
         assert_eq!(*map, MapId(0));
@@ -1648,7 +1763,7 @@ mod tests {
             }
         );
         assert_eq!(lhs.ty, Type::I64);
-        let TypedStmt::Count { keys, .. } = &script.blocks[0].stmts[0] else {
+        let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
             panic!()
         };
         assert_eq!(
@@ -1747,6 +1862,67 @@ mod tests {
     }
 
     #[test]
+    fn checks_aggregates() {
+        let script = check_ok(&format!(
+            "{SYS_ENTER} {{ @s = sum(pid); @s = sum(-1); @m[comm] = min(args.id); @x = max(pid); @a = avg(tid); }}"
+        ));
+        let values: Vec<_> = script.maps.iter().map(|m| m.value).collect();
+        assert_eq!(
+            values,
+            [
+                // Signed wins, as for keys.
+                MapValue::Sum { signed: true },
+                MapValue::Min { signed: true },
+                MapValue::Max { signed: false },
+                MapValue::Avg { signed: false },
+            ]
+        );
+        assert_eq!(values[0].name(), "sum(int)");
+        assert_eq!(MapValue::Count.name(), "count()");
+        for (body, code, message) in [
+            (
+                "@x = count(); @x = sum(1)",
+                Code::MapValueMismatch,
+                "`@x` holds `count()` values, so it can't take `sum()` here",
+            ),
+            (
+                "@x = sum()",
+                Code::WrongArgCount,
+                "`sum()` takes one integer",
+            ),
+            (
+                "@x = min(1, 2)",
+                Code::WrongArgCount,
+                "`min()` takes one integer",
+            ),
+            (
+                "@x = count(1)",
+                Code::WrongArgCount,
+                "`count()` takes no arguments",
+            ),
+            (
+                "@x = avg(comm)",
+                Code::TypeMismatch,
+                "the argument of `avg()` must be an integer",
+            ),
+            (
+                "@x = printf(\"x\")",
+                Code::UnknownFunction,
+                "`printf()` isn't an aggregate",
+            ),
+            (
+                "@[sum(1)] = count()",
+                Code::Unsupported,
+                "`sum()` can only be assigned to a map",
+            ),
+        ] {
+            let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+            assert_eq!(err.code, code, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+    }
+
+    #[test]
     fn tells_unknown_names_from_later_features() {
         for (body, code, message) in [
             ("@[foo] = count()", Code::UnknownName, "unknown name `foo`"),
@@ -1766,9 +1942,9 @@ mod tests {
                 "`hist()` isn't supported yet",
             ),
             (
-                "@[sum(1)] = count()",
+                "@[hist(1)] = count()",
                 Code::Unsupported,
-                "`sum()` isn't supported yet",
+                "`hist()` isn't supported yet",
             ),
             (
                 "$x = count()",
@@ -1783,7 +1959,7 @@ mod tests {
             (
                 "@ = 1",
                 Code::Unsupported,
-                "maps can only hold `count()` so far",
+                "maps can only hold aggregates so far, such as `count()` or `sum(x)`",
             ),
             (
                 "@ += count()",
