@@ -247,7 +247,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
 
     for pair in 0..compiled.pairs.len() {
         let stats = session.pair_stats(pair, true)?;
-        if stats.open + stats.restarted + stats.unmatched + stats.dropped > 0 {
+        if stats.open + stats.restarted + stats.unmatched + stats.dropped + stats.too_deep > 0 {
             emit(Message::Pair(stats));
         }
     }
@@ -353,7 +353,7 @@ impl Session<'_> {
                     }));
                     // What it couldn't match so far, next to what is open.
                     let stats = self.pair_stats(*pair, false)?;
-                    if stats.restarted + stats.unmatched + stats.dropped > 0 {
+                    if stats.restarted + stats.unmatched + stats.dropped + stats.too_deep > 0 {
                         emit(Message::Pair(stats));
                     }
                     self.printed += 1;
@@ -487,13 +487,24 @@ impl Session<'_> {
     // The open starts of a pair: each key, and its start time.
     fn open_pairs(&self, pair: usize) -> Result<Vec<(Vec<Value>, u64)>> {
         let compiled = &self.compiled.pairs[pair];
-        let words = compiled.value.size as usize / 8;
+        let words = compiled.map_value_size() as usize / 8;
         let entries = pairs::entries(&self.pair_maps[pair], compiled.key.size as usize, words)
             .with_context(|| format!("reading pair {} failed", compiled.info.name))?;
-        Ok(entries
-            .into_iter()
-            .map(|(key, value)| (maps::decode_key(&compiled.key, &key, None), value[0]))
-            .collect())
+        let record = compiled.value.size as usize / 8;
+        let mut open = Vec::new();
+        for (key, value) in entries {
+            let key = maps::decode_key(&compiled.key, &key, None);
+            if compiled.info.nested {
+                // The depth, then a start per open level.
+                let depth = value[0].min(u64::from(crate::types::MAX_NESTING)) as usize;
+                for level in 0..depth {
+                    open.push((key.clone(), value[1 + level * record]));
+                }
+            } else {
+                open.push((key, value[0]));
+            }
+        }
+        Ok(open)
     }
 
     // What a pair counted: starts still open, and what couldn't be matched.
@@ -506,6 +517,7 @@ impl Session<'_> {
             restarted: counter(PairCounter::Restarted)?,
             unmatched: counter(PairCounter::Unmatched)?,
             dropped: counter(PairCounter::Dropped)?,
+            too_deep: counter(PairCounter::TooDeep)?,
         })
     }
 }
@@ -2481,7 +2493,8 @@ mod tests {
                 open: 0,
                 restarted: 0,
                 unmatched: 3,
-                dropped: 0
+                dropped: 0,
+                too_deep: 0,
             })
         );
         // Its start's predicate never held, so no start was recorded.
@@ -2504,9 +2517,102 @@ mod tests {
                 open: 1,
                 restarted: 2,
                 unmatched: 0,
-                dropped: 0
+                dropped: 0,
+                too_deep: 0,
             })
         );
+    }
+
+    // Needs root. Nested pairs stack starts for one key, and each end
+    // matches the latest.
+    #[test]
+    #[ignore]
+    fn nests_pairs_in_the_kernel() {
+        let script = "
+            tracepoint:syscalls:sys_exit_getppid { @calls = @calls + 1; }
+            pair nested deep[tid] = tracepoint:syscalls:sys_enter_getppid with { n = @calls }
+                -> tracepoint:syscalls:sys_enter_getpgid
+            deep:end { @order[deep.n] = count(); @ok[deep.ns > 0] = count(); }
+            pair nested open[tid] = tracepoint:syscalls:sys_enter_getuid -> tracepoint:syscalls:sys_enter_getgid
+            END { print(open(open)); }";
+        let source = Source::new("-e", script).unwrap();
+        let checked = parse(&source)
+            .and_then(|s| check(&source, &s, &LocalTarget))
+            .unwrap_or_else(|d| panic!("{}", d.render(&source)));
+        let compiled = compile(
+            &checked.script,
+            DEFAULT_MAP_ENTRIES,
+            &[],
+            Some(std::process::id()),
+        )
+        .unwrap();
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            // SAFETY: these calls have no preconditions.
+            unsafe {
+                for _ in 0..10 {
+                    libc::getppid();
+                }
+                for _ in 0..9 {
+                    libc::getpgid(0);
+                }
+                for _ in 0..3 {
+                    libc::getuid();
+                }
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let entries = |name: &str| -> Vec<(Vec<Value>, Aggregate)> {
+            let mut found: Vec<_> = maps
+                .iter()
+                .find(|m| m.name == name)
+                .map(|m| {
+                    m.entries
+                        .iter()
+                        .map(|e| (e.key.clone(), e.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            found.sort_by(|a: &(Vec<Value>, Aggregate), b| a.0.cmp(&b.0));
+            found
+        };
+        // The first 8 starts were kept, with @calls 0 to 7 before each, and
+        // each was matched once. The 9th and 10th were too deep.
+        let order: Vec<(Vec<Value>, Aggregate)> = (0..8)
+            .map(|n| (vec![Value::Int(n)], Aggregate::Count(1)))
+            .collect();
+        assert_eq!(entries("@order"), order);
+        assert_eq!(entries("@ok"), [(vec![Value::Int(1)], Aggregate::Count(8))]);
+        // Three starts open for one key, each listed.
+        let open = entries("open(open)");
+        assert_eq!(open.len(), 3, "{open:?}");
+        let stats: Vec<&PairStats> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Pair(stats) if stats.stopped => Some(stats),
+                _ => None,
+            })
+            .collect();
+        let deep = stats
+            .iter()
+            .find(|s| s.name == "deep")
+            .expect("deep reports");
+        assert_eq!(
+            (deep.too_deep, deep.unmatched, deep.open),
+            (2, 1, 0),
+            "{deep:?}"
+        );
+        let open = stats
+            .iter()
+            .find(|s| s.name == "open")
+            .expect("open reports");
+        assert_eq!(open.open, 3, "{open:?}");
     }
 
     // Needs root. `-p` traces only the process it names.

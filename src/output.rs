@@ -215,6 +215,7 @@ impl<'a> Output<'a> {
                 "maps": report.maps.iter().map(json_map_meta).collect::<Vec<_>>(),
                 "pairs": report.pairs.iter().map(|p| json!({
                     "name": p.name,
+                    "nested": p.nested,
                     "key_types": p.key_types,
                     "keeps": p.keeps,
                     "handlers": p.handlers,
@@ -370,6 +371,10 @@ impl<'a> Output<'a> {
                     (
                         stats.dropped,
                         "started but weren't kept, because the map was full (--map-entries)",
+                    ),
+                    (
+                        stats.too_deep,
+                        "started but weren't kept, because their key already had the most nested starts open",
                     ),
                     (open, "were still open when the run stopped"),
                 ] {
@@ -535,6 +540,7 @@ impl Output<'_> {
                 "restarted": stats.restarted,
                 "unmatched": stats.unmatched,
                 "dropped": stats.dropped,
+                "too_deep": stats.too_deep,
             }),
             Message::Map(snapshot) => {
                 let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
@@ -577,7 +583,8 @@ fn describe_pair(pair: &PairMeta) -> String {
         [first, rest @ ..] => format!("{first} and {} more", rest.len()),
     };
     let mut text = format!(
-        "{}[{}] = {} -> {}",
+        "{}{}[{}] = {} -> {}",
+        if pair.nested { "nested " } else { "" },
         pair.name,
         pair.key_types.join(", "),
         probes(&pair.start),
@@ -849,6 +856,7 @@ mod tests {
     fn describes_pairs() {
         let mut pair = PairMeta {
             name: "read".to_string(),
+            nested: false,
             key_types: vec!["uint".to_string()],
             keeps: vec!["fd".to_string(), "count".to_string()],
             handlers: 2,
@@ -878,6 +886,7 @@ mod tests {
                 restarted: 0,
                 unmatched: 2,
                 dropped: 1,
+                too_deep: 0,
             })
         };
         let (out, _) = render(Format::Human, &[stats(false), stats(true)]);

@@ -76,6 +76,9 @@ pub struct PairStats {
     pub unmatched: u64,
     /// Starts that couldn't be kept because the map was full.
     pub dropped: u64,
+    /// Starts of a nested pair that already had the most open for their
+    /// key.
+    pub too_deep: u64,
 }
 
 /// A process, by ID and name.
@@ -391,6 +394,8 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairMeta {
     pub name: String,
+    /// `pair nested`.
+    pub nested: bool,
     /// One per key part, such as `int` or `string[16]`.
     pub key_types: Vec<String>,
     /// The names of the values it keeps.

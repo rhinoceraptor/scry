@@ -66,9 +66,17 @@ impl Parser<'_> {
     // comes next.
     fn pair(&mut self, start_span: Span) -> Result<Pair, Diagnostic> {
         let token = self.bump()?;
-        let TokenKind::Ident(name) = token.kind else {
+        let TokenKind::Ident(mut name) = token.kind else {
             return Err(self.unexpected(&token, "the pair's name after `pair`"));
         };
+        // `pair nested NAME`, but `pair nested[tid]` is a pair called nested.
+        let mut nested = false;
+        if name == "nested" && matches!(self.peek()?.kind, TokenKind::Ident(_)) {
+            let TokenKind::Ident(real) = self.bump()?.kind else {
+                unreachable!("peeked an identifier")
+            };
+            (name, nested) = (real, true);
+        }
         let keys = if self.peek()?.kind == TokenKind::LBracket {
             Some(self.bracketed_keys()?)
         } else {
@@ -127,6 +135,7 @@ impl Parser<'_> {
             .map_or(end.probe.span, |k| k.span);
         Ok(Pair {
             name,
+            nested,
             keys,
             start,
             end,
@@ -624,7 +633,8 @@ mod tests {
         for pair in &script.pairs {
             write!(
                 out,
-                "(pair {}{} {}{}",
+                "(pair {}{}{} {}{}",
+                if pair.nested { "nested " } else { "" },
                 pair.name,
                 keys(&pair.keys),
                 pair.start.probe.parts.join(":"),
@@ -802,6 +812,12 @@ mod tests {
                 "pair x[tid] = kprobe:a /pid == 1/ -> kprobe:b pair y[tid] = kprobe:a /a / 2/ with { n = 1 } -> kprobe:b"
             ),
             "(pair x[tid] kprobe:a /(== pid 1)/ -> kprobe:b)(pair y[tid] kprobe:a /(/ a 2)/ (n 1) -> kprobe:b)"
+        );
+        assert_eq!(
+            parse_ok(
+                "pair nested x[tid] = kprobe:a -> kprobe:b pair nested[tid] = kprobe:a -> kprobe:b"
+            ),
+            "(pair nested x[tid] kprobe:a -> kprobe:b)(pair nested[tid] kprobe:a -> kprobe:b)"
         );
         assert_eq!(
             parse_err("pair x[tid] = kprobe:a -> kprobe:b /pid == 1/ x:end {}").message,

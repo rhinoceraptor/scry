@@ -201,6 +201,7 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
             .iter()
             .map(|p| PairMeta {
                 name: p.info.name.clone(),
+                nested: p.info.nested,
                 key_types: p.info.key.iter().map(|ty| ty.name()).collect(),
                 keeps: p.info.captures.clone(),
                 handlers: p.info.handlers as u32,

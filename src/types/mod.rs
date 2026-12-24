@@ -42,6 +42,8 @@ pub struct PairInfo {
     pub captures: Vec<String>,
     /// The type of each kept value.
     pub capture_types: Vec<Type>,
+    /// Whether starts for one key stack up: `pair nested`.
+    pub nested: bool,
     /// How many `NAME:end` blocks it has.
     pub handlers: usize,
     /// The probes it starts and ends at, wildcards expanded.
@@ -1181,6 +1183,7 @@ pub fn check_with_params(
                         .map(|(name, _)| name.clone())
                         .collect(),
                     capture_types: p.captures,
+                    nested: p.decl.nested,
                     name: p.decl.name,
                     span: p.decl.span,
                 })
@@ -1261,6 +1264,8 @@ fn check_pair_probes(
 
 /// The most pairs a script can have.
 pub const MAX_PAIRS: usize = 16;
+/// The most starts a nested pair keeps open for one key.
+pub const MAX_NESTING: u32 = 8;
 /// The most values a pair can keep.
 pub const MAX_CAPTURES: usize = 8;
 
@@ -4882,6 +4887,7 @@ mod tests {
                 key: vec![Type::U64],
                 captures: vec!["bytes".to_string()],
                 capture_types: vec![Type::U64],
+                nested: false,
                 handlers: 2,
                 start: vec!["kprobe:vfs_read".to_string()],
                 end: vec!["kretprobe:vfs_read".to_string()],

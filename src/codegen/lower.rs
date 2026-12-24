@@ -20,8 +20,8 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    BlockKind, Builtin, MAX_STR_LEN, MapInfo, MapValue, PairInfo, Type, TypedBlock, TypedExpr,
-    TypedExprKind, TypedScript, TypedStmt, operation_is_signed,
+    BlockKind, Builtin, MAX_NESTING, MAX_STR_LEN, MapInfo, MapValue, PairInfo, Type, TypedBlock,
+    TypedExpr, TypedExprKind, TypedScript, TypedStmt, operation_is_signed,
 };
 use std::time::Duration;
 
@@ -105,7 +105,7 @@ pub struct CompiledPair {
     pub info: PairInfo,
     pub map: MapId,
     pub key: KeyLayout,
-    /// The start time as a `u64`, then each kept value.
+    /// One start: the time as a `u64`, then each kept value.
     pub value: KeyLayout,
 }
 
@@ -120,6 +120,17 @@ impl CompiledPair {
             value: KeyLayout::new(&value),
         }
     }
+
+    /// The bytes of one entry in the pair's map: one start, or for a
+    /// nested pair, a `u64` count of open starts and room for
+    /// [`MAX_NESTING`] of them.
+    pub fn map_value_size(&self) -> u32 {
+        if self.info.nested {
+            8 + MAX_NESTING * self.value.size
+        } else {
+            self.value.size
+        }
+    }
 }
 
 /// What a pair counts in [`Compiled::errors`].
@@ -131,12 +142,17 @@ pub enum PairCounter {
     Unmatched = 1,
     /// A start that couldn't be recorded, because the map was full.
     Dropped = 2,
+    /// A start for a nested pair that already had [`MAX_NESTING`] open.
+    TooDeep = 3,
 }
+
+/// How many counters each pair has in [`Compiled::errors`].
+pub const PAIR_COUNTERS: u32 = 4;
 
 impl Compiled {
     /// The index in [`Compiled::errors`] of one of a pair's counters.
     pub fn pair_counter_index(&self, pair: usize, counter: PairCounter) -> u32 {
-        self.maps.len() as u32 + 1 + 3 * pair as u32 + counter as u32
+        self.maps.len() as u32 + 1 + PAIR_COUNTERS * pair as u32 + counter as u32
     }
 }
 
@@ -340,7 +356,7 @@ pub fn compile(
         kind: MapType::PerCpuArray,
         key_size: 4,
         value_size: 8,
-        max_entries: script.maps.len() as u32 + 1 + 3 * script.pairs.len() as u32,
+        max_entries: script.maps.len() as u32 + 1 + PAIR_COUNTERS * script.pairs.len() as u32,
     });
 
     let mut pairs = Vec::new();
@@ -360,7 +376,7 @@ pub fn compile(
             name: format!("pair{index}"),
             kind: MapType::Hash,
             key_size: key.size,
-            value_size: CompiledPair::new(info, MapId(0)).value.size,
+            value_size: CompiledPair::new(info, MapId(0)).map_value_size(),
             max_entries: map_entries,
         });
         pairs.push(CompiledPair::new(info, MapId(defs.len() - 1)));
@@ -470,7 +486,12 @@ pub fn compile(
         .unwrap_or(0);
     // A pair's start time and kept values are built last.
     let pair_base = lookup_base + lookup_size;
-    let pair_size = pairs.iter().map(|p| p.value.size).max().unwrap_or(0);
+    // A nested pair's start also needs room to make an empty stack.
+    let pair_size = pairs
+        .iter()
+        .map(|p| p.value.size + if p.info.nested { p.map_value_size() } else { 0 })
+        .max()
+        .unwrap_or(0);
     let scratch_size = pair_base + pair_size;
     defs.push(MapDef {
         name: "scratch".to_string(),
@@ -832,7 +853,7 @@ impl Lower<'_> {
 
     // The errors map index of one of a pair's counters.
     fn pair_counter(&self, pair: usize, counter: PairCounter) -> u32 {
-        self.maps.len() as u32 + 1 + 3 * pair as u32 + counter as u32
+        self.maps.len() as u32 + 1 + PAIR_COUNTERS * pair as u32 + counter as u32
     }
 
     // Records that pair `pair` started for `keys`: the time and each kept
@@ -858,6 +879,13 @@ impl Lower<'_> {
         self.write_values(base, &kept, captures, span)?;
         self.zero_scratch(key.size);
         self.write_values(0, &key, keys, span)?;
+        if self.pairs[pair].info.nested {
+            self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
+            self.store_u64(Reg::R7, base, Reg::R0);
+            self.nested_push(pair);
+            self.b.set_span(previous);
+            return Ok(());
+        }
         let new = self.b.label();
         self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
@@ -879,6 +907,99 @@ impl Lower<'_> {
         self.b.bind(done);
         self.b.set_span(previous);
         Ok(())
+    }
+
+    // Pushes the start built in scratch at `pair_base` onto the stack of
+    // nested pair `pair` for the key at the start of scratch, making the
+    // stack if the key has none. A full stack or map counts the start.
+    fn nested_push(&mut self, pair: usize) {
+        let compiled = &self.pairs[pair];
+        let (map, record, size) = (compiled.map, compiled.value.size, compiled.map_value_size());
+        let base = self.pair_base;
+        let (found, too_deep, done) = (self.b.label(), self.b.label(), self.b.label());
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+        self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), found);
+        // An empty stack, after the start in scratch. If another CPU made
+        // one first, the insert fails and the lookup finds theirs.
+        let empty = base + record as i16;
+        self.zero_range(empty, size);
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.mov(Reg::R3, Operand::Reg(Reg::R7));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(empty.into()));
+        self.mov(Reg::R4, Operand::Imm(BPF_NOEXIST));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+        self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), found);
+        self.count_error(self.pair_counter(pair, PairCounter::Dropped));
+        self.b.jump(done);
+
+        self.b.bind(found);
+        // r8 is the stack: its depth, then the starts. r9 is the free slot.
+        self.mov(Reg::R8, Operand::Reg(Reg::R0));
+        self.load_u64(Reg::R1, Reg::R8, 0);
+        self.b.jump_if(
+            JmpOp::Ge,
+            Reg::R1,
+            Operand::Imm(MAX_NESTING as i32),
+            too_deep,
+        );
+        self.alu(AluOp::Mul, Reg::R1, Operand::Imm(record as i32));
+        self.alu(AluOp::Add, Reg::R1, Operand::Imm(8));
+        self.mov(Reg::R9, Operand::Reg(Reg::R8));
+        self.alu(AluOp::Add, Reg::R9, Operand::Reg(Reg::R1));
+        for word in (0..record).step_by(8) {
+            self.load_u64(Reg::R1, Reg::R7, base + word as i16);
+            self.store_u64(Reg::R9, word as i16, Reg::R1);
+        }
+        self.load_u64(Reg::R1, Reg::R8, 0);
+        self.alu(AluOp::Add, Reg::R1, Operand::Imm(1));
+        self.store_u64(Reg::R8, 0, Reg::R1);
+        self.b.jump(done);
+
+        self.b.bind(too_deep);
+        self.count_error(self.pair_counter(pair, PairCounter::TooDeep));
+        self.b.bind(done);
+    }
+
+    // Pops the latest start of nested pair `pair` from the stack r0 points
+    // to, leaving r8 at the stack and r9 at the start. An empty stack
+    // counts as unmatched and leaves the program.
+    fn nested_pop(&mut self, pair: usize, exit: Label) {
+        let record = self.pairs[pair].value.size;
+        let (empty, popped) = (self.b.label(), self.b.label());
+        self.mov(Reg::R8, Operand::Reg(Reg::R0));
+        self.load_u64(Reg::R1, Reg::R8, 0);
+        // One unsigned comparison after subtracting: an empty stack wraps
+        // around, and the verifier learns the slot is in the value. Older
+        // kernels (5.10) don't narrow a range on `== 0`, so checking for 0
+        // first and subtracting after would leave -1 possible.
+        self.alu(AluOp::Sub, Reg::R1, Operand::Imm(1));
+        self.b
+            .jump_if(JmpOp::Ge, Reg::R1, Operand::Imm(MAX_NESTING as i32), empty);
+        self.store_u64(Reg::R8, 0, Reg::R1);
+        self.alu(AluOp::Mul, Reg::R1, Operand::Imm(record as i32));
+        self.alu(AluOp::Add, Reg::R1, Operand::Imm(8));
+        self.mov(Reg::R9, Operand::Reg(Reg::R8));
+        self.alu(AluOp::Add, Reg::R9, Operand::Reg(Reg::R1));
+        self.b.jump(popped);
+        self.b.bind(empty);
+        self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
+        self.b.jump(exit);
+        self.b.bind(popped);
+    }
+
+    fn load_u64(&mut self, dst: Reg, src: Reg, off: i16) {
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst,
+            src,
+            off,
+        });
     }
 
     // Ends pair `pair` for `keys`: copies the start time and kept values
@@ -910,20 +1031,32 @@ impl Lower<'_> {
         self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
         self.b.jump(exit);
         self.b.bind(found);
+        let nested = self.pairs[pair].info.nested;
+        let start = if nested {
+            self.nested_pop(pair, exit);
+            Reg::R9
+        } else {
+            Reg::R0
+        };
         for (&var, &(ty, off)) in vars.iter().zip(&value.fields) {
             let size = match ty {
                 Type::Str { len } => (len as u32).next_multiple_of(8),
                 _ => 8,
             };
             for word in (0..size).step_by(8) {
-                self.b.emit(Insn::Load {
-                    size: Size::U64,
-                    dst: Reg::R1,
-                    src: Reg::R0,
-                    off: (off + word) as i16,
-                });
+                self.load_u64(Reg::R1, start, (off + word) as i16);
                 self.store_u64(Reg::R7, self.vars[var] + word as i16, Reg::R1);
             }
+        }
+        if nested {
+            // The stack goes once it is empty.
+            let keep = self.b.label();
+            self.load_u64(Reg::R1, Reg::R8, 0);
+            self.b.jump_if(JmpOp::Ne, Reg::R1, Operand::Imm(0), keep);
+            self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+            self.mov(Reg::R2, Operand::Reg(Reg::R7));
+            self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
+            self.b.bind(keep);
         }
         let ns = self.vars[vars[0]];
         self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
@@ -935,6 +1068,10 @@ impl Lower<'_> {
         });
         self.alu(AluOp::Sub, Reg::R0, Operand::Reg(Reg::R1));
         self.store_u64(Reg::R7, ns, Reg::R0);
+        if nested {
+            self.b.set_span(previous);
+            return Ok(());
+        }
         // The key is still at the start of scratch.
         self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));

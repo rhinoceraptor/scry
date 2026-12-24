@@ -19,6 +19,9 @@ pub struct Script {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pair {
     pub name: String,
+    /// `pair nested NAME ...`: starts for one key stack up, and each end
+    /// matches the latest.
+    pub nested: bool,
     pub keys: Option<Vec<Expr>>,
     pub start: PairSide,
     pub end: PairSide,

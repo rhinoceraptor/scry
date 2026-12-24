@@ -396,6 +396,17 @@ pair vfs[tid, func] = kprobe:vfs_* -> kretprobe:vfs_*
 vfs:end { @us[probe] = hist(vfs.ns / 1000); }
 ```
 
+`pair nested NAME[KEY] = ...` keeps up to 8 starts per key, and each end
+matches the latest, so recursive calls are timed correctly:
+
+```
+pair nested walk[tid] = kprobe:walk_component -> kretprobe:walk_component
+```
+
+Starts past the 8th are counted and not kept, and their ends then match
+an outer start. Nesting is for keys that include `tid`: a thread's calls
+end in the reverse order they start, while other keys can interleave.
+
 `print(open(NAME))` in a `BEGIN`, `END` or `interval` block lists the
 starts with no end yet, by key, with how long ago each started: the place
 to look when something seems stuck.
@@ -418,7 +429,7 @@ again before their end, and the starts the full map couldn't keep:
   unmatched.
 - A key that starts again before it ends replaces the earlier start, and
   is counted. Recursion therefore times the innermost call's end against
-  the latest start, which is wrong; nesting isn't supported yet.
+  the latest start, which is wrong; use a nested pair for that.
 - Open starts are kept until they end, however old: the oldest may be the
   hung operations you are looking for. A full map refuses new starts and
   counts them; `--map-entries` makes it larger.
