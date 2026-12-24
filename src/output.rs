@@ -13,8 +13,8 @@ use serde_json::{Value as Json, json};
 
 use crate::format;
 use crate::protocol::{
-    Aggregate, Bucket, CheckStatus, DoctorCheck, Limits, MapEntry, MapMeta, MapSnapshot, Message,
-    PairMeta, Plan, ProbeInfo, StopReason, Value,
+    Aggregate, Bucket, CheckStatus, DoctorCheck, Limits, Linear, MapEntry, MapMeta, MapSnapshot,
+    Message, PairMeta, Plan, ProbeInfo, StopReason, Value,
 };
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
@@ -476,7 +476,14 @@ impl<'a> Output<'a> {
                 Aggregate::Age(ns) => format!("open for {}", format_age(*ns)),
                 Aggregate::Hist(buckets) => {
                     writeln!(self.out, "{name}:")?;
-                    self.out.write_all(histogram(buckets).as_bytes())?;
+                    self.out
+                        .write_all(histogram(buckets, bucket_label).as_bytes())?;
+                    continue;
+                }
+                Aggregate::Lhist { linear, buckets } => {
+                    writeln!(self.out, "{name}:")?;
+                    let label = |index| linear_label(linear, index);
+                    self.out.write_all(histogram(buckets, label).as_bytes())?;
                     continue;
                 }
             };
@@ -645,6 +652,16 @@ fn json_entry(entry: &MapEntry) -> Json {
                 .collect::<Vec<_>>();
             json!({ "key": key, "hist": buckets })
         }
+        Aggregate::Lhist { linear, buckets } => {
+            let buckets = buckets
+                .iter()
+                .map(|b| {
+                    let (min, max) = linear.range(b.index);
+                    json!({ "min": min.map(json_int), "max": max.map(json_int), "count": b.count })
+                })
+                .collect::<Vec<_>>();
+            json!({ "key": key, "lhist": buckets })
+        }
     }
 }
 
@@ -661,7 +678,7 @@ const BAR_WIDTH: u64 = 40;
 
 /// Draws a histogram, one line per bucket from the first with a count to the
 /// last, with empty buckets in between drawn too so the scale stays even.
-fn histogram(buckets: &[Bucket]) -> String {
+fn histogram(buckets: &[Bucket], bucket_label: impl Fn(u32) -> String) -> String {
     let (Some(first), Some(last)) = (buckets.first(), buckets.last()) else {
         return String::new();
     };
@@ -682,6 +699,18 @@ fn histogram(buckets: &[Bucket]) -> String {
         ));
     }
     text
+}
+
+// `(..., 0)` below the smallest value, `[0, 10)` and so on, then `[100, ...)`
+// from the largest.
+fn linear_label(linear: &Linear, index: u32) -> String {
+    match linear.range(index) {
+        (None, Some(high)) => format!("(..., {})", high + 1),
+        (Some(low), None) => format!("[{low}, ...)"),
+        (Some(low), Some(high)) if low == high => format!("[{low}]"),
+        (Some(low), Some(high)) => format!("[{low}, {})", high + 1),
+        (None, None) => unreachable!("every bucket has a bound"),
+    }
 }
 
 // `(..., 0)` for negative values, `[0]`, `[1]`, then `[2, 4)`, `[1K, 2K)` and
@@ -1219,7 +1248,7 @@ mod tests {
                 count: 3,
             },
         ];
-        let text = histogram(&buckets);
+        let text = histogram(&buckets, bucket_label);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 13, "{text}");
         assert_eq!(lines[0], format!("(..., 0)                1 |@{:39}|", ""));
@@ -1234,7 +1263,28 @@ mod tests {
         );
         assert_eq!(bucket_label(65), "[8E, 16E)");
         assert_eq!(bucket_label(21), "[512K, 1M)");
-        assert_eq!(histogram(&[]), "");
+        assert_eq!(histogram(&[], bucket_label), "");
+    }
+
+    #[test]
+    fn labels_linear_buckets() {
+        let linear = Linear {
+            min: 0,
+            max: 25,
+            step: 10,
+        };
+        let labels: Vec<String> = (0..5).map(|i| linear_label(&linear, i)).collect();
+        assert_eq!(
+            labels,
+            ["(..., 0)", "[0, 10)", "[10, 20)", "[20, 25)", "[25, ...)"]
+        );
+        let ones = Linear {
+            min: -2,
+            max: 1,
+            step: 1,
+        };
+        assert_eq!(linear_label(&ones, 1), "[-2]");
+        assert_eq!(ones.range(4), (Some(1), None));
     }
 
     #[test]

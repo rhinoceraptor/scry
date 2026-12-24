@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -140,6 +140,12 @@ pub enum Aggregate {
     },
     /// The buckets that have counts, in order.
     Hist(Vec<Bucket>),
+    /// A linear histogram's buckets that have counts, in order. See
+    /// [`Linear::range`] for what each holds.
+    Lhist {
+        linear: Linear,
+        buckets: Vec<Bucket>,
+    },
     /// The value last assigned.
     Value(Value),
     /// How long ago something started, in nanoseconds: an open pair.
@@ -167,12 +173,44 @@ impl Bucket {
     }
 }
 
+/// A linear histogram's bounds: buckets `step` wide from `min` up to `max`,
+/// between one for the values below `min` and one for `max` and above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Linear {
+    pub min: i64,
+    pub max: i64,
+    pub step: i64,
+}
+
+impl Linear {
+    /// The smallest and largest value in a bucket, or `None` on the side
+    /// with no bound: bucket 0 has no smallest, and the one after the
+    /// last step has no largest.
+    pub fn range(&self, index: u32) -> (Option<i128>, Option<i128>) {
+        let (min, max, step) = (
+            i128::from(self.min),
+            i128::from(self.max),
+            i128::from(self.step),
+        );
+        if index == 0 {
+            return (None, Some(min - 1));
+        }
+        let low = min + step * i128::from(index - 1);
+        if low >= max {
+            return (Some(max), None);
+        }
+        (Some(low), Some((low + step).min(max) - 1))
+    }
+}
+
 impl Aggregate {
     /// The number to sort entries by.
     pub fn magnitude(&self) -> i128 {
         let value = match self {
             Aggregate::Count(n) | Aggregate::Age(n) => return i128::from(*n),
-            Aggregate::Hist(buckets) => return buckets.iter().map(|b| i128::from(b.count)).sum(),
+            Aggregate::Hist(buckets) | Aggregate::Lhist { buckets, .. } => {
+                return buckets.iter().map(|b| i128::from(b.count)).sum();
+            }
             Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) | Aggregate::Value(v) => v,
             Aggregate::Avg { average, .. } => average,
             Aggregate::Stats { total, .. } => total,

@@ -213,7 +213,7 @@ pub struct CompiledMap {
 
 impl CompiledMap {
     pub fn is_hist(&self) -> bool {
-        matches!(self.info.value, MapValue::Hist { .. })
+        self.info.value.is_hist()
     }
 
     /// Whether the map holds assigned values, which all CPUs share, rather
@@ -282,9 +282,11 @@ impl KeyLayout {
 /// `avg()` keeps the sum and the count.
 pub fn value_size(value: MapValue) -> u32 {
     match value {
-        MapValue::Count | MapValue::Sum { .. } | MapValue::Hist { .. } | MapValue::Value { .. } => {
-            8
-        }
+        MapValue::Count
+        | MapValue::Sum { .. }
+        | MapValue::Hist { .. }
+        | MapValue::Lhist { .. }
+        | MapValue::Value { .. } => 8,
         MapValue::Min { .. }
         | MapValue::Max { .. }
         | MapValue::Avg { .. }
@@ -1197,8 +1199,15 @@ impl Lower<'_> {
 
         self.zero_scratch(map.kernel_key_size());
         self.write_values(0, &map.key, keys, span)?;
-        if let MapValue::Hist { signed } = aggregate {
-            self.hist_bucket(map.key.size as i16, signed);
+        match aggregate {
+            MapValue::Hist { signed } => self.hist_bucket(map.key.size as i16, signed),
+            MapValue::Lhist {
+                signed,
+                min,
+                max,
+                step,
+            } => self.lhist_bucket(map.key.size as i16, signed, min, max, step),
+            _ => {}
         }
 
         let insert = self.b.label();
@@ -1219,7 +1228,7 @@ impl Lower<'_> {
         // right.
         self.b.bind(insert);
         let (first, second) = match aggregate {
-            MapValue::Count | MapValue::Hist { .. } => (Some(1), None),
+            MapValue::Count | MapValue::Hist { .. } | MapValue::Lhist { .. } => (Some(1), None),
             MapValue::Sum { .. } => (None, None),
             MapValue::Min { .. }
             | MapValue::Max { .. }
@@ -1375,6 +1384,41 @@ impl Lower<'_> {
         self.store_u64(Reg::R7, off, bucket);
     }
 
+    // Writes the `lhist()` bucket for the argument on the stack into scratch
+    // at `off`: 0 below `min`, 1 + (v - min) / step up to `max`, and the one
+    // after the last for `max` and above. A negative `min` compares as
+    // signed even for an unsigned value.
+    fn lhist_bucket(&mut self, off: i16, signed: bool, min: i64, max: i64, step: i64) {
+        let (value, bucket, limit) = (Reg::R1, Reg::R0, Reg::R2);
+        let (below, at_least) = if signed || min < 0 {
+            (JmpOp::Slt, JmpOp::Sge)
+        } else {
+            (JmpOp::Lt, JmpOp::Ge)
+        };
+        let store = self.b.label();
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst: value,
+            src: Reg::R10,
+            off: UPDATE,
+        });
+        self.mov(bucket, Operand::Imm(0));
+        self.load_const(limit, min as u64);
+        self.b.jump_if(below, value, Operand::Reg(limit), store);
+        let buckets = MapValue::lhist_buckets(min, max, step);
+        self.load_const(bucket, buckets + 1);
+        self.load_const(limit, max as u64);
+        self.b.jump_if(at_least, value, Operand::Reg(limit), store);
+        self.load_const(limit, min as u64);
+        self.alu(AluOp::Sub, value, Operand::Reg(limit));
+        self.load_const(limit, step as u64);
+        self.alu(AluOp::Div, value, Operand::Reg(limit));
+        self.mov(bucket, Operand::Reg(value));
+        self.alu(AluOp::Add, bucket, Operand::Imm(1));
+        self.b.bind(store);
+        self.store_u64(Reg::R7, off, bucket);
+    }
+
     // Updates the value r0 points to, with the argument from the stack.
     // Clobbers r1 and r2.
     fn apply(&mut self, aggregate: MapValue, done: Label) {
@@ -1387,7 +1431,7 @@ impl Lower<'_> {
             })
         };
         match aggregate {
-            MapValue::Count | MapValue::Hist { .. } => self.increment_r0(),
+            MapValue::Count | MapValue::Hist { .. } | MapValue::Lhist { .. } => self.increment_r0(),
             MapValue::Value { .. } => unreachable!("assign() stores values"),
             MapValue::Sum { .. } => {
                 load(&mut self.b, Reg::R1, Reg::R0, 0);

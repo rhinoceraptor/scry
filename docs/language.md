@@ -317,6 +317,7 @@ read. Probes can't read them back.
 | `avg(x)` | The average of `x` |
 | `stats(x)` | How many values, their average and their total |
 | `hist(x)` | A power-of-two histogram of `x` |
+| `lhist(x, min, max, step)` | A histogram of `x` in buckets `step` wide from `min` to `max`, plus one below and one above. The bounds must be constants, with at most 1000 buckets between them |
 
 Each map keeps one aggregate, and the same key types, wherever it is used.
 Maps hold 4096 keys unless `--map-entries` says otherwise; a full map counts

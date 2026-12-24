@@ -2686,6 +2686,57 @@ mod tests {
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
     }
 
+    // Needs root. lhist() buckets values below, inside and above its range,
+    // signed and unsigned.
+    #[test]
+    #[ignore]
+    fn buckets_linear_histograms_in_the_kernel() {
+        let pid = std::process::id();
+        // Each value, its lhist(), and the bucket it belongs in.
+        let cases: [(&str, &str, u32); 9] = [
+            ("5", "0, 100, 10", 1),
+            ("10", "0, 100, 10", 2),
+            ("99", "0, 100, 10", 10),
+            ("100", "0, 100, 10", 11),
+            ("-1", "0, 100, 10", 0),
+            ("(u64)-1", "0, 100, 10", 11),
+            ("-7", "-10, 10, 5", 1),
+            ("24", "0, 25, 10", 3),
+            ("5000000000", "0, 10000000000, 3000000000", 2),
+        ];
+        let mut script =
+            format!("tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{ @n = count(); ");
+        for (i, (value, limits, _)) in cases.iter().enumerate() {
+            script.push_str(&format!("@l{i} = lhist({value}, {limits}); "));
+        }
+        script.push('}');
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let messages = run_briefly(&compiled);
+        let value = |name: &str| -> Aggregate {
+            let snapshot = snapshots(&messages)
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("no {name} in {messages:?}"));
+            snapshot.entries[0].value.clone()
+        };
+        let Aggregate::Count(count) = value("@n") else {
+            panic!()
+        };
+        for (i, (text, limits, index)) in cases.iter().enumerate() {
+            let Aggregate::Lhist { buckets, .. } = value(&format!("@l{i}")) else {
+                panic!("@l{i}")
+            };
+            assert_eq!(
+                buckets,
+                [protocol::Bucket {
+                    index: *index,
+                    count
+                }],
+                "lhist({text}, {limits})"
+            );
+        }
+    }
+
     // Needs root. has_key() looks in a map in the kernel, and len() counts
     // keys in userspace.
     #[test]

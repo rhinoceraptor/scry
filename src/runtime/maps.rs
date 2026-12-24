@@ -12,7 +12,7 @@ use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray, PerCpuHashMap, PerCpu
 use crate::codegen::lower::{CompiledMap, KeyLayout, MAX_KEY_SIZE, value_size};
 use std::collections::BTreeMap;
 
-use crate::protocol::{Aggregate, Bucket, MapEntry, Value};
+use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Value};
 use crate::types::{MapValue, Type};
 
 /// One CPU's value: one `u64`, or two for `min`, `max` and `avg`.
@@ -227,9 +227,16 @@ fn merge_hist(compiled: &CompiledMap, raw: Raw, stacks: Option<StackNamer>) -> V
     keys.into_iter()
         .map(|(key, mut buckets)| {
             buckets.sort_by_key(|b| b.index);
+            let value = match compiled.info.value {
+                MapValue::Lhist { min, max, step, .. } => Aggregate::Lhist {
+                    linear: Linear { min, max, step },
+                    buckets,
+                },
+                _ => Aggregate::Hist(buckets),
+            };
             MapEntry {
                 key: decode_key(&compiled.key, &key, stacks),
-                value: Aggregate::Hist(buckets),
+                value,
             }
         })
         .collect()
@@ -247,7 +254,9 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
     };
     let total = |word: usize| cpus.iter().fold(0u64, |t, v| t.wrapping_add(v[word]));
     Some(match value {
-        MapValue::Hist { .. } => unreachable!("histograms are merged by merge_hist"),
+        MapValue::Hist { .. } | MapValue::Lhist { .. } => {
+            unreachable!("histograms are merged by merge_hist")
+        }
         MapValue::Count => Aggregate::Count(cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]))),
         // One shared value, read as if from one CPU.
         MapValue::Value { signed } => Aggregate::Value(int(cpus[0][0], signed)),

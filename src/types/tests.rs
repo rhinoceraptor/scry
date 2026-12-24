@@ -2353,3 +2353,32 @@ fn checks_map_helpers() {
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
 }
+
+#[test]
+fn checks_linear_histograms() {
+    let script = check_ok("kprobe:vfs_read { @[comm] = lhist(pid % 100, 0, 100, 10); }");
+    assert_eq!(
+        script.maps[0].value,
+        MapValue::Lhist {
+            signed: true,
+            min: 0,
+            max: 100,
+            step: 10
+        }
+    );
+    assert_eq!(script.maps[0].value.name(), "lhist(int, 0, 100, 10)");
+    for (text, message) in [
+        ("@ = lhist(pid, 0, 10)", "takes a value, then"),
+        ("@ = lhist(pid, 0, pid, 1)", "must be a constant"),
+        ("@ = lhist(pid, 10, 10, 1)", "must be below"),
+        ("@ = lhist(pid, 0, 10, 0)", "step must be above 0"),
+        ("@ = lhist(pid, 0, 100000, 1)", "100000 buckets"),
+        (
+            "@ = lhist(pid, 0, 10, 1); @ = lhist(pid, 0, 20, 1)",
+            "lhist",
+        ),
+    ] {
+        let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}

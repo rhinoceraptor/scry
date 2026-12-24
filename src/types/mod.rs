@@ -335,6 +335,16 @@ pub enum MapValue {
     Stats { signed: bool },
     /// How many values fell in each power-of-two bucket, from `hist(x)`.
     Hist { signed: bool },
+    /// How many values fell in each bucket `step` wide from `min` up to
+    /// `max`, from `lhist(x, min, max, step)`. Kept like `hist()`, with
+    /// bucket 0 for values below `min`, then [`MapValue::lhist_buckets`],
+    /// then one for `max` and above.
+    Lhist {
+        signed: bool,
+        min: i64,
+        max: i64,
+        step: i64,
+    },
     /// The value last assigned, as in `@start[tid] = nsecs`. Unlike the
     /// aggregates, it is shared by all CPUs, so a probe can read it back.
     Value { signed: bool },
@@ -352,6 +362,15 @@ impl MapValue {
             MapValue::Avg { signed } => ("avg", signed),
             MapValue::Stats { signed } => ("stats", signed),
             MapValue::Hist { signed } => ("hist", signed),
+            MapValue::Lhist {
+                signed,
+                min,
+                max,
+                step,
+            } => {
+                let ty = Type::Int { signed }.name();
+                return format!("lhist({ty}, {min}, {max}, {step})");
+            }
             MapValue::Value { signed } => return Type::Int { signed }.name().to_string(),
         };
         format!("{function}({})", Type::Int { signed }.name())
@@ -367,8 +386,19 @@ impl MapValue {
             | MapValue::Avg { signed }
             | MapValue::Stats { signed }
             | MapValue::Hist { signed }
+            | MapValue::Lhist { signed, .. }
             | MapValue::Value { signed } => signed,
         }
+    }
+
+    /// How many buckets an `lhist()` has between its `min` and `max`.
+    pub fn lhist_buckets(min: i64, max: i64, step: i64) -> u64 {
+        ((max as i128 - min as i128) as u128).div_ceil(step as u128) as u64
+    }
+
+    /// Whether the map is a histogram, keyed by bucket as well.
+    pub fn is_hist(self) -> bool {
+        matches!(self, MapValue::Hist { .. } | MapValue::Lhist { .. })
     }
 
     // The same function with values of both signednesses becomes signed.
@@ -382,6 +412,25 @@ impl MapValue {
             (Avg { signed: a }, Avg { signed: b }) => Avg { signed: a || b },
             (Stats { signed: a }, Stats { signed: b }) => Stats { signed: a || b },
             (Hist { signed: a }, Hist { signed: b }) => Hist { signed: a || b },
+            (
+                Lhist {
+                    signed: a,
+                    min,
+                    max,
+                    step,
+                },
+                Lhist {
+                    signed: b,
+                    min: min2,
+                    max: max2,
+                    step: step2,
+                },
+            ) if (min, max, step) == (min2, max2, step2) => Lhist {
+                signed: a || b,
+                min,
+                max,
+                step,
+            },
             (Value { signed: a }, Value { signed: b }) => Value { signed: a || b },
             _ => return None,
         })
@@ -1531,7 +1580,21 @@ impl Checker<'_> {
             _ => return self.assign_map(name, keys, *span, value, stmt.span),
         };
         let wants_value = function != "count";
-        match (wants_value, args.as_slice()) {
+        let (args, limits) = if function == "lhist" {
+            match args.as_slice() {
+                [value, min, max, step] => (std::slice::from_ref(value), Some([min, max, step])),
+                _ => {
+                    return Err(Diagnostic::new(
+                        Code::WrongArgCount,
+                        value.span,
+                        "`lhist()` takes a value, then the smallest, the largest and the step, as in `lhist(x, 0, 100, 10)`",
+                    ));
+                }
+            }
+        } else {
+            (args.as_slice(), None)
+        };
+        match (wants_value, args) {
             (false, []) | (true, [_]) => {}
             (false, [first, .., last]) | (false, [first @ last]) => {
                 return Err(Diagnostic::new(
@@ -1571,6 +1634,55 @@ impl Checker<'_> {
             "avg" => MapValue::Avg { signed },
             "stats" => MapValue::Stats { signed },
             "hist" => MapValue::Hist { signed },
+            "lhist" => {
+                let [min, max, step] = limits.expect("lhist has limits");
+                let mut constant = |expr: &ast::Expr, what: &str| -> Result<i64, Diagnostic> {
+                    let typed = self.int_expr(expr, what)?;
+                    if !is_constant(&typed) {
+                        return Err(Diagnostic::new(
+                            Code::TypeMismatch,
+                            expr.span,
+                            format!("{what} must be a constant"),
+                        ));
+                    }
+                    Ok(evaluate::evaluate(&typed, &[]) as i64)
+                };
+                let (min_value, max_value, step_value) = (
+                    constant(min, "`lhist()`'s smallest value")?,
+                    constant(max, "`lhist()`'s largest value")?,
+                    constant(step, "`lhist()`'s step")?,
+                );
+                if min_value >= max_value {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        min.span.to(max.span),
+                        "`lhist()`'s smallest value must be below its largest",
+                    ));
+                }
+                if step_value <= 0 {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        step.span,
+                        "`lhist()`'s step must be above 0",
+                    ));
+                }
+                let buckets = MapValue::lhist_buckets(min_value, max_value, step_value);
+                if buckets > MAX_LHIST_BUCKETS {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        step.span,
+                        format!(
+                            "`lhist()` would have {buckets} buckets, more than {MAX_LHIST_BUCKETS}; use a larger step"
+                        ),
+                    ));
+                }
+                MapValue::Lhist {
+                    signed,
+                    min: min_value,
+                    max: max_value,
+                    step: step_value,
+                }
+            }
             _ => MapValue::Count,
         };
         let map = self.map(name, &keys, map_value, *span, value.span)?;
@@ -1736,7 +1848,7 @@ impl Checker<'_> {
                 "`has_key()` needs a map with keys, and a key",
             ));
         }
-        if matches!(value, MapValue::Hist { .. }) {
+        if value.is_hist() {
             return Err(unsupported(
                 span,
                 "`has_key()` can't look in a histogram yet",
@@ -1978,7 +2090,7 @@ impl Checker<'_> {
             )
             .with_note("`clear()` in an END block empties a whole map"));
         }
-        if let MapValue::Hist { .. } = value {
+        if value.is_hist() {
             return Err(unsupported(
                 arg.span,
                 "deleting from a histogram isn't supported yet",
@@ -2757,7 +2869,29 @@ fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
 }
 
 // The functions whose results only a map can hold.
-const AGGREGATES: [&str; 7] = ["count", "sum", "min", "max", "avg", "stats", "hist"];
+const AGGREGATES: [&str; 8] = [
+    "count", "sum", "min", "max", "avg", "stats", "hist", "lhist",
+];
+
+/// The most buckets an `lhist()` can have between its smallest and largest
+/// values.
+pub const MAX_LHIST_BUCKETS: u64 = 1000;
+
+// Whether an expression is the same every time: literals, script
+// arguments and operations on them.
+fn is_constant(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Int(_) => true,
+        TypedExprKind::Unary { operand, .. } => is_constant(operand),
+        TypedExprKind::Binary { lhs, rhs, .. } => is_constant(lhs) && is_constant(rhs),
+        TypedExprKind::Cond {
+            cond,
+            then,
+            otherwise,
+        } => is_constant(cond) && is_constant(then) && is_constant(otherwise),
+        _ => false,
+    }
+}
 
 fn aggregate_outside_assignment(name: &str, span: Span) -> Diagnostic {
     let example = if name == "count" { "" } else { "x" };
@@ -2778,6 +2912,7 @@ fn aggregate_name(value: MapValue) -> &'static str {
         MapValue::Avg { .. } => "`avg()`",
         MapValue::Stats { .. } => "`stats()`",
         MapValue::Hist { .. } => "`hist()`",
+        MapValue::Lhist { .. } => "`lhist()`",
         MapValue::Value { .. } => "assigned",
     }
 }
