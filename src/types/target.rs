@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 /// Whether a probe exists on the target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
-    Found,
+    /// The probe exists. For a tracepoint, this holds its `format` file.
+    Found(String),
     Missing,
     /// We couldn't tell, usually because tracefs is only readable by root.
     /// The reason is shown to the user.
@@ -26,6 +27,9 @@ pub trait Target {
 /// The machine we're running on, read through tracefs.
 pub struct LocalTarget;
 
+/// The largest format file we read. Real ones are a few KiB.
+const MAX_FORMAT_SIZE: u64 = 64 << 10;
+
 /// Where tracefs is usually mounted, newest location first.
 const TRACEFS_EVENTS: [&str; 2] = [
     "/sys/kernel/tracing/events",
@@ -38,7 +42,7 @@ impl Target for LocalTarget {
     }
 }
 
-// Looks for `<events>/<category>/<name>/format` in the first tracefs events
+// Reads `<events>/<category>/<name>/format` from the first tracefs events
 // directory we can read.
 fn tracepoint_in(
     events_dirs: impl IntoIterator<Item = PathBuf>,
@@ -54,9 +58,9 @@ fn tracepoint_in(
         match events.metadata() {
             Ok(_) => {
                 let format = events.join(category).join(name).join("format");
-                return match format.try_exists() {
-                    Ok(true) => Lookup::Found,
-                    Ok(false) => Lookup::Missing,
+                return match read_format(&format) {
+                    Ok(text) => Lookup::Found(text),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Lookup::Missing,
                     Err(err) => Lookup::Unknown(describe(&format, &err)),
                 };
             }
@@ -67,6 +71,15 @@ fn tracepoint_in(
         }
     }
     Lookup::Unknown(first_error.unwrap_or_else(|| "tracefs isn't mounted".to_string()))
+}
+
+fn read_format(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_FORMAT_SIZE)
+        .read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn describe(path: &Path, err: &io::Error) -> String {
@@ -84,6 +97,30 @@ fn describe(path: &Path, err: &io::Error) -> String {
 /// ASCII letters, digits and `_`, so never `.` or `..`.
 pub fn is_tracefs_name(part: &str) -> bool {
     !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A target for tests where every tracepoint exists, with the same
+/// arguments: `int a`, `unsigned char b`, `short c`, `char name[13]`,
+/// `const char *path` and `long big`.
+#[cfg(test)]
+pub struct EveryTracepoint;
+
+#[cfg(test)]
+impl Target for EveryTracepoint {
+    fn tracepoint(&self, _: &str, _: &str) -> Lookup {
+        Lookup::Found(
+            "format:
+\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;
+\tfield:int a;\toffset:8;\tsize:4;\tsigned:1;
+\tfield:unsigned char b;\toffset:12;\tsize:1;\tsigned:0;
+\tfield:short c;\toffset:14;\tsize:2;\tsigned:1;
+\tfield:char name[13];\toffset:16;\tsize:13;\tsigned:0;
+\tfield:const char * path;\toffset:32;\tsize:8;\tsigned:0;
+\tfield:long big;\toffset:40;\tsize:8;\tsigned:1;
+"
+            .to_string(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -107,7 +144,7 @@ mod tests {
         let dirs = || [root.join("missing/events"), root.join("events")];
         assert_eq!(
             tracepoint_in(dirs(), "raw_syscalls", "sys_enter"),
-            Lookup::Found
+            Lookup::Found("name: sys_enter\n".to_string())
         );
         assert_eq!(
             tracepoint_in(dirs(), "raw_syscalls", "nope"),

@@ -6,12 +6,14 @@
 //! user can tell a typo from a missing feature.
 
 pub mod target;
+pub mod tracepoint;
 
 use crate::format;
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::{Source, Span};
 use target::{Lookup, Target, is_tracefs_name};
+use tracepoint::{Field, FieldKind, parse_format};
 
 /// A checked script, ready to be lowered to IR.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +190,24 @@ pub struct TypedExpr {
 pub enum TypedExprKind {
     Int(u64),
     Builtin(Builtin),
+    /// An integer tracepoint argument of `size` bytes at `offset` in the
+    /// context. Pointers are integers here too.
+    Arg {
+        offset: u32,
+        size: u32,
+    },
+    /// A `char[len]` tracepoint argument at `offset`, as a string.
+    CharArrayArg {
+        offset: u32,
+        len: u32,
+    },
+    /// `str(ptr)`: the NUL-terminated string at an address, read with
+    /// `bpf_probe_read_user_str` if `user`, else the kernel version. The
+    /// length is in the expression's type.
+    ReadStr {
+        ptr: Box<TypedExpr>,
+        user: bool,
+    },
     Unary {
         op: UnaryOp,
         operand: Box<TypedExpr>,
@@ -221,10 +241,15 @@ const BUILTINS: [(&str, Builtin, Type); 3] = [
 
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
-const LATER_BUILTINS: [&str; 10] = [
-    "uid", "gid", "nsecs", "cpu", "args", "retval", "probe", "func", "kstack", "ustack",
+const LATER_BUILTINS: [&str; 9] = [
+    "uid", "gid", "nsecs", "cpu", "retval", "probe", "func", "kstack", "ustack",
 ];
-const LATER_FUNCTIONS: [&str; 7] = ["sum", "min", "max", "avg", "hist", "str", "delete"];
+const LATER_FUNCTIONS: [&str; 6] = ["sum", "min", "max", "avg", "hist", "delete"];
+
+/// How many bytes `str()` reads unless told otherwise, and the most it can
+/// be told to read.
+pub const DEFAULT_STR_LEN: usize = 64;
+pub const MAX_STR_LEN: usize = 256;
 const LATER_PROBES: [&str; 5] = ["interval", "kprobe", "kretprobe", "fentry", "fexit"];
 
 /// The result of a successful check: the typed script, plus any warnings to
@@ -249,6 +274,7 @@ pub fn check(
         formats: Vec::new(),
         warnings: Vec::new(),
         context: BlockKind::Probe,
+        probes: Vec::new(),
     };
     // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
     // a map that a later probe creates.
@@ -279,6 +305,15 @@ struct Checker<'a> {
     warnings: Vec<Diagnostic>,
     // The kind of block being checked.
     context: BlockKind,
+    // The probes of the block being checked, for `args`.
+    probes: Vec<ProbeArgs>,
+}
+
+// A probe's arguments, or why we couldn't read them.
+struct ProbeArgs {
+    category: String,
+    name: String,
+    fields: Result<Vec<Field>, String>,
 }
 
 // `BEGIN` or `END` alone makes a userspace block. Mixing them with other
@@ -295,6 +330,7 @@ impl Checker<'_> {
     fn block(&mut self, block: &ast::ProbeBlock) -> Result<TypedBlock, Diagnostic> {
         let kind = block_kind(block);
         self.context = kind;
+        self.probes.clear();
         let attach = if kind.in_userspace() {
             let name = &block.probes[0].parts[0];
             if let Some(other) = block.probes.get(1) {
@@ -402,8 +438,8 @@ impl Checker<'_> {
             }
         }
 
-        match self.target.tracepoint(category, name) {
-            Lookup::Found => {}
+        let fields = match self.target.tracepoint(category, name) {
+            Lookup::Found(format) => Ok(parse_format(&format, category)),
             Lookup::Missing => {
                 return Err(Diagnostic::new(
                     Code::ProbeNotFound,
@@ -411,12 +447,20 @@ impl Checker<'_> {
                     format!("tracepoint `{category}:{name}` doesn't exist on this host"),
                 ));
             }
-            Lookup::Unknown(reason) => self.warnings.push(Diagnostic::warning(
-                Code::ProbeUnverified,
-                probe.span,
-                format!("couldn't check that tracepoint `{category}:{name}` exists: {reason}"),
-            )),
-        }
+            Lookup::Unknown(reason) => {
+                self.warnings.push(Diagnostic::warning(
+                    Code::ProbeUnverified,
+                    probe.span,
+                    format!("couldn't check that tracepoint `{category}:{name}` exists: {reason}"),
+                ));
+                Err(reason)
+            }
+        };
+        self.probes.push(ProbeArgs {
+            category: category.clone(),
+            name: name.clone(),
+            fields,
+        });
         Ok(AttachPoint::Tracepoint {
             category: category.clone(),
             name: name.clone(),
@@ -643,6 +687,163 @@ impl Checker<'_> {
         })
     }
 
+    // Finds `args.name` in every probe of the block. They must all have it,
+    // at the same place and of the same kind. Also returns whether the
+    // probes' pointers are user pointers: true if every probe is a syscall
+    // tracepoint.
+    fn arg(
+        &self,
+        base: &ast::Expr,
+        name: &str,
+        span: Span,
+    ) -> Result<(Field, Option<bool>), Diagnostic> {
+        if !matches!(&base.kind, ExprKind::Ident(b) if b == "args") {
+            return Err(unsupported(span, "only `args` has fields so far"));
+        }
+        if self.context.in_userspace() {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                span,
+                "`args` describes the traced event, so BEGIN and END blocks don't have it",
+            ));
+        }
+        let mut found: Option<Field> = None;
+        for probe in &self.probes {
+            let (category, tracepoint) = (&probe.category, &probe.name);
+            let fields = probe.fields.as_ref().map_err(|reason| {
+                Diagnostic::new(
+                    Code::ProbeUnverified,
+                    span,
+                    format!(
+                        "can't read the arguments of tracepoint `{category}:{tracepoint}`: {reason}"
+                    ),
+                )
+            })?;
+            let Some(field) = fields.iter().find(|f| f.name == name) else {
+                let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                return Err(Diagnostic::new(
+                    Code::UnknownName,
+                    span,
+                    format!("tracepoint `{category}:{tracepoint}` has no argument `{name}`"),
+                )
+                .with_note(if names.is_empty() {
+                    "it has no arguments".to_string()
+                } else {
+                    format!("its arguments are {}", names.join(", "))
+                }));
+            };
+            if let FieldKind::Unsupported(what) = field.kind {
+                return Err(unsupported(
+                    span,
+                    format!(
+                        "`args.{name}` is `{}`, and {what} aren't supported yet",
+                        field.c_type
+                    ),
+                ));
+            }
+            match &found {
+                Some(first) if (first.offset, &first.kind) != (field.offset, &field.kind) => {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        span,
+                        format!("`args.{name}` differs between the probes of this block"),
+                    ));
+                }
+                _ => found = Some(field.clone()),
+            }
+        }
+        let field = found.expect("a kernel block has at least one probe");
+        let syscalls = self
+            .probes
+            .iter()
+            .filter(|p| p.category == "syscalls")
+            .count();
+        let user = if syscalls == self.probes.len() {
+            Some(true)
+        } else if syscalls == 0 {
+            Some(false)
+        } else {
+            None
+        };
+        Ok((field, user))
+    }
+
+    // `str(args.ptr)` or `str(args.ptr, len)`. The pointer must come straight
+    // from a tracepoint argument, so we know whether it points to user or
+    // kernel memory: syscall arguments point to user memory, and other
+    // tracepoints' pointers to kernel memory.
+    fn read_str(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let (ptr, len) = match args {
+            [ptr] => (ptr, None),
+            [ptr, len] => (ptr, Some(len)),
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    span,
+                    "`str()` takes a pointer and an optional length, as in `str(args.filename)`",
+                ));
+            }
+        };
+        let ExprKind::Field { base, field } = &ptr.kind else {
+            return Err(unsupported(
+                ptr.span,
+                "`str()` only reads pointer arguments such as `args.filename` so far",
+            ));
+        };
+        let (found, user) = self.arg(base, field, ptr.span)?;
+        if found.kind != FieldKind::Pointer {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                ptr.span,
+                format!(
+                    "`str()` needs a pointer, but `args.{field}` is `{}`",
+                    found.c_type
+                ),
+            ));
+        }
+        let Some(user) = user else {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                ptr.span,
+                "`str()` can't tell user pointers from kernel ones when a block mixes syscall and other tracepoints",
+            )
+            .with_note("split the probes into separate blocks"));
+        };
+        let len = match len {
+            None => DEFAULT_STR_LEN,
+            Some(ast::Expr {
+                kind: ExprKind::Int(n),
+                ..
+            }) if (1..=MAX_STR_LEN as u64).contains(n) => *n as usize,
+            Some(other) => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    other.span,
+                    format!("the length must be a number from 1 to {MAX_STR_LEN}"),
+                ));
+            }
+        };
+        let ptr = TypedExpr {
+            kind: TypedExprKind::Arg {
+                offset: found.offset,
+                size: 8,
+            },
+            ty: Type::U64,
+            span: ptr.span,
+        };
+        Ok((
+            TypedExprKind::ReadStr {
+                ptr: Box::new(ptr),
+                user,
+            },
+            Type::Str { len },
+        ))
+    }
+
     // Finds the map called `name`, or adds it. A map's key types are fixed by
     // its first use, and every later use must match, except that an integer
     // part becomes signed if any use of it is signed.
@@ -717,6 +918,41 @@ impl Checker<'_> {
                     signed: *value <= i64::MAX as u64,
                 },
             ),
+            ExprKind::Ident(name) if name == "args" => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    expr.span,
+                    "`args` needs a field, as in `args.fd`",
+                ));
+            }
+            ExprKind::Field { base, field } => {
+                let (field, _) = self.arg(base, field, expr.span)?;
+                match field.kind {
+                    FieldKind::Int { size, signed } => (
+                        TypedExprKind::Arg {
+                            offset: field.offset,
+                            size,
+                        },
+                        Type::Int { signed },
+                    ),
+                    FieldKind::Pointer => (
+                        TypedExprKind::Arg {
+                            offset: field.offset,
+                            size: 8,
+                        },
+                        Type::U64,
+                    ),
+                    FieldKind::CharArray { len } => (
+                        TypedExprKind::CharArrayArg {
+                            offset: field.offset,
+                            len,
+                        },
+                        Type::Str { len: len as usize },
+                    ),
+                    FieldKind::Unsupported(_) => unreachable!("arg() refuses these"),
+                }
+            }
+            ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Ident(name) => {
                 let Some(&(_, builtin, ty)) = BUILTINS.iter().find(|(n, ..)| n == name) else {
                     if LATER_BUILTINS.contains(&name.as_str()) {
@@ -807,12 +1043,6 @@ impl Checker<'_> {
                     "reading a map's value isn't supported yet",
                 ));
             }
-            ExprKind::Field { .. } => {
-                return Err(unsupported(
-                    expr.span,
-                    "field access such as `args.fd` isn't supported yet",
-                ));
-            }
         };
         Ok(TypedExpr {
             kind,
@@ -832,8 +1062,14 @@ impl Checker<'_> {
 pub fn evaluate(expr: &TypedExpr) -> u64 {
     match &expr.kind {
         TypedExprKind::Int(value) => *value,
-        TypedExprKind::Builtin(builtin) => {
-            panic!("{builtin:?} can't be evaluated in userspace")
+        TypedExprKind::Builtin(_)
+        | TypedExprKind::Arg { .. }
+        | TypedExprKind::CharArrayArg { .. }
+        | TypedExprKind::ReadStr { .. } => {
+            panic!(
+                "{:?} describes an event, so it can't be evaluated in userspace",
+                expr.kind
+            )
         }
         TypedExprKind::Unary { op, operand } => {
             let value = evaluate(operand);
@@ -951,10 +1187,40 @@ mod tests {
     impl FakeTarget {
         fn new() -> FakeTarget {
             FakeTarget {
-                tracepoints: vec![("raw_syscalls", "sys_enter"), ("sched", "sched_switch")],
+                tracepoints: vec![
+                    ("raw_syscalls", "sys_enter"),
+                    ("sched", "sched_switch"),
+                    ("syscalls", "sys_enter_openat"),
+                    ("sched", "sched_process_exec"),
+                ],
                 unknown: false,
                 lookups: RefCell::new(Vec::new()),
             }
+        }
+    }
+
+    // Format files as Linux 6.12 has them, shortened.
+    fn fake_format(name: &str) -> &'static str {
+        match name {
+            "sys_enter" => {
+                "\tfield:long id;\toffset:8;\tsize:8;\tsigned:1;
+\tfield:unsigned long args[6];\toffset:16;\tsize:48;\tsigned:0;"
+            }
+            "sched_switch" => {
+                "\tfield:char prev_comm[16];\toffset:8;\tsize:16;\tsigned:0;
+\tfield:pid_t prev_pid;\toffset:24;\tsize:4;\tsigned:1;
+\tfield:char next_comm[16];\toffset:40;\tsize:16;\tsigned:0;
+\tfield:pid_t next_pid;\toffset:56;\tsize:4;\tsigned:1;"
+            }
+            "sys_enter_openat" => {
+                "\tfield:int dfd;\toffset:16;\tsize:8;\tsigned:0;
+\tfield:const char * filename;\toffset:24;\tsize:8;\tsigned:0;"
+            }
+            "sched_process_exec" => {
+                "\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;
+\tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;"
+            }
+            _ => "",
         }
     }
 
@@ -964,7 +1230,7 @@ mod tests {
             if self.unknown {
                 Lookup::Unknown("permission denied".to_string())
             } else if self.tracepoints.contains(&(category, name)) {
-                Lookup::Found
+                Lookup::Found(fake_format(name).to_string())
             } else {
                 Lookup::Missing
             }
@@ -1353,6 +1619,133 @@ mod tests {
         }
     }
 
+    // The key types of the first map, for a script with one statement.
+    fn key_types(text: &str) -> Vec<Type> {
+        check_ok(text).maps[0].key.clone()
+    }
+
+    #[test]
+    fn types_tracepoint_arguments() {
+        assert_eq!(
+            key_types(
+                "tracepoint:sched:sched_switch { @[args.prev_pid, args.next_comm] = count(); }"
+            ),
+            [Type::I64, Type::Str { len: 16 }]
+        );
+        // A syscall's `int` is signed even though the format says signed:0.
+        let script = check_ok(
+            "tracepoint:syscalls:sys_enter_openat /args.dfd < 0/ { @a[str(args.filename)] = count(); @b[str(args.filename, 8)] = count(); }",
+        );
+        let predicate = script.blocks[0].predicate.as_ref().unwrap();
+        let TypedExprKind::Binary { lhs, .. } = &predicate.kind else {
+            panic!()
+        };
+        assert_eq!(
+            lhs.kind,
+            TypedExprKind::Arg {
+                offset: 16,
+                size: 4
+            }
+        );
+        assert_eq!(lhs.ty, Type::I64);
+        let TypedStmt::Count { keys, .. } = &script.blocks[0].stmts[0] else {
+            panic!()
+        };
+        assert_eq!(
+            keys[0].ty,
+            Type::Str {
+                len: DEFAULT_STR_LEN
+            }
+        );
+        assert!(matches!(
+            keys[0].kind,
+            TypedExprKind::ReadStr { user: true, .. }
+        ));
+    }
+
+    #[test]
+    fn explains_bad_arguments() {
+        for (text, code, message) in [
+            (
+                "tracepoint:sched:sched_switch { @[args.nope] = count(); }",
+                Code::UnknownName,
+                "tracepoint `sched:sched_switch` has no argument `nope`",
+            ),
+            (
+                "tracepoint:sched:sched_process_exec { @[args.filename] = count(); }",
+                Code::Unsupported,
+                "`args.filename` is `__data_loc char[]`, and dynamic strings (`__data_loc`) aren't supported yet",
+            ),
+            (
+                "tracepoint:raw_syscalls:sys_enter { @[args.args] = count(); }",
+                Code::Unsupported,
+                "arrays other than `char[N]` aren't supported yet",
+            ),
+            (
+                "tracepoint:sched:sched_switch { @[args] = count(); }",
+                Code::TypeMismatch,
+                "`args` needs a field",
+            ),
+            (
+                "tracepoint:sched:sched_switch { @[comm.x] = count(); }",
+                Code::Unsupported,
+                "only `args` has fields",
+            ),
+            (
+                "BEGIN { printf(\"%d\", args.x); }",
+                Code::Unsupported,
+                "BEGIN and END blocks don't have it",
+            ),
+            (
+                "tracepoint:sched:sched_switch, tracepoint:sched:sched_process_exec { @[args.prev_pid] = count(); }",
+                Code::UnknownName,
+                "`sched:sched_process_exec` has no argument `prev_pid`",
+            ),
+            (
+                "tracepoint:sched:sched_switch { @[str(args.prev_pid)] = count(); }",
+                Code::TypeMismatch,
+                "`str()` needs a pointer, but `args.prev_pid` is `pid_t`",
+            ),
+            (
+                "tracepoint:sched:sched_switch { @[str(pid)] = count(); }",
+                Code::Unsupported,
+                "only reads pointer arguments",
+            ),
+            (
+                "tracepoint:syscalls:sys_enter_openat { @[str(args.filename, 0)] = count(); }",
+                Code::TypeMismatch,
+                "a number from 1 to 256",
+            ),
+            (
+                "tracepoint:sched:sched_switch /args.next_comm/ { }",
+                Code::TypeMismatch,
+                "must be an integer",
+            ),
+        ] {
+            let err = check_err(text);
+            assert_eq!(err.code, code, "{text}");
+            assert!(err.message.contains(message), "{text}: {}", err.message);
+        }
+        let err = check_err("tracepoint:sched:sched_switch { @[args.nope] = count(); }");
+        assert_eq!(
+            err.notes,
+            ["its arguments are prev_comm, prev_pid, next_comm, next_pid"]
+        );
+        let target = FakeTarget {
+            unknown: true,
+            ..FakeTarget::new()
+        };
+        let err = check_with(
+            "tracepoint:sched:sched_switch { @[args.next_pid] = count(); }",
+            &target,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            "can't read the arguments of tracepoint `sched:sched_switch`: permission denied"
+        );
+    }
+
     #[test]
     fn tells_unknown_names_from_later_features() {
         for (body, code, message) in [
@@ -1372,7 +1765,11 @@ mod tests {
                 Code::Unsupported,
                 "`hist()` isn't supported yet",
             ),
-            ("str(1)", Code::Unsupported, "`str()` isn't supported yet"),
+            (
+                "@[sum(1)] = count()",
+                Code::Unsupported,
+                "`sum()` isn't supported yet",
+            ),
             (
                 "$x = count()",
                 Code::Unsupported,

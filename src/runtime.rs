@@ -563,7 +563,7 @@ mod tests {
     use crate::syntax::parser::parse;
     use crate::syntax::span::Source;
     use crate::types::check;
-    use crate::types::target::{LocalTarget, Lookup, Target};
+    use crate::types::target::{EveryTracepoint, LocalTarget, Lookup, Target};
 
     #[test]
     fn decodes_keys() {
@@ -634,14 +634,6 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(64 << 20), "64 MiB");
         assert_eq!(format_bytes(458_740), "448 KiB");
-    }
-
-    struct EveryTracepoint;
-
-    impl Target for EveryTracepoint {
-        fn tracepoint(&self, _: &str, _: &str) -> Lookup {
-            Lookup::Found
-        }
     }
 
     fn compile_with(text: &str, target: &dyn Target, map_entries: u32) -> Compiled {
@@ -900,6 +892,97 @@ mod tests {
         assert_eq!(*reason, StopReason::Exit);
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
         assert_eq!(printfs(&messages).len(), 1);
+    }
+
+    // Needs root. Reads a syscall's integer and string arguments: our own
+    // open() of a path that doesn't exist.
+    #[test]
+    #[ignore]
+    fn reads_syscall_arguments() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "tracepoint:syscalls:sys_enter_openat /pid == {pid}/ {{ @[args.dfd, str(args.filename), str(args.filename, 9)] = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        // Call openat directly: musl's open() uses the open syscall.
+        let opener = thread::spawn(|| {
+            for _ in 0..50 {
+                let path = c"/creeprs-test/missing";
+                // AT_FDCWD zero-extended, as glibc's callers pass it: only
+                // the low 32 bits of an `int` argument should count.
+                let fd = unsafe {
+                    libc::syscall(
+                        libc::SYS_openat,
+                        libc::AT_FDCWD as u32 as u64,
+                        path.as_ptr(),
+                        libc::O_RDONLY,
+                    )
+                };
+                assert_eq!(fd, -1, "the path shouldn't exist");
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let messages = run_briefly(&compiled);
+        opener.join().unwrap();
+        let keys: Vec<&Vec<Value>> = snapshots(&messages)[0]
+            .entries
+            .iter()
+            .map(|e| &e.key)
+            .collect();
+        let expected = vec![
+            Value::Int(-100), // AT_FDCWD
+            Value::Str(b"/creeprs-test/missing".to_vec()),
+            // Nine bytes including the NUL.
+            Value::Str(b"/creeprs-".to_vec()[..8].to_vec()),
+        ];
+        assert!(keys.contains(&&expected), "{keys:?}");
+    }
+
+    // Needs root. Reads char[16] and int arguments: when a thread is switched
+    // out, `prev_comm` and `prev_pid` describe the current thread.
+    #[test]
+    #[ignore]
+    fn reads_char_array_arguments() {
+        let compiled = compile_with(
+            "tracepoint:sched:sched_switch /args.prev_pid == tid/ { @[args.prev_comm, comm, args.prev_pid - tid] = count(); }",
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let messages = run_briefly(&compiled);
+        let entries = &snapshots(&messages)[0].entries;
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert_eq!(entry.key[0], entry.key[1], "{entry:?}");
+            assert_eq!(entry.key[2], Value::Int(0), "{entry:?}");
+        }
+    }
+
+    // Needs root. A kernel `const char *`, read with the kernel helper. IPIs
+    // may not happen during the run, so this only checks what it reads.
+    #[test]
+    #[ignore]
+    fn reads_kernel_string_arguments() {
+        if !matches!(LocalTarget.tracepoint("ipi", "ipi_entry"), Lookup::Found(_)) {
+            eprintln!("skipped: this kernel has no ipi:ipi_entry tracepoint");
+            return;
+        }
+        let compiled = compile_with(
+            "tracepoint:ipi:ipi_entry { @[str(args.reason)] = count(); }",
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let messages = run_briefly(&compiled);
+        for snapshot in snapshots(&messages) {
+            for entry in &snapshot.entries {
+                let [Value::Str(reason)] = &entry.key[..] else {
+                    panic!("{entry:?}")
+                };
+                assert!(reason.ends_with(b"interrupts"), "{entry:?}");
+            }
+        }
     }
 
     fn snapshots(messages: &[Message]) -> Vec<&MapSnapshot> {

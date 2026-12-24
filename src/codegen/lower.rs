@@ -474,19 +474,72 @@ impl Lower<'_> {
                     self.store_u64(Reg::R7, off, Reg::R0);
                 }
                 Type::Str { len } => {
-                    assert_eq!(
-                        value.kind,
-                        TypedExprKind::Builtin(Builtin::Comm),
-                        "the only string value is comm"
-                    );
-                    self.b.set_span(value.span);
-                    self.mov(Reg::R1, Operand::Reg(Reg::R7));
-                    self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
-                    self.mov(Reg::R2, Operand::Imm(len as i32));
-                    self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentComm));
+                    self.string(value, off, len as i32)?;
                     self.b.set_span(span);
                 }
             }
+        }
+        Ok(())
+    }
+
+    // Writes a string expression into scratch at `off`. The bytes past its
+    // end were zeroed by the caller.
+    fn string(&mut self, value: &TypedExpr, off: i16, len: i32) -> Result<(), Diagnostic> {
+        self.b.set_span(value.span);
+        match &value.kind {
+            TypedExprKind::Builtin(Builtin::Comm) => {
+                self.mov(Reg::R1, Operand::Reg(Reg::R7));
+                self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
+                self.mov(Reg::R2, Operand::Imm(len));
+                self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentComm));
+            }
+            TypedExprKind::CharArrayArg { offset, len } => {
+                // Copy straight from the context, in the largest pieces that
+                // keep both sides aligned: the verifier requires aligned
+                // context loads.
+                let mut done = 0;
+                while done < *len {
+                    let at = offset + done;
+                    let size = [8, 4, 2, 1]
+                        .into_iter()
+                        .find(|s| at % s == 0 && done % s == 0 && done + s <= *len)
+                        .unwrap();
+                    let size_kind = match size {
+                        8 => Size::U64,
+                        4 => Size::U32,
+                        2 => Size::U16,
+                        _ => Size::U8,
+                    };
+                    self.b.emit(Insn::Load {
+                        size: size_kind,
+                        dst: Reg::R0,
+                        src: Reg::R6,
+                        off: at as i16,
+                    });
+                    self.b.emit(Insn::Store {
+                        size: size_kind,
+                        dst: Reg::R7,
+                        off: off + done as i16,
+                        src: Reg::R0,
+                    });
+                    done += size;
+                }
+            }
+            TypedExprKind::ReadStr { ptr, user } => {
+                self.expr(ptr)?;
+                self.b.set_span(value.span);
+                self.mov(Reg::R3, Operand::Reg(Reg::R0));
+                self.mov(Reg::R1, Operand::Reg(Reg::R7));
+                self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
+                self.mov(Reg::R2, Operand::Imm(len));
+                // A failed read leaves the zeroed bytes, an empty string.
+                self.b.emit(Insn::Call(if *user {
+                    BpfHelperFunction::ProbeReadUserStr
+                } else {
+                    BpfHelperFunction::ProbeReadKernelStr
+                }));
+            }
+            other => unreachable!("{other:?} isn't a string"),
         }
         Ok(())
     }
@@ -511,8 +564,31 @@ impl Lower<'_> {
                 self.alu(AluOp::Lsh, Reg::R0, Operand::Imm(32));
                 self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
             }
-            TypedExprKind::Builtin(Builtin::Comm) => {
-                unreachable!("the type checker only allows comm as a map key")
+            TypedExprKind::Arg { offset, size } => {
+                let size_kind = match size {
+                    8 => Size::U64,
+                    4 => Size::U32,
+                    2 => Size::U16,
+                    _ => Size::U8,
+                };
+                // Loads zero-extend, so sign-extend smaller signed values by
+                // shifting them to the top and back.
+                self.b.emit(Insn::Load {
+                    size: size_kind,
+                    dst: Reg::R0,
+                    src: Reg::R6,
+                    off: *offset as i16,
+                });
+                if expr.ty.is_signed() && *size < 8 {
+                    let shift = 64 - 8 * *size as i32;
+                    self.alu(AluOp::Lsh, Reg::R0, Operand::Imm(shift));
+                    self.alu(AluOp::Arsh, Reg::R0, Operand::Imm(shift));
+                }
+            }
+            TypedExprKind::Builtin(Builtin::Comm)
+            | TypedExprKind::CharArrayArg { .. }
+            | TypedExprKind::ReadStr { .. } => {
+                unreachable!("the type checker keeps strings out of integer expressions")
             }
             TypedExprKind::Unary { op, operand } => {
                 self.expr(operand)?;
@@ -732,15 +808,7 @@ mod tests {
     use crate::syntax::parser::parse;
     use crate::syntax::span::Source;
     use crate::types;
-    use crate::types::target::{Lookup, Target};
-
-    struct EveryTracepoint;
-
-    impl Target for EveryTracepoint {
-        fn tracepoint(&self, _: &str, _: &str) -> Lookup {
-            Lookup::Found
-        }
-    }
+    use crate::types::target::EveryTracepoint;
 
     fn compile_ok(text: &str) -> Compiled {
         let source = Source::new("-e", text).unwrap();
@@ -1032,6 +1100,50 @@ mod tests {
                 .iter()
                 .all(|m| m.kind != MapType::RingBuf)
         );
+    }
+
+    #[test]
+    fn reads_tracepoint_arguments() {
+        let compiled = compile_ok(
+            "tracepoint:a:b /args.a + args.b + args.c + args.big/ { @[args.name, str(args.path, 8)] = count(); }",
+        );
+        let text = listing(&compiled.object.programs[0]);
+        let body: Vec<&str> = text
+            .lines()
+            .map(|l| l.split_once(": ").unwrap().1)
+            .collect();
+        // Signed fields narrower than 8 bytes are sign-extended; unsigned and
+        // 8-byte ones aren't.
+        for expected in [
+            ["r0 = *(u32 *)(r6 + 8)", "r0 <<= 32", "r0 s>>= 32"].as_slice(),
+            &["r0 = *(u8 *)(r6 + 12)", "r1 = *(u64 *)(r10 - 24)"],
+            &["r0 = *(u16 *)(r6 + 14)", "r0 <<= 48", "r0 s>>= 48"],
+            &["r0 = *(u64 *)(r6 + 40)", "r1 = *(u64 *)(r10 - 24)"],
+            // char name[13] at 16: copied in aligned pieces of 8, 4 and 1.
+            &[
+                "r0 = *(u64 *)(r6 + 16)",
+                "*(u64 *)(r7 + 0) = r0",
+                "r0 = *(u32 *)(r6 + 24)",
+                "*(u32 *)(r7 + 8) = r0",
+                "r0 = *(u8 *)(r6 + 28)",
+                "*(u8 *)(r7 + 12) = r0",
+            ],
+            // A kernel pointer, since `a:b` isn't a syscall tracepoint.
+            &[
+                "r0 = *(u64 *)(r6 + 32)",
+                "r3 = r0",
+                "r1 = r7",
+                "r1 += 16",
+                "r2 = 8",
+                "call bpf_probe_read_kernel_str",
+            ],
+        ] {
+            assert!(
+                body.windows(expected.len()).any(|w| w == expected),
+                "{expected:?} in\n{text}"
+            );
+        }
+        assert_eq!(compiled.maps[0].key.size, 24);
     }
 
     #[test]
