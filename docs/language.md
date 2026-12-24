@@ -394,6 +394,10 @@ to look when something seems stuck.
 interval:s:5 { print(open(read)); }
 ```
 
+After the list it prints what the pair couldn't match so far, if
+anything. `check` lists each pair with its key, probes, kept values and
+handlers.
+
 Nothing is lost silently. When the run stops, creeprs prints, for each
 pair, the starts still open, the ends with no start, the starts that came
 again before their end, and the starts the full map couldn't keep:

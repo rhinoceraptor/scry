@@ -40,6 +40,11 @@ pub struct PairInfo {
     pub name: String,
     pub key: Vec<Type>,
     pub captures: Vec<String>,
+    /// How many `NAME:end` blocks it has.
+    pub handlers: usize,
+    /// The probes it starts and ends at, wildcards expanded.
+    pub start: Vec<String>,
+    pub end: Vec<String>,
     pub span: Span,
 }
 
@@ -1129,15 +1134,29 @@ pub fn check_with_params(
         }
     }
     let blocks: Vec<TypedBlock> = blocks.into_iter().flat_map(Option::unwrap).collect();
+    let mut sides = Vec::new();
     for (index, pair) in script.pairs.iter().enumerate() {
-        check_pair_probes(
+        sides.push(check_pair_probes(
             index,
             pair,
             &blocks,
             keyed_by_probe[index],
             &mut checker.warnings,
-        )?;
+        )?);
     }
+    let handlers: Vec<usize> = (0..script.pairs.len())
+        .map(|index| {
+            blocks
+                .iter()
+                .find_map(|b| match b.stmts.first() {
+                    Some(TypedStmt::PairEnd { pair, handlers, .. }) if *pair == index => {
+                        Some(handlers.len())
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0)
+        })
+        .collect();
     Ok(Checked {
         script: TypedScript {
             blocks,
@@ -1146,7 +1165,12 @@ pub fn check_with_params(
             pairs: checker
                 .pairs
                 .into_iter()
-                .map(|p| PairInfo {
+                .zip(sides)
+                .enumerate()
+                .map(|(index, (p, (start, end)))| PairInfo {
+                    handlers: handlers[index],
+                    start,
+                    end,
                     key: p.key.unwrap_or_default(),
                     captures: p
                         .decl
@@ -1190,7 +1214,7 @@ fn check_pair_probes(
     blocks: &[TypedBlock],
     keyed_by_probe: bool,
     warnings: &mut Vec<Diagnostic>,
-) -> Result<(), Diagnostic> {
+) -> Result<(Vec<String>, Vec<String>), Diagnostic> {
     let side = |start: bool| -> Vec<String> {
         let mut names: Vec<String> = blocks
             .iter()
@@ -1229,7 +1253,7 @@ fn check_pair_probes(
             .with_note("add `func` to the key to match each function's start with its own return, as in `[tid, func]`"),
         );
     }
-    Ok(())
+    Ok((starts, ends))
 }
 
 /// The most pairs a script can have.
@@ -4825,6 +4849,9 @@ mod tests {
                 name: "read".to_string(),
                 key: vec![Type::U64],
                 captures: vec!["bytes".to_string()],
+                handlers: 2,
+                start: vec!["kprobe:vfs_read".to_string()],
+                end: vec!["kretprobe:vfs_read".to_string()],
                 span: script.pairs[0].span,
             }]
         );

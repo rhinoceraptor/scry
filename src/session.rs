@@ -8,7 +8,9 @@
 
 use crate::approval::{self, PlanIdentity};
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, compile};
-use crate::protocol::{Action, CheckStatus, Limits, MapMeta, Plan, Process, Reply, Request};
+use crate::protocol::{
+    Action, CheckStatus, Limits, MapMeta, PairMeta, Plan, Process, Reply, Request,
+};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::parser::parse;
@@ -192,6 +194,18 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
                 name: m.info.display_name(),
                 key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
                 value: m.info.value.name(),
+            })
+            .collect(),
+        pairs: compiled
+            .pairs
+            .iter()
+            .map(|p| PairMeta {
+                name: p.info.name.clone(),
+                key_types: p.info.key.iter().map(|ty| ty.name()).collect(),
+                keeps: p.info.captures.clone(),
+                handlers: p.info.handlers as u32,
+                start: p.info.start.clone(),
+                end: p.info.end.clone(),
             })
             .collect(),
         limits: request.limits.clone(),

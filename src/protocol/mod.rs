@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -65,7 +65,10 @@ pub enum Message {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairStats {
     pub name: String,
-    /// Starts with no end yet when the run stopped.
+    /// Whether this is the report at the end of the run, rather than one
+    /// sent with `print(open(NAME))`.
+    pub stopped: bool,
+    /// Starts with no end yet.
     pub open: u64,
     /// Starts for a key that was already open, which replaced it.
     pub restarted: u64,
@@ -373,6 +376,7 @@ pub struct Plan {
     /// The period of each `interval` block.
     pub intervals: Vec<Duration>,
     pub maps: Vec<MapMeta>,
+    pub pairs: Vec<PairMeta>,
     pub limits: Limits,
     pub estimated_map_memory: u64,
     pub cpus: u32,
@@ -381,6 +385,20 @@ pub struct Plan {
     /// Covers the script, limits, probes and host; `run --approved HASH`
     /// refuses to start unless it still matches.
     pub hash: String,
+}
+
+/// A pair in a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairMeta {
+    pub name: String,
+    /// One per key part, such as `int` or `string[16]`.
+    pub key_types: Vec<String>,
+    /// The names of the values it keeps.
+    pub keeps: Vec<String>,
+    /// How many `NAME:end` blocks it has.
+    pub handlers: u32,
+    pub start: Vec<String>,
+    pub end: Vec<String>,
 }
 
 /// Which machine a plan is for, from its `uname`.

@@ -14,7 +14,7 @@ use serde_json::{Value as Json, json};
 use crate::format;
 use crate::protocol::{
     Aggregate, Bucket, CheckStatus, DoctorCheck, Limits, MapEntry, MapMeta, MapSnapshot, Message,
-    Plan, ProbeInfo, StopReason, Value,
+    PairMeta, Plan, ProbeInfo, StopReason, Value,
 };
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
@@ -213,6 +213,14 @@ impl<'a> Output<'a> {
                 "probes": report.probes,
                 "intervals_ms": report.intervals.iter().map(|d| d.as_millis() as u64).collect::<Vec<_>>(),
                 "maps": report.maps.iter().map(json_map_meta).collect::<Vec<_>>(),
+                "pairs": report.pairs.iter().map(|p| json!({
+                    "name": p.name,
+                    "key_types": p.key_types,
+                    "keeps": p.keeps,
+                    "handlers": p.handlers,
+                    "start": p.start,
+                    "end": p.end,
+                })).collect::<Vec<_>>(),
                 "limits": json_limits(&report.limits),
                 "estimated_map_memory": report.estimated_map_memory,
                 "cpus": report.cpus,
@@ -252,6 +260,12 @@ impl<'a> Output<'a> {
             writeln!(self.out, "maps:")?;
             for map in &report.maps {
                 writeln!(self.out, "  {} = {}", describe_map(map), map.value)?;
+            }
+        }
+        if !report.pairs.is_empty() {
+            writeln!(self.out, "pairs:")?;
+            for pair in &report.pairs {
+                writeln!(self.out, "  {}", describe_pair(pair))?;
             }
         }
         let limits = &report.limits;
@@ -340,8 +354,15 @@ impl<'a> Output<'a> {
             Message::Map(snapshot) => self.human_map(snapshot),
             Message::Pair(stats) => {
                 let mut parts = Vec::new();
+                let unmatched = if stats.stopped {
+                    "ended without a start (calls already under way when tracing began end this way)"
+                } else {
+                    "ended without a start"
+                };
+                // Mid-run, the open starts are listed just above.
+                let open = if stats.stopped { stats.open } else { 0 };
                 for (count, what) in [
-                    (stats.unmatched, "ended without a start"),
+                    (stats.unmatched, unmatched),
                     (
                         stats.restarted,
                         "started again before ending, replacing the earlier start",
@@ -350,7 +371,7 @@ impl<'a> Output<'a> {
                         stats.dropped,
                         "started but weren't kept, because the map was full (--map-entries)",
                     ),
-                    (stats.open, "were still open when the run stopped"),
+                    (open, "were still open when the run stopped"),
                 ] {
                     if count > 0 {
                         parts.push(format!("{count} {what}"));
@@ -358,8 +379,9 @@ impl<'a> Output<'a> {
                 }
                 writeln!(
                     self.out,
-                    "pair {}: {}",
+                    "pair {}{}: {}",
                     escape_text(&stats.name),
+                    if stats.stopped { "" } else { " so far" },
                     parts.join("; ")
                 )
             }
@@ -508,6 +530,7 @@ impl Output<'_> {
             Message::Pair(stats) => json!({
                 "type": "pair",
                 "name": stats.name,
+                "stopped": stats.stopped,
                 "open": stats.open,
                 "restarted": stats.restarted,
                 "unmatched": stats.unmatched,
@@ -543,6 +566,32 @@ impl Output<'_> {
             }
         }
     }
+}
+
+// `read[uint] = kprobe:vfs_read -> kretprobe:vfs_read, keeps fd, 2
+// handlers`, with long probe lists cut short.
+fn describe_pair(pair: &PairMeta) -> String {
+    let probes = |names: &[String]| match names {
+        [] => "nothing".to_string(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    };
+    let mut text = format!(
+        "{}[{}] = {} -> {}",
+        pair.name,
+        pair.key_types.join(", "),
+        probes(&pair.start),
+        probes(&pair.end)
+    );
+    if !pair.keeps.is_empty() {
+        text.push_str(&format!(", keeps {}", pair.keeps.join(", ")));
+    }
+    text.push_str(&match pair.handlers {
+        0 => ", no handlers".to_string(),
+        1 => ", 1 handler".to_string(),
+        n => format!(", {n} handlers"),
+    });
+    text
 }
 
 fn json_map_meta(map: &MapMeta) -> Json {
@@ -796,6 +845,59 @@ fn format_age(ns: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn describes_pairs() {
+        let mut pair = PairMeta {
+            name: "read".to_string(),
+            key_types: vec!["uint".to_string()],
+            keeps: vec!["fd".to_string(), "count".to_string()],
+            handlers: 2,
+            start: vec!["kprobe:vfs_read".to_string()],
+            end: vec!["kretprobe:vfs_read".to_string()],
+        };
+        assert_eq!(
+            super::describe_pair(&pair),
+            "read[uint] = kprobe:vfs_read -> kretprobe:vfs_read, keeps fd, count, 2 handlers"
+        );
+        pair.keeps.clear();
+        pair.handlers = 0;
+        pair.start.push("kprobe:vfs_readv".to_string());
+        assert_eq!(
+            super::describe_pair(&pair),
+            "read[uint] = kprobe:vfs_read and 1 more -> kretprobe:vfs_read, no handlers"
+        );
+    }
+
+    #[test]
+    fn prints_pair_counts() {
+        let stats = |stopped| {
+            Message::Pair(crate::protocol::PairStats {
+                name: "read".to_string(),
+                stopped,
+                open: 4,
+                restarted: 0,
+                unmatched: 2,
+                dropped: 1,
+            })
+        };
+        let (out, _) = render(Format::Human, &[stats(false), stats(true)]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "pair read so far: 2 ended without a start; 1 started but weren't kept, because the map was full (--map-entries)"
+        );
+        assert!(
+            lines[1].starts_with("pair read: 2 ended without a start (calls already under way"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[1].ends_with("; 4 were still open when the run stopped"),
+            "{}",
+            lines[1]
+        );
+    }
+
     #[test]
     fn formats_ages() {
         assert_eq!(super::format_age(850_000), "850us");

@@ -464,6 +464,12 @@ fn clean(reply: &mut Reply) {
             plan.params.iter_mut().for_each(text);
             plan.probes.iter_mut().for_each(text);
             names(&mut plan.maps);
+            for pair in &mut plan.pairs {
+                text(&mut pair.name);
+                pair.key_types.iter_mut().for_each(text);
+                pair.keeps.iter_mut().for_each(text);
+                pair.start.iter_mut().chain(&mut pair.end).for_each(text);
+            }
             text(&mut plan.target.hostname);
             text(&mut plan.target.kernel);
             text(&mut plan.target.arch);

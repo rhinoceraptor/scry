@@ -246,7 +246,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     }
 
     for pair in 0..compiled.pairs.len() {
-        let stats = session.pair_stats(pair)?;
+        let stats = session.pair_stats(pair, true)?;
         if stats.open + stats.restarted + stats.unmatched + stats.dropped > 0 {
             emit(Message::Pair(stats));
         }
@@ -348,11 +348,14 @@ impl Session<'_> {
                     emit(Message::Map(MapSnapshot {
                         name: format!("open({name})"),
                         entries,
-                        failed_updates: self.read_errors(
-                            self.compiled
-                                .pair_counter_index(*pair, PairCounter::Dropped),
-                        )?,
+                        // The pair's own counts follow, drops among them.
+                        failed_updates: 0,
                     }));
+                    // What it couldn't match so far, next to what is open.
+                    let stats = self.pair_stats(*pair, false)?;
+                    if stats.restarted + stats.unmatched + stats.dropped > 0 {
+                        emit(Message::Pair(stats));
+                    }
                     self.printed += 1;
                     if self.printed >= self.limits.max_events {
                         return Ok(Some(StopReason::EventLimit));
@@ -494,10 +497,11 @@ impl Session<'_> {
     }
 
     // What a pair counted: starts still open, and what couldn't be matched.
-    fn pair_stats(&self, pair: usize) -> Result<PairStats> {
+    fn pair_stats(&self, pair: usize, stopped: bool) -> Result<PairStats> {
         let counter = |c| self.read_errors(self.compiled.pair_counter_index(pair, c));
         Ok(PairStats {
             name: self.compiled.pairs[pair].info.name.clone(),
+            stopped,
             open: self.open_pairs(pair)?.len() as u64,
             restarted: counter(PairCounter::Restarted)?,
             unmatched: counter(PairCounter::Unmatched)?,
@@ -2432,6 +2436,12 @@ mod tests {
             [(vec![Value::Int(1); 5], Aggregate::Count(3))]
         );
         assert_eq!(entries("@handlers"), [(vec![], Aggregate::Count(3))]);
+        // print(open(hang)) also reports hang's restarts so far.
+        assert!(
+            messages.iter().any(|m| matches!(m, Message::Pair(s)
+                if s.name == "hang" && !s.stopped && s.restarted == 2)),
+            "{messages:?}"
+        );
         // The one start still open, with how long ago it was.
         let open = entries("open(hang)");
         assert_eq!(open.len(), 1, "{open:?}");
@@ -2446,7 +2456,7 @@ mod tests {
         let stats: Vec<&PairStats> = messages
             .iter()
             .filter_map(|m| match m {
-                Message::Pair(stats) => Some(stats),
+                Message::Pair(stats) if stats.stopped => Some(stats),
                 _ => None,
             })
             .collect();
@@ -2457,6 +2467,7 @@ mod tests {
             stats_of("lonely"),
             Some(PairStats {
                 name: "lonely".to_string(),
+                stopped: true,
                 open: 0,
                 restarted: 0,
                 unmatched: 3,
@@ -2467,6 +2478,7 @@ mod tests {
             stats_of("hang"),
             Some(PairStats {
                 name: "hang".to_string(),
+                stopped: true,
                 open: 1,
                 restarted: 2,
                 unmatched: 0,
