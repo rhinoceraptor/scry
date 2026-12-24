@@ -223,7 +223,7 @@ impl Session<'_> {
                 TypedStmt::Print { map, .. } => emit(Message::Map(self.snapshot(map.0)?)),
                 TypedStmt::Clear { map, .. } => self.clear(map.0)?,
                 TypedStmt::Exit { .. } => return Ok(Some(StopReason::Exit)),
-                TypedStmt::Update { .. } => {
+                TypedStmt::Update { .. } | TypedStmt::Delete { .. } => {
                     unreachable!("the type checker keeps map updates out of userspace")
                 }
             }
@@ -888,6 +888,40 @@ mod tests {
             printfs(&messages).contains(&&[Value::Int(-200), short, path][..]),
             "{messages:?}"
         );
+    }
+
+    // Needs root. Counts our system calls by number, but deletes the entry
+    // for getppid each time, so it never shows.
+    #[test]
+    #[ignore]
+    fn deletes_map_entries_in_the_kernel() {
+        let pid = std::process::id();
+        let getppid = libc::SYS_getppid;
+        let compiled = compile_with(
+            &format!(
+                "tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{
+                     @[args.id] = count();
+                     delete(@[{getppid}]);
+                 }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let caller = thread::spawn(|| {
+            for _ in 0..50 {
+                unsafe { libc::getppid() };
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let messages = run_briefly(&compiled);
+        caller.join().unwrap();
+        let keys: Vec<&Vec<Value>> = snapshots(&messages)[0]
+            .entries
+            .iter()
+            .map(|e| &e.key)
+            .collect();
+        assert!(keys.len() > 1, "{keys:?}");
+        assert!(!keys.contains(&&vec![Value::Int(getppid)]), "{keys:?}");
     }
 
     // Needs root. Reads char[16] and int arguments: when a thread is switched

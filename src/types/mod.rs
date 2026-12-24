@@ -215,6 +215,12 @@ impl Type {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedStmt {
+    /// `delete(@map[keys])`: removes one key from a keyed map.
+    Delete {
+        map: MapId,
+        keys: Vec<TypedExpr>,
+        span: Span,
+    },
     /// `$name = value`, with the variable's id in [`TypedBlock::vars`].
     Let {
         var: usize,
@@ -313,7 +319,8 @@ const BUILTINS: [(&str, Builtin, Type); 3] = [
 const LATER_BUILTINS: [&str; 9] = [
     "uid", "gid", "nsecs", "cpu", "retval", "probe", "func", "kstack", "ustack",
 ];
-const LATER_FUNCTIONS: [&str; 1] = ["delete"];
+// Functions that are statements of their own, and give no value.
+const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 
 /// How many bytes `str()` reads unless told otherwise, and the most it can
 /// be told to read.
@@ -560,6 +567,7 @@ impl Checker<'_> {
                     match name.as_str() {
                         "printf" => return self.printf(args, stmt.span),
                         "print" | "clear" => return self.map_action(name, args, stmt.span),
+                        "delete" => return self.delete(args, stmt.span),
                         "exit" => {
                             if let Some(arg) = args.first() {
                                 return Err(Diagnostic::new(
@@ -574,12 +582,6 @@ impl Checker<'_> {
                     }
                     if AGGREGATES.contains(&name.as_str()) {
                         return Err(aggregate_outside_assignment(name, expr.span));
-                    }
-                    if LATER_FUNCTIONS.contains(&name.as_str()) {
-                        return Err(unsupported(
-                            expr.span,
-                            format!("`{name}()` isn't supported yet"),
-                        ));
                     }
                 }
                 return Err(Diagnostic::new(
@@ -610,12 +612,6 @@ impl Checker<'_> {
                 ));
             }
         };
-        if LATER_FUNCTIONS.contains(&function) {
-            return Err(unsupported(
-                value.span,
-                format!("`{function}()` isn't supported yet"),
-            ));
-        }
         let wants_value = match function {
             "count" => false,
             "sum" | "min" | "max" | "avg" | "hist" => true,
@@ -802,6 +798,65 @@ impl Checker<'_> {
         } else {
             TypedStmt::Clear { map, span }
         })
+    }
+
+    // `delete(@map[keys])`.
+    fn delete(&mut self, args: &[ast::Expr], span: Span) -> Result<TypedStmt, Diagnostic> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`delete()` takes one map entry, as in `delete(@name[key])`",
+            ));
+        };
+        let ExprKind::Map { name, keys } = &arg.kind else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                arg.span,
+                "`delete()` takes a map entry, as in `delete(@name[key])`",
+            ));
+        };
+        if self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "`delete()` can only be used in probes so far",
+            ));
+        }
+        let Some(existing) = self.maps.iter().find(|m| &m.name == name) else {
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                arg.span,
+                format!("unknown map `{}`", map_name(name)),
+            )
+            .with_note(
+                "a map exists once a probe above assigns to it, as in `@name[key] = count()`",
+            ));
+        };
+        let value = existing.value;
+        if existing.key.is_empty() && keys.is_empty() {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                arg.span,
+                format!(
+                    "`{}` has no key, so it has no entry to delete",
+                    map_name(name)
+                ),
+            )
+            .with_note("`clear()` in an END block empties a whole map"));
+        }
+        if let MapValue::Hist { .. } = value {
+            return Err(unsupported(
+                arg.span,
+                "deleting from a histogram isn't supported yet",
+            ));
+        }
+        let keys = keys
+            .iter()
+            .map(|key| self.expr(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Check the key against the map's, as an update would.
+        let map = self.map(name, &keys, value, arg.span, arg.span)?;
+        Ok(TypedStmt::Delete { map, keys, span })
     }
 
     // Finds `args.name` in every probe of the block. They must all have it,
@@ -1225,10 +1280,11 @@ impl Checker<'_> {
             ExprKind::Call { name, .. } if AGGREGATES.contains(&name.as_str()) => {
                 return Err(aggregate_outside_assignment(name, expr.span));
             }
-            ExprKind::Call { name, .. } if LATER_FUNCTIONS.contains(&name.as_str()) => {
-                return Err(unsupported(
+            ExprKind::Call { name, .. } if STATEMENTS.contains(&name.as_str()) => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
                     expr.span,
-                    format!("`{name}()` isn't supported yet"),
+                    format!("`{name}()` gives no value, so it must be a statement of its own"),
                 ));
             }
             ExprKind::Call { name, .. } => {
@@ -2131,6 +2187,54 @@ mod tests {
     }
 
     #[test]
+    fn checks_delete() {
+        let script = check_ok(&format!(
+            "{SYS_ENTER} {{ @[tid, comm] = sum(1); delete(@[tid - 1, comm]); }}"
+        ));
+        let TypedStmt::Delete { map, keys, .. } = &script.blocks[0].stmts[1] else {
+            panic!("{:?}", script.blocks[0].stmts)
+        };
+        assert_eq!(map.0, 0);
+        assert_eq!(keys.len(), 2);
+        // `tid - 1` is signed, so signed wins for the key, as for an update.
+        assert_eq!(script.maps[0].key[0], Type::I64);
+
+        for (body, code, message) in [
+            ("delete(@x[1])", Code::UnknownName, "unknown map `@x`"),
+            (
+                "@x = count(); delete(@x)",
+                Code::TypeMismatch,
+                "`@x` has no key",
+            ),
+            (
+                "@x[1] = count(); delete(@x)",
+                Code::MapKeyMismatch,
+                "a different key",
+            ),
+            (
+                "@x[1] = count(); delete(@x[comm])",
+                Code::MapKeyMismatch,
+                "a different key",
+            ),
+            (
+                "@x[1] = hist(1); delete(@x[1])",
+                Code::Unsupported,
+                "from a histogram",
+            ),
+            ("delete(1)", Code::TypeMismatch, "takes a map entry"),
+            ("delete()", Code::WrongArgCount, "takes one map entry"),
+        ] {
+            let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+            assert_eq!(err.code, code, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+        let err = check_err(&format!(
+            "{SYS_ENTER} {{ @x[1] = count(); }} END {{ delete(@x[1]); }}"
+        ));
+        assert_eq!(err.code, Code::Unsupported);
+    }
+
+    #[test]
     fn tells_unknown_names_from_later_features() {
         for (body, code, message) in [
             ("@[foo] = count()", Code::UnknownName, "unknown name `foo`"),
@@ -2146,8 +2250,8 @@ mod tests {
             ),
             (
                 "@[delete(1)] = count()",
-                Code::Unsupported,
-                "`delete()` isn't supported yet",
+                Code::TypeMismatch,
+                "`delete()` gives no value, so it must be a statement of its own",
             ),
             (
                 "$x = count()",

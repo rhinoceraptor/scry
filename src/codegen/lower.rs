@@ -353,7 +353,10 @@ impl Lower<'_> {
         let maps = self.maps;
         let uses_scratch = block.stmts.iter().any(|stmt| match stmt {
             TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
-            TypedStmt::Printf { .. } | TypedStmt::Exit { .. } | TypedStmt::Let { .. } => true,
+            TypedStmt::Printf { .. }
+            | TypedStmt::Exit { .. }
+            | TypedStmt::Let { .. }
+            | TypedStmt::Delete { .. } => true,
             TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
                 unreachable!("print() and clear() only appear in userspace blocks")
             }
@@ -380,6 +383,7 @@ impl Lower<'_> {
                 } => self.update(&maps[map.0], keys, value.as_ref(), *span)?,
                 TypedStmt::Printf { format, args, span } => self.printf(*format, args, *span)?,
                 TypedStmt::Let { var, value, span } => self.set_var(*var, value, *span)?,
+                TypedStmt::Delete { map, keys, span } => self.delete(&maps[map.0], keys, *span)?,
                 TypedStmt::Exit { span } => {
                     let previous = self.b.set_span(*span);
                     self.send_record(RECORD_EXIT, 0, RECORD_HEADER_SIZE);
@@ -646,6 +650,26 @@ impl Lower<'_> {
                 imm: 0,
             });
         }
+    }
+
+    // `delete(@map[keys])`. Deleting a key that isn't there does nothing.
+    fn delete(
+        &mut self,
+        map: &CompiledMap,
+        keys: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(span);
+        self.zero_scratch(map.key.size);
+        self.write_values(0, &map.key, keys, span)?;
+        self.b.emit(Insn::LoadMap {
+            dst: Reg::R1,
+            map: map.map,
+        });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
+        self.b.set_span(previous);
+        Ok(())
     }
 
     // `$var = value`.
