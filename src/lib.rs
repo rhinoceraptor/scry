@@ -9,6 +9,7 @@ pub mod output;
 pub mod probes;
 pub mod protocol;
 pub mod remote;
+pub mod runlog;
 pub mod runtime;
 pub mod session;
 pub mod syntax;

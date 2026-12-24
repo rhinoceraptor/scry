@@ -466,13 +466,7 @@ impl Output<'_> {
                 lost_events,
                 dropped_events,
             } => {
-                let (reason, signal) = match reason {
-                    StopReason::TimeLimit => ("time_limit", None),
-                    StopReason::NothingToTrace => ("nothing_to_trace", None),
-                    StopReason::Signal { name } => ("signal", Some(name)),
-                    StopReason::Exit => ("exit", None),
-                    StopReason::EventLimit => ("event_limit", None),
-                };
+                let (reason, signal) = json_stop_reason(reason);
                 json!({
                     "type": "finished",
                     "reason": reason,
@@ -568,7 +562,20 @@ fn power_of_two(p: u32) -> String {
     format!("{}{}", 1u64 << (p % 10), SUFFIXES[(p / 10) as usize])
 }
 
-fn json_limits(limits: &Limits) -> Json {
+/// Why a run stopped, as JSON names it: the reason, and the signal if it
+/// was one.
+pub fn json_stop_reason(reason: &StopReason) -> (&'static str, Option<&str>) {
+    match reason {
+        StopReason::TimeLimit => ("time_limit", None),
+        StopReason::NothingToTrace => ("nothing_to_trace", None),
+        StopReason::Signal { name } => ("signal", Some(name)),
+        StopReason::Exit => ("exit", None),
+        StopReason::EventLimit => ("event_limit", None),
+    }
+}
+
+/// Limits as JSON shows them.
+pub fn json_limits(limits: &Limits) -> Json {
     json!({
         "duration_ms": limits.duration.map(|d| d.as_millis() as u64),
         "map_entries": limits.map_entries,

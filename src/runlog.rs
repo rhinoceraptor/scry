@@ -1,0 +1,307 @@
+//! The local log of runs: when, who, where, what script with what limits,
+//! and how each ended.
+//!
+//! SSH tunnels may not keep such a record themselves, so the machine a run
+//! is started from keeps one. Scripts can be sensitive, so the log is
+//! readable by its owner only, and it never holds trace output.
+//!
+//! Each run adds two JSON lines that share an `id`: one when it starts, and
+//! one when it ends. A run that was killed leaves only the first.
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value as Json, json};
+
+use crate::output::{json_limits, json_stop_reason};
+use crate::protocol::{Limits, StopReason};
+
+/// The JSON schema of each line.
+const SCHEMA: u32 = 1;
+
+/// Where the log goes: `$XDG_STATE_HOME/creeprs/runs.jsonl`, or under
+/// `~/.local/state` without it. `None` if neither is set.
+pub fn default_path() -> Option<PathBuf> {
+    let state = match std::env::var_os("XDG_STATE_HOME") {
+        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
+        _ => {
+            let home = std::env::var_os("HOME").filter(|h| Path::new(h).is_absolute())?;
+            Path::new(&home).join(".local/state")
+        }
+    };
+    Some(state.join("creeprs/runs.jsonl"))
+}
+
+/// What a run was asked to do.
+pub struct RunStart<'a> {
+    /// The host as given to `--host`, or `local`.
+    pub host: &'a str,
+    /// The script's name: `-e`, `stdin` or a path.
+    pub source_name: &'a str,
+    pub script: &'a str,
+    pub limits: &'a Limits,
+    pub include_self: bool,
+    pub approved: Option<&'a str>,
+}
+
+/// How a run ended.
+pub enum Outcome {
+    /// It ran and stopped for this reason.
+    Finished(StopReason),
+    /// It was refused or failed, with a stable code.
+    Failed { code: String, message: String },
+    /// Something went wrong outside the run itself, such as the connection.
+    Error(String),
+}
+
+/// A run that has been logged as started.
+pub struct RunLog {
+    file: File,
+    id: String,
+    started: Instant,
+}
+
+impl RunLog {
+    /// Opens the log at `path`, creating it and its directory for this
+    /// user only, and records the start of a run.
+    pub fn start(path: &Path, run: &RunStart) -> io::Result<RunLog> {
+        let file = open(path)?;
+        let now = SystemTime::now();
+        let since_epoch = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let id = format!("{}-{}", since_epoch.as_nanos(), std::process::id());
+        let mut log = RunLog {
+            file,
+            id,
+            started: Instant::now(),
+        };
+        let uid = unsafe { libc::getuid() };
+        let env = |name| std::env::var(name).ok();
+        log.write(json!({
+            "event": "start",
+            "time": timestamp(now),
+            "user": {
+                "uid": uid,
+                "name": env("USER").or_else(|| env("LOGNAME")),
+                "sudo_user": env("SUDO_USER"),
+            },
+            "host": run.host,
+            "source": run.source_name,
+            "script": run.script,
+            "limits": json_limits(run.limits),
+            "include_self": run.include_self,
+            "approved": run.approved,
+        }))?;
+        Ok(log)
+    }
+
+    /// Records how the run ended.
+    pub fn finish(mut self, outcome: &Outcome) -> io::Result<()> {
+        let mut record = json!({
+            "event": "end",
+            "time": timestamp(SystemTime::now()),
+            "elapsed_ms": self.started.elapsed().as_millis() as u64,
+        });
+        let fields = match outcome {
+            Outcome::Finished(reason) => {
+                let (reason, signal) = json_stop_reason(reason);
+                json!({ "outcome": "finished", "reason": reason, "signal": signal })
+            }
+            Outcome::Failed { code, message } => {
+                json!({ "outcome": "failed", "code": code, "message": message })
+            }
+            Outcome::Error(message) => json!({ "outcome": "error", "message": message }),
+        };
+        if let (Json::Object(record), Json::Object(fields)) = (&mut record, fields) {
+            record.extend(fields);
+        }
+        self.write(record)
+    }
+
+    // Writes one line, with the schema and the run's id first.
+    fn write(&mut self, record: Json) -> io::Result<()> {
+        let mut line = json!({ "schema": SCHEMA, "id": self.id });
+        if let (Json::Object(line), Json::Object(record)) = (&mut line, record) {
+            line.extend(record);
+        }
+        let mut text = line.to_string();
+        text.push('\n');
+        // One write, so lines from runs at the same time don't interleave.
+        self.file.write_all(text.as_bytes())
+    }
+}
+
+// Opens the log for appending. The directory is created private, and the
+// file readable by its owner only. A log that isn't ours, or is a link, is
+// refused rather than written to.
+fn open(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!("{} isn't a file", path.display())));
+    }
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other(format!(
+            "{} belongs to another user",
+            path.display()
+        )));
+    }
+    // An older file may have been created with looser permissions.
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+// The time in UTC as RFC 3339, to the millisecond: 2026-12-24T09:30:00.123Z.
+fn timestamp(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since.as_secs();
+    let (year, month, day) = civil_date(secs / 86_400);
+    let of_day = secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60,
+        since.subsec_millis()
+    )
+}
+
+// The proleptic Gregorian date `days` after 1970-01-01. The calendar repeats
+// every 400 years (146,097 days); counting eras from 0000-03-01 puts the
+// leap day at the end of each year.
+fn civil_date(days: u64) -> (u64, u64, u64) {
+    let days = days + 719_468; // 0000-03-01 to 1970-01-01
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn formats_times_in_utc() {
+        let at = |secs: u64, millis: u64| {
+            timestamp(UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_millis(millis))
+        };
+        assert_eq!(at(0, 0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(at(951_782_400, 5), "2000-02-29T00:00:00.005Z");
+        assert_eq!(at(951_868_800, 0), "2000-03-01T00:00:00.000Z");
+        assert_eq!(at(1_798_158_645, 123), "2026-12-25T00:30:45.123Z");
+        assert_eq!(at(4_107_542_399, 999), "2100-02-28T23:59:59.999Z");
+        assert_eq!(at(4_107_542_400, 0), "2100-03-01T00:00:00.000Z");
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("creeprs-runlog-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn start() -> RunStart<'static> {
+        static LIMITS: Limits = Limits {
+            duration: Some(Duration::from_secs(5)),
+            map_entries: 4096,
+            max_map_memory: 64 << 20,
+            max_events: 10_000,
+            max_probes: 100,
+        };
+        RunStart {
+            host: "web1",
+            source_name: "-e",
+            script: "BEGIN { exit(); }",
+            limits: &LIMITS,
+            include_self: false,
+            approved: Some("0123456789abcdef"),
+        }
+    }
+
+    #[test]
+    fn logs_the_start_and_end_of_each_run() {
+        let dir = scratch_dir("log");
+        let path = dir.join("state/creeprs/runs.jsonl");
+        let log = RunLog::start(&path, &start()).unwrap();
+        log.finish(&Outcome::Finished(StopReason::Signal {
+            name: "SIGINT".to_string(),
+        }))
+        .unwrap();
+        let log = RunLog::start(&path, &start()).unwrap();
+        log.finish(&Outcome::Failed {
+            code: "plan-changed".to_string(),
+            message: "no".to_string(),
+        })
+        .unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<Json> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        let first = &lines[0];
+        assert_eq!(first["schema"], 1);
+        assert_eq!(first["event"], "start");
+        assert_eq!(first["host"], "web1");
+        assert_eq!(first["script"], "BEGIN { exit(); }");
+        assert_eq!(first["limits"]["duration_ms"], 5000);
+        assert_eq!(first["approved"], "0123456789abcdef");
+        assert_eq!(first["user"]["uid"], unsafe { libc::getuid() });
+        assert_eq!(lines[1]["id"], first["id"]);
+        assert_eq!(lines[1]["event"], "end");
+        assert_eq!(lines[1]["outcome"], "finished");
+        assert_eq!(lines[1]["reason"], "signal");
+        assert_eq!(lines[1]["signal"], "SIGINT");
+        assert_eq!(lines[3]["outcome"], "failed");
+        assert_eq!(lines[3]["code"], "plan-changed");
+        assert_ne!(lines[2]["id"], first["id"]);
+
+        // Only its owner can read it, or list its directory.
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tightens_a_loose_log_and_refuses_links() {
+        let dir = scratch_dir("perms");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runs.jsonl");
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        RunLog::start(&path, &start()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        let link = dir.join("link.jsonl");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(RunLog::start(&link, &start()).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

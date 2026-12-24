@@ -9,7 +9,8 @@ use clap::{Args, Parser, Subcommand};
 use creeprs::codegen::lower::DEFAULT_MAP_ENTRIES;
 use creeprs::input::{ScriptInput, read_script};
 use creeprs::output::{Format, Output, escape_text};
-use creeprs::protocol::{Action, Limits, Reply, Request};
+use creeprs::protocol::{Action, Limits, Message, Reply, Request, StopReason};
+use creeprs::runlog::{self, Outcome, RunLog, RunStart};
 use creeprs::runtime::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_PROBES};
 use creeprs::syntax::span::Source;
 use creeprs::{remote, session};
@@ -304,12 +305,80 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
         source: &source,
         succeeded: false,
         output_error: None,
+        stop: None,
+        failure: None,
     };
     let remote = invocation.remote;
+    let log = match action {
+        Action::Run => start_log(&request, remote, presenter.output)?,
+        _ => None,
+    };
+    let result = deliver(&request, remote, &mut presenter);
+    if let Some(log) = log {
+        let outcome = match (&result, presenter.failure.take(), presenter.stop.take()) {
+            (Err(err), _, _) => Outcome::Error(format!("{err:#}")),
+            (Ok(()), Some((code, message)), _) => Outcome::Failed { code, message },
+            (Ok(()), None, Some(reason)) => Outcome::Finished(reason),
+            (Ok(()), None, None) => Outcome::Error("the run ended without saying why".to_string()),
+        };
+        if let Err(err) = log.finish(&outcome) {
+            presenter
+                .output
+                .notice(&format!("couldn't finish the run log entry: {err}"))?;
+        }
+    }
+    result?;
+    if let Some(err) = presenter.output_error {
+        return Err(anyhow::Error::new(err).context("writing the results failed"));
+    }
+    Ok(presenter.succeeded)
+}
+
+// Records the start of a run in the run log. A log that can't be written
+// gets a notice, but doesn't stop the run.
+fn start_log(
+    request: &Request,
+    remote: &RemoteArgs,
+    output: &mut Output,
+) -> Result<Option<RunLog>> {
+    let Some(path) = runlog::default_path() else {
+        output.notice("not logging this run: neither XDG_STATE_HOME nor HOME is set")?;
+        return Ok(None);
+    };
+    let host = match (&remote.host, &remote.ssh_command, &remote.agent_command) {
+        (Some(host), _, _) => host.clone(),
+        (None, Some(command), _) => format!("ssh command: {command}"),
+        (None, None, Some(command)) => format!("agent command: {command}"),
+        (None, None, None) => "local".to_string(),
+    };
+    let start = RunStart {
+        host: &host,
+        source_name: &request.source_name,
+        script: &request.script,
+        limits: &request.limits,
+        include_self: request.include_self,
+        approved: request.approved.as_deref(),
+    };
+    match RunLog::start(&path, &start) {
+        Ok(log) => Ok(Some(log)),
+        Err(err) => {
+            output.notice(&format!(
+                "not logging this run: can't write {}: {err}",
+                path.display()
+            ))?;
+            Ok(None)
+        }
+    }
+}
+
+// Sends the request to wherever it runs: an agent, a remote host over SSH,
+// or this process.
+fn deliver(request: &Request, remote: &RemoteArgs, presenter: &mut Presenter) -> Result<()> {
+    let action = request.action.clone();
     if let Some(command) = &remote.agent_command {
         let mut shell = std::process::Command::new("/bin/sh");
         shell.arg("-c").arg(command);
-        remote::agent::call(shell, &[], &request, &mut |reply| presenter.reply(reply))?;
+        remote::agent::call(shell, &[], request, &mut |reply| presenter.reply(reply))?;
     } else if remote.host.is_some() || remote.ssh_command.is_some() {
         let connection = remote::connect(&remote::Options {
             host: remote.host.clone(),
@@ -335,16 +404,13 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
         remote::agent::call(
             connection.command,
             &connection.binary,
-            &request,
+            request,
             &mut |reply| presenter.reply(reply),
         )?;
     } else {
-        session::execute(&request, &mut |reply| presenter.reply(reply));
+        session::execute(request, &mut |reply| presenter.reply(reply));
     }
-    if let Some(err) = presenter.output_error {
-        return Err(anyhow::Error::new(err).context("writing the results failed"));
-    }
-    Ok(presenter.succeeded)
+    Ok(())
 }
 
 // Turns replies into output, against the local copy of the script.
@@ -355,10 +421,21 @@ struct Presenter<'a, 'o> {
     // The first failure to write. Writing stops after it, but the run goes
     // on, so the probes are detached the normal way.
     output_error: Option<io::Error>,
+    // For the run log: why the run stopped, or the code and message it
+    // failed with.
+    stop: Option<StopReason>,
+    failure: Option<(String, String)>,
 }
 
 impl Presenter<'_, '_> {
     fn reply(&mut self, reply: Reply) {
+        match &reply {
+            Reply::Message(Message::Finished { reason, .. }) => self.stop = Some(reason.clone()),
+            Reply::Failed { code, message, .. } => {
+                self.failure = Some((code.clone(), message.clone()));
+            }
+            _ => {}
+        }
         if self.output_error.is_some() {
             return;
         }
