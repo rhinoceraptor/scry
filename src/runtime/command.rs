@@ -242,4 +242,12 @@ mod tests {
         drop(held);
         assert!(started.elapsed() < Duration::from_secs(3));
     }
+
+    #[test]
+    fn describes_how_a_command_ended() {
+        let mut held = HeldCommand::spawn("kill -KILL $$").unwrap();
+        held.release().unwrap();
+        let status = held.child.wait().unwrap();
+        assert_eq!(describe(status), (None, Some("SIGKILL".to_string())));
+    }
 }
