@@ -73,3 +73,8 @@ vm-test vm=default_vm: static-tests
     limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs-tests
     limactl copy result-tests/bin/creeprs-tests creeprs-{{vm}}:/tmp/creeprs-tests
     limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs-tests --ignored --test-threads=1
+
+# Build the static binary and run the remote failure tests from this machine
+# against the VM over SSH: delivery fallbacks, root, disconnects, kill -9
+remote-test vm=default_vm: static
+    tests/remote/run.sh {{vm}}
