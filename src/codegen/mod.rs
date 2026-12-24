@@ -1,6 +1,6 @@
 pub mod insn;
 
-use insn::{BpfHelperFunction, Insn, MapId, Reg, Size};
+use insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
 
 /// an eBPF program, name, and its maps for communicating back to userspace
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,9 +48,10 @@ pub fn count_program() -> Program {
 
     // Demo program instructions
     let insns = vec![
-        Insn::MovReg {
+        Insn::Alu64 {
+            op: AluOp::Mov,
             dst: Reg::R6,
-            src: Reg::R1,
+            src: Operand::Reg(Reg::R1),
         },
         Insn::StoreImm {
             size: Size::U32,
@@ -58,22 +59,25 @@ pub fn count_program() -> Program {
             off: -4,
             imm: 0,
         },
-        Insn::MovReg {
+        Insn::Alu64 {
+            op: AluOp::Mov,
             dst: Reg::R2,
-            src: Reg::R10,
+            src: Operand::Reg(Reg::R10),
         },
-        Insn::AddImm {
+        Insn::Alu64 {
+            op: AluOp::Add,
             dst: Reg::R2,
-            imm: -4,
+            src: Operand::Imm(-4),
         },
         Insn::LoadMap {
             dst: Reg::R1,
             map: counts,
         },
         Insn::Call(BpfHelperFunction::MapLookupElem),
-        Insn::JeqImm {
+        Insn::Jmp {
+            op: JmpOp::Eq,
             dst: Reg::R0,
-            imm: 0,
+            src: Operand::Imm(0),
             off: 3,
         },
         Insn::Load {
@@ -82,9 +86,10 @@ pub fn count_program() -> Program {
             src: Reg::R0,
             off: 0,
         },
-        Insn::AddImm {
+        Insn::Alu64 {
+            op: AluOp::Add,
             dst: Reg::R1,
-            imm: 1,
+            src: Operand::Imm(1),
         },
         Insn::Store {
             size: Size::U64,
@@ -92,9 +97,10 @@ pub fn count_program() -> Program {
             off: 0,
             src: Reg::R1,
         },
-        Insn::MovImm {
+        Insn::Alu64 {
+            op: AluOp::Mov,
             dst: Reg::R0,
-            imm: 0,
+            src: Operand::Imm(0),
         },
         Insn::Exit,
     ];

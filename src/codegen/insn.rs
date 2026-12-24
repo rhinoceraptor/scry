@@ -6,6 +6,8 @@
 //!   - include/uapi/linux/bpf.h
 //!   - include/uapi/linux/bpf_common.h
 
+use std::fmt;
+
 /// BPF's ISA registers
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -49,6 +51,21 @@ pub enum BpfHelperFunction {
     MapLookupElem = 1,
     MapUpdateElem = 2,
     MapDeleteElem = 3,
+    GetCurrentPidTgid = 14,
+    GetCurrentComm = 16,
+}
+
+impl BpfHelperFunction {
+    /// The helper's name in the kernel, for disassembly.
+    pub fn name(self) -> &'static str {
+        match self {
+            BpfHelperFunction::MapLookupElem => "bpf_map_lookup_elem",
+            BpfHelperFunction::MapUpdateElem => "bpf_map_update_elem",
+            BpfHelperFunction::MapDeleteElem => "bpf_map_delete_elem",
+            BpfHelperFunction::GetCurrentPidTgid => "bpf_get_current_pid_tgid",
+            BpfHelperFunction::GetCurrentComm => "bpf_get_current_comm",
+        }
+    }
 }
 
 /// An index into the eBPF program's list of maps. The ELF builder turns each reference into a
@@ -56,14 +73,49 @@ pub enum BpfHelperFunction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapId(pub usize);
 
+/// The second operand of an ALU or jump instruction: a register, or a 32-bit immediate that the
+/// CPU sign-extends to 64 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand {
+    Reg(Reg),
+    Imm(i32),
+}
+
+/// 64-bit ALU operations. Division, modulo and right shift are unsigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AluOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Or,
+    And,
+    Lsh,
+    Rsh,
+    Mod,
+    Xor,
+    Mov,
+}
+
+/// Conditional jump comparisons. The ordered ones compare unsigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JmpOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Insn {
-    /// `dst = src`
-    MovReg { dst: Reg, src: Reg },
-    /// `dst = imm`
-    MovImm { dst: Reg, imm: i32 },
-    /// `dst += imm`
-    AddImm { dst: Reg, imm: i32 },
+    /// `dst op= src`, or `dst = src` for [`AluOp::Mov`]
+    Alu64 { op: AluOp, dst: Reg, src: Operand },
+    /// `dst = -dst`
+    Neg64 { dst: Reg },
+    /// `dst = imm`, for constants that don't fit a sign-extended 32-bit immediate. Two slots.
+    LoadImm64 { dst: Reg, imm: u64 },
     /// `dst = *(size *)(src + off)`
     Load {
         size: Size,
@@ -89,8 +141,15 @@ pub enum Insn {
     /// Pseudo-instruction for `ld_imm64`. We emit `src_reg` = 0 and both immediate slots of 0, aya
     /// sets `BPF_PSEUDO_MAP_FD` and the fd at load time.
     LoadMap { dst: Reg, map: MapId },
-    /// Jump `off` number of slots if `dst` == `imm`, counted from the instruction after the jump
-    JeqImm { dst: Reg, imm: i32, off: i16 },
+    /// Jump `off` slots, counted from the instruction after the jump.
+    Ja { off: i16 },
+    /// Jump `off` slots if `dst op src`, counted from the instruction after the jump.
+    Jmp {
+        op: JmpOp,
+        dst: Reg,
+        src: Operand,
+        off: i16,
+    },
     /// Calls a kernel helper function by number.
     /// Args go in R1-R5, result comes back in R0, and R1-R5 are clobbered.
     Call(BpfHelperFunction),
@@ -122,12 +181,28 @@ const BPF_X: u8 = 0x08;
 
 // BPF arithmetic instruction codes
 const BPF_ADD: u8 = 0x00;
+const BPF_SUB: u8 = 0x10;
+const BPF_MUL: u8 = 0x20;
+const BPF_DIV: u8 = 0x30;
+const BPF_OR: u8 = 0x40;
+const BPF_AND: u8 = 0x50;
+const BPF_LSH: u8 = 0x60;
+const BPF_RSH: u8 = 0x70;
+const BPF_NEG: u8 = 0x80;
+const BPF_MOD: u8 = 0x90;
+const BPF_XOR: u8 = 0xa0;
 const BPF_MOV: u8 = 0xb0;
 
 // BPF control flow instruction codes
+const BPF_JA: u8 = 0x00;
 const BPF_JEQ: u8 = 0x10;
+const BPF_JGT: u8 = 0x20;
+const BPF_JGE: u8 = 0x30;
+const BPF_JNE: u8 = 0x50;
 const BPF_CALL: u8 = 0x80;
 const BPF_EXIT: u8 = 0x90;
+const BPF_JLT: u8 = 0xa0;
+const BPF_JLE: u8 = 0xb0;
 
 // BPF instruction mode modifiers:
 /// 64 bit immediate
@@ -156,6 +231,83 @@ impl Size {
             Size::U64 => BPF_DW,
         }
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Size::U8 => "u8",
+            Size::U16 => "u16",
+            Size::U32 => "u32",
+            Size::U64 => "u64",
+        }
+    }
+}
+
+impl AluOp {
+    fn opcode_bits(self) -> u8 {
+        match self {
+            AluOp::Add => BPF_ADD,
+            AluOp::Sub => BPF_SUB,
+            AluOp::Mul => BPF_MUL,
+            AluOp::Div => BPF_DIV,
+            AluOp::Or => BPF_OR,
+            AluOp::And => BPF_AND,
+            AluOp::Lsh => BPF_LSH,
+            AluOp::Rsh => BPF_RSH,
+            AluOp::Mod => BPF_MOD,
+            AluOp::Xor => BPF_XOR,
+            AluOp::Mov => BPF_MOV,
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            AluOp::Add => "+=",
+            AluOp::Sub => "-=",
+            AluOp::Mul => "*=",
+            AluOp::Div => "/=",
+            AluOp::Or => "|=",
+            AluOp::And => "&=",
+            AluOp::Lsh => "<<=",
+            AluOp::Rsh => ">>=",
+            AluOp::Mod => "%=",
+            AluOp::Xor => "^=",
+            AluOp::Mov => "=",
+        }
+    }
+}
+
+impl JmpOp {
+    fn opcode_bits(self) -> u8 {
+        match self {
+            JmpOp::Eq => BPF_JEQ,
+            JmpOp::Ne => BPF_JNE,
+            JmpOp::Gt => BPF_JGT,
+            JmpOp::Ge => BPF_JGE,
+            JmpOp::Lt => BPF_JLT,
+            JmpOp::Le => BPF_JLE,
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            JmpOp::Eq => "==",
+            JmpOp::Ne => "!=",
+            JmpOp::Gt => ">",
+            JmpOp::Ge => ">=",
+            JmpOp::Lt => "<",
+            JmpOp::Le => "<=",
+        }
+    }
+}
+
+impl Operand {
+    // The source-operand bit and the `src` and `imm` fields for this operand.
+    fn fields(self) -> (u8, Reg, i32) {
+        match self {
+            Operand::Reg(src) => (BPF_X, src, 0),
+            Operand::Imm(imm) => (BPF_K, Reg::R0, imm),
+        }
+    }
 }
 
 impl Insn {
@@ -163,7 +315,7 @@ impl Insn {
     /// counts to find each `LoadMap`'s byte offset for its relocation.
     pub fn slots(&self) -> usize {
         match self {
-            Insn::LoadMap { .. } => 2,
+            Insn::LoadMap { .. } | Insn::LoadImm64 { .. } => 2,
             _ => 1,
         }
     }
@@ -171,14 +323,19 @@ impl Insn {
     /// Appends instruction's bytes to `out` program text in LE order
     pub fn encode(&self, out: &mut Vec<u8>) {
         match *self {
-            Insn::MovReg { dst, src } => {
-                out.extend(raw(BPF_ALU64 | BPF_MOV | BPF_X, dst, src, 0, 0));
+            Insn::Alu64 { op, dst, src } => {
+                let (source, src, imm) = src.fields();
+                out.extend(raw(BPF_ALU64 | op.opcode_bits() | source, dst, src, 0, imm));
             }
-            Insn::MovImm { dst, imm } => {
-                out.extend(raw(BPF_ALU64 | BPF_MOV | BPF_K, dst, Reg::R0, 0, imm));
+            Insn::Neg64 { dst } => {
+                out.extend(raw(BPF_ALU64 | BPF_NEG, dst, Reg::R0, 0, 0));
             }
-            Insn::AddImm { dst, imm } => {
-                out.extend(raw(BPF_ALU64 | BPF_ADD | BPF_K, dst, Reg::R0, 0, imm));
+            Insn::LoadImm64 { dst, imm } => {
+                // The low 32 bits go in the first slot's immediate, the high 32 bits in the
+                // second's.
+                let code = BPF_LD | BPF_IMM | Size::U64.opcode_bits();
+                out.extend(raw(code, dst, Reg::R0, 0, imm as u32 as i32));
+                out.extend(raw(0, Reg::R0, Reg::R0, 0, (imm >> 32) as u32 as i32));
             }
             Insn::Load {
                 size,
@@ -214,8 +371,12 @@ impl Insn {
                 out.extend(raw(code, dst, Reg::R0, 0, 0));
                 out.extend([0; INSN_SIZE]);
             }
-            Insn::JeqImm { dst, imm, off } => {
-                out.extend(raw(BPF_JMP | BPF_JEQ | BPF_K, dst, Reg::R0, off, imm));
+            Insn::Ja { off } => {
+                out.extend(raw(BPF_JMP | BPF_JA, Reg::R0, Reg::R0, off, 0));
+            }
+            Insn::Jmp { op, dst, src, off } => {
+                let (source, src, imm) = src.fields();
+                out.extend(raw(BPF_JMP | op.opcode_bits() | source, dst, src, off, imm));
             }
             Insn::Call(helper) => {
                 out.extend(raw(BPF_JMP | BPF_CALL, Reg::R0, Reg::R0, 0, helper as i32));
@@ -223,6 +384,67 @@ impl Insn {
             Insn::Exit => {
                 out.extend(raw(BPF_JMP | BPF_EXIT, Reg::R0, Reg::R0, 0, 0));
             }
+        }
+    }
+}
+
+impl fmt::Display for Reg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "r{}", *self as u8)
+    }
+}
+
+impl fmt::Display for Operand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Operand::Reg(reg) => write!(f, "{reg}"),
+            Operand::Imm(imm) => write!(f, "{imm}"),
+        }
+    }
+}
+
+/// Disassembles in the style of `llvm-objdump -d`, so snapshot tests read like the kernel's
+/// verifier log. Maps print as `map#N`, since names aren't known here.
+impl fmt::Display for Insn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Offsets print as `(r10 - 4)` rather than `(r10 + -4)`.
+        let addr = |reg: Reg, off: i16| {
+            if off < 0 {
+                format!("({reg} - {})", -(off as i32))
+            } else {
+                format!("({reg} + {off})")
+            }
+        };
+        let target = |off: i16| format!("{off:+}");
+        match *self {
+            Insn::Alu64 { op, dst, src } => write!(f, "{dst} {} {src}", op.symbol()),
+            Insn::Neg64 { dst } => write!(f, "{dst} = -{dst}"),
+            Insn::LoadImm64 { dst, imm } => write!(f, "{dst} = {imm:#x} ll"),
+            Insn::Load {
+                size,
+                dst,
+                src,
+                off,
+            } => write!(f, "{dst} = *({} *){}", size.name(), addr(src, off)),
+            Insn::Store {
+                size,
+                dst,
+                off,
+                src,
+            } => write!(f, "*({} *){} = {src}", size.name(), addr(dst, off)),
+            Insn::StoreImm {
+                size,
+                dst,
+                off,
+                imm,
+            } => write!(f, "*({} *){} = {imm}", size.name(), addr(dst, off)),
+            Insn::LoadMap { dst, map } => write!(f, "{dst} = map#{} ll", map.0),
+            Insn::Ja { off } => write!(f, "goto {}", target(off)),
+            Insn::Jmp { op, dst, src, off } => {
+                write!(f, "if {dst} {} {src} goto {}", op.symbol(), target(off))
+            }
+            Insn::Call(helper) => write!(f, "call {}", helper.name()),
+            Insn::Exit => write!(f, "exit"),
         }
     }
 }
@@ -254,27 +476,30 @@ mod tests {
 
     #[test]
     fn mov_reg() {
-        let insn = Insn::MovReg {
+        let insn = Insn::Alu64 {
+            op: AluOp::Mov,
             dst: Reg::R6,
-            src: Reg::R1,
+            src: Operand::Reg(Reg::R1),
         };
         assert_eq!(encoded(insn), [0xbf, 0x16, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
     fn mov_imm() {
-        let insn = Insn::MovImm {
+        let insn = Insn::Alu64 {
+            op: AluOp::Mov,
             dst: Reg::R0,
-            imm: 0,
+            src: Operand::Imm(0),
         };
         assert_eq!(encoded(insn), [0xb7, 0x00, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
     fn add_negative_imm() {
-        let insn = Insn::AddImm {
+        let insn = Insn::Alu64 {
+            op: AluOp::Add,
             dst: Reg::R2,
-            imm: -4,
+            src: Operand::Imm(-4),
         };
         assert_eq!(encoded(insn), [0x07, 0x02, 0, 0, 0xfc, 0xff, 0xff, 0xff]);
     }
@@ -339,9 +564,10 @@ mod tests {
 
     #[test]
     fn jeq_imm() {
-        let insn = Insn::JeqImm {
+        let insn = Insn::Jmp {
+            op: JmpOp::Eq,
             dst: Reg::R0,
-            imm: 0,
+            src: Operand::Imm(0),
             off: 3,
         };
         assert_eq!(encoded(insn), [0x15, 0x00, 0x03, 0x00, 0, 0, 0, 0]);
@@ -356,5 +582,181 @@ mod tests {
     #[test]
     fn exit() {
         assert_eq!(encoded(Insn::Exit), [0x95, 0x00, 0, 0, 0, 0, 0, 0]);
+    }
+
+    // Opcodes from the table in the kernel's instruction-set documentation.
+    #[test]
+    fn alu64_opcodes() {
+        let alu = |op, src| Insn::Alu64 {
+            op,
+            dst: Reg::R1,
+            src,
+        };
+        for (op, imm_code) in [
+            (AluOp::Add, 0x07),
+            (AluOp::Sub, 0x17),
+            (AluOp::Mul, 0x27),
+            (AluOp::Div, 0x37),
+            (AluOp::Or, 0x47),
+            (AluOp::And, 0x57),
+            (AluOp::Lsh, 0x67),
+            (AluOp::Rsh, 0x77),
+            (AluOp::Mod, 0x97),
+            (AluOp::Xor, 0xa7),
+            (AluOp::Mov, 0xb7),
+        ] {
+            assert_eq!(encoded(alu(op, Operand::Imm(7)))[0], imm_code, "{op:?}");
+            assert_eq!(
+                encoded(alu(op, Operand::Reg(Reg::R2)))[0],
+                imm_code | 0x08,
+                "{op:?}"
+            );
+        }
+        assert_eq!(
+            encoded(alu(AluOp::Sub, Operand::Reg(Reg::R2))),
+            [0x1f, 0x21, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn neg64() {
+        assert_eq!(
+            encoded(Insn::Neg64 { dst: Reg::R0 }),
+            [0x87, 0x00, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn load_imm64_splits_the_constant() {
+        let insn = Insn::LoadImm64 {
+            dst: Reg::R3,
+            imm: 0x1122_3344_5566_7788,
+        };
+        assert_eq!(
+            encoded(insn),
+            [
+                0x18, 0x03, 0, 0, 0x88, 0x77, 0x66, 0x55, //
+                0x00, 0x00, 0, 0, 0x44, 0x33, 0x22, 0x11,
+            ]
+        );
+    }
+
+    #[test]
+    fn jump_opcodes() {
+        let jmp = |op, src| Insn::Jmp {
+            op,
+            dst: Reg::R1,
+            src,
+            off: -2,
+        };
+        for (op, imm_code) in [
+            (JmpOp::Eq, 0x15),
+            (JmpOp::Gt, 0x25),
+            (JmpOp::Ge, 0x35),
+            (JmpOp::Ne, 0x55),
+            (JmpOp::Lt, 0xa5),
+            (JmpOp::Le, 0xb5),
+        ] {
+            assert_eq!(encoded(jmp(op, Operand::Imm(0)))[0], imm_code, "{op:?}");
+            assert_eq!(
+                encoded(jmp(op, Operand::Reg(Reg::R2)))[0],
+                imm_code | 0x08,
+                "{op:?}"
+            );
+        }
+        assert_eq!(
+            encoded(jmp(JmpOp::Ne, Operand::Reg(Reg::R2))),
+            [0x5d, 0x21, 0xfe, 0xff, 0, 0, 0, 0]
+        );
+        assert_eq!(encoded(Insn::Ja { off: 5 }), [0x05, 0, 5, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn calls_new_helpers_by_number() {
+        let call = |helper| encoded(Insn::Call(helper))[4];
+        assert_eq!(call(BpfHelperFunction::GetCurrentPidTgid), 14);
+        assert_eq!(call(BpfHelperFunction::GetCurrentComm), 16);
+    }
+
+    #[test]
+    fn disassembles_like_llvm_objdump() {
+        let cases = [
+            (
+                Insn::Alu64 {
+                    op: AluOp::Mov,
+                    dst: Reg::R6,
+                    src: Operand::Reg(Reg::R1),
+                },
+                "r6 = r1",
+            ),
+            (
+                Insn::Alu64 {
+                    op: AluOp::Rsh,
+                    dst: Reg::R0,
+                    src: Operand::Imm(32),
+                },
+                "r0 >>= 32",
+            ),
+            (Insn::Neg64 { dst: Reg::R0 }, "r0 = -r0"),
+            (
+                Insn::LoadImm64 {
+                    dst: Reg::R0,
+                    imm: u64::MAX,
+                },
+                "r0 = 0xffffffffffffffff ll",
+            ),
+            (
+                Insn::Load {
+                    size: Size::U64,
+                    dst: Reg::R1,
+                    src: Reg::R10,
+                    off: -24,
+                },
+                "r1 = *(u64 *)(r10 - 24)",
+            ),
+            (
+                Insn::Store {
+                    size: Size::U64,
+                    dst: Reg::R7,
+                    off: 16,
+                    src: Reg::R0,
+                },
+                "*(u64 *)(r7 + 16) = r0",
+            ),
+            (
+                Insn::StoreImm {
+                    size: Size::U32,
+                    dst: Reg::R10,
+                    off: -8,
+                    imm: 0,
+                },
+                "*(u32 *)(r10 - 8) = 0",
+            ),
+            (
+                Insn::LoadMap {
+                    dst: Reg::R1,
+                    map: MapId(2),
+                },
+                "r1 = map#2 ll",
+            ),
+            (
+                Insn::Jmp {
+                    op: JmpOp::Eq,
+                    dst: Reg::R0,
+                    src: Operand::Imm(0),
+                    off: 7,
+                },
+                "if r0 == 0 goto +7",
+            ),
+            (Insn::Ja { off: -3 }, "goto -3"),
+            (
+                Insn::Call(BpfHelperFunction::GetCurrentComm),
+                "call bpf_get_current_comm",
+            ),
+            (Insn::Exit, "exit"),
+        ];
+        for (insn, text) in cases {
+            assert_eq!(insn.to_string(), text);
+        }
     }
 }
