@@ -51,6 +51,7 @@ pub enum BpfHelperFunction {
     MapLookupElem = 1,
     MapUpdateElem = 2,
     MapDeleteElem = 3,
+    GetSmpProcessorId = 8,
     GetCurrentPidTgid = 14,
     GetCurrentComm = 16,
     ProbeReadKernel = 113,
@@ -66,6 +67,7 @@ impl BpfHelperFunction {
             BpfHelperFunction::MapLookupElem => "bpf_map_lookup_elem",
             BpfHelperFunction::MapUpdateElem => "bpf_map_update_elem",
             BpfHelperFunction::MapDeleteElem => "bpf_map_delete_elem",
+            BpfHelperFunction::GetSmpProcessorId => "bpf_get_smp_processor_id",
             BpfHelperFunction::GetCurrentPidTgid => "bpf_get_current_pid_tgid",
             BpfHelperFunction::GetCurrentComm => "bpf_get_current_comm",
             BpfHelperFunction::ProbeReadKernel => "bpf_probe_read_kernel",
@@ -711,6 +713,7 @@ mod tests {
         let call = |helper| encoded(Insn::Call(helper))[4];
         assert_eq!(call(BpfHelperFunction::GetCurrentPidTgid), 14);
         assert_eq!(call(BpfHelperFunction::GetCurrentComm), 16);
+        assert_eq!(call(BpfHelperFunction::GetSmpProcessorId), 8);
         assert_eq!(call(BpfHelperFunction::ProbeReadKernel), 113);
         assert_eq!(call(BpfHelperFunction::ProbeReadUserStr), 114);
         assert_eq!(call(BpfHelperFunction::ProbeReadKernelStr), 115);

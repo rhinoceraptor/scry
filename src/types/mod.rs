@@ -99,6 +99,8 @@ pub enum AttachPoint {
         probe: FunctionProbe,
         span: Span,
     },
+    /// `profile:hz:N` and the like: a timer on every CPU.
+    Profile { rate: ProfileRate, span: Span },
     /// `uprobe:BINARY:SYMBOL`, or `uretprobe:...` if `ret`: a function in a
     /// program or library, at `offset` bytes into the file.
     User {
@@ -109,6 +111,18 @@ pub enum AttachPoint {
         span: Span,
     },
 }
+
+/// How often a profile probe fires on each CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileRate {
+    /// Times a second, which the kernel spreads evenly.
+    Hz(u64),
+    /// Once per this many nanoseconds of CPU time.
+    Period(u64),
+}
+
+/// The most often a profile probe may fire on each CPU, in times a second.
+pub const MAX_PROFILE_HZ: u64 = 1000;
 
 /// The ways to trace a kernel function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +188,16 @@ impl AttachPoint {
                 "{}:{binary}:{symbol}",
                 if *ret { "uretprobe" } else { "uprobe" }
             ),
+            AttachPoint::Profile { rate, .. } => match *rate {
+                ProfileRate::Hz(hz) => format!("profile:hz:{hz}"),
+                ProfileRate::Period(ns) if ns % 1_000_000_000 == 0 => {
+                    format!("profile:s:{}", ns / 1_000_000_000)
+                }
+                ProfileRate::Period(ns) if ns % 1_000_000 == 0 => {
+                    format!("profile:ms:{}", ns / 1_000_000)
+                }
+                ProfileRate::Period(ns) => format!("profile:us:{}", ns / 1000),
+            },
         }
     }
 
@@ -182,7 +206,8 @@ impl AttachPoint {
         match self {
             AttachPoint::Tracepoint { span, .. }
             | AttachPoint::Function { span, .. }
-            | AttachPoint::User { span, .. } => *span,
+            | AttachPoint::User { span, .. }
+            | AttachPoint::Profile { span, .. } => *span,
         }
     }
 
@@ -195,6 +220,7 @@ impl AttachPoint {
             AttachPoint::Function { probe, .. } => probe.name(),
             AttachPoint::User { ret: false, .. } => "uprobe",
             AttachPoint::User { ret: true, .. } => "uretprobe",
+            AttachPoint::Profile { .. } => "profile",
         }
     }
 }
@@ -436,6 +462,8 @@ pub enum Builtin {
     Tid,
     /// The thread's name, up to 16 bytes.
     Comm,
+    /// The CPU the probe fired on.
+    Cpu,
     /// The probe that fired, as the script would name it, such as
     /// `tracepoint:sched:sched_switch`. The checker replaces it with a
     /// string constant, splitting a block with several probes into one per
@@ -450,8 +478,9 @@ pub const PROBE_LEN: usize = 64;
 /// The length of `comm`, the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
 
-const BUILTINS: [(&str, Builtin, Type); 4] = [
+const BUILTINS: [(&str, Builtin, Type); 5] = [
     ("pid", Builtin::Pid, Type::U64),
+    ("cpu", Builtin::Cpu, Type::U64),
     ("tid", Builtin::Tid, Type::U64),
     ("comm", Builtin::Comm, Type::Str { len: COMM_LEN }),
     ("probe", Builtin::Probe, Type::Str { len: PROBE_LEN }),
@@ -459,7 +488,7 @@ const BUILTINS: [(&str, Builtin, Type); 4] = [
 
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
-const LATER_BUILTINS: [&str; 7] = ["uid", "gid", "nsecs", "cpu", "func", "kstack", "ustack"];
+const LATER_BUILTINS: [&str; 6] = ["uid", "gid", "nsecs", "func", "kstack", "ustack"];
 // Functions that are statements of their own, and give no value.
 const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 
@@ -467,7 +496,7 @@ const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 /// be told to read.
 pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
-const LATER_PROBES: [&str; 3] = ["usdt", "profile", "hardware"];
+const LATER_PROBES: [&str; 2] = ["usdt", "hardware"];
 
 // The most argument slots a trampoline passes a program.
 const MAX_TRAMPOLINE_SLOTS: u32 = 12;
@@ -989,6 +1018,59 @@ fn interval_period(probe: &ast::Probe) -> Result<Duration, Diagnostic> {
     Ok(period)
 }
 
+// The rate of `profile:hz:N`, `profile:s:N`, `profile:ms:N` or
+// `profile:us:N`, also written `profile:99hz` or `profile:10ms`.
+fn profile_rate(probe: &ast::Probe) -> Result<ProfileRate, Diagnostic> {
+    let invalid = |message: String| {
+        Diagnostic::new(Code::InvalidProbe, probe.span, message)
+            .with_note("a profile probe looks like profile:hz:99 or profile:ms:10")
+    };
+    let (unit, count) = match probe.parts.as_slice() {
+        [_, unit, count] => (unit.as_str(), count.as_str()),
+        [_, spec] => {
+            let digits = spec
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(spec.len());
+            (&spec[digits..], &spec[..digits])
+        }
+        _ => {
+            return Err(invalid(format!(
+                "`{}` isn't a valid profile probe",
+                probe.parts.join(":")
+            )));
+        }
+    };
+    let count: u64 = count
+        .parse()
+        .map_err(|_| invalid(format!("`{count}` isn't a whole number")))?;
+    let nanos = match unit {
+        "hz" => {
+            if !(1..=MAX_PROFILE_HZ).contains(&count) {
+                return Err(invalid(format!(
+                    "a profile probe can fire 1 to {MAX_PROFILE_HZ} times a second on each CPU"
+                )));
+            }
+            return Ok(ProfileRate::Hz(count));
+        }
+        "s" => count.checked_mul(1_000_000_000),
+        "ms" => count.checked_mul(1_000_000),
+        "us" => count.checked_mul(1000),
+        _ => {
+            return Err(invalid(format!(
+                "unknown profile unit `{unit}`, expected `hz`, `s`, `ms` or `us`"
+            )));
+        }
+    };
+    let min = 1_000_000_000 / MAX_PROFILE_HZ;
+    match nanos {
+        Some(nanos) if (min..=3_600_000_000_000).contains(&nanos) => Ok(ProfileRate::Period(nanos)),
+        _ => Err(invalid(format!(
+            "a profile probe's period must be between {}ms and 1h",
+            min / 1_000_000
+        ))),
+    }
+}
+
 impl Checker<'_> {
     fn block(&mut self, block: &ast::ProbeBlock) -> Result<TypedBlock, Diagnostic> {
         let mut kind = block_kind(block);
@@ -1090,6 +1172,29 @@ impl Checker<'_> {
         if let Some(function_probe) = FunctionProbe::from_name(kind) {
             return self.kprobe(probe, function_probe, attach);
         }
+        if kind == "profile" {
+            let point = AttachPoint::Profile {
+                rate: profile_rate(probe)?,
+                span: probe.span,
+            };
+            if !attach.contains(&point) {
+                let none = || {
+                    Err(
+                        "profile probes sample whatever is running, so they have no arguments"
+                            .to_string(),
+                    )
+                };
+                self.probes.push(ProbeArgs {
+                    what: format!("`{}`", point.name()),
+                    label: point.name(),
+                    user_memory: false,
+                    fields: none(),
+                    retval: Err("profile probes have no `retval`".to_string()),
+                });
+                attach.push(point);
+            }
+            return Ok(());
+        }
         if kind == "uprobe" || kind == "uretprobe" {
             return self.uprobe(probe, kind == "uretprobe", attach);
         }
@@ -1104,7 +1209,7 @@ impl Checker<'_> {
             };
             return Err(Diagnostic::new(code, probe.span, message)
                 .with_note(
-                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, interval, BEGIN and END probes",
+                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, profile, interval, BEGIN and END probes",
                 ));
         }
 
@@ -3313,6 +3418,62 @@ mod tests {
             assert_eq!(err.code, code, "{text}: {}", err.message);
             assert!(err.message.starts_with(message), "{text}: {}", err.message);
         }
+    }
+
+    #[test]
+    fn reads_profile_rates() {
+        let rate = |text: &str| {
+            let script = check_ok(&format!("{text} {{ @[cpu] = count(); }}"));
+            assert_eq!(
+                first_key(&script).kind,
+                TypedExprKind::Builtin(Builtin::Cpu)
+            );
+            match &script.blocks[0].attach[..] {
+                [point @ AttachPoint::Profile { rate, .. }] => (*rate, point.name()),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            rate("profile:hz:99"),
+            (ProfileRate::Hz(99), "profile:hz:99".to_string())
+        );
+        assert_eq!(
+            rate("profile:99hz"),
+            (ProfileRate::Hz(99), "profile:hz:99".to_string())
+        );
+        assert_eq!(
+            rate("profile:ms:10"),
+            (ProfileRate::Period(10_000_000), "profile:ms:10".to_string())
+        );
+        assert_eq!(
+            rate("profile:us:1500"),
+            (
+                ProfileRate::Period(1_500_000),
+                "profile:us:1500".to_string()
+            )
+        );
+        assert_eq!(rate("profile:2s").1, "profile:s:2");
+        for (text, message) in [
+            (
+                "profile:hz:5000",
+                "a profile probe can fire 1 to 1000 times",
+            ),
+            ("profile:hz:0", "a profile probe can fire 1 to 1000 times"),
+            (
+                "profile:us:10",
+                "a profile probe's period must be between 1ms and 1h",
+            ),
+            ("profile:m:1", "unknown profile unit `m`"),
+            ("profile", "`profile` isn't a valid profile probe"),
+        ] {
+            let err = check_err(&format!("{text} {{ @ = count(); }}"));
+            assert_eq!(err.code, Code::InvalidProbe, "{text}");
+            assert!(err.message.starts_with(message), "{text}: {}", err.message);
+        }
+        let err = check_err("profile:hz:99 { @[args.x] = count(); }");
+        assert!(err.message.contains("no arguments"), "{}", err.message);
+        let err = check_err("BEGIN { printf(\"%d\\n\", cpu); }");
+        assert_eq!(err.code, Code::Unsupported, "{}", err.message);
     }
 
     #[test]

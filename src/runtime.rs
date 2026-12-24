@@ -409,6 +409,7 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
             AyaProgram::TracePoint(p) => p.load(),
             AyaProgram::KProbe(p) => p.load(),
             AyaProgram::UProbe(p) => p.load(),
+            AyaProgram::PerfEvent(p) => p.load(),
             AyaProgram::FEntry(p) => p.load(
                 function.expect("one function"),
                 kernel_btf.as_ref().expect("read above"),
@@ -471,6 +472,28 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
                         aya::programs::uprobe::UProbeScope::AllProcesses,
                     )
                     .with_context(failed)?;
+                }
+                (AyaProgram::PerfEvent(p), AttachPoint::Profile { rate, .. }) => {
+                    use aya::programs::perf_event::{
+                        PerfEventConfig, PerfEventScope, SamplePolicy, SoftwareEvent,
+                    };
+                    let policy = match *rate {
+                        crate::types::ProfileRate::Hz(hz) => SamplePolicy::Frequency(hz),
+                        crate::types::ProfileRate::Period(nanos) => SamplePolicy::Period(nanos),
+                    };
+                    let cpus = aya::util::online_cpus()
+                        .map_err(|(path, err)| anyhow::anyhow!("can't read {path}: {err}"))?;
+                    for cpu in cpus {
+                        p.attach(
+                            PerfEventConfig::Software(SoftwareEvent::CpuClock),
+                            PerfEventScope::AllProcessesOneCpu { cpu },
+                            policy,
+                            false,
+                        )
+                        .with_context(|| {
+                            format!("attaching to {} on CPU {cpu} failed", attach.name())
+                        })?;
+                    }
                 }
                 (AyaProgram::FEntry(p), AttachPoint::Function { .. }) => {
                     p.attach().with_context(failed)?;
@@ -1525,6 +1548,49 @@ mod tests {
         assert_eq!(key, &[Value::Int(1)]);
         assert_eq!(calls, i128::from(reads));
         assert_eq!(value("@returns").1, i128::from(reads));
+    }
+
+    // Needs root. A profile probe fires on every CPU, and `cpu` says which.
+    #[test]
+    #[ignore]
+    fn samples_every_cpu() {
+        let compiled = compile_with(
+            "profile:hz:100 { @samples = count(); @cpus[cpu] = count(); }",
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(500)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        let maps = snapshots(&messages);
+        let cpus = aya::util::online_cpus().unwrap();
+        let map = |name: &str| {
+            maps.iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{messages:?}"))
+        };
+        // About 50 a CPU; allow for a slow start.
+        let samples = map("@samples").entries[0].value.magnitude();
+        assert!(
+            samples >= 10 * cpus.len() as i128,
+            "{samples} samples on {} CPUs",
+            cpus.len()
+        );
+        let seen: Vec<u64> = map("@cpus")
+            .entries
+            .iter()
+            .map(|e| match e.key[..] {
+                [Value::Uint(cpu)] => cpu,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(
+            seen.iter().all(|cpu| cpus.contains(&(*cpu as u32))),
+            "{seen:?}"
+        );
+        assert_eq!(seen.len(), cpus.len(), "{seen:?}");
     }
 
     // What the uprobe test traces, in this test binary.

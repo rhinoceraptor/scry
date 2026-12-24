@@ -1133,6 +1133,10 @@ impl Lower<'_> {
                     .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
                 self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
             }
+            TypedExprKind::Builtin(Builtin::Cpu) => {
+                self.b
+                    .emit(Insn::Call(BpfHelperFunction::GetSmpProcessorId));
+            }
             TypedExprKind::Builtin(Builtin::Tid) => {
                 // The kernel's pid is in the lower 32 bits. Shift up and back
                 // down to clear the rest, because an `and` immediate of
