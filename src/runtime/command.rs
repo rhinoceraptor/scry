@@ -1,0 +1,190 @@
+//! `-c CMD`: a command started for the run, held before it starts until the
+//! probes are attached, so the trace sees it from its first instruction.
+
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+/// How long a command that outlives the run gets to exit after SIGTERM,
+/// before SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(1);
+
+/// A command run by `sh -c`, forked but waiting to `exec` until
+/// [`HeldCommand::release`].
+pub struct HeldCommand {
+    text: String,
+    child: Child,
+    // Writing a byte here lets the child go on. If we drop it unwritten, the
+    // child reads end of file and exits without running the command.
+    go: Option<std::fs::File>,
+    exited: Option<ExitStatus>,
+}
+
+impl HeldCommand {
+    pub fn spawn(text: &str) -> Result<HeldCommand> {
+        let (read, write) = pipe().context("making a pipe for the command failed")?;
+        let (read_fd, write_fd) = (read.as_raw_fd(), write.as_raw_fd());
+        // The shell waits for a line on fd 3, then becomes `sh -c CMD` with
+        // exec, so the process ID we trace stays the same. It can't wait in
+        // pre_exec: spawn() itself waits until the child has exec'd.
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(r#"read go <&3 || exit 127; exec 3<&-; exec /bin/sh -c "$1""#)
+            .arg("sh")
+            .arg(text);
+        // SAFETY: the closure only makes async-signal-safe system calls.
+        unsafe {
+            command.pre_exec(move || {
+                // dup2 onto itself would leave close-on-exec set.
+                let moved = if read_fd == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(read_fd, 3)
+                };
+                if moved < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Our copy of the write end would keep the pipe open.
+                libc::close(write_fd);
+                // The run blocks its stop signals; the command shouldn't.
+                let mut none: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut none);
+                libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        let child = command
+            .spawn()
+            .with_context(|| format!("starting `{text}` failed"))?;
+        drop(read);
+        Ok(HeldCommand {
+            text: text.to_string(),
+            child,
+            go: Some(write.into()),
+            exited: None,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Lets the command start.
+    pub fn release(&mut self) -> Result<()> {
+        if let Some(mut go) = self.go.take() {
+            std::io::Write::write_all(&mut go, b"go\n").context("starting the command failed")?;
+        }
+        Ok(())
+    }
+
+    /// How the command ended, if it has.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        if self.exited.is_none() {
+            self.exited = self.child.try_wait().ok().flatten();
+        }
+        self.exited
+    }
+}
+
+impl Drop for HeldCommand {
+    // A command never released is killed before it starts. One still
+    // running when the run stops gets SIGTERM, then SIGKILL.
+    fn drop(&mut self) {
+        let released = self.go.take().is_none();
+        if self.exited().is_some() {
+            return;
+        }
+        if !released {
+            let _ = self.child.kill();
+        } else {
+            // SAFETY: the child is ours and not yet reaped, so its pid
+            // can't have been reused.
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            let deadline = Instant::now() + TERM_GRACE;
+            while Instant::now() < deadline {
+                if self.exited().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+/// An exit status as (exit code, signal name), one of them set.
+pub fn describe(status: ExitStatus) -> (Option<i32>, Option<String>) {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => (Some(code), None),
+        (None, Some(signal)) => (None, Some(super::signals::name(signal).to_string())),
+        (None, None) => (None, None),
+    }
+}
+
+fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 writes two descriptors into the array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    use std::os::fd::FromRawFd;
+    // SAFETY: both descriptors are new and ours.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn holds_the_command_until_released() {
+        let dir = std::env::temp_dir().join(format!("creeprs-held-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let mut held = HeldCommand::spawn(&format!("echo ran > {}", dir.display())).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!dir.exists(), "the command ran before it was released");
+        assert_eq!(held.exited(), None);
+        held.release().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while held.exited().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(describe(held.exited().unwrap()), (Some(0), None));
+        let mut text = String::new();
+        std::fs::File::open(&dir)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "ran\n");
+        std::fs::remove_file(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_command_never_released_doesnt_run() {
+        let held = HeldCommand::spawn("exit 3").unwrap();
+        let pid = held.pid();
+        drop(held);
+        // Reaped by drop: the pid is gone.
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_ne!(unsafe { libc::kill(pid as i32, 0) }, 0);
+    }
+
+    #[test]
+    fn stops_a_command_that_outlives_the_run() {
+        let mut held = HeldCommand::spawn("sleep 30").unwrap();
+        held.release().unwrap();
+        let started = Instant::now();
+        drop(held);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+}

@@ -3,6 +3,7 @@
 //! The runtime never prints. It reports through [`protocol::Message`]s, so the
 //! same code can serve a local terminal and, later, a remote agent.
 
+pub mod command;
 mod maps;
 mod memlock;
 mod pairs;
@@ -62,6 +63,17 @@ const IDLE_WAIT: Duration = Duration::from_secs(3600);
 /// consistent snapshot. They are also detached if this returns early or the
 /// process dies, because the kernel ties them to our file descriptors.
 pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) -> Result<()> {
+    run_command(compiled, limits, None, emit)
+}
+
+/// Like [`run`], with the command `-c` started: released once `BEGIN` has
+/// run, and the run stops when it exits.
+pub fn run_command(
+    compiled: &Compiled,
+    limits: &Limits,
+    mut command: Option<&mut command::HeldCommand>,
+    emit: &mut dyn FnMut(Message),
+) -> Result<()> {
     ensure!(
         limits.duration != Some(Duration::ZERO),
         "the time limit can't be zero"
@@ -151,9 +163,14 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     // memory maps before they exit.
     let mut next_process_scan = started + PROCESS_SCAN_INTERVAL;
     let begin = session.run_userspace(&compiled.begin, emit)?;
+    if begin.is_none()
+        && let Some(command) = &mut command
+    {
+        command.release()?;
+    }
     let reason = match begin {
         Some(reason) => reason,
-        None if idle => StopReason::NothingToTrace,
+        None if idle && command.is_none() => StopReason::NothingToTrace,
         None => 'run: loop {
             let now = Instant::now();
             let mut wait = IDLE_WAIT;
@@ -164,7 +181,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
                 }
                 wait = remaining;
             }
-            if ring.is_some() {
+            if ring.is_some() || command.is_some() {
                 wait = wait.min(POLL_INTERVAL);
             }
             if session.watches_processes() {
@@ -182,6 +199,10 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
                 && let Some(reason) = session.drain(ring, emit)
             {
                 break reason;
+            }
+            if let Some(status) = command.as_mut().and_then(|c| c.exited()) {
+                let (code, signal) = command::describe(status);
+                break StopReason::CommandExited { code, signal };
             }
             if session.watches_processes() && Instant::now() >= next_process_scan {
                 session.remember_processes();
@@ -223,7 +244,11 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
 
     // Print what was sent before the probes were detached, unless the script
     // already asked to stop.
-    if let (StopReason::TimeLimit | StopReason::Signal { .. }, Some(ring)) = (&reason, &mut ring) {
+    if let (
+        StopReason::TimeLimit | StopReason::Signal { .. } | StopReason::CommandExited { .. },
+        Some(ring),
+    ) = (&reason, &mut ring)
+    {
         session.drain(ring, emit);
     }
 
@@ -2709,6 +2734,53 @@ mod tests {
             [(vec![Value::Str(b"bb".to_vec())], Aggregate::Count(3))]
         );
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
+    }
+
+    // Needs root. `-c`: the command waits for the probes, is the only
+    // process traced, and ends the run with its exit status.
+    #[test]
+    #[ignore]
+    fn traces_a_command_from_its_start() {
+        let script = "tracepoint:sched:sched_process_exec { @execs[comm] = count(); }
+                      tracepoint:raw_syscalls:sys_enter { @pids[pid] = count(); }";
+        let source = Source::new("-e", script).unwrap();
+        let checked = parse(&source)
+            .and_then(|s| check(&source, &s, &LocalTarget))
+            .unwrap_or_else(|d| panic!("{}", d.render(&source)));
+        let mut command = command::HeldCommand::spawn("/bin/true; exit 3").unwrap();
+        let compiled = compile(
+            &checked.script,
+            DEFAULT_MAP_ENTRIES,
+            &[],
+            Some(command.pid()),
+        )
+        .unwrap();
+        let mut messages = Vec::new();
+        run_command(
+            &compiled,
+            &limits(Duration::from_secs(10)),
+            Some(&mut command),
+            &mut |m| messages.push(m),
+        )
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        let (reason, elapsed, _) = finished(&messages);
+        assert_eq!(
+            reason,
+            &StopReason::CommandExited {
+                code: Some(3),
+                signal: None
+            }
+        );
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let maps = snapshots(&messages);
+        let execs = maps.iter().find(|m| m.name == "@execs").expect("@execs");
+        let names: Vec<_> = execs.entries.iter().map(|e| e.key.clone()).collect();
+        // The waiting shell becomes `sh -c CMD`; `true` runs in a child,
+        // which isn't traced.
+        assert_eq!(names, [vec![Value::Str(b"sh".to_vec())]]);
+        let pids = maps.iter().find(|m| m.name == "@pids").expect("@pids");
+        assert_eq!(pids.entries.len(), 1, "{pids:?}");
+        assert_eq!(pids.entries[0].key, [Value::Uint(command.pid().into())]);
     }
 
     // Needs root. join() reads an argv array: up to 16 strings, each cut

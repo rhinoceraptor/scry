@@ -24,6 +24,8 @@ pub struct PlanIdentity<'a> {
     pub params: &'a [String],
     /// The process `-p` names.
     pub pid: Option<u32>,
+    /// The command `-c` starts.
+    pub command: Option<&'a str>,
     pub limits: &'a Limits,
     pub include_self: bool,
     /// Every probe the run attaches to, as `tracepoint:CATEGORY:NAME`.
@@ -37,13 +39,17 @@ impl PlanIdentity<'_> {
         let mut hasher = Fields(Sha256::new());
         // Bump the version whenever what goes in changes, so an old hash
         // never matches a plan it didn't cover.
-        hasher.field(b"creeprs plan v2");
+        hasher.field(b"creeprs plan v3");
         hasher.field(self.script.as_bytes());
         hasher.field(&(self.params.len() as u64).to_le_bytes());
         for param in self.params {
             hasher.field(param.as_bytes());
         }
         hasher.field(&self.pid.map_or(0, |p| u64::from(p) + 1).to_le_bytes());
+        match self.command {
+            Some(command) => hasher.field(command.as_bytes()),
+            None => hasher.field(b"no command"),
+        }
         let Limits {
             duration,
             map_entries,
@@ -157,6 +163,7 @@ mod tests {
         PlanIdentity {
             params: &[],
             pid: None,
+            command: None,
             script: &script,
             limits: &limits,
             include_self: false,
@@ -191,6 +198,7 @@ mod tests {
         let include_self = PlanIdentity {
             params: &[],
             pid: None,
+            command: None,
             script: "tracepoint:sched:sched_switch { @ = count(); }",
             limits: &limits(),
             include_self: true,

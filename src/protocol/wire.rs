@@ -105,6 +105,7 @@ mod tests {
             script: "BEGIN { printf(\"hi\\n\"); }".to_string(),
             params: vec!["10".to_string(), "x y".to_string()],
             pid: Some(42),
+            command: Some("make -j4".to_string()),
             limits: Limits {
                 duration: None,
                 map_entries: 4096,

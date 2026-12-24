@@ -44,6 +44,7 @@ pub struct RunStart<'a> {
     pub script: &'a str,
     pub params: &'a [String],
     pub pid: Option<u32>,
+    pub command: Option<&'a str>,
     pub limits: &'a Limits,
     pub include_self: bool,
     pub approved: Option<&'a str>,
@@ -94,6 +95,7 @@ impl RunLog {
             "script": run.script,
             "params": run.params,
             "pid": run.pid,
+            "command": run.command,
             "limits": json_limits(run.limits),
             "include_self": run.include_self,
             "approved": run.approved,
@@ -244,6 +246,7 @@ mod tests {
             limits: &LIMITS,
             params: &[],
             pid: None,
+            command: None,
             include_self: false,
             approved: Some("0123456789abcdef"),
         }

@@ -78,12 +78,22 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
     }
     let source = Source::new(request.source_name.clone(), request.script.clone())
         .map_err(|err| Failure::new("script-too-large", err.to_string()))?;
+    // A run's command is started now, held before it runs, so its process
+    // ID can be compiled in as the one to trace.
+    let mut command = match (&request.action, &request.command) {
+        (Action::Run, Some(text)) => Some(
+            runtime::command::HeldCommand::spawn(text)
+                .map_err(|err| Failure::new("command-failed", format!("{err:#}")))?,
+        ),
+        _ => None,
+    };
     let compiled = prepare(
         &source,
         &request.params,
         &request.limits,
         request.include_self,
-        request.pid,
+        request.pid.or(command.as_ref().map(|c| c.pid())),
+        request.command.is_some(),
         emit,
     )?;
     match request.action {
@@ -92,7 +102,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
             emit(Reply::Plan(plan(&compiled, request)?));
             Ok(())
         }
-        Action::Run => run(&compiled, request, emit),
+        Action::Run => run(&compiled, request, command.as_mut(), emit),
     }
 }
 
@@ -104,6 +114,7 @@ fn prepare(
     limits: &Limits,
     include_self: bool,
     pid: Option<u32>,
+    filtered: bool,
     emit: &mut dyn FnMut(Reply),
 ) -> Result<Compiled, Failure> {
     let script = parse(source).map_err(|d| script_error(d, emit))?;
@@ -112,7 +123,7 @@ fn prepare(
     for warning in &checked.warnings {
         emit(Reply::Diagnostic(warning.clone()));
     }
-    if pid.is_none() {
+    if pid.is_none() && !filtered {
         for warning in types::busy_probe_warnings(&checked.script) {
             emit(Reply::Diagnostic(warning));
         }
@@ -137,7 +148,12 @@ fn script_error(diagnostic: Diagnostic, emit: &mut dyn FnMut(Reply)) -> Failure 
     failure
 }
 
-fn run(compiled: &Compiled, request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), Failure> {
+fn run(
+    compiled: &Compiled,
+    request: &Request,
+    command: Option<&mut runtime::command::HeldCommand>,
+    emit: &mut dyn FnMut(Reply),
+) -> Result<(), Failure> {
     if let Some(approved) = &request.approved {
         let probes = probe_names(compiled);
         let hash = plan_hash(request, &probes, &approval::this_target());
@@ -153,7 +169,7 @@ fn run(compiled: &Compiled, request: &Request, emit: &mut dyn FnMut(Reply)) -> R
             ));
         }
     }
-    let result = runtime::run(compiled, &request.limits, &mut |message| {
+    let result = runtime::run_command(compiled, &request.limits, command, &mut |message| {
         emit(Reply::Message(message))
     });
     let Err(err) = result else {
@@ -236,6 +252,7 @@ fn plan_hash(request: &Request, probes: &[String], target: &crate::protocol::Tar
         script: &request.script,
         params: &request.params,
         pid: request.pid,
+        command: request.command.as_deref(),
         limits: &request.limits,
         include_self: request.include_self,
         probes,
@@ -300,6 +317,7 @@ mod tests {
             script: "BEGIN { printf(\"hi\\n\"); exit(); }".to_string(),
             params: Vec::new(),
             pid: None,
+            command: None,
             limits: Limits {
                 duration: None,
                 map_entries: 16,

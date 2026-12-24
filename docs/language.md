@@ -121,6 +121,14 @@ There are two types: 64-bit integers, signed or unsigned, and strings.
 probe returns at once for any other, before doing anything else. It is
 cheaper than a `/pid == N/` predicate and can't be forgotten in one block.
 
+`run -c CMD` starts `CMD` with `sh -c` and traces only that process, the
+same way. The command waits until the probes are attached and `BEGIN` has
+run, and the run stops when it exits, showing its exit status. If the run
+stops first, the command gets SIGTERM, then SIGKILL a second later. A single
+command such as `-c 'tar xf big.tar'` becomes the traced process; in a
+compound one such as `-c 'make; make install'`, each part runs as a child,
+which isn't traced. `-c` works on this machine only, not with `--host`.
+
 `pid`, `tid` and `ppid` are as the kernel's initial PID namespace sees
 them, which differs from the IDs inside a container. `ppid` and `curtask`
 need the kernel's BTF.

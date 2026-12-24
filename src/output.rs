@@ -428,6 +428,16 @@ impl<'a> Output<'a> {
                         "printed {} events, the limit; raise it with --max-events",
                         self.max_events
                     ),
+                    StopReason::CommandExited {
+                        code: Some(code), ..
+                    } => {
+                        format!("the command exited with status {code}")
+                    }
+                    StopReason::CommandExited {
+                        signal: Some(signal),
+                        ..
+                    } => format!("the command was killed by {signal}"),
+                    StopReason::CommandExited { .. } => "the command exited".to_string(),
                 };
                 writeln!(
                     self.status,
@@ -576,11 +586,16 @@ impl Output<'_> {
                 lost_events,
                 dropped_events,
             } => {
+                let exit_code = match reason {
+                    StopReason::CommandExited { code, .. } => *code,
+                    _ => None,
+                };
                 let (reason, signal) = json_stop_reason(reason);
                 json!({
                     "type": "finished",
                     "reason": reason,
                     "signal": signal,
+                    "exit_code": exit_code,
                     "elapsed_ms": elapsed.as_millis() as u64,
                     "lost_events": lost_events,
                     "dropped_events": dropped_events,
@@ -740,6 +755,7 @@ pub fn json_stop_reason(reason: &StopReason) -> (&'static str, Option<&str>) {
         StopReason::Exit => ("exit", None),
         StopReason::EventLimit => ("event_limit", None),
         StopReason::Disconnected => ("disconnected", None),
+        StopReason::CommandExited { signal, .. } => ("command_exited", signal.as_deref()),
     }
 }
 
@@ -1358,7 +1374,7 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "elapsed_ms": 4210, "lost_events": 0, "dropped_events": 0})
+            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "exit_code": null, "elapsed_ms": 4210, "lost_events": 0, "dropped_events": 0})
         );
         assert!(out.lines().all(|line| line.starts_with("{\"schema\":1,")));
         assert!(!out.contains('\u{1b}'), "JSON escapes control characters");

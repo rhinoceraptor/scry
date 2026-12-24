@@ -104,6 +104,21 @@ fn serve_blocked(
         read_frame(&mut input)?.ok_or_else(|| anyhow!("the input closed before the request"))?;
     link.heard();
     watch(input, Arc::clone(&link));
+    if request.command.is_some() {
+        // The local side refuses this too; a command would run as root on
+        // the traced host.
+        write_frame(
+            &mut output,
+            &Reply::Failed {
+                code: "command-on-host".to_string(),
+                message: "`-c` only runs commands on this machine, not on a traced host"
+                    .to_string(),
+                diagnosed: false,
+            },
+        )?;
+        output.flush()?;
+        return Ok(());
+    }
 
     // Replies go through a bounded queue to a writer thread, so a slow
     // connection can't hold up the run: when the queue is full, printf
@@ -515,6 +530,7 @@ mod tests {
             script: script.to_string(),
             params: Vec::new(),
             pid: None,
+            command: None,
             limits: Limits {
                 duration: None,
                 map_entries: 16,

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -279,6 +279,12 @@ pub enum StopReason {
     /// An agent lost its connection to the local side: its input closed,
     /// or nothing came for [`LINK_TIMEOUT`].
     Disconnected,
+    /// The command `-c` started exited, with this code or killed by this
+    /// signal.
+    CommandExited {
+        code: Option<i32>,
+        signal: Option<String>,
+    },
 }
 
 /// The first frame an agent sends, before it reads anything, so the local
@@ -300,6 +306,9 @@ pub struct Request {
     pub params: Vec<String>,
     /// Trace only this process, from `-p`.
     pub pid: Option<u32>,
+    /// Start this command with `sh -c`, trace only it, and stop when it
+    /// exits, from `-c`. Local runs only: agents refuse it.
+    pub command: Option<String>,
     pub limits: Limits,
     /// Trace this tool's own processes too, which are left out by default.
     pub include_self: bool,

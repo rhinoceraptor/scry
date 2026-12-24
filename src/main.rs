@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
 
 use creeprs::codegen::lower::DEFAULT_MAP_ENTRIES;
@@ -62,6 +62,16 @@ struct CommonArgs {
     #[arg(short = 'p', long = "pid", value_name = "PID",
           value_parser = clap::value_parser!(u32).range(1..=4_194_304))]
     pid: Option<u32>,
+    /// Start this command with `sh -c`, trace only it, and stop when it
+    /// exits. It is held until the probes are attached, and gets SIGTERM if
+    /// the run stops first. On this machine only, not with --host
+    #[arg(
+        short = 'c',
+        long = "command",
+        value_name = "CMD",
+        conflicts_with = "pid"
+    )]
+    command: Option<String>,
     #[command(flatten)]
     remote: RemoteArgs,
 }
@@ -230,6 +240,7 @@ fn main() -> ExitCode {
                 limits: LimitArgs::default_limits(),
                 include_self: false,
                 pid: None,
+                command: None,
                 approved: None,
                 remote: &args.remote,
             },
@@ -242,6 +253,7 @@ fn main() -> ExitCode {
                 limits: LimitArgs::default_limits(),
                 include_self: false,
                 pid: None,
+                command: None,
                 approved: None,
                 remote: &args.remote,
             },
@@ -288,6 +300,7 @@ struct Invocation<'a> {
     limits: Limits,
     include_self: bool,
     pid: Option<u32>,
+    command: Option<String>,
     approved: Option<String>,
     remote: &'a RemoteArgs,
 }
@@ -300,6 +313,7 @@ impl Invocation<'_> {
             limits: args.limits.limits(),
             include_self: args.include_self,
             pid: args.pid,
+            command: args.command.clone(),
             approved: None,
             remote: &args.remote,
         }
@@ -325,6 +339,7 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
         limits: invocation.limits.clone(),
         include_self: invocation.include_self,
         pid: invocation.pid,
+        command: invocation.command.clone(),
         approved: invocation.approved.clone(),
     };
     let mut presenter = Presenter {
@@ -336,6 +351,12 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
         failure: None,
     };
     let remote = invocation.remote;
+    let is_remote =
+        remote.host.is_some() || remote.ssh_command.is_some() || remote.agent_command.is_some();
+    ensure!(
+        !(is_remote && request.command.is_some()),
+        "`-c` runs a command on this machine only; on a traced host, start it there and trace it with `-p PID`"
+    );
     let log = match action {
         Action::Run => start_log(&request, remote, presenter.output)?,
         _ => None,
@@ -385,6 +406,7 @@ fn start_log(
         limits: &request.limits,
         params: &request.params,
         pid: request.pid,
+        command: request.command.as_deref(),
         include_self: request.include_self,
         approved: request.approved.as_deref(),
     };
