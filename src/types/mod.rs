@@ -617,6 +617,22 @@ pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
 const LATER_PROBES: [&str; 1] = ["hardware"];
 
+// The probe types this version supports.
+const PROBE_KINDS: [&str; 12] = [
+    "tracepoint",
+    "kprobe",
+    "kretprobe",
+    "fentry",
+    "fexit",
+    "uprobe",
+    "uretprobe",
+    "usdt",
+    "profile",
+    "interval",
+    "BEGIN",
+    "END",
+];
+
 // The most argument slots a trampoline passes a program.
 const MAX_TRAMPOLINE_SLOTS: u32 = 12;
 
@@ -1083,26 +1099,45 @@ pub fn check_with_params(
                 decl: decl.clone(),
                 key: None,
                 captures: Vec::new(),
+                capture_btf: Vec::new(),
             })
             .collect(),
         current_pair: None,
     };
-    let probes = pair_blocks(script)?;
+    let probes = pair_blocks(script, &LATER_PROBES)?;
     // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
     // a map that a later probe creates.
     let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; probes.len()];
+    // Whether each pair's key names the probe, with `func` or `probe`.
+    let mut keyed_by_probe = vec![false; script.pairs.len()];
     for userspace in [false, true] {
         for (index, block) in probes.iter().enumerate() {
             if block_kind(block).in_userspace() == userspace {
                 let mut split = Vec::new();
                 for typed in checker.block(block)? {
+                    if let Some(
+                        TypedStmt::PairStart { pair, keys, .. }
+                        | TypedStmt::PairEnd { pair, keys, .. },
+                    ) = typed.stmts.first()
+                    {
+                        keyed_by_probe[*pair] |= names_probe(keys);
+                    }
                     split.extend(split_by_probe(typed, block)?);
                 }
                 blocks[index] = Some(split);
             }
         }
     }
-    let blocks = blocks.into_iter().flat_map(Option::unwrap).collect();
+    let blocks: Vec<TypedBlock> = blocks.into_iter().flat_map(Option::unwrap).collect();
+    for (index, pair) in script.pairs.iter().enumerate() {
+        check_pair_probes(
+            index,
+            pair,
+            &blocks,
+            keyed_by_probe[index],
+            &mut checker.warnings,
+        )?;
+    }
     Ok(Checked {
         script: TypedScript {
             blocks,
@@ -1128,6 +1163,75 @@ pub fn check_with_params(
     })
 }
 
+// Whether `keys` say which probe fired, with `func` or `probe`.
+fn names_probe(keys: &[TypedExpr]) -> bool {
+    let stmt = TypedStmt::PairStart {
+        pair: 0,
+        keys: keys.to_vec(),
+        captures: Vec::new(),
+        span: Span::new(0, 0),
+    };
+    let mut found = false;
+    visit_exprs(std::slice::from_ref(&stmt), None, &mut |e| {
+        found |= matches!(
+            e.kind,
+            TypedExprKind::Builtin(Builtin::Func | Builtin::Probe)
+        );
+    });
+    found
+}
+
+// Refuses a pair that starts and ends at the same probe, and warns about
+// one whose sides both have several probes but whose key doesn't say
+// which fired.
+fn check_pair_probes(
+    index: usize,
+    pair: &ast::Pair,
+    blocks: &[TypedBlock],
+    keyed_by_probe: bool,
+    warnings: &mut Vec<Diagnostic>,
+) -> Result<(), Diagnostic> {
+    let side = |start: bool| -> Vec<String> {
+        let mut names: Vec<String> = blocks
+            .iter()
+            .filter(|b| match b.stmts.first() {
+                Some(TypedStmt::PairStart { pair, .. }) => start && *pair == index,
+                Some(TypedStmt::PairEnd { pair, .. }) => !start && *pair == index,
+                _ => false,
+            })
+            .flat_map(|b| b.attach.iter().map(AttachPoint::name))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let (starts, ends) = (side(true), side(false));
+    if let Some(both) = starts.iter().find(|s| ends.contains(s)) {
+        return Err(Diagnostic::new(
+            Code::InvalidPair,
+            pair.span,
+            format!("pair `{}` starts and ends at `{both}`", pair.name),
+        )
+        .with_note("the kernel doesn't order two programs on one probe, so its end could run before its start"));
+    }
+    if starts.len() > 1 && ends.len() > 1 && !keyed_by_probe {
+        warnings.push(
+            Diagnostic::warning(
+                Code::AmbiguousPair,
+                pair.span,
+                format!(
+                    "pair `{}` has {} start probes and {} end probes, so a start at one can end at another",
+                    pair.name,
+                    starts.len(),
+                    ends.len()
+                ),
+            )
+            .with_note("add `func` to the key to match each function's start with its own return, as in `[tid, func]`"),
+        );
+    }
+    Ok(())
+}
+
 /// The most pairs a script can have.
 pub const MAX_PAIRS: usize = 16;
 /// The most values a pair can keep.
@@ -1137,7 +1241,10 @@ pub const MAX_CAPTURES: usize = 8;
 // handlers taken out and two blocks made for each pair: one for its start
 // probe, where it is declared, and one for its end probe, which runs the
 // handlers, where the last of them is.
-fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, Diagnostic> {
+fn pair_blocks(
+    script: &ast::Script,
+    later_probes: &[&str],
+) -> Result<Vec<ast::ProbeBlock>, Diagnostic> {
     if let Some(pair) = script.pairs.get(MAX_PAIRS) {
         return Err(Diagnostic::new(
             Code::InvalidPair,
@@ -1198,6 +1305,29 @@ fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, Diagnostic>
     let mut placed: Vec<(u32, ast::ProbeBlock)> = Vec::new();
     for block in &script.probes {
         let Some(pair) = pair_of(block) else {
+            let probe = &block.probes[0];
+            if let [name, end] = probe.parts.as_slice()
+                && end == "end"
+                && !PROBE_KINDS.contains(&name.as_str())
+                && !later_probes.contains(&name.as_str())
+            {
+                let mut error = Diagnostic::new(
+                    Code::UnknownName,
+                    probe.span,
+                    format!("there is no pair called `{name}`"),
+                );
+                let names: Vec<String> = script
+                    .pairs
+                    .iter()
+                    .map(|p| format!("`{}`", p.name))
+                    .collect();
+                error = error.with_note(if names.is_empty() {
+                    format!("declare it first, as in `pair {name}[tid] = START -> END`")
+                } else {
+                    format!("the pairs are {}", names.join(", "))
+                });
+                return Err(error);
+            }
             placed.push((block.span.start, block.clone()));
             continue;
         };
@@ -1469,6 +1599,9 @@ struct PairState {
     key: Option<Vec<Type>>,
     // The kept values' types, once the start has been checked.
     captures: Vec<Type>,
+    // The kernel type of each kept value that is a pointer with one, so
+    // handlers can follow it, as in `read.file->f_pos`.
+    capture_btf: Vec<Option<crate::btf::TypeId>>,
 }
 
 struct VarInfo {
@@ -2356,6 +2489,13 @@ impl Checker<'_> {
                     .btf_type
                     .map(|ty| KernelPlace::value(&found, ty, expr.span)))
             }
+            ExprKind::Field {
+                base,
+                field,
+                arrow: false,
+            } if self.kept_pointer(base, field, expr.span).is_some() => {
+                Ok(self.kept_pointer(base, field, expr.span))
+            }
             ExprKind::Field { base, field, arrow } => match self.kernel_place(base)? {
                 Some(place) => self.member(place, field, *arrow, expr.span).map(Some),
                 None => Ok(None),
@@ -2672,10 +2812,13 @@ impl Checker<'_> {
         let keys = self.pair_key(pair, true)?;
         let decl = self.pairs[pair].decl.clone();
         let mut captures = Vec::new();
+        let mut capture_btf = Vec::new();
         for (name, expr) in &decl.captures {
+            capture_btf.push(self.pointer_type(expr)?);
             captures.push(self.int_expr(expr, &format!("`{name}`"))?);
         }
         self.pairs[pair].captures = captures.iter().map(|c| c.ty).collect();
+        self.pairs[pair].capture_btf = capture_btf;
         Ok(TypedStmt::PairStart {
             pair,
             keys,
@@ -2708,7 +2851,19 @@ impl Checker<'_> {
         }
         self.current_pair = Some(pair);
         let mut typed = Vec::new();
+        // An earlier handler that always calls `exit()` ends the program.
+        let mut exited = false;
         for handler in handlers {
+            if exited {
+                self.warnings.push(Diagnostic::warning(
+                    Code::UnreachableCode,
+                    handler.span,
+                    format!(
+                        "this never runs, because an earlier `{}:end` block always calls `exit()`",
+                        decl.name
+                    ),
+                ));
+            }
             let first_var = self.vars.len();
             let predicate = match &handler.predicate {
                 Some(expr) => Some(self.int_expr(expr, "a predicate")?),
@@ -2724,6 +2879,8 @@ impl Checker<'_> {
             for var in &mut self.vars[first_var..] {
                 var.name.insert(0, '\0');
             }
+            exited |=
+                predicate.is_none() && stmts.iter().any(|s| matches!(s, TypedStmt::Exit { .. }));
             typed.push(Handler {
                 predicate,
                 stmts,
@@ -2737,6 +2894,44 @@ impl Checker<'_> {
             vars,
             handlers: typed,
             span,
+        })
+    }
+
+    // The kernel type of `expr` if it is a pointer with one.
+    fn pointer_type(&mut self, expr: &ast::Expr) -> Result<Option<crate::btf::TypeId>, Diagnostic> {
+        let Some(place) = self.kernel_place(expr)? else {
+            return Ok(None);
+        };
+        let btf = self.btf(expr.span)?;
+        let is_pointer = matches!(
+            btf.kind(btf.resolve(place.ty)),
+            crate::btf::Kind::Ptr { .. }
+        );
+        Ok(is_pointer.then_some(place.ty))
+    }
+
+    // A kept pointer read in its pair's handler, as a place to follow:
+    // the `read.file` of `read.file->f_pos`.
+    fn kept_pointer(&self, base: &ast::Expr, field: &str, span: Span) -> Option<KernelPlace> {
+        let ExprKind::Ident(name) = &base.kind else {
+            return None;
+        };
+        let pair = self.current_pair?;
+        let state = &self.pairs[pair];
+        if &state.decl.name != name {
+            return None;
+        }
+        let index = state.decl.captures.iter().position(|(n, _)| n == field)?;
+        let ty = state.capture_btf.get(index).copied().flatten()?;
+        let full = format!("{name}.{field}");
+        let var = self.vars.iter().position(|v| v.name == full)?;
+        Some(KernelPlace {
+            place: Location::Value(TypedExpr {
+                kind: TypedExprKind::Var(var),
+                ty: Type::U64,
+                span,
+            }),
+            ty,
         })
     }
 
@@ -3589,10 +3784,17 @@ impl Checker<'_> {
             }
             ExprKind::Field { base, field, arrow } => {
                 if !matches!(&base.kind, ExprKind::Ident(b) if b == "args") {
+                    let what = self
+                        .source
+                        .text()
+                        .get(base.span.start as usize..base.span.end as usize)
+                        .unwrap_or("this")
+                        .to_string();
                     return Err(unsupported(
                         expr.span,
-                        "only the arguments of kernel functions have members to read so far",
-                    ));
+                        format!("`{what}` has no kernel type, so it has no members to read"),
+                    )
+                    .with_note("members can be read from `args`, `retval`, `curtask`, a cast such as `(struct file *)ptr`, and kept pointers"));
                 }
                 if *arrow {
                     return Err(Diagnostic::new(
@@ -4540,6 +4742,76 @@ mod tests {
     }
 
     #[test]
+    fn checks_pair_probes() {
+        let err =
+            check_err("pair x[tid] = kprobe:vfs_read -> kprobe:vfs_read x:end { @ = count(); }");
+        assert_eq!(err.code, Code::InvalidPair);
+        assert!(
+            err.message.contains("starts and ends at `kprobe:vfs_read`"),
+            "{}",
+            err.message
+        );
+        // Overlapping wildcards are caught after expansion.
+        let err = check_err("pair x[tid] = kprobe:vfs_* -> kprobe:vfs_write");
+        assert!(
+            err.message.contains("`kprobe:vfs_write`"),
+            "{}",
+            err.message
+        );
+
+        let warnings = |text: &str| check_with(text, &FakeTarget::new()).unwrap().warnings;
+        let found =
+            warnings("pair x[tid] = kprobe:vfs_* -> kretprobe:vfs_* x:end { @ = count(); }");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, Code::AmbiguousPair);
+        // Naming the function in the key matches each with its own return.
+        check_ok(
+            "pair x[tid, func] = kprobe:vfs_* -> kretprobe:vfs_* x:end { @[probe] = hist(x.ns); }",
+        );
+
+        let found = warnings(
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read
+             x:end /pid == 1/ { exit(); } x:end { exit(); } x:end { @ = count(); }",
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, Code::UnreachableCode);
+        assert!(
+            found[0].message.contains("earlier `x:end`"),
+            "{}",
+            found[0].message
+        );
+
+        let err =
+            check_err("pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read y:end { @ = count(); }");
+        assert_eq!(err.code, Code::UnknownName);
+        assert_eq!(err.message, "there is no pair called `y`");
+        assert_eq!(err.notes, ["the pairs are `x`"]);
+        // `kprobe:end` is still a kprobe.
+        assert_ne!(
+            check_err("kprobe:end { @ = count(); }").code,
+            Code::UnknownName
+        );
+    }
+
+    #[test]
+    fn follows_kept_pointers() {
+        let script = check_ok(
+            "pair x[tid] = kprobe:vfs_read with { f = args.file, n = args.count } -> kretprobe:vfs_read
+             x:end { @[str(x.f->f_path.dentry->d_name.name)] = sum(x.n); }",
+        );
+        assert_eq!(script.maps[0].key, [Type::Str { len: 64 }]);
+        let err = check_err(
+            "pair x[tid] = kprobe:vfs_read with { n = args.count } -> kretprobe:vfs_read
+             x:end { @ = sum(x.n->f_pos); }",
+        );
+        assert!(
+            err.message.starts_with("`x.n` has no kernel type"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
     fn checks_pairs() {
         let script = check_ok(
             "pair read[tid] = kprobe:vfs_read with { bytes = args.count } -> kretprobe:vfs_read
@@ -5132,8 +5404,7 @@ mod tests {
         let err = check_err("tracepoint:sched:sched_switch { @[args.prev_pid.x] = count(); }");
         assert_eq!(err.code, Code::Unsupported);
         assert!(
-            err.message
-                .contains("only the arguments of kernel functions"),
+            err.message.contains("has no kernel type"),
             "{}",
             err.message
         );
@@ -5732,7 +6003,7 @@ mod tests {
             (
                 "tracepoint:sched:sched_switch { @[comm.x] = count(); }",
                 Code::Unsupported,
-                "only the arguments of kernel functions have members",
+                "`comm` has no kernel type",
             ),
             (
                 "BEGIN { printf(\"%d\", args.x); }",

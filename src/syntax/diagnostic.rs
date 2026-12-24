@@ -24,6 +24,10 @@ pub enum Code {
     InvalidAssignTarget,
     InvalidProbe,
     InvalidPair,
+    /// A pair whose start and end both have several probes, matched by a
+    /// key that doesn't say which: one function's start can end at
+    /// another's return.
+    AmbiguousPair,
     UnsupportedProbe,
     ProbeNotFound,
     ProbeUnverified,
@@ -63,6 +67,7 @@ impl Code {
             Code::InvalidAssignTarget => "invalid-assign-target",
             Code::InvalidProbe => "invalid-probe",
             Code::InvalidPair => "invalid-pair",
+            Code::AmbiguousPair => "ambiguous-pair",
             Code::UnsupportedProbe => "unsupported-probe",
             Code::ProbeNotFound => "probe-not-found",
             Code::ProbeUnverified => "probe-unverified",

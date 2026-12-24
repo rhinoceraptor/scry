@@ -363,8 +363,28 @@ read:end /read.ns > 100000000/ {
 }
 ```
 
-A pair can keep up to 8 values, all integers so far, and a script can have
-up to 16 pairs.
+A kept kernel pointer keeps its type, so a handler can follow it:
+
+```
+pair read[tid] = kprobe:vfs_read with { file = args.file } -> kretprobe:vfs_read
+
+read:end {
+    @us[str(read.file->f_path.dentry->d_name.name)] = hist(read.ns / 1000);
+}
+```
+
+A pair can keep up to 8 values, all integers or pointers so far, and a
+script can have up to 16 pairs. A pair can't start and end at the same
+probe: the kernel doesn't order two programs on one probe.
+
+With wildcards on both sides, add `func` to the key, so each function's
+start is matched with its own return rather than whichever returns first
+on that thread. creeprs warns when it is missing:
+
+```
+pair vfs[tid, func] = kprobe:vfs_* -> kretprobe:vfs_*
+vfs:end { @us[probe] = hist(vfs.ns / 1000); }
+```
 
 `print(open(NAME))` in a `BEGIN`, `END` or `interval` block lists the
 starts with no end yet, by key, with how long ago each started: the place
@@ -378,6 +398,10 @@ Nothing is lost silently. When the run stops, creeprs prints, for each
 pair, the starts still open, the ends with no start, the starts that came
 again before their end, and the starts the full map couldn't keep:
 
+- An end with no start is counted. Expect some when a run begins: calls
+  already in progress end without a start creeprs saw. Two ends for one
+  start, on different CPUs, time it once, and the other counts as
+  unmatched.
 - A key that starts again before it ends replaces the earlier start, and
   is counted. Recursion therefore times the innermost call's end against
   the latest start, which is wrong; nesting isn't supported yet.

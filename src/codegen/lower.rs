@@ -876,6 +876,10 @@ impl Lower<'_> {
     // Ends pair `pair` for `keys`: copies the start time and kept values
     // into `vars`, turns the start into the time since, and removes the
     // entry. Without an open start, counts it and leaves the program.
+    //
+    // Only the end whose delete succeeds owns the start: two ends for one
+    // key on different CPUs can both find it, and the other one counts as
+    // unmatched rather than timing the same start twice.
     fn pair_end(
         &mut self,
         pair: usize,
@@ -921,6 +925,12 @@ impl Lower<'_> {
         self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
+        // A copy of the unmatched path, so every jump goes forward.
+        let owned = self.b.label();
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), owned);
+        self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
+        self.b.jump(exit);
+        self.b.bind(owned);
         self.b.set_span(previous);
         Ok(())
     }

@@ -2389,9 +2389,9 @@ mod tests {
     #[ignore]
     fn matches_pairs_in_the_kernel() {
         let script = "
-            pair gp[tid] = tracepoint:syscalls:sys_enter_getppid with { who = pid, twice = tid * 2 }
+            pair gp[tid] = tracepoint:syscalls:sys_enter_getppid with { who = pid, twice = tid * 2, task = curtask }
                 -> tracepoint:syscalls:sys_exit_getppid
-            gp:end { @ok[gp.ns > 0, gp.ns < 1000000000, gp.who == pid, gp.twice == tid * 2] = count(); }
+            gp:end { @ok[gp.ns > 0, gp.ns < 1000000000, gp.who == pid, gp.twice == tid * 2, gp.task->pid == tid] = count(); }
             gp:end /gp.ns > 0/ { @handlers = count(); }
             pair lonely[tid] = tracepoint:syscalls:sys_enter_getpgid -> tracepoint:syscalls:sys_exit_getppid
             pair hang[tid, comm] = tracepoint:syscalls:sys_enter_getppid -> tracepoint:syscalls:sys_enter_getpgid
@@ -2429,7 +2429,7 @@ mod tests {
         };
         assert_eq!(
             entries("@ok"),
-            [(vec![Value::Int(1); 4], Aggregate::Count(3))]
+            [(vec![Value::Int(1); 5], Aggregate::Count(3))]
         );
         assert_eq!(entries("@handlers"), [(vec![], Aggregate::Count(3))]);
         // The one start still open, with how long ago it was.
