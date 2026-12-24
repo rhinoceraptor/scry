@@ -196,15 +196,13 @@ fn execute(action: Action, args: &CommonArgs, output: &mut Output) -> Result<boo
             ssh_command: remote.ssh_command.clone(),
             force_temp_file: remote.temp_file,
         })?;
-        let what = match action {
-            Action::Run => "running",
-            Action::Check => {
-                "checking (this binary is sent there to compile against its kernel; nothing is loaded or attached)"
-            }
-        };
-        presenter
-            .output
-            .notice(&format!("{what} on {}", escape_text(&connection.target)))?;
+        let target = escape_text(&connection.target);
+        presenter.output.notice(&match action {
+            Action::Run => format!("running on {target}"),
+            Action::Check => format!(
+                "checking on {target}: this binary is sent there to compile against its kernel, but nothing is loaded or attached"
+            ),
+        })?;
         for notice in &connection.notices {
             presenter.output.notice(notice)?;
         }
