@@ -29,7 +29,7 @@ The project is young, and its name is a placeholder.
 |---|---|
 | `run` | Runs a script until Ctrl-C, `exit()`, `--duration` or another limit, then prints its maps |
 | `check` | Compiles a script against the host's kernel and shows what a run would do: probes, maps, limits, memory and a plan hash. Loads nothing |
-| `probes [PATTERN] [-v]` | Lists the host's tracepoints and kernel functions, such as `creeprs probes 'syscalls:*open*' -v` or `creeprs probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, and `'usdt:/path/to/program'` its USDT probes |
+| `probes [PATTERN] [-v]` | Lists the host's tracepoints and kernel functions, such as `creeprs probes 'syscalls:*open*' -v` or `creeprs probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, `'uprobe:/opt/app/lib/lib*.so:*publish*'` those of every matching library, and `'usdt:/path/to/program'` its USDT probes |
 | `doctor` | Checks whether a host can be traced: kernel, privileges, tracefs, BTF, lockdown |
 
 A script comes from `-e 'SCRIPT'`, a file, or stdin. Every command takes

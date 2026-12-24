@@ -119,6 +119,27 @@ fn kernel_functions(
     Ok(())
 }
 
+// The files a user probe names, with their symbols: one, or every ELF file
+// an absolute path with wildcards matches.
+fn user_files(
+    binary: &str,
+) -> Result<Vec<(std::path::PathBuf, crate::symbols::SymbolTable)>, String> {
+    if !binary.contains(['*', '?']) {
+        return Ok(vec![LocalTarget.user_functions(binary)?]);
+    }
+    LocalTarget
+        .user_binaries(binary)?
+        .into_iter()
+        .map(|path| match path.to_str() {
+            Some(name) => LocalTarget.user_functions(name),
+            None => Err(format!(
+                "{} matches, and its path isn't UTF-8",
+                path.display()
+            )),
+        })
+        .collect()
+}
+
 // `uprobe:BINARY:PATTERN`: the functions of a program or library.
 fn user_functions(kind: &str, text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     let (binary, pattern) = text.rsplit_once(':').unwrap_or((text, "*"));
@@ -127,21 +148,23 @@ fn user_functions(kind: &str, text: &str, with_args: bool) -> Result<Vec<ProbeIn
     } else {
         format!("*{pattern}*")
     };
-    let (path, table) = LocalTarget.user_functions(binary)?;
-    let path = path.display();
-    let mut names: Vec<&str> = table
-        .functions()
-        .iter()
-        .map(|f| f.name.as_str())
-        .filter(|name| glob(&pattern, name))
-        .collect();
-    names.sort_unstable();
+    let mut names = Vec::new();
+    for (path, table) in user_files(binary)? {
+        let mut found: Vec<String> = table
+            .functions()
+            .iter()
+            .filter(|f| glob(&pattern, &f.name))
+            .map(|f| format!("{}:{}", path.display(), f.name))
+            .collect();
+        found.sort_unstable();
+        names.extend(found);
+    }
     names.truncate(MAX_PROBES);
     let (args, retval) = crate::types::user_fields(kind == "uretprobe");
     Ok(names
         .into_iter()
         .map(|name| ProbeInfo {
-            name: format!("{kind}:{path}:{name}"),
+            name: format!("{kind}:{name}"),
             args: with_args.then(|| {
                 args.as_ref()
                     .map(|a| a.iter().map(describe_field).collect())
@@ -167,20 +190,21 @@ fn usdt_probes(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     } else {
         format!("*{pattern}*")
     };
-    let (path, table) = LocalTarget.user_functions(binary)?;
-    let path = path.display();
+    let files = user_files(binary)?;
     let mut seen = std::collections::BTreeMap::new();
-    for probe in table.usdt() {
-        let name = format!("{}:{}", probe.provider, probe.name);
-        if glob(&pattern, &name) {
-            seen.entry(name).or_insert(probe);
+    for (path, table) in &files {
+        for probe in table.usdt() {
+            let name = format!("{}:{}", probe.provider, probe.name);
+            if glob(&pattern, &name) {
+                seen.entry((path, name)).or_insert(probe);
+            }
         }
     }
     Ok(seen
         .into_iter()
         .take(MAX_PROBES)
-        .map(|(name, probe)| ProbeInfo {
-            name: format!("usdt:{path}:{name}"),
+        .map(|((path, name), probe)| ProbeInfo {
+            name: format!("usdt:{}:{name}", path.display()),
             args: with_args.then(|| {
                 probe
                     .args

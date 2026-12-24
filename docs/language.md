@@ -244,6 +244,13 @@ the usual library directories (`libc`). Functions come from the file's
 symbol tables, so a stripped program offers only the functions it exports;
 `creeprs probes 'uprobe:bash:*'` lists them.
 
+An absolute path can have wildcards too, each matching within one part of
+the path: `uprobe:/opt/app/lib/lib*.so:*publish*` attaches to the matching
+functions in every matching library. Only ELF files count, so a `libc.so`
+that is a linker script is passed over, and a library and a symlink to it
+are one file. A pattern may match up to 256 files. `usdt` probes take such
+paths as well, and so does `creeprs probes`.
+
 User programs have no types for creeprs to read, so their arguments are
 the registers that carry them: `args.arg0` to `args.arg5` (`arg7` on
 aarch64), as unsigned 64-bit values. `retval` is a signed 64-bit value, so a

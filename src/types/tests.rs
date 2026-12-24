@@ -279,6 +279,18 @@ impl Target for FakeTarget {
             .ok_or_else(|| format!("no BTF for module `{module}`"))
     }
 
+    fn user_binaries(&self, pattern: &str) -> Result<Vec<std::path::PathBuf>, String> {
+        let found: Vec<std::path::PathBuf> = ["/bin/fake", "/bin/other"]
+            .into_iter()
+            .filter(|path| super::pattern::glob(pattern, path))
+            .map(Into::into)
+            .collect();
+        if found.is_empty() {
+            return Err(format!("no program or library matches `{pattern}`"));
+        }
+        Ok(found)
+    }
+
     fn user_functions(
         &self,
         name: &str,
@@ -292,6 +304,10 @@ impl Target for FakeTarget {
                     ("read_history", 0x403000),
                     ("elsewhere", 0x900000),
                 ]),
+            )),
+            "/bin/other" => Ok((
+                "/bin/other".into(),
+                crate::symbols::SymbolTable::fake(&[("main", 0x401000), ("readline", 0x402000)]),
             )),
             _ => Err(format!("can't open {name}: No such file or directory")),
         }
@@ -643,6 +659,55 @@ fn types_user_function_arguments() {
         first_key(&script).kind,
         TypedExprKind::ReadStr { user: true, .. }
     ));
+}
+
+#[test]
+fn expands_wildcards_in_user_files() {
+    let names = |text: &str| -> Vec<String> {
+        let script = check_ok(text);
+        script
+            .blocks
+            .iter()
+            .flat_map(|b| b.attach.iter().map(|a| a.name()))
+            .collect()
+    };
+    assert_eq!(
+        names("uprobe:/bin/*:readline { @ = count(); }"),
+        ["uprobe:/bin/fake:readline", "uprobe:/bin/other:readline"]
+    );
+    // A file without the function is passed over, as long as one has it.
+    assert_eq!(
+        names("uprobe:/bin/*:read_history { @ = count(); }"),
+        ["uprobe:/bin/fake:read_history"]
+    );
+    let err = check_err("uprobe:/bin/*:write { @ = count(); }");
+    assert_eq!(err.code, Code::ProbeNotFound);
+    assert_eq!(
+        err.message,
+        "none of the 2 files matching `/bin/*` has a function matching `write`"
+    );
+    let err = check_err("uprobe:/bin/oth?r:write { @ = count(); }");
+    assert_eq!(err.message, "/bin/other has no function matching `write`");
+    let err = check_err("uprobe:/sbin/*:write { @ = count(); }");
+    assert_eq!(
+        err.message,
+        "can't use `/sbin/*` for uprobe `uprobe:/sbin/*:write`: no program or library matches `/sbin/*`"
+    );
+    // USDT probes too, with one semaphore warning naming how many files.
+    let checked = check_with(
+        "usdt:/bin/*:app:guarded { @ = count(); }",
+        &FakeTarget::new(),
+    )
+    .unwrap();
+    assert_eq!(checked.script.blocks.len(), 2);
+    assert!(
+        checked
+            .warnings
+            .iter()
+            .any(|w| w.code == Code::UsdtSemaphore && w.message.contains("in 2 files")),
+        "{:?}",
+        checked.warnings
+    );
 }
 
 #[test]

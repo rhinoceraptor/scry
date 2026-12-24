@@ -354,6 +354,52 @@ impl Checker<'_> {
         self.kernel_function(function, ret, probe.span, attach)
     }
 
+    // The files a user probe's file part names, with their symbols: one,
+    // or every ELF file an absolute path with wildcards matches.
+    fn user_files(
+        &self,
+        probe: &ast::Probe,
+        binary: &str,
+        what: &str,
+    ) -> Result<Vec<(String, crate::symbols::SymbolTable)>, Diagnostic> {
+        let not_found = |reason: String| {
+            Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("can't use `{binary}` for {what}: {reason}"),
+            )
+        };
+        let names: Vec<String> = if binary.contains(['*', '?']) {
+            let paths = self.target.user_binaries(binary).map_err(not_found)?;
+            let mut names = Vec::new();
+            for path in paths {
+                let Some(name) = path.to_str() else {
+                    return Err(not_found(format!(
+                        "{} matches, and a file's path must be UTF-8",
+                        path.display()
+                    )));
+                };
+                names.push(name.to_string());
+            }
+            names
+        } else {
+            vec![binary.to_string()]
+        };
+        let mut files = Vec::new();
+        for name in names {
+            let (path, table) = self.target.user_functions(&name).map_err(not_found)?;
+            let Some(path) = path.to_str().map(str::to_string) else {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    probe.span,
+                    "the file's path must be UTF-8",
+                ));
+            };
+            files.push((path, table));
+        }
+        Ok(files)
+    }
+
     // `uprobe:BINARY:SYMBOL` and `uretprobe:BINARY:SYMBOL`, where SYMBOL
     // may have wildcards. User programs have no BTF, so the arguments are
     // the registers that carry them, as 64-bit values.
@@ -387,34 +433,37 @@ impl Checker<'_> {
                 "symbol names only use letters, digits, `_`, `.` and `$`",
             ));
         }
-        let (path, table) = self.target.user_functions(binary).map_err(|reason| {
-            Diagnostic::new(
-                Code::ProbeNotFound,
-                probe.span,
-                format!("can't use `{binary}` for {kind} `{spec}`: {reason}"),
-            )
-        })?;
-        let Some(path) = path.to_str().map(str::to_string) else {
-            return Err(invalid("the file's path must be UTF-8"));
-        };
-        let matches: Vec<&crate::symbols::Function> = if symbol.contains(['*', '?']) {
-            table
-                .functions()
-                .iter()
-                .filter(|f| pattern::glob(symbol, &f.name))
-                .collect()
-        } else {
-            table.function(symbol).into_iter().collect()
-        };
+        let files = self.user_files(probe, binary, &format!("{kind} `{spec}`"))?;
+        let mut matches: Vec<(
+            &str,
+            &crate::symbols::SymbolTable,
+            &crate::symbols::Function,
+        )> = Vec::new();
+        for (path, table) in &files {
+            if symbol.contains(['*', '?']) {
+                matches.extend(
+                    table
+                        .functions()
+                        .iter()
+                        .filter(|f| pattern::glob(symbol, &f.name))
+                        .map(|f| (path.as_str(), table, f)),
+                );
+            } else if let Some(f) = table.function(symbol) {
+                matches.push((path, table, f));
+            }
+        }
         if matches.is_empty() {
-            return Err(Diagnostic::new(
-                Code::ProbeNotFound,
-                probe.span,
-                format!("{path} has no function matching `{symbol}`"),
-            )
+            let message = match files.as_slice() {
+                [(path, _)] => format!("{path} has no function matching `{symbol}`"),
+                _ => format!(
+                    "none of the {} files matching `{binary}` has a function matching `{symbol}`",
+                    files.len()
+                ),
+            };
+            return Err(Diagnostic::new(Code::ProbeNotFound, probe.span, message)
             .with_note("its symbol table may have been stripped; `creeprs probes 'uprobe:PATH:*'` lists what it has"));
         }
-        for function in matches {
+        for (path, table, function) in matches {
             let Some(offset) = table.file_offset(function.address) else {
                 return Err(Diagnostic::new(
                     Code::ProbeNotFound,
@@ -426,7 +475,7 @@ impl Checker<'_> {
                 ));
             };
             let point = AttachPoint::User {
-                binary: path.clone(),
+                binary: path.to_string(),
                 symbol: function.name.clone(),
                 offset,
                 ret,
@@ -472,37 +521,36 @@ impl Checker<'_> {
                 ));
             }
         };
-        let (path, table) = self.target.user_functions(binary).map_err(|reason| {
-            Diagnostic::new(
-                Code::ProbeNotFound,
-                probe.span,
-                format!("can't use `{binary}` for `{spec}`: {reason}"),
-            )
-        })?;
-        let Some(path) = path.to_str().map(str::to_string) else {
-            return Err(Diagnostic::new(
-                Code::InvalidProbe,
-                probe.span,
-                "the file's path must be UTF-8",
-            ));
-        };
-        let matches: Vec<&crate::usdt::Probe> = table
-            .usdt()
+        let files = self.user_files(probe, binary, &format!("`{spec}`"))?;
+        let matches: Vec<(&str, &crate::symbols::SymbolTable, &crate::usdt::Probe)> = files
             .iter()
-            .filter(|p| pattern::glob(provider, &p.provider) && pattern::glob(name, &p.name))
+            .flat_map(|(path, table)| {
+                table
+                    .usdt()
+                    .iter()
+                    .filter(|p| {
+                        pattern::glob(provider, &p.provider) && pattern::glob(name, &p.name)
+                    })
+                    .map(move |p| (path.as_str(), table, p))
+            })
             .collect();
         if matches.is_empty() {
-            return Err(Diagnostic::new(
-                Code::ProbeNotFound,
-                probe.span,
-                format!("{path} has no USDT probe matching `{provider}:{name}`"),
-            )
-            .with_note(format!(
-                "`creeprs probes 'usdt:{binary}'` lists the probes it has"
-            )));
+            let message = match files.as_slice() {
+                [(path, _)] => format!("{path} has no USDT probe matching `{provider}:{name}`"),
+                _ => format!(
+                    "none of the {} files matching `{binary}` has a USDT probe matching `{provider}:{name}`",
+                    files.len()
+                ),
+            };
+            return Err(
+                Diagnostic::new(Code::ProbeNotFound, probe.span, message).with_note(format!(
+                    "`creeprs probes 'usdt:{binary}'` lists the probes it has"
+                )),
+            );
         }
         let mut guarded = Vec::new();
-        for site in matches {
+        let mut guarded_files = Vec::new();
+        for (path, table, site) in matches {
             // A guarded probe's code only runs while a counter in the
             // process is raised. The kernel raises it while we're attached.
             let semaphore = if site.semaphore == 0 {
@@ -541,7 +589,7 @@ impl Checker<'_> {
                 ));
             };
             let point = AttachPoint::Usdt {
-                binary: path.clone(),
+                binary: path.to_string(),
                 provider: site.provider.clone(),
                 name: site.name.clone(),
                 offset,
@@ -553,6 +601,7 @@ impl Checker<'_> {
             }
             if semaphore.is_some() {
                 guarded.push(format!("{}:{}", site.provider, site.name));
+                guarded_files.push(path);
             }
             self.probes.push(ProbeArgs {
                 what: format!("usdt `{}:{}`", site.provider, site.name),
@@ -570,7 +619,14 @@ impl Checker<'_> {
             attach.push(point);
         }
         if !guarded.is_empty() {
+            guarded.sort();
             guarded.dedup();
+            guarded_files.sort();
+            guarded_files.dedup();
+            let path = match guarded_files.as_slice() {
+                [one] => one.to_string(),
+                many => format!("{} files", many.len()),
+            };
             let which = match guarded.as_slice() {
                 [one] => format!("`{one}` is"),
                 many => format!("{} of these probes are", many.len()),

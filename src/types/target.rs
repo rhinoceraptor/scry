@@ -44,6 +44,12 @@ pub trait Target {
         Ok((path, table))
     }
 
+    /// The files a uprobe's file names, where it has wildcards. See
+    /// [`crate::symbols::find_binaries`].
+    fn user_binaries(&self, pattern: &str) -> Result<Vec<PathBuf>, String> {
+        crate::symbols::find_binaries(pattern)
+    }
+
     /// The kernel functions that can be traced, in name order, or why they
     /// can't be listed. Kernel modules' functions are included.
     fn kernel_functions(&self) -> Result<Vec<String>, String> {

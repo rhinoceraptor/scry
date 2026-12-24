@@ -185,6 +185,93 @@ pub fn demangle(name: &str) -> String {
     name.to_string()
 }
 
+/// The most files a path with wildcards may match.
+pub const MAX_BINARIES: usize = 256;
+
+/// The most directory entries one path with wildcards may read, so a
+/// pattern such as `/*/*/*/*` can't walk the whole file system.
+const MAX_ENTRIES_READ: usize = 100_000;
+
+/// Finds the files an absolute path with `*` and `?` wildcards matches, in
+/// name order. A wildcard matches within one part of the path, and doesn't
+/// match a leading `.`, as in a shell. Only ELF files are kept, and two
+/// names for one file, such as `libfoo.so` and the `libfoo.so.1` it links
+/// to, count once, as the first in name order.
+pub fn find_binaries(pattern: &str) -> Result<Vec<PathBuf>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !pattern.starts_with('/') {
+        return Err(format!(
+            "`{pattern}` must be an absolute path to use wildcards"
+        ));
+    }
+    let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
+    let mut found = vec![PathBuf::from("/")];
+    let mut read = 0;
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        let mut next = Vec::new();
+        for dir in &found {
+            if !part.contains(['*', '?']) {
+                next.push(dir.join(part));
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(|e| e.ok()) {
+                read += 1;
+                if read > MAX_ENTRIES_READ {
+                    return Err(format!(
+                        "`{pattern}` reads more than {MAX_ENTRIES_READ} directory entries; make it narrower"
+                    ));
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') && !part.starts_with('.') {
+                    continue;
+                }
+                if crate::types::pattern::glob(part, name) {
+                    next.push(entry.path());
+                }
+            }
+        }
+        // Directories to look in next, or the files themselves.
+        next.retain(|p| {
+            std::fs::metadata(p).is_ok_and(|m| if last { m.is_file() } else { m.is_dir() })
+        });
+        next.sort();
+        if next.len() > MAX_BINARIES {
+            return Err(format!(
+                "`{pattern}` matches more than {MAX_BINARIES} {}; make it narrower",
+                if last { "files" } else { "directories" }
+            ));
+        }
+        found = next;
+    }
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|path| {
+        is_elf(path) && std::fs::metadata(path).is_ok_and(|m| seen.insert((m.dev(), m.ino())))
+    });
+    if found.is_empty() {
+        return Err(format!("no program or library matches `{pattern}`"));
+    }
+    Ok(found)
+}
+
+// Whether a file starts with the ELF magic number. Libraries such as
+// `libc.so` can be linker scripts, which a wildcard shouldn't pick up.
+fn is_elf(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF"
+}
+
 /// Finds the file a uprobe names: an absolute path, a program in `PATH`,
 /// or a library such as `libc` in the usual library directories.
 pub fn find_binary(name: &str) -> Result<PathBuf, String> {
@@ -246,6 +333,49 @@ mod tests {
     #[unsafe(no_mangle)]
     pub extern "C" fn creeprs_symbols_test_function(x: u64) -> u64 {
         std::hint::black_box(x) + 1
+    }
+
+    #[test]
+    fn finds_files_matching_wildcards() {
+        let dir = std::env::temp_dir().join(format!("creeprs-find-{}", std::process::id()));
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let elf = |path: &Path| std::fs::write(path, b"\x7fELF and the rest").unwrap();
+        elf(&lib.join("libfoo.so.1"));
+        elf(&lib.join("libbar.so"));
+        elf(&lib.join(".libhidden.so"));
+        elf(&dir.join("other/libfoo.so"));
+        std::os::unix::fs::symlink("libfoo.so.1", lib.join("libfoo.so")).unwrap();
+        // A linker script, as libc.so often is.
+        std::fs::write(lib.join("libscript.so"), "GROUP ( libc.so.6 )").unwrap();
+        let root = dir.to_str().unwrap();
+        let found = |pattern: &str| {
+            find_binaries(&format!("{root}{pattern}")).map(|paths| {
+                paths
+                    .iter()
+                    .map(|p| p.strip_prefix(&dir).unwrap().to_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // The symlink and its target are one file, named by the first.
+        assert_eq!(
+            found("/lib/lib*.so*").unwrap(),
+            ["lib/libbar.so", "lib/libfoo.so"]
+        );
+        assert_eq!(
+            found("/*/libfoo.so").unwrap(),
+            ["lib/libfoo.so", "other/libfoo.so"]
+        );
+        assert_eq!(found("/lib/.lib*").unwrap(), ["lib/.libhidden.so"]);
+        assert_eq!(found("/lib/lib?ar.so").unwrap(), ["lib/libbar.so"]);
+        assert!(
+            found("/lib/libscript*")
+                .unwrap_err()
+                .contains("no program or library matches")
+        );
+        assert!(find_binaries("lib*").unwrap_err().contains("absolute path"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
