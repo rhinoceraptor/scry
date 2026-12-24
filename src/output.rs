@@ -13,8 +13,8 @@ use serde_json::{Value as Json, json};
 
 use crate::format;
 use crate::protocol::{
-    Aggregate, Bucket, Limits, MapEntry, MapMeta, MapSnapshot, Message, Plan, ProbeInfo,
-    StopReason, Value,
+    Aggregate, Bucket, CheckStatus, DoctorCheck, Limits, MapEntry, MapMeta, MapSnapshot, Message,
+    Plan, ProbeInfo, StopReason, Value,
 };
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
@@ -163,6 +163,39 @@ impl<'a> Output<'a> {
             )?;
         }
         Ok(())
+    }
+
+    /// Reports what `doctor` found, one check per line, then a summary.
+    pub fn doctor(&mut self, checks: &[DoctorCheck]) -> io::Result<()> {
+        if self.format == Format::Json {
+            for check in checks {
+                self.json_line(json!({
+                    "type": "doctor_check",
+                    "name": check.name,
+                    "status": check.status.as_str(),
+                    "detail": check.detail,
+                }))?;
+            }
+            return Ok(());
+        }
+        for check in checks {
+            writeln!(
+                self.out,
+                "{:<8} {:<13} {}",
+                check.status.as_str(),
+                check.name,
+                check.detail
+            )?;
+        }
+        let count = |status| checks.iter().filter(|c| c.status == status).count();
+        match (count(CheckStatus::Problem), count(CheckStatus::Warning)) {
+            (0, 0) => writeln!(self.status, "Ready to trace."),
+            (0, warnings) => writeln!(self.status, "Ready to trace, with {warnings} warning(s)."),
+            (problems, _) => writeln!(
+                self.status,
+                "Not ready to trace: {problems} problem(s) to fix."
+            ),
+        }
     }
 
     /// Reports what `check` found for the script called `source`.

@@ -219,6 +219,8 @@ pub enum Action {
     Check,
     /// List the probes matching `pattern`, with their arguments if `args`.
     Probes { pattern: Option<String>, args: bool },
+    /// Check whether the host can be traced.
+    Doctor,
 }
 
 /// What the local side can send an agent after the [`Request`].
@@ -238,6 +240,8 @@ pub enum Reply {
     Plan(Plan),
     /// The probes found, for [`Action::Probes`].
     Probes(Vec<ProbeInfo>),
+    /// What `doctor` found, for [`Action::Doctor`].
+    Doctor(Vec<DoctorCheck>),
     /// A message from the run, for [`Action::Run`].
     Message(Message),
     /// The request failed. `diagnosed` is true when a [`Reply::Diagnostic`]
@@ -248,6 +252,34 @@ pub enum Reply {
         diagnosed: bool,
     },
     Done,
+}
+
+/// One thing `doctor` checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    /// A short stable name, such as `kernel` or `privileges`.
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckStatus {
+    Ok,
+    /// Tracing works, but something may not.
+    Warning,
+    /// Tracing won't work until this is fixed.
+    Problem,
+}
+
+impl CheckStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckStatus::Ok => "ok",
+            CheckStatus::Warning => "warning",
+            CheckStatus::Problem => "problem",
+        }
+    }
 }
 
 /// A probe, as a script names it, such as `tracepoint:sched:sched_switch`.

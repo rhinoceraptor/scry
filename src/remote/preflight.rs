@@ -174,9 +174,9 @@ pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<
     })
 }
 
-// The major and minor version from `uname -r`, such as (6, 12) from
-// "6.12.48+deb13-amd64".
-fn kernel_version(release: &str) -> Option<(u32, u32)> {
+/// The major and minor version from `uname -r`, such as (6, 12) from
+/// "6.12.48+deb13-amd64".
+pub fn kernel_version(release: &str) -> Option<(u32, u32)> {
     let mut parts = release.split(|c: char| !c.is_ascii_digit());
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }

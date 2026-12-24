@@ -335,6 +335,12 @@ fn clean(reply: &mut Reply) {
                 }
             }
         }
+        Reply::Doctor(checks) => {
+            for check in checks {
+                text(&mut check.name);
+                text(&mut check.detail);
+            }
+        }
         Reply::Plan(plan) => {
             plan.probes.iter_mut().for_each(text);
             names(&mut plan.maps);

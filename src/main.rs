@@ -30,6 +30,9 @@ enum Command {
     Check(CommonArgs),
     /// List the probes a host has, such as `creeprs probes 'syscalls:*open*'`
     Probes(ProbesArgs),
+    /// Check whether a host can be traced: kernel, privileges, tracefs, BTF.
+    /// Loads and attaches nothing
+    Doctor(DoctorArgs),
     /// Serve one request from stdin as the agent of a remote run
     #[command(hide = true)]
     Agent {
@@ -66,6 +69,15 @@ struct ProbesArgs {
     /// Show each probe's arguments and their types
     #[arg(short = 'v', long = "args")]
     args: bool,
+    /// Print one JSON object per line instead of text
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    remote: RemoteArgs,
+}
+
+#[derive(Args)]
+struct DoctorArgs {
     /// Print one JSON object per line instead of text
     #[arg(long)]
     json: bool,
@@ -177,6 +189,16 @@ fn main() -> ExitCode {
             },
             args.json,
         ),
+        Command::Doctor(args) => (
+            Invocation {
+                action: Action::Doctor,
+                script: None,
+                limits: LimitArgs::default_limits(),
+                include_self: false,
+                remote: &args.remote,
+            },
+            args.json,
+        ),
         Command::Agent { remove } => return agent(remove.as_deref()),
     };
     let format = if json { Format::Json } else { Format::Human };
@@ -273,6 +295,9 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
             Action::Probes { .. } => format!(
                 "searching on {target}: this binary is sent there to read its probes, but nothing is loaded or attached"
             ),
+            Action::Doctor => format!(
+                "checking {target}: this binary is sent there to look, but nothing is loaded or attached"
+            ),
         })?;
         for notice in &connection.notices {
             presenter.output.notice(notice)?;
@@ -313,6 +338,7 @@ impl Presenter<'_, '_> {
                 .diagnostic(self.source, &diagnostic.fit_to(self.source)),
             Reply::Plan(plan) => self.output.check_report(self.source.name(), &plan),
             Reply::Probes(probes) => self.output.probes(&probes),
+            Reply::Doctor(checks) => self.output.doctor(&checks),
             Reply::Message(message) => self.output.message(&message),
             Reply::Failed {
                 code,

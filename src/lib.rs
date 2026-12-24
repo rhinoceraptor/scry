@@ -1,4 +1,5 @@
 pub mod codegen;
+pub mod doctor;
 pub mod elf;
 pub mod format;
 pub mod input;

@@ -7,14 +7,14 @@
 //! back over SSH.
 
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, compile};
-use crate::probes;
-use crate::protocol::{Action, MapMeta, Plan, Process, Reply, Request};
+use crate::protocol::{Action, CheckStatus, MapMeta, Plan, Process, Reply, Request};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::parser::parse;
 use crate::syntax::span::Source;
 use crate::types::target::LocalTarget;
 use crate::types::{self, AttachPoint};
+use crate::{doctor, probes};
 
 /// Runs `request` and reports each step to `emit`. The last reply is always
 /// [`Reply::Done`] or [`Reply::Failed`].
@@ -51,6 +51,22 @@ impl Failure {
 }
 
 fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), Failure> {
+    if request.action == Action::Doctor {
+        let checks = doctor::diagnose();
+        let problems = checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Problem)
+            .count();
+        emit(Reply::Doctor(checks));
+        if problems > 0 {
+            // The report already says what's wrong.
+            return Err(Failure {
+                diagnosed: true,
+                ..Failure::new("doctor-problems", format!("{problems} problems found"))
+            });
+        }
+        return Ok(());
+    }
     if let Action::Probes { pattern, args } = &request.action {
         let probes = probes::search(pattern.as_deref(), *args)
             .map_err(|why| Failure::new("tracefs-unreadable", why))?;
@@ -66,7 +82,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
         emit,
     )?;
     match request.action {
-        Action::Probes { .. } => unreachable!("handled above"),
+        Action::Probes { .. } | Action::Doctor => unreachable!("handled above"),
         Action::Check => {
             emit(Reply::Plan(plan(&compiled, request)?));
             Ok(())
