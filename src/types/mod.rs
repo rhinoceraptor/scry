@@ -1648,48 +1648,61 @@ impl Checker<'_> {
             for probe in &block.probes {
                 self.probe(probe, &mut attach)?;
             }
-            if let Some(other) = attach.iter().find(|a| a.kind() != attach[0].kind()) {
-                return Err(Diagnostic::new(
-                    Code::InvalidProbe,
-                    other.span(),
-                    format!(
-                        "a block's probes must all be of one kind, but this is a {} and `{}` is a {}",
-                        other.kind(),
-                        attach[0].name(),
-                        attach[0].kind()
-                    ),
-                )
-                .with_note("put each kind of probe in a block of its own"));
-            }
             attach
         };
-        // Two modules' types can't be told apart, since each module's type
-        // IDs go on from the kernel's: a block with functions in several
-        // modules is checked a probe at a time too.
-        let mut modules: Vec<&str> = self
-            .probes
-            .iter()
-            .filter_map(|p| p.module.as_deref())
-            .collect();
-        modules.sort();
-        modules.dedup();
-        if attach.len() < 2 || (!attach[0].one_per_program() && modules.len() < 2) {
+        if attach.is_empty() {
             return Ok(vec![self.body(block, kind, attach)?]);
         }
-        let probes = std::mem::take(&mut self.probes);
-        // Where the first probe's warnings end: the same warnings again for
-        // each probe would only be noise.
-        let mut warnings_end = None;
-        let mut typed = Vec::new();
-        for (point, probe) in attach.into_iter().zip(probes) {
-            self.probes = vec![probe];
-            self.vars.clear();
-            typed.push(self.body(block, kind, vec![point])?);
-            match warnings_end {
-                None => warnings_end = Some(self.warnings.len()),
-                Some(end) => self.warnings.truncate(end),
+        // Each kind of probe gives a program a different context, so a
+        // block mixing kinds is checked once per kind, in the order each
+        // kind first appears.
+        let mut groups: Vec<(Vec<AttachPoint>, Vec<ProbeArgs>)> = Vec::new();
+        for (point, probe) in attach.into_iter().zip(std::mem::take(&mut self.probes)) {
+            match groups.iter_mut().find(|(a, _)| a[0].kind() == point.kind()) {
+                Some((a, p)) => {
+                    a.push(point);
+                    p.push(probe);
+                }
+                None => groups.push((vec![point], vec![probe])),
             }
         }
+        let warnings_start = self.warnings.len();
+        let mut typed = Vec::new();
+        for (attach, probes) in groups {
+            // Two modules' types can't be told apart, since each module's
+            // type IDs go on from the kernel's: a block with functions in
+            // several modules is checked a probe at a time too.
+            let mut modules: Vec<&str> =
+                probes.iter().filter_map(|p| p.module.as_deref()).collect();
+            modules.sort();
+            modules.dedup();
+            let several_modules = modules.len() > 1;
+            if attach.len() < 2 || (!attach[0].one_per_program() && !several_modules) {
+                self.probes = probes;
+                self.vars.clear();
+                typed.push(self.body(block, kind, attach)?);
+                continue;
+            }
+            // Where the first probe's warnings end: the same warnings again
+            // for each probe would only be noise.
+            let mut warnings_end = None;
+            for (point, probe) in attach.into_iter().zip(probes) {
+                self.probes = vec![probe];
+                self.vars.clear();
+                typed.push(self.body(block, kind, vec![point])?);
+                match warnings_end {
+                    None => warnings_end = Some(self.warnings.len()),
+                    Some(end) => self.warnings.truncate(end),
+                }
+            }
+        }
+        // The same warning from each kind's check, once.
+        let mut seen = std::collections::HashSet::new();
+        let mut index = 0;
+        self.warnings.retain(|w| {
+            index += 1;
+            index <= warnings_start || seen.insert((w.code, w.span, w.message.clone()))
+        });
         Ok(typed)
     }
 

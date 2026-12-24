@@ -45,8 +45,12 @@ tracepoint:sched:sched_process_fork, tracepoint:sched:sched_process_exit {
 A tracepoint can use the wildcards `*` and `?` in its category or name:
 `tracepoint:syscalls:sys_enter_open*` attaches to every match, and so can a
 kernel function: `kprobe:vfs_*`. A script may attach to 100 probes unless
-`--max-probes` allows more. The probes in one block must all be of one kind.
-So can a user function or USDT probe: `uprobe:/usr/bin/bash:read*`.
+`--max-probes` allows more. So can a user function or USDT probe:
+`uprobe:/usr/bin/bash:read*`.
+
+A block can mix kinds of probes, as in `kprobe:vfs_read,
+tracepoint:syscalls:sys_enter_read`. Its predicate and actions are checked
+against each probe, so `args.fd` works only if every probe has an `fd`.
 
 `BEGIN`, `END` and `interval` blocks run in creeprs itself rather than in
 the kernel, so they can't read anything about a traced event: no `pid`,

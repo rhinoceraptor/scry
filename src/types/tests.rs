@@ -446,14 +446,9 @@ fn explains_what_kernel_probes_cant_see() {
             "no kernel function on this host matches `kprobe:nope*`",
         ),
         (
-            "kprobe:vfs_read, tracepoint:sched:sched_switch { }",
-            Code::InvalidProbe,
-            "a block's probes must all be of one kind, but this is a tracepoint and `kprobe:vfs_read` is a kprobe",
-        ),
-        (
-            "kprobe:vfs_read, kretprobe:vfs_read { }",
-            Code::InvalidProbe,
-            "a block's probes must all be of one kind",
+            "kprobe:vfs_read, tracepoint:sched:sched_switch { @[args.prev_pid] = count(); }",
+            Code::UnknownName,
+            "kprobe `vfs_read` has no argument `prev_pid`",
         ),
         (
             "kprobe:a:b { }",
@@ -659,6 +654,29 @@ fn types_user_function_arguments() {
         first_key(&script).kind,
         TypedExprKind::ReadStr { user: true, .. }
     ));
+}
+
+#[test]
+fn checks_a_block_once_per_kind_of_probe() {
+    let script = check_ok(
+        "tracepoint:sched:sched_switch, kprobe:vfs_read, tracepoint:sched:sched_wakeup, kretprobe:vfs_read { @[comm] = count(); }",
+    );
+    let kinds: Vec<Vec<String>> = script
+        .blocks
+        .iter()
+        .map(|b| b.attach.iter().map(|a| a.name()).collect())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            vec![
+                "tracepoint:sched:sched_switch",
+                "tracepoint:sched:sched_wakeup"
+            ],
+            vec!["kprobe:vfs_read"],
+            vec!["kretprobe:vfs_read"],
+        ]
+    );
 }
 
 #[test]
