@@ -521,13 +521,17 @@ impl Parser<'_> {
                 }
                 TokenKind::LBracket => {
                     self.bump()?;
-                    let index = self.expr()?;
+                    let mut index = vec![self.expr()?];
+                    while self.peek()?.kind == TokenKind::Comma {
+                        self.bump()?;
+                        index.push(self.expr()?);
+                    }
                     let close = self.expect(TokenKind::RBracket, "`]` to end the index")?;
                     let span = expr.span.to(close.span);
                     expr = Expr {
                         kind: ExprKind::Index {
                             base: Box::new(expr),
-                            index: Box::new(index),
+                            index,
                         },
                         span,
                     };
@@ -856,7 +860,10 @@ mod tests {
                     expr(base)
                 )
             }
-            ExprKind::Index { base, index } => format!("([] {} {})", expr(base), expr(index)),
+            ExprKind::Index { base, index } => {
+                let index: Vec<String> = index.iter().map(expr).collect();
+                format!("([] {} {})", expr(base), index.join(" "))
+            }
             ExprKind::Unary { op, operand } => format!("({op:?} {})", expr(operand)),
             ExprKind::Cast { to, operand } => format!("(cast {to:?} {})", expr(operand)),
             ExprKind::Cond {

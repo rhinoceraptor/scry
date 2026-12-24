@@ -24,7 +24,7 @@ use crate::syntax::span::{Source, Span};
 pub use busy::busy_probe_warnings;
 pub use evaluate::{evaluate, evaluate_str};
 pub use pairs::{MAX_CAPTURES, MAX_NESTING, MAX_PAIRS};
-use pairs::{PairState, check_pair_probes, names_probe, pair_blocks};
+use pairs::{PairState, check_pair_probes, names_probe, open_start_of, pair_blocks};
 use pattern::Pattern;
 use places::{KernelPlace, Location, btf_field, field_value};
 use probes::{block_kind, interval_period};
@@ -702,6 +702,17 @@ pub enum TypedStmt {
     },
 }
 
+/// What a [`TypedExprKind::OpenStart`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartPart {
+    /// The nanoseconds since the start.
+    Ns,
+    /// Kept value number `n`.
+    Kept(usize),
+    /// 1 if the key has an open start, else 0.
+    Open,
+}
+
 /// What [`TypedStmt::Clear`] keeps of a map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
@@ -801,6 +812,14 @@ pub enum TypedExprKind {
     /// puts the count in before running the block.
     MapLen {
         map: MapId,
+    },
+    /// Part of pair number `pair`'s latest open start for `keys`, in a probe:
+    /// `read[tid].ns`, `read[tid].fd` or `has_key(read[tid])`. 0, or an
+    /// empty string, without one.
+    OpenStart {
+        pair: usize,
+        keys: Vec<TypedExpr>,
+        part: StartPart,
     },
     /// `cond ? then : otherwise`, both integers or both strings.
     Cond {
@@ -1409,9 +1428,9 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
         | TypedExprKind::Load { ptr, .. }
         | TypedExprKind::Join { ptr, .. } => vec![&**ptr],
-        TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
-            keys.iter().collect()
-        }
+        TypedExprKind::MapRead { keys, .. }
+        | TypedExprKind::HasKey { keys, .. }
+        | TypedExprKind::OpenStart { keys, .. } => keys.iter().collect(),
         TypedExprKind::Unary { operand, .. } => vec![&**operand],
         TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
             vec![&**lhs, &**rhs]
@@ -1441,9 +1460,9 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
         | TypedExprKind::Load { ptr, .. }
         | TypedExprKind::Join { ptr, .. } => vec![&mut **ptr],
-        TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
-            keys.iter_mut().collect()
-        }
+        TypedExprKind::MapRead { keys, .. }
+        | TypedExprKind::HasKey { keys, .. }
+        | TypedExprKind::OpenStart { keys, .. } => keys.iter_mut().collect(),
         TypedExprKind::Unary { operand, .. } => vec![&mut **operand],
         TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
             vec![&mut **lhs, &mut **rhs]
@@ -2225,6 +2244,11 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        if let [arg] = args
+            && open_start_of(arg, &self.pairs).is_some()
+        {
+            return self.open_start(arg, None, span);
+        }
         let [
             ast::Expr {
                 kind: ExprKind::Map { name, keys },
@@ -3444,6 +3468,30 @@ impl Checker<'_> {
                 base,
                 field,
                 arrow: false,
+            } if open_start_of(base, &self.pairs).is_some() => {
+                self.open_start(base, Some(field), expr.span)?
+            }
+            ExprKind::Index { base, .. } if open_start_of(expr, &self.pairs).is_some() => {
+                let ExprKind::Ident(name) = &base.kind else {
+                    unreachable!("checked above")
+                };
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    expr.span,
+                    format!("an open start of `{name}` needs a part, such as `.ns`"),
+                )
+                .with_note(format!(
+                    "`has_key({})` says whether there is one",
+                    self.source
+                        .text()
+                        .get(expr.span.start as usize..expr.span.end as usize)
+                        .unwrap_or("")
+                )));
+            }
+            ExprKind::Field {
+                base,
+                field,
+                arrow: false,
             } if self.pair_field(base, field, expr.span).is_some() => self
                 .pair_field(base, field, expr.span)
                 .expect("checked above")?,
@@ -3488,7 +3536,10 @@ impl Checker<'_> {
                 let place = self.kernel_place(expr)?.expect("checked above");
                 self.finish_place(place, expr.span)?
             }
-            ExprKind::Index { base, index } => self.tracepoint_element(base, index, expr.span)?,
+            ExprKind::Index { base, index } => match &index[..] {
+                [index] => self.tracepoint_element(base, index, expr.span)?,
+                _ => return Err(places::one_index(expr.span)),
+            },
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
             ExprKind::Call { name, args } if name == "strncmp" => self.strncmp(args, expr.span)?,

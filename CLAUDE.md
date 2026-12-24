@@ -149,6 +149,7 @@ interval:s:5 { print(open(read)); }
 
 - A key on the pair, or one on each side (`kprobe:foo[arg0] -> kprobe:bar[arg1]`). `with { name = expr }` keeps start-side values (integers, strings, typed pointers). Handlers are `NAME:end` blocks reading `NAME.ns` and `NAME.field`. `print(open(NAME))` lists open starts with their ages.
 - A key that starts again replaces the old start and is counted (`restarted`); this gives wrong durations for recursion, which `pair nested` (a per-key stack, `MAX_NESTING` = 8, then `too_deep`) fixes. Ends with no start are `unmatched`; at the start of a run they are calls already in progress. A full map refuses and counts `dropped`. Nothing expires by age, because the oldest entries may be the hung operations being looked for.
+- Other probes read an open start as `NAME[KEY].field`, `NAME[KEY].ns` and `has_key(NAME[KEY])` (`TypedExprKind::OpenStart`), looked up in a lookup area like a map read; a nested pair's top start, bounds-checked like `nested_pop`. `ExprKind::Index` holds a list of indexes for this.
 - Predicates go on the start side only. The end side is refused, since a filtered end would leave its start open.
 - Wildcards on both sides warn `ambiguous-pair` unless the key uses `func` or `probe`.
 - The checker turns each pair into a start block and an end block, so all probe setup is reused. All handlers share the end program, since the kernel doesn't order programs on one probe. Handlers run only if the end's delete succeeded, so two ends can't both match one start.
@@ -317,7 +318,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] Loops with bounds known only at run time (verifier-checked bounded loops, 5.3+), and `break`.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
 - [ ] Lift "a map must be assigned above a `delete` of it" with a second checker pass, if it bites.
-- [ ] Reading pair values outside handlers.
 - [ ] Indexes that aren't constants (a bounds check against the array's length, or a cap for pointers).
 
 ### Probes

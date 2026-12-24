@@ -756,6 +756,64 @@ fn follows_kept_pointers() {
 }
 
 #[test]
+fn reads_open_pair_starts() {
+    let script = check_ok(&format!(
+        "pair read[tid] = kprobe:vfs_read with {{ bytes = args.count, who = comm }} -> kretprobe:vfs_read
+         {SYS_ENTER} /has_key(read[tid])/ {{ @in[read[tid].who] = sum(read[tid].bytes); @age = max(read[tid].ns); }}"
+    ));
+    let block = script.blocks.last().unwrap();
+    assert!(matches!(
+        block.predicate,
+        Some(TypedExpr {
+            kind: TypedExprKind::OpenStart {
+                pair: 0,
+                part: StartPart::Open,
+                ..
+            },
+            ..
+        })
+    ));
+    let TypedStmt::Update { keys, value, .. } = &block.stmts[0] else {
+        panic!("{:?}", block.stmts)
+    };
+    assert_eq!(keys[0].ty, Type::Str { len: COMM_LEN });
+    assert!(matches!(
+        value.as_ref().unwrap().kind,
+        TypedExprKind::OpenStart {
+            part: StartPart::Kept(0),
+            ..
+        }
+    ));
+    let pair = "pair read[tid] = kprobe:vfs_read with { bytes = args.count } -> kretprobe:vfs_read";
+    for (text, message) in [
+        (format!("{SYS_ENTER} {{ @ = read[tid]; }}"), "needs a part"),
+        (
+            format!("{SYS_ENTER} {{ @ = read[tid].nope; }}"),
+            "has no `nope`",
+        ),
+        (
+            format!("{SYS_ENTER} {{ @ = read[comm].ns; }}"),
+            "different key",
+        ),
+        (
+            format!("{SYS_ENTER} {{ @ = read[tid, 1].ns; }}"),
+            "different key",
+        ),
+        (
+            "END { printf(\"%d\", read[1].ns); }".to_string(),
+            "only be read in probes",
+        ),
+        (
+            format!("{SYS_ENTER} {{ @ = args.args[0, 1]; }}"),
+            "takes one index",
+        ),
+    ] {
+        let err = check_err(&format!("{pair}\n{text}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
 fn checks_pairs() {
     let script = check_ok(
         "pair read[tid] = kprobe:vfs_read with { bytes = args.count } -> kretprobe:vfs_read

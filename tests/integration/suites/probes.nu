@@ -218,6 +218,28 @@ except OSError:
             expect equal ($run.pairs | get --optional w) null "pair losses"
         }}
 
+        {name: "pair starts read from other probes", run: { |ctx|
+            # vfs_read runs inside each of dd's reads, while the pairs are
+            # open.
+            let script = 'pair r[tid] = tracepoint:syscalls:sys_enter_read /args.count == 777/ with { fd = args.fd, who = comm } -> tracepoint:syscalls:sys_exit_read
+            pair nested n[tid] = tracepoint:syscalls:sys_enter_read /args.count == 777/ with { bytes = args.count } -> tracepoint:syscalls:sys_exit_read
+            r:end { @ended = count(); }
+            kprobe:vfs_read /has_key(r[tid])/ {
+                @inside[r[tid].who] = count();
+                @fd = max(r[tid].fd + 10);
+                @started = min(r[tid].ns > 0);
+                @bytes = max(n[tid].bytes);
+            }
+            kprobe:vfs_read /!has_key(r[tid]) && comm == "dd"/ { @outside = count(); }'
+            let run = trace $ctx $script -c "dd if=/dev/zero of=/dev/null bs=777 count=3 status=none"
+            ok $run
+            expect equal (count $run "@ended") 3 "the pair still ends"
+            expect equal (entries $run "@inside") [{key: [dd], count: 3}] "the kept string"
+            expect equal (entries $run "@fd" | get max) [10] "the kept fd"
+            expect equal (entries $run "@started" | get min) [1] "time since the start"
+            expect equal (entries $run "@bytes" | get max) [777] "a nested pair's latest start"
+        }}
+
         {name: "every example checks", run: { |ctx|
             let failures = ls ($EXAMPLES | path join "*.trace" | into glob) | get name | each { |file|
                 let result = on $ctx check --json -e (open --raw $file)

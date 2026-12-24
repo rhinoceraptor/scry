@@ -433,6 +433,85 @@ impl Checker<'_> {
         })
     }
 
+    // `NAME[keys].field` or `NAME[keys].ns`, with `field`, or
+    // `has_key(NAME[keys])` without: the latest open start for the key, in
+    // a probe. `start` is `NAME[keys]`.
+    pub(super) fn open_start(
+        &mut self,
+        start: &ast::Expr,
+        field: Option<&str>,
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let (pair, keys) = open_start_of(start, &self.pairs).expect("the caller checked");
+        let name = self.pairs[pair].decl.name.clone();
+        if self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                format!(
+                    "a pair's open starts can only be read in probes; `print(open({name}))` lists them"
+                ),
+            ));
+        }
+        let Some(key) = self.pairs[pair].key.clone() else {
+            return Err(unsupported(
+                span,
+                format!("pair `{name}` is read above its probes; declare it first"),
+            ));
+        };
+        let typed = keys
+            .iter()
+            .map(|key| self.expr(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let fits = typed.len() == key.len()
+            && typed.iter().zip(&key).all(|(t, k)| {
+                matches!(
+                    (t.ty, k),
+                    (Type::Int { .. }, Type::Int { .. }) | (Type::Str { .. }, Type::Str { .. })
+                )
+            });
+        if !fits {
+            let given: Vec<Type> = typed.iter().map(|t| t.ty).collect();
+            return Err(Diagnostic::new(
+                Code::MapKeyMismatch,
+                start.span,
+                format!("pair `{name}` has a different key"),
+            )
+            .with_note(format!(
+                "here the key is {}, but the pair's is {}",
+                describe_key(&given),
+                describe_key(&key)
+            )));
+        }
+        let (part, ty) = match field {
+            None => (StartPart::Open, Type::U64),
+            Some("ns") => (StartPart::Ns, Type::U64),
+            Some(field) => {
+                let captures = &self.pairs[pair].decl.captures;
+                let Some(index) = captures.iter().position(|(n, _)| n == field) else {
+                    let mut fields = vec!["ns".to_string()];
+                    fields.extend(captures.iter().map(|(n, _)| n.clone()));
+                    return Err(Diagnostic::new(
+                        Code::UnknownName,
+                        span,
+                        format!("pair `{name}` has no `{field}`"),
+                    )
+                    .with_note(format!("it has {}", fields.join(", "))));
+                };
+                // A kept pointer is a plain number here: following it would
+                // need the start's kernel types.
+                (StartPart::Kept(index), self.pairs[pair].captures[index])
+            }
+        };
+        Ok((
+            TypedExprKind::OpenStart {
+                pair,
+                keys: typed,
+                part,
+            },
+            ty,
+        ))
+    }
+
     // `NAME.ns` or `NAME.field` in a `NAME:end` handler, if `base` names a
     // pair.
     pub(super) fn pair_field(
@@ -502,4 +581,19 @@ impl Checker<'_> {
         };
         Ok(TypedStmt::PrintOpen { pair, span })
     }
+}
+
+/// The pair and the keys of `expr`, if it is `NAME[keys]` for a pair.
+pub(super) fn open_start_of<'e>(
+    expr: &'e ast::Expr,
+    pairs: &[PairState],
+) -> Option<(usize, &'e [ast::Expr])> {
+    let ExprKind::Index { base, index } = &expr.kind else {
+        return None;
+    };
+    let ExprKind::Ident(name) = &base.kind else {
+        return None;
+    };
+    let pair = pairs.iter().position(|p| &p.decl.name == name)?;
+    Some((pair, index))
 }

@@ -370,9 +370,10 @@ impl Checker<'_> {
                 Some(place) => self.member(place, field, *arrow, expr.span).map(Some),
                 None => Ok(None),
             },
-            ExprKind::Index { base, index } => match self.kernel_place(base)? {
-                Some(place) => self.element(place, index, expr.span).map(Some),
-                None => Ok(None),
+            ExprKind::Index { base, index } => match (self.kernel_place(base)?, &index[..]) {
+                (Some(place), [index]) => self.element(place, index, expr.span).map(Some),
+                (Some(_), _) => Err(one_index(expr.span)),
+                (None, _) => Ok(None),
             },
             _ => Ok(None),
         }
@@ -651,4 +652,13 @@ impl Checker<'_> {
         let typed = place.load(size, span);
         Ok((typed.kind, Type::Int { signed }))
     }
+}
+
+// An array or pointer indexed with more than one index.
+pub(super) fn one_index(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        Code::TypeMismatch,
+        span,
+        "an array or pointer takes one index; only a pair's open start, as in `read[tid, func]`, takes more",
+    )
 }

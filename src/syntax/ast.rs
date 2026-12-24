@@ -220,10 +220,11 @@ pub enum ExprKind {
         field: String,
         arrow: bool,
     },
-    /// `base[index]`: an element of an array, or through a pointer.
+    /// `base[index]`: an element of an array, or through a pointer. A pair's
+    /// open start, `name[key, ...]`, can have more than one index.
     Index {
         base: Box<Expr>,
-        index: Box<Expr>,
+        index: Vec<Expr>,
     },
     Unary {
         op: UnaryOp,

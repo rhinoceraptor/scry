@@ -592,6 +592,22 @@ Starts past the 8th are counted and not kept, and their ends then match
 an outer start. Nesting is for keys that include `tid`: a thread's calls
 end in the reverse order they start, while other keys can interleave.
 
+Any probe can look at a start that hasn't ended: `NAME[KEY].ns` is the
+time since it, `NAME[KEY].NAME` a value it kept, and `has_key(NAME[KEY])`
+whether there is one. Without one they read 0 or an empty string. A nested
+pair's latest start is the one read. This tells you which operation a thread
+is inside:
+
+```
+pair read[tid] = tracepoint:syscalls:sys_enter_read with { fd = args.fd }
+    -> tracepoint:syscalls:sys_exit_read
+
+kprobe:submit_bio /has_key(read[tid])/ { @bios_by_fd[read[tid].fd] = count(); }
+```
+
+The key must have the pair's types, and a kept pointer reads as a plain
+number. Declare the pair above the probes that read it.
+
 `print(open(NAME))` in a `BEGIN`, `END` or `interval` block lists the
 starts with no end yet, by key, with how long ago each started: the place
 to look when something seems stuck.

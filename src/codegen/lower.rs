@@ -21,8 +21,8 @@ use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
     BlockKind, Builtin, BytesFrom, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_NESTING, MAX_STR_LEN,
-    MapInfo, MapValue, PairInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
-    TypedStmt, operation_is_signed,
+    MapInfo, MapValue, PairInfo, StartPart, Type, TypedBlock, TypedExpr, TypedExprKind,
+    TypedScript, TypedStmt, operation_is_signed,
 };
 use std::time::Duration;
 
@@ -566,19 +566,32 @@ pub fn compile(
     let lookup_base = stack_base + if uses_stacks { 8 * MAX_STACK_DEPTH } else { 0 };
     // Room for the key of any map a probe reads (only shared maps can be)
     // or looks in with has_key().
+    // Also the key of any pair whose open starts a probe reads.
     let mut looked_in = vec![false; maps.len()];
+    let mut starts_read = vec![false; pairs.len()];
     for block in &script.blocks {
-        crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
-            if let TypedExprKind::HasKey { map, .. } = &e.kind {
-                looked_in[map.0] = true;
-            }
-        });
+        crate::types::visit_exprs(
+            &block.stmts,
+            block.predicate.as_ref(),
+            &mut |e| match &e.kind {
+                TypedExprKind::HasKey { map, .. } => looked_in[map.0] = true,
+                TypedExprKind::OpenStart { pair, .. } => starts_read[*pair] = true,
+                _ => {}
+            },
+        );
     }
     let lookup_size = maps
         .iter()
         .zip(&looked_in)
         .filter(|(m, looked)| m.is_shared() || **looked)
         .map(|(m, _)| m.key.size)
+        .chain(
+            pairs
+                .iter()
+                .zip(&starts_read)
+                .filter(|(_, read)| **read)
+                .map(|(p, _)| p.key.size),
+        )
         .max()
         .unwrap_or(0);
     // A read inside a read's key builds its key in the next area.
@@ -715,7 +728,9 @@ fn block_read_depth(block: &TypedBlock) -> u32 {
             .max()
             .unwrap_or(0);
         match expr.kind {
-            TypedExprKind::MapRead { .. } | TypedExprKind::HasKey { .. } => inner + 1,
+            TypedExprKind::MapRead { .. }
+            | TypedExprKind::HasKey { .. }
+            | TypedExprKind::OpenStart { .. } => inner + 1,
             _ => inner,
         }
     }
@@ -831,7 +846,9 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
             .max(compare_depth(otherwise)),
         TypedExprKind::ReadStr { ptr, .. }
         | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. }) => compare_depth(ptr),
-        TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
+        TypedExprKind::MapRead { keys, .. }
+        | TypedExprKind::HasKey { keys, .. }
+        | TypedExprKind::OpenStart { keys, .. } => {
             keys.iter().map(compare_depth).max().unwrap_or(0)
         }
         _ => 0,
@@ -897,12 +914,17 @@ impl Lower<'_> {
         let maps = self.maps;
         // A read of a map with a key builds the key in scratch.
         let mut reads_keyed_map = false;
-        crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
-            if let TypedExprKind::MapRead { map, .. } | TypedExprKind::HasKey { map, .. } = &e.kind
-            {
-                reads_keyed_map |= !maps[map.0].is_array();
-            }
-        });
+        crate::types::visit_exprs(
+            &block.stmts,
+            block.predicate.as_ref(),
+            &mut |e| match &e.kind {
+                TypedExprKind::MapRead { map, .. } | TypedExprKind::HasKey { map, .. } => {
+                    reads_keyed_map |= !maps[map.0].is_array();
+                }
+                TypedExprKind::OpenStart { .. } => reads_keyed_map = true,
+                _ => {}
+            },
+        );
         let uses_scratch = block_compare_depth(block) > 0
             || reads_keyed_map
             || all_stmts(&block.stmts).iter().any(|stmt| match stmt {
@@ -1555,20 +1577,61 @@ impl Lower<'_> {
             self.lookup_array(map.map, 0);
             return Ok(());
         }
+        self.lookup_in(map.map, &map.key, keys, span)
+    }
+
+    // Looks up `keys`, laid out by `layout`, in `map`, leaving a pointer to
+    // the value in r0, or 0.
+    fn lookup_in(
+        &mut self,
+        map: MapId,
+        layout: &KeyLayout,
+        keys: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let base = self.lookup_base + self.read_level * self.lookup_size;
-        self.zero_range(base, map.key.size);
+        self.zero_range(base, layout.size);
         self.read_level += 1;
-        let written = self.write_values(base, &map.key, keys, span);
+        let written = self.write_values(base, layout, keys, span);
         self.read_level -= 1;
         written?;
         self.b.set_span(span);
-        self.b.emit(Insn::LoadMap {
-            dst: Reg::R1,
-            map: map.map,
-        });
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.alu(AluOp::Add, Reg::R2, Operand::Imm(base.into()));
         self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+        Ok(())
+    }
+
+    // Leaves in r0 a pointer to pair `pair`'s latest open start for `keys`,
+    // or jumps to `missing` if it has none.
+    fn find_open_start(
+        &mut self,
+        pair: usize,
+        keys: &[TypedExpr],
+        span: Span,
+        missing: Label,
+    ) -> Result<(), Diagnostic> {
+        let compiled = &self.pairs[pair];
+        let (map, key) = (compiled.map, compiled.key.clone());
+        let (record, nested) = (compiled.value.size, compiled.info.nested);
+        self.lookup_in(map, &key, keys, span)?;
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
+        if nested {
+            // The top of the stack, checked as `nested_pop` does, so an
+            // empty stack wraps around and the verifier learns the bound.
+            self.load_u64(Reg::R1, Reg::R0, 0);
+            self.alu(AluOp::Sub, Reg::R1, Operand::Imm(1));
+            self.b.jump_if(
+                JmpOp::Ge,
+                Reg::R1,
+                Operand::Imm(MAX_NESTING as i32),
+                missing,
+            );
+            self.alu(AluOp::Mul, Reg::R1, Operand::Imm(record as i32));
+            self.alu(AluOp::Add, Reg::R1, Operand::Imm(8));
+            self.alu(AluOp::Add, Reg::R0, Operand::Reg(Reg::R1));
+        }
         Ok(())
     }
 
@@ -2069,6 +2132,25 @@ impl Lower<'_> {
                 self.string(otherwise, off, len)?;
                 self.b.bind(end);
             }
+            TypedExprKind::OpenStart {
+                pair,
+                keys,
+                part: StartPart::Kept(index),
+            } => {
+                // Like a map's string, below.
+                let (ty, from) = self.pairs[*pair].value.fields[index + 1];
+                let Type::Str { len: own } = ty else {
+                    unreachable!("a kept string")
+                };
+                let missing = self.b.label();
+                self.find_open_start(*pair, keys, value.span, missing)?;
+                let words = ((own as u32).next_multiple_of(8) as i32).min(len);
+                for done in (0..words as i16).step_by(8) {
+                    self.load_u64(Reg::R1, Reg::R0, from as i16 + done);
+                    self.store_u64(Reg::R7, off + done, Reg::R1);
+                }
+                self.b.bind(missing);
+            }
             TypedExprKind::MapRead { map, keys } => {
                 // The caller zeroed the space, so a missing key leaves an
                 // empty string. The map's strings are zero after their NUL
@@ -2342,6 +2424,33 @@ impl Lower<'_> {
                 self.mov(Reg::R0, Operand::Imm(0));
                 self.b.bind(done);
                 self.temps -= 1;
+            }
+            TypedExprKind::OpenStart { pair, keys, part } => {
+                let (missing, done) = (self.b.label(), self.b.label());
+                self.find_open_start(*pair, keys, expr.span, missing)?;
+                self.b.set_span(expr.span);
+                match part {
+                    StartPart::Open => self.mov(Reg::R0, Operand::Imm(1)),
+                    StartPart::Kept(index) => {
+                        let (_, off) = self.pairs[*pair].value.fields[index + 1];
+                        self.load_u64(Reg::R0, Reg::R0, off as i16);
+                    }
+                    StartPart::Ns => {
+                        // The start time waits on the stack through the
+                        // helper call.
+                        let slot = self.push_temp(expr.span)?;
+                        self.load_u64(Reg::R1, Reg::R0, 0);
+                        self.store_u64(Reg::R10, slot, Reg::R1);
+                        self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
+                        self.load_u64(Reg::R1, Reg::R10, slot);
+                        self.alu(AluOp::Sub, Reg::R0, Operand::Reg(Reg::R1));
+                        self.temps -= 1;
+                    }
+                }
+                self.b.jump(done);
+                self.b.bind(missing);
+                self.mov(Reg::R0, Operand::Imm(0));
+                self.b.bind(done);
             }
             TypedExprKind::Builtin(Builtin::Uid) => {
                 self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentUidGid));
@@ -3195,6 +3304,25 @@ mod tests {
             scratch(&compile_ok("tracepoint:a:b { @[tid] = hist(1); }")),
             16
         );
+    }
+
+    #[test]
+    fn reads_the_latest_open_start() {
+        let compiled = compile_ok(
+            "pair nested r[tid] = tracepoint:a:b with { n = pid } -> tracepoint:a:c
+             tracepoint:a:d { @ = r[tid].n; }",
+        );
+        let text = listing(compiled.object.programs.last().unwrap());
+        // The top of the stack, its count checked as an unsigned bound.
+        assert!(text.contains("r1 -= 1"), "{text}");
+        assert!(
+            text.contains(&format!("if r1 >= {MAX_NESTING} goto")),
+            "{text}"
+        );
+        assert!(text.contains("r1 *= 16"), "{text}");
+        assert!(text.contains("r0 += r1"), "{text}");
+        // The kept value is after the start time.
+        assert!(text.contains("r0 = *(u64 *)(r0 + 8)"), "{text}");
     }
 
     #[test]
