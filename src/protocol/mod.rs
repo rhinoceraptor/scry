@@ -32,6 +32,9 @@ pub enum Message {
         limits: Limits,
         /// The kernel memory the maps were estimated to take, in bytes.
         estimated_map_memory: u64,
+        /// Processes the probes leave out: this tool and the processes that
+        /// started it, so it doesn't trace its own work.
+        excluded: Vec<Process>,
     },
     /// A `printf` ran in the kernel. `format` indexes the formats in
     /// [`Message::Started`], and there is one value per conversion.
@@ -45,7 +48,18 @@ pub enum Message {
         /// Events (`printf` or `exit()`) that were lost because the ring
         /// buffer was full.
         lost_events: u64,
+        /// `printf` events an agent dropped because the connection to the
+        /// local side couldn't keep up.
+        dropped_events: u64,
     },
+}
+
+/// A process, by ID and name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    /// The kernel's name for it (`comm`): raw bytes, untrusted.
+    pub name: Vec<u8>,
 }
 
 /// A map's name and the types of its key parts.
@@ -192,6 +206,8 @@ pub struct Request {
     pub source_name: String,
     pub script: String,
     pub limits: Limits,
+    /// Trace this tool's own processes too, which are left out by default.
+    pub include_self: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

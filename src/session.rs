@@ -6,8 +6,8 @@
 //! what happens to the replies differs: printed here, or framed and sent
 //! back over SSH.
 
-use crate::codegen::lower::{Compiled, compile};
-use crate::protocol::{Action, MapMeta, Plan, Reply, Request};
+use crate::codegen::lower::{Compiled, MAX_EXCLUDED, compile};
+use crate::protocol::{Action, MapMeta, Plan, Process, Reply, Request};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::parser::parse;
@@ -52,7 +52,12 @@ impl Failure {
 fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), Failure> {
     let source = Source::new(request.source_name.clone(), request.script.clone())
         .map_err(|err| Failure::new("script-too-large", err.to_string()))?;
-    let compiled = prepare(&source, request.limits.map_entries, emit)?;
+    let compiled = prepare(
+        &source,
+        request.limits.map_entries,
+        request.include_self,
+        emit,
+    )?;
     match request.action {
         Action::Check => {
             emit(Reply::Plan(plan(&compiled, request)?));
@@ -67,6 +72,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
 fn prepare(
     source: &Source,
     map_entries: u32,
+    include_self: bool,
     emit: &mut dyn FnMut(Reply),
 ) -> Result<Compiled, Failure> {
     let script = parse(source).map_err(|d| script_error(d, emit))?;
@@ -74,7 +80,12 @@ fn prepare(
     for warning in &checked.warnings {
         emit(Reply::Diagnostic(warning.clone()));
     }
-    compile(&checked.script, map_entries).map_err(|d| script_error(d, emit))
+    let exclude = if include_self {
+        Vec::new()
+    } else {
+        own_processes()
+    };
+    compile(&checked.script, map_entries, &exclude).map_err(|d| script_error(d, emit))
 }
 
 fn script_error(diagnostic: Diagnostic, emit: &mut dyn FnMut(Reply)) -> Failure {
@@ -142,4 +153,101 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
         estimated_map_memory: compiled.object.estimated_memory(cpus),
         cpus,
     })
+}
+
+/// This process, and when it was started over SSH, the processes between it
+/// and the SSH session: `sudo`, a shell, and the `sshd` session processes,
+/// whose network traffic would otherwise show up in traces of the run's own
+/// output. Without an `sshd` among its ancestors, only this process.
+fn own_processes() -> Vec<Process> {
+    ancestry(std::process::id(), &read_process)
+}
+
+// Walks up from `pid` with `lookup`, which gives a process's name and parent.
+// It stops before a process whose parent is init: that is a daemon, such as
+// the sshd listener that serves every login, which must not be left out.
+fn ancestry(pid: u32, lookup: &dyn Fn(u32) -> Option<(Vec<u8>, u32)>) -> Vec<Process> {
+    let Some((name, mut parent)) = lookup(pid) else {
+        return Vec::new();
+    };
+    let mut chain = vec![Process { pid, name }];
+    while parent > 1 && chain.len() < MAX_EXCLUDED {
+        let Some((name, grandparent)) = lookup(parent) else {
+            break;
+        };
+        if grandparent <= 1 {
+            break;
+        }
+        chain.push(Process { pid: parent, name });
+        parent = grandparent;
+    }
+    match chain.iter().rposition(|p| p.name.starts_with(b"sshd")) {
+        Some(last_sshd) => chain.truncate(last_sshd + 1),
+        None => chain.truncate(1),
+    }
+    chain
+}
+
+// A process's name and parent, from /proc/PID/stat.
+fn read_process(pid: u32) -> Option<(Vec<u8>, u32)> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // "PID (NAME) STATE PPID ...", where NAME can hold anything, even ")".
+    let open = stat.iter().position(|&b| b == b'(')?;
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let name = stat.get(open + 1..close)?.to_vec();
+    let rest = std::str::from_utf8(stat.get(close + 1..)?).ok()?;
+    let parent = rest.split_whitespace().nth(1)?.parse().ok()?;
+    Some((name, parent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup(table: &[(u32, &str, u32)]) -> impl Fn(u32) -> Option<(Vec<u8>, u32)> {
+        let table: Vec<_> = table
+            .iter()
+            .map(|&(p, n, pp)| (p, n.as_bytes().to_vec(), pp))
+            .collect();
+        move |pid| {
+            table
+                .iter()
+                .find(|t| t.0 == pid)
+                .map(|t| (t.1.clone(), t.2))
+        }
+    }
+
+    fn pids(chain: Vec<Process>) -> Vec<u32> {
+        chain.into_iter().map(|p| p.pid).collect()
+    }
+
+    #[test]
+    fn leaves_out_the_ssh_session_but_not_the_listener() {
+        let table = lookup(&[
+            (50, "creeprs", 40),
+            (40, "sudo", 30),
+            (30, "sshd-session", 20),
+            (20, "sshd-session", 10),
+            (10, "sshd", 1),
+        ]);
+        assert_eq!(pids(ancestry(50, &table)), [50, 40, 30, 20]);
+    }
+
+    #[test]
+    fn leaves_out_only_itself_without_ssh() {
+        let table = lookup(&[
+            (50, "creeprs", 40),
+            (40, "zsh", 30),
+            (30, "tmux: server", 1),
+        ]);
+        assert_eq!(pids(ancestry(50, &table)), [50]);
+        assert_eq!(pids(ancestry(50, &lookup(&[(50, "creeprs", 1)]))), [50]);
+    }
+
+    #[test]
+    fn reads_this_process() {
+        let (name, parent) = read_process(std::process::id()).unwrap();
+        assert!(!name.is_empty() && parent > 0);
+        assert_eq!(own_processes()[0].pid, std::process::id());
+    }
 }

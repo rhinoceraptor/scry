@@ -90,6 +90,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         formats: compiled.formats.iter().map(|f| f.text.clone()).collect(),
         limits: limits.clone(),
         estimated_map_memory,
+        excluded: compiled.excluded.clone(),
     });
 
     let mut session = Session {
@@ -195,6 +196,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         reason,
         elapsed,
         lost_events,
+        dropped_events: 0,
     });
     Ok(())
 }
@@ -513,6 +515,7 @@ mod tests {
     use super::*;
     use crate::codegen::insn::{AluOp, Insn, Operand, Reg};
     use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
+    use crate::protocol::Process;
     use crate::syntax::parser::parse;
     use crate::syntax::span::Source;
     use crate::types::check;
@@ -571,7 +574,7 @@ mod tests {
         let source = Source::new("-e", text).unwrap();
         let result = parse(&source)
             .and_then(|script| check(&source, &script, target))
-            .and_then(|checked| compile(&checked.script, map_entries));
+            .and_then(|checked| compile(&checked.script, map_entries, &[]));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
     }
 
@@ -654,6 +657,7 @@ mod tests {
                 reason,
                 elapsed,
                 lost_events,
+                ..
             }) => (reason, *elapsed, *lost_events),
             other => panic!("the last message should be Finished: {other:?}"),
         }
@@ -1407,6 +1411,38 @@ mod tests {
             .find(|e| e.key == [Value::Str(b"syscaller".to_vec())])
             .map_or(0, |e| e.value.magnitude());
         assert!(ours >= 1000, "counted {ours} syscalls from our own thread");
+    }
+
+    // Needs root. Probes do nothing in excluded processes: the syscaller
+    // thread is counted only when its process isn't excluded.
+    #[test]
+    #[ignore]
+    fn leaves_out_excluded_processes() {
+        let script = "tracepoint:raw_syscalls:sys_enter { @[pid] = count(); }";
+        let source = Source::new("-e", script).unwrap();
+        let checked = check(&source, &parse(&source).unwrap(), &LocalTarget).unwrap();
+        let ours = std::process::id();
+        let count_ours = |exclude: &[Process]| {
+            let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, exclude).unwrap();
+            let messages = run_briefly(&compiled);
+            // An empty map isn't sent, which is fine: it counted nothing.
+            snapshots(&messages)
+                .iter()
+                .flat_map(|snapshot| &snapshot.entries)
+                .find(|e| e.key == [Value::Uint(ours as u64)])
+                .map_or(0, |e| e.value.magnitude())
+        };
+        assert!(count_ours(&[]) >= 1000);
+        let others = [1, 2, 3].map(|pid| Process {
+            pid,
+            name: Vec::new(),
+        });
+        let mut exclude = others.to_vec();
+        exclude.push(Process {
+            pid: ours,
+            name: b"tests".to_vec(),
+        });
+        assert_eq!(count_ours(&exclude), 0);
     }
 
     // Needs root. Every operator, builtin and key shape, and two blocks

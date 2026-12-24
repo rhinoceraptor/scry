@@ -46,6 +46,11 @@ struct CommonArgs {
     /// Print one JSON object per line instead of text
     #[arg(long)]
     json: bool,
+    /// Trace creeprs's own processes too: itself and, over SSH, the session
+    /// that started it. They are left out by default, so the run doesn't
+    /// trace its own output
+    #[arg(long)]
+    include_self: bool,
     #[command(flatten)]
     remote: RemoteArgs,
 }
@@ -178,6 +183,7 @@ fn execute(action: Action, args: &CommonArgs, output: &mut Output) -> Result<boo
         source_name: source.name().to_string(),
         script: source.text().to_string(),
         limits: args.limits.limits(),
+        include_self: args.include_self,
     };
     let mut presenter = Presenter {
         output,

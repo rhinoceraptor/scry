@@ -180,7 +180,23 @@ impl<'a> Output<'a> {
 
     fn human_message(&mut self, message: &Message) -> io::Result<()> {
         match message {
-            Message::Started { probes, limits, .. } => {
+            Message::Started {
+                probes,
+                limits,
+                excluded,
+                ..
+            } => {
+                if !excluded.is_empty() && !probes.is_empty() {
+                    let list: Vec<String> = excluded
+                        .iter()
+                        .map(|p| format!("{} ({})", escape(&p.name), p.pid))
+                        .collect();
+                    writeln!(
+                        self.status,
+                        "Not tracing creeprs's own processes: {}. Use --include-self to trace them.",
+                        list.join(", ")
+                    )?;
+                }
                 let stopping = match limits.duration {
                     Some(duration) => format!(" Stopping after {}.", format_duration(duration)),
                     None => String::new(),
@@ -209,7 +225,15 @@ impl<'a> Output<'a> {
                 reason,
                 elapsed,
                 lost_events,
+                dropped_events,
             } => {
+                if *dropped_events > 0 {
+                    writeln!(
+                        self.status,
+                        "Dropped {dropped_events} events because the connection couldn't keep up. \
+                         Print less, or filter with a predicate."
+                    )?;
+                }
                 if *lost_events > 0 {
                     writeln!(
                         self.status,
@@ -300,6 +324,7 @@ impl Output<'_> {
                 formats,
                 limits,
                 estimated_map_memory,
+                excluded,
                 ..
             } => json!({
                 "type": "started",
@@ -308,6 +333,10 @@ impl Output<'_> {
                 "formats": formats,
                 "limits": json_limits(limits),
                 "estimated_map_memory": estimated_map_memory,
+                "excluded": excluded
+                    .iter()
+                    .map(|p| json!({ "pid": p.pid, "name": escape(&p.name) }))
+                    .collect::<Vec<_>>(),
             }),
             // The text is there for convenience. The traced values are also in
             // their own fields, so a reader never has to parse them out of it.
@@ -333,6 +362,7 @@ impl Output<'_> {
                 reason,
                 elapsed,
                 lost_events,
+                dropped_events,
             } => {
                 let (reason, signal) = match reason {
                     StopReason::TimeLimit => ("time_limit", None),
@@ -347,6 +377,7 @@ impl Output<'_> {
                     "signal": signal,
                     "elapsed_ms": elapsed.as_millis() as u64,
                     "lost_events": lost_events,
+                    "dropped_events": dropped_events,
                 })
             }
         }
@@ -563,6 +594,7 @@ fn format_elapsed(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Process;
     use crate::syntax::diagnostic::Code;
     use crate::syntax::span::Span;
 
@@ -587,6 +619,10 @@ mod tests {
             formats: vec!["%s: %d\n".to_string()],
             limits: limits(),
             estimated_map_memory: 2048,
+            excluded: vec![Process {
+                pid: 42,
+                name: b"creeprs".to_vec(),
+            }],
         }
     }
 
@@ -609,6 +645,7 @@ mod tests {
             reason,
             elapsed: Duration::from_millis(4210),
             lost_events: 0,
+            dropped_events: 0,
         }
     }
 
@@ -635,6 +672,7 @@ mod tests {
                     reason: StopReason::EventLimit,
                     elapsed: Duration::from_secs(1),
                     lost_events: 3,
+                    dropped_events: 2,
                 },
             ],
         );
@@ -643,7 +681,8 @@ mod tests {
             "bash: -1\n\\x1b[2Jevil: 2\n(an event with unknown format 9)\n"
         );
         assert!(status.ends_with(
-            "Lost 3 events because the ring buffer was full. Print less, or filter with a predicate.\n\
+            "Dropped 2 events because the connection couldn't keep up. Print less, or filter with a predicate.\n\
+             Lost 3 events because the ring buffer was full. Print less, or filter with a predicate.\n\
              Stopped after 1.0s (printed 10000 events, the limit; raise it with --max-events).\n"
         ), "{status}");
         let (_, status) = render(Format::Human, &[started(), finished(StopReason::Exit)]);
@@ -702,7 +741,8 @@ mod tests {
         assert_eq!(out, "@[bash]: 12\n@[sshd]: 340\n\n");
         assert_eq!(
             status,
-            "Attached 1 probe: tracepoint:raw_syscalls:sys_enter. Stopping after 30s.\n\
+            "Not tracing creeprs's own processes: creeprs (42). Use --include-self to trace them.\n\
+             Attached 1 probe: tracepoint:raw_syscalls:sys_enter. Stopping after 30s.\n\
              Stopped after 4.2s (Ctrl-C).\n"
         );
     }
@@ -730,6 +770,7 @@ mod tests {
                 ..limits()
             },
             estimated_map_memory,
+            excluded: Vec::new(),
         };
         let (_, status) = render(
             Format::Human,
@@ -864,6 +905,7 @@ mod tests {
                 "formats": ["%s: %d\n"],
                 "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864, "max_events": 10000},
                 "estimated_map_memory": 2048,
+                "excluded": [{ "pid": 42, "name": "creeprs" }],
             })
         );
         assert_eq!(
@@ -881,7 +923,7 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "elapsed_ms": 4210, "lost_events": 0})
+            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "elapsed_ms": 4210, "lost_events": 0, "dropped_events": 0})
         );
         assert!(out.lines().all(|line| line.starts_with("{\"schema\":1,")));
         assert!(!out.contains('\u{1b}'), "JSON escapes control characters");

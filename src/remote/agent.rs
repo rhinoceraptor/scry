@@ -335,6 +335,7 @@ mod tests {
                 max_map_memory: 64 << 20,
                 max_events: 10,
             },
+            include_self: false,
         }
     }
 

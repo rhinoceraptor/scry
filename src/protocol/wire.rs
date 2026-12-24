@@ -109,6 +109,7 @@ mod tests {
                 max_map_memory: 64 << 20,
                 max_events: 10,
             },
+            include_self: false,
         };
         let replies = [
             Reply::Message(Message::Printf {
@@ -119,6 +120,7 @@ mod tests {
                 reason: StopReason::Exit,
                 elapsed: Duration::from_millis(1500),
                 lost_events: 0,
+                dropped_events: 0,
             }),
             Reply::Done,
         ];
