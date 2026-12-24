@@ -13,7 +13,7 @@ use serde_json::{Value as Json, json};
 
 use crate::format;
 use crate::protocol::{
-    Aggregate, Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value,
+    Aggregate, Bucket, Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value,
 };
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
@@ -242,12 +242,18 @@ impl<'a> Output<'a> {
             )?;
         }
         for entry in &entries[hidden..] {
+            let name = entry_name(&snapshot.name, entry);
             let value = match &entry.value {
                 Aggregate::Count(n) => n.to_string(),
                 Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) => value_text(v),
                 Aggregate::Avg { average, .. } => value_text(average),
+                Aggregate::Hist(buckets) => {
+                    writeln!(self.out, "{name}:")?;
+                    self.out.write_all(histogram(buckets).as_bytes())?;
+                    continue;
+                }
             };
-            writeln!(self.out, "{}: {value}", entry_name(&snapshot.name, entry))?;
+            writeln!(self.out, "{name}: {value}")?;
         }
         if snapshot.failed_updates > 0 {
             writeln!(
@@ -348,7 +354,70 @@ fn json_entry(entry: &MapEntry) -> Json {
         Aggregate::Avg { average, count } => {
             json!({ "key": key, "avg": json_value(average), "count": count })
         }
+        Aggregate::Hist(buckets) => {
+            let buckets = buckets
+                .iter()
+                .map(|b| {
+                    let (min, max) = b.range();
+                    json!({ "min": json_int(min), "max": json_int(max), "count": b.count })
+                })
+                .collect::<Vec<_>>();
+            json!({ "key": key, "hist": buckets })
+        }
     }
+}
+
+// Bucket bounds always fit an i64 or a u64.
+fn json_int(n: i128) -> Json {
+    match i64::try_from(n) {
+        Ok(n) => json!(n),
+        Err(_) => json!(n as u64),
+    }
+}
+
+/// How wide the bars of a histogram are at their longest.
+const BAR_WIDTH: u64 = 40;
+
+/// Draws a histogram, one line per bucket from the first with a count to the
+/// last, with empty buckets in between drawn too so the scale stays even.
+fn histogram(buckets: &[Bucket]) -> String {
+    let (Some(first), Some(last)) = (buckets.first(), buckets.last()) else {
+        return String::new();
+    };
+    let largest = buckets.iter().map(|b| b.count).max().unwrap_or(0).max(1);
+    let mut text = String::new();
+    for index in first.index..=last.index {
+        let count = buckets
+            .iter()
+            .find(|b| b.index == index)
+            .map_or(0, |b| b.count);
+        let label = bucket_label(index);
+        // Round up, so a bucket with any count shows at least one mark.
+        let marks = (u128::from(count) * u128::from(BAR_WIDTH)).div_ceil(u128::from(largest));
+        let bar = "@".repeat(marks as usize);
+        text.push_str(&format!(
+            "{label:<16} {count:>8} |{bar:<width$}|\n",
+            width = BAR_WIDTH as usize
+        ));
+    }
+    text
+}
+
+// `(..., 0)` for negative values, `[0]`, `[1]`, then `[2, 4)`, `[1K, 2K)` and
+// so on, in powers of 1024.
+fn bucket_label(index: u32) -> String {
+    match index {
+        0 => "(..., 0)".to_string(),
+        1 => "[0]".to_string(),
+        2 => "[1]".to_string(),
+        k => format!("[{}, {})", power_of_two(k - 2), power_of_two(k - 1)),
+    }
+}
+
+// 2^p with a K, M, G, T, P or E suffix, such as `4`, `1K` or `16E`.
+fn power_of_two(p: u32) -> String {
+    const SUFFIXES: [&str; 7] = ["", "K", "M", "G", "T", "P", "E"];
+    format!("{}{}", 1u64 << (p % 10), SUFFIXES[(p / 10) as usize])
 }
 
 fn json_limits(limits: &Limits) -> Json {
@@ -636,6 +705,37 @@ mod tests {
             out,
             "@[a]: 1\n@: 5 events were not counted because the map was full (raise --map-entries)\n\n"
         );
+    }
+
+    #[test]
+    fn draws_histograms() {
+        let buckets = [
+            Bucket { index: 0, count: 1 },
+            Bucket {
+                index: 3,
+                count: 80,
+            },
+            Bucket {
+                index: 12,
+                count: 3,
+            },
+        ];
+        let text = histogram(&buckets);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 13, "{text}");
+        assert_eq!(lines[0], format!("(..., 0)                1 |@{:39}|", ""));
+        assert_eq!(lines[1], format!("[0]                     0 |{:40}|", ""));
+        assert_eq!(
+            lines[3],
+            format!("[2, 4)                 80 |{}|", "@".repeat(40))
+        );
+        assert_eq!(
+            lines[12],
+            format!("[1K, 2K)                3 |@@{:38}|", "")
+        );
+        assert_eq!(bucket_label(65), "[8E, 16E)");
+        assert_eq!(bucket_label(21), "[512K, 1M)");
+        assert_eq!(histogram(&[]), "");
     }
 
     #[test]

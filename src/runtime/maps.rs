@@ -10,7 +10,9 @@ use aya::Pod;
 use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues};
 
 use crate::codegen::lower::{CompiledMap, KeyLayout, MAX_KEY_SIZE, value_size};
-use crate::protocol::{Aggregate, MapEntry, Value};
+use std::collections::BTreeMap;
+
+use crate::protocol::{Aggregate, Bucket, MapEntry, Value};
 use crate::types::{MapValue, Type};
 
 /// One CPU's value: one `u64`, or two for `min`, `max` and `avg`.
@@ -39,7 +41,7 @@ macro_rules! dispatch {
         dispatch!(@sizes $compiled, $f, $arg; 8 16 24 32 40 48 56 64 72 80 88 96 104 112 120 128)
     };
     (@sizes $compiled:expr, $f:ident, $arg:expr; $($size:literal)*) => {
-        match ($compiled.key.size, value_size($compiled.info.value) == 16) {
+        match ($compiled.kernel_key_size(), value_size($compiled.info.value) == 16) {
             $(($size, false) => $f::<$size, u64>($arg),
               ($size, true) => $f::<$size, [u64; 2]>($arg),)*
             (size, _) => unreachable!("key size {size} isn't a multiple of 8 up to {MAX_KEY_SIZE}"),
@@ -49,7 +51,7 @@ macro_rules! dispatch {
 
 /// Reads every entry of a map and merges each across CPUs.
 pub fn read_map(compiled: &CompiledMap, map: &Map) -> Result<Vec<MapEntry>> {
-    let raw = if compiled.key.fields.is_empty() {
+    let raw = if compiled.is_array() {
         if value_size(compiled.info.value) == 16 {
             read_array::<[u64; 2]>(map)?
         } else {
@@ -58,6 +60,9 @@ pub fn read_map(compiled: &CompiledMap, map: &Map) -> Result<Vec<MapEntry>> {
     } else {
         dispatch!(compiled, read_hash, map)?
     };
+    if compiled.is_hist() {
+        return Ok(merge_hist(compiled, raw));
+    }
     Ok(raw
         .into_iter()
         .filter_map(|(key, cpus)| {
@@ -72,7 +77,7 @@ pub fn read_map(compiled: &CompiledMap, map: &Map) -> Result<Vec<MapEntry>> {
 /// Removes every entry of a map. A map with no key is a one-entry array,
 /// which is zeroed instead.
 pub fn clear_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
-    if compiled.key.fields.is_empty() {
+    if compiled.is_array() {
         if value_size(compiled.info.value) == 16 {
             zero_array::<[u64; 2]>(map, 0, cpus)
         } else {
@@ -128,6 +133,37 @@ fn clear_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
     Ok(())
 }
 
+/// Gathers a histogram's entries, one per key and bucket, into one entry per
+/// key with its buckets in order.
+fn merge_hist(compiled: &CompiledMap, raw: Raw) -> Vec<MapEntry> {
+    let key_size = compiled.key.size as usize;
+    let mut keys: BTreeMap<Vec<u8>, Vec<Bucket>> = BTreeMap::new();
+    for (key, cpus) in raw {
+        let count = cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]));
+        if count == 0 {
+            continue;
+        }
+        let mut index = [0; 8];
+        index.copy_from_slice(&key[key_size..key_size + 8]);
+        let bucket = Bucket {
+            index: u64::from_le_bytes(index) as u32,
+            count,
+        };
+        keys.entry(key[..key_size].to_vec())
+            .or_default()
+            .push(bucket);
+    }
+    keys.into_iter()
+        .map(|(key, mut buckets)| {
+            buckets.sort_by_key(|b| b.index);
+            MapEntry {
+                key: decode_key(&compiled.key, &key),
+                value: Aggregate::Hist(buckets),
+            }
+        })
+        .collect()
+}
+
 /// Merges one entry's per-CPU values. Returns `None` for an entry with
 /// nothing in it: a `min` or `max` no CPU has set, or an `avg` of nothing.
 fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
@@ -140,6 +176,7 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
     };
     let total = |word: usize| cpus.iter().fold(0u64, |t, v| t.wrapping_add(v[word]));
     Some(match value {
+        MapValue::Hist { .. } => unreachable!("histograms are merged by merge_hist"),
         MapValue::Count => Aggregate::Count(cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]))),
         MapValue::Sum { signed } => Aggregate::Sum(int(total(0), signed)),
         MapValue::Min { signed } | MapValue::Max { signed } => {
@@ -228,6 +265,38 @@ mod tests {
         assert_eq!(
             decode_key(&layout, &bytes)[1],
             Value::Str(b"sixteen-byte-nam".to_vec())
+        );
+    }
+
+    #[test]
+    fn gathers_histogram_buckets_by_key() {
+        use crate::syntax::span::Span;
+        use crate::types::MapInfo;
+        let compiled = CompiledMap {
+            info: MapInfo {
+                name: Some("h".to_string()),
+                key: vec![Type::U64],
+                value: MapValue::Hist { signed: false },
+                span: Span::new(0, 0),
+            },
+            map: crate::codegen::insn::MapId(0),
+            key: KeyLayout::new(&[Type::U64]),
+        };
+        let key = |k: u64, bucket: u64| [k.to_le_bytes(), bucket.to_le_bytes()].concat();
+        let raw = vec![
+            (key(7, 4), vec![[1, 0], [2, 0]]),
+            (key(9, 1), vec![[0, 0], [0, 0]]),
+            (key(7, 2), vec![[5, 0], [0, 0]]),
+        ];
+        assert_eq!(
+            merge_hist(&compiled, raw),
+            [MapEntry {
+                key: vec![Value::Uint(7)],
+                value: Aggregate::Hist(vec![
+                    Bucket { index: 2, count: 5 },
+                    Bucket { index: 4, count: 3 },
+                ]),
+            }]
         );
     }
 

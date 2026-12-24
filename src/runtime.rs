@@ -926,6 +926,72 @@ mod tests {
         assert!(matches!(value("@by_tid"), Aggregate::Max(Value::Int(n)) if n <= max));
     }
 
+    // Needs root. Puts constants in histograms, and checks that the kernel
+    // picks the bucket `hist_bucket` does, and that a histogram of system
+    // call numbers counts every call.
+    #[test]
+    #[ignore]
+    fn buckets_histograms_in_the_kernel() {
+        let pid = std::process::id();
+        let values: [(&str, u64, bool); 9] = [
+            ("0", 0, true),
+            ("1", 1, true),
+            ("3", 3, true),
+            ("4", 4, true),
+            ("1023", 1023, true),
+            ("1024", 1024, true),
+            ("-5", -5i64 as u64, true),
+            ("18446744073709551615", u64::MAX, false),
+            ("9223372036854775807", i64::MAX as u64, true),
+        ];
+        let mut script = format!(
+            "tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{ @n = count(); @ids = hist(args.id); @by_tid[tid] = hist(args.id); "
+        );
+        for (i, (text, _, _)) in values.iter().enumerate() {
+            script.push_str(&format!("@h{i} = hist({text}); "));
+        }
+        script.push('}');
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let messages = run_briefly(&compiled);
+        let value = |name: &str| -> Aggregate {
+            let snapshot = snapshots(&messages)
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("no {name} in {messages:?}"));
+            snapshot.entries[0].value.clone()
+        };
+        let Aggregate::Count(count) = value("@n") else {
+            panic!()
+        };
+        for (i, (text, n, signed)) in values.iter().enumerate() {
+            let expected = protocol::Bucket {
+                index: crate::codegen::lower::hist_bucket(*n, *signed),
+                count,
+            };
+            assert_eq!(
+                value(&format!("@h{i}")),
+                Aggregate::Hist(vec![expected]),
+                "{text}"
+            );
+        }
+        // Our threads' histograms together count every call.
+        for name in ["@ids", "@by_tid"] {
+            let snapshot = snapshots(&messages)
+                .into_iter()
+                .find(|s| s.name == name)
+                .unwrap();
+            let total: u64 = snapshot
+                .entries
+                .iter()
+                .flat_map(|e| match &e.value {
+                    Aggregate::Hist(buckets) => buckets.iter().map(|b| b.count),
+                    other => panic!("{other:?}"),
+                })
+                .sum();
+            assert_eq!(total, count, "{name}");
+        }
+    }
+
     fn snapshots(messages: &[Message]) -> Vec<&MapSnapshot> {
         messages
             .iter()

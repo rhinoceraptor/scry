@@ -102,7 +102,40 @@ pub struct CompiledFormat {
 pub struct CompiledMap {
     pub info: MapInfo,
     pub map: MapId,
+    /// The key as the script writes it. A histogram's kernel key also has
+    /// the bucket after it: see [`CompiledMap::kernel_key_size`].
     pub key: KeyLayout,
+}
+
+impl CompiledMap {
+    pub fn is_hist(&self) -> bool {
+        matches!(self.info.value, MapValue::Hist { .. })
+    }
+
+    /// Whether the map is a one-entry array: a map with no key, other than a
+    /// histogram, which is keyed by bucket.
+    pub fn is_array(&self) -> bool {
+        self.key.fields.is_empty() && !self.is_hist()
+    }
+
+    /// The size of the key in the kernel: the script's key, plus a `u64`
+    /// bucket index for a histogram.
+    pub fn kernel_key_size(&self) -> u32 {
+        self.key.size + if self.is_hist() { 8 } else { 0 }
+    }
+}
+
+/// A histogram's bucket for a value: 0 for negative values, 1 for zero, and
+/// `k` for values from `2^(k-2)` up to `2^(k-1)`, so 2 holds 1, 3 holds 2
+/// and 3, 4 holds 4 to 7, and 65 is the last.
+pub fn hist_bucket(value: u64, signed: bool) -> u32 {
+    if signed && (value as i64) < 0 {
+        0
+    } else if value == 0 {
+        1
+    } else {
+        2 + value.ilog2()
+    }
 }
 
 /// Where each part of a map's key, or each `printf` argument, sits in its
@@ -137,7 +170,7 @@ impl KeyLayout {
 /// `avg()` keeps the sum and the count.
 pub fn value_size(value: MapValue) -> u32 {
     match value {
-        MapValue::Count | MapValue::Sum { .. } => 8,
+        MapValue::Count | MapValue::Sum { .. } | MapValue::Hist { .. } => 8,
         MapValue::Min { .. } | MapValue::Max { .. } | MapValue::Avg { .. } => 16,
     }
 }
@@ -149,21 +182,30 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
     let mut maps = Vec::new();
     let mut defs = Vec::new();
     for (index, info) in script.maps.iter().enumerate() {
-        let key = KeyLayout::new(&info.key);
-        if key.size > MAX_KEY_SIZE {
+        let map = CompiledMap {
+            info: info.clone(),
+            map: MapId(index),
+            key: KeyLayout::new(&info.key),
+        };
+        let key_size = map.kernel_key_size();
+        if key_size > MAX_KEY_SIZE {
+            let note = if map.is_hist() {
+                "integers take 8 bytes, `comm` takes 16, and a histogram's bucket takes 8"
+            } else {
+                "integers take 8 bytes and `comm` takes 16"
+            };
             return Err(Diagnostic::new(
                 Code::MapKeyTooLarge,
                 info.span,
                 format!(
-                    "the key of `{}` takes {} bytes, over the limit of {MAX_KEY_SIZE}",
+                    "the key of `{}` takes {key_size} bytes, over the limit of {MAX_KEY_SIZE}",
                     info.display_name(),
-                    key.size
                 ),
             )
-            .with_note("integers take 8 bytes and `comm` takes 16"));
+            .with_note(note));
         }
         let value_size = value_size(info.value);
-        defs.push(if key.fields.is_empty() {
+        defs.push(if map.is_array() {
             MapDef {
                 name: format!("m{index}"),
                 kind: MapType::PerCpuArray,
@@ -175,16 +217,12 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
             MapDef {
                 name: format!("m{index}"),
                 kind: MapType::PerCpuHash,
-                key_size: key.size,
+                key_size,
                 value_size,
                 max_entries: map_entries,
             }
         });
-        maps.push(CompiledMap {
-            info: info.clone(),
-            map: MapId(index),
-            key,
-        });
+        maps.push(map);
     }
 
     let errors = MapId(defs.len());
@@ -227,7 +265,7 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         .unwrap_or(RECORD_HEADER_SIZE);
     let scratch_size = maps
         .iter()
-        .map(|m| m.key.size)
+        .map(CompiledMap::kernel_key_size)
         .max()
         .unwrap_or(0)
         .max(largest_record);
@@ -295,8 +333,9 @@ impl Lower<'_> {
         let exit = self.b.label();
         self.mov(Reg::R6, Operand::Reg(Reg::R1));
 
+        let maps = self.maps;
         let uses_scratch = block.stmts.iter().any(|stmt| match stmt {
-            TypedStmt::Update { keys, .. } => !keys.is_empty(),
+            TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
             TypedStmt::Printf { .. } | TypedStmt::Exit { .. } => true,
             TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
                 unreachable!("print() and clear() only appear in userspace blocks")
@@ -373,7 +412,7 @@ impl Lower<'_> {
             self.store_u64(Reg::R10, UPDATE, Reg::R0);
         }
 
-        if keys.is_empty() {
+        if map.is_array() {
             // A one-entry array: the entry always exists.
             self.lookup_array(map.map, 0);
             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
@@ -383,8 +422,11 @@ impl Lower<'_> {
             return Ok(());
         }
 
-        self.zero_scratch(map.key.size);
+        self.zero_scratch(map.kernel_key_size());
         self.write_values(0, &map.key, keys, span)?;
+        if let MapValue::Hist { signed } = aggregate {
+            self.hist_bucket(map.key.size as i16, signed);
+        }
 
         let insert = self.b.label();
         self.b.emit(Insn::LoadMap {
@@ -404,7 +446,7 @@ impl Lower<'_> {
         // right.
         self.b.bind(insert);
         let (first, second) = match aggregate {
-            MapValue::Count => (Some(1), None),
+            MapValue::Count | MapValue::Hist { .. } => (Some(1), None),
             MapValue::Sum { .. } => (None, None),
             MapValue::Min { .. } | MapValue::Max { .. } | MapValue::Avg { .. } => (None, Some(1)),
         };
@@ -439,6 +481,38 @@ impl Lower<'_> {
         Ok(())
     }
 
+    // Writes the histogram bucket for the argument on the stack into scratch
+    // at `off`, as `hist_bucket` defines it. floor(log2(v)) takes six
+    // halving steps, with no loop.
+    fn hist_bucket(&mut self, off: i16, signed: bool) {
+        let (value, bucket, shifted) = (Reg::R1, Reg::R0, Reg::R2);
+        let store = self.b.label();
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst: value,
+            src: Reg::R10,
+            off: UPDATE,
+        });
+        self.mov(bucket, Operand::Imm(0));
+        if signed {
+            self.b.jump_if(JmpOp::Slt, value, Operand::Imm(0), store);
+        }
+        self.mov(bucket, Operand::Imm(1));
+        self.b.jump_if(JmpOp::Eq, value, Operand::Imm(0), store);
+        self.mov(bucket, Operand::Imm(2));
+        for shift in [32, 16, 8, 4, 2, 1] {
+            let smaller = self.b.label();
+            self.mov(shifted, Operand::Reg(value));
+            self.alu(AluOp::Rsh, shifted, Operand::Imm(shift));
+            self.b.jump_if(JmpOp::Eq, shifted, Operand::Imm(0), smaller);
+            self.mov(value, Operand::Reg(shifted));
+            self.alu(AluOp::Add, bucket, Operand::Imm(shift));
+            self.b.bind(smaller);
+        }
+        self.b.bind(store);
+        self.store_u64(Reg::R7, off, bucket);
+    }
+
     // Updates the value r0 points to, with the argument from the stack.
     // Clobbers r1 and r2.
     fn apply(&mut self, aggregate: MapValue, done: Label) {
@@ -451,7 +525,7 @@ impl Lower<'_> {
             })
         };
         match aggregate {
-            MapValue::Count => self.increment_r0(),
+            MapValue::Count | MapValue::Hist { .. } => self.increment_r0(),
             MapValue::Sum { .. } => {
                 load(&mut self.b, Reg::R1, Reg::R0, 0);
                 load(&mut self.b, Reg::R2, Reg::R10, UPDATE);
@@ -899,6 +973,7 @@ impl Lower<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Bucket;
     use crate::syntax::parser::parse;
     use crate::syntax::span::Source;
     use crate::types;
@@ -1093,6 +1168,70 @@ mod tests {
         );
         assert!(signed.contains("if r1 s< r2 goto"), "{signed}");
         assert!(signed.contains("r1 s>>= r0"), "{signed}");
+    }
+
+    #[test]
+    fn buckets_values_by_powers_of_two() {
+        let cases = [
+            (0, false, 1),
+            (1, false, 2),
+            (2, false, 3),
+            (3, false, 3),
+            (4, false, 4),
+            (1023, false, 11),
+            (1024, false, 12),
+            (u64::MAX, false, 65),
+            (u64::MAX, true, 0),
+            (-5i64 as u64, true, 0),
+            (i64::MAX as u64, true, 64),
+        ];
+        for (value, signed, bucket) in cases {
+            assert_eq!(hist_bucket(value, signed), bucket, "{value} {signed}");
+            if bucket > 0 {
+                let (min, max) = Bucket {
+                    index: bucket,
+                    count: 1,
+                }
+                .range();
+                assert!(min <= i128::from(value) && i128::from(value) <= max);
+            }
+        }
+    }
+
+    #[test]
+    fn keys_histograms_by_bucket() {
+        let compiled = compile_ok(
+            "tracepoint:raw_syscalls:sys_enter { @h = hist(pid); @k[comm] = hist(args.a); }",
+        );
+        assert!(compiled.maps.iter().all(CompiledMap::is_hist));
+        assert_eq!(compiled.maps[0].kernel_key_size(), 8);
+        assert_eq!(compiled.maps[1].kernel_key_size(), 24);
+        let listing = listing(&compiled.object.programs[0]);
+        // Six halving steps for floor(log2) per histogram, then the bucket
+        // goes after the key.
+        assert_eq!(listing.matches("r2 >>= 32").count(), 2, "{listing}");
+        assert!(listing.contains("*(u64 *)(r7 + 0) = r0"), "{listing}");
+        assert!(listing.contains("*(u64 *)(r7 + 16) = r0"), "{listing}");
+
+        let text = format!(
+            "tracepoint:a:b {{ @[{}] = hist(1); }}",
+            ["comm"; 8].join(", ")
+        );
+        let source = Source::new("-e", &text).unwrap();
+        let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
+        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES).unwrap_err();
+        assert_eq!(err.code, Code::MapKeyTooLarge);
+        assert!(err.message.contains("136 bytes"), "{}", err.message);
+
+        // Scratch holds the key and the bucket.
+        let scratch = |compiled: &Compiled| {
+            let def = compiled.object.maps.iter().find(|d| d.name == "scratch");
+            def.unwrap().value_size
+        };
+        assert_eq!(
+            scratch(&compile_ok("tracepoint:a:b { @[tid] = hist(1); }")),
+            16
+        );
     }
 
     #[test]

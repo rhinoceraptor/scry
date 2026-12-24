@@ -110,6 +110,8 @@ pub enum MapValue {
     Max { signed: bool },
     /// The mean of the values, rounded toward zero, from `avg(x)`.
     Avg { signed: bool },
+    /// How many values fell in each power-of-two bucket, from `hist(x)`.
+    Hist { signed: bool },
 }
 
 impl MapValue {
@@ -122,6 +124,7 @@ impl MapValue {
             MapValue::Min { signed } => ("min", signed),
             MapValue::Max { signed } => ("max", signed),
             MapValue::Avg { signed } => ("avg", signed),
+            MapValue::Hist { signed } => ("hist", signed),
         };
         format!("{function}({})", Type::Int { signed }.name())
     }
@@ -133,7 +136,8 @@ impl MapValue {
             MapValue::Sum { signed }
             | MapValue::Min { signed }
             | MapValue::Max { signed }
-            | MapValue::Avg { signed } => signed,
+            | MapValue::Avg { signed }
+            | MapValue::Hist { signed } => signed,
         }
     }
 
@@ -146,6 +150,7 @@ impl MapValue {
             (Min { signed: a }, Min { signed: b }) => Min { signed: a || b },
             (Max { signed: a }, Max { signed: b }) => Max { signed: a || b },
             (Avg { signed: a }, Avg { signed: b }) => Avg { signed: a || b },
+            (Hist { signed: a }, Hist { signed: b }) => Hist { signed: a || b },
             _ => return None,
         })
     }
@@ -293,7 +298,7 @@ const BUILTINS: [(&str, Builtin, Type); 3] = [
 const LATER_BUILTINS: [&str; 9] = [
     "uid", "gid", "nsecs", "cpu", "retval", "probe", "func", "kstack", "ustack",
 ];
-const LATER_FUNCTIONS: [&str; 2] = ["hist", "delete"];
+const LATER_FUNCTIONS: [&str; 1] = ["delete"];
 
 /// How many bytes `str()` reads unless told otherwise, and the most it can
 /// be told to read.
@@ -585,14 +590,14 @@ impl Checker<'_> {
         }
         let wants_value = match function {
             "count" => false,
-            "sum" | "min" | "max" | "avg" => true,
+            "sum" | "min" | "max" | "avg" | "hist" => true,
             _ => {
                 return Err(Diagnostic::new(
                     Code::UnknownFunction,
                     value.span,
                     format!("`{function}()` isn't an aggregate"),
                 )
-                .with_note("maps hold count(), sum(x), min(x), max(x) or avg(x)"));
+                .with_note("maps hold count(), sum(x), min(x), max(x), avg(x) or hist(x)"));
             }
         };
         match (wants_value, args.as_slice()) {
@@ -633,6 +638,7 @@ impl Checker<'_> {
             "min" => MapValue::Min { signed },
             "max" => MapValue::Max { signed },
             "avg" => MapValue::Avg { signed },
+            "hist" => MapValue::Hist { signed },
             _ => MapValue::Count,
         };
         let map = self.map(name, &keys, map_value, *span, value.span)?;
@@ -1248,7 +1254,7 @@ fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
 }
 
 // The functions whose results only a map can hold.
-const AGGREGATES: [&str; 5] = ["count", "sum", "min", "max", "avg"];
+const AGGREGATES: [&str; 6] = ["count", "sum", "min", "max", "avg", "hist"];
 
 fn aggregate_outside_assignment(name: &str, span: Span) -> Diagnostic {
     let example = if name == "count" { "" } else { "x" };
@@ -1267,6 +1273,7 @@ fn aggregate_name(value: MapValue) -> &'static str {
         MapValue::Min { .. } => "`min()`",
         MapValue::Max { .. } => "`max()`",
         MapValue::Avg { .. } => "`avg()`",
+        MapValue::Hist { .. } => "`hist()`",
     }
 }
 
@@ -1937,14 +1944,9 @@ mod tests {
                 "unknown function `f()`",
             ),
             (
-                "@ = hist(pid)",
+                "@[delete(1)] = count()",
                 Code::Unsupported,
-                "`hist()` isn't supported yet",
-            ),
-            (
-                "@[hist(1)] = count()",
-                Code::Unsupported,
-                "`hist()` isn't supported yet",
+                "`delete()` isn't supported yet",
             ),
             (
                 "$x = count()",

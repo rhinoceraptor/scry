@@ -85,6 +85,29 @@ pub enum Aggregate {
         average: Value,
         count: u64,
     },
+    /// The buckets that have counts, in order.
+    Hist(Vec<Bucket>),
+}
+
+/// One histogram bucket: how many values fell in it. Bucket 0 holds
+/// negative values, 1 holds zero, and `k` above that holds values from
+/// `2^(k-2)` up to `2^(k-1) - 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bucket {
+    pub index: u32,
+    pub count: u64,
+}
+
+impl Bucket {
+    /// The smallest and largest value in the bucket, as signed numbers so
+    /// that bucket 0 can start at `i64::MIN`.
+    pub fn range(&self) -> (i128, i128) {
+        match self.index {
+            0 => (i64::MIN.into(), -1),
+            1 => (0, 0),
+            k => (1i128 << (k - 2), (1i128 << (k - 1)) - 1),
+        }
+    }
 }
 
 impl Aggregate {
@@ -92,6 +115,7 @@ impl Aggregate {
     pub fn magnitude(&self) -> i128 {
         let value = match self {
             Aggregate::Count(n) => return i128::from(*n),
+            Aggregate::Hist(buckets) => return buckets.iter().map(|b| i128::from(b.count)).sum(),
             Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) => v,
             Aggregate::Avg { average, .. } => average,
         };
