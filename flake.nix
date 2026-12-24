@@ -23,38 +23,52 @@
           doCheck = true;
           meta.license = pkgs.lib.licenses.mpl20;
         };
+
+      # The unit test binary, linked statically so it runs in the test VMs.
+      # `buildPkgs` runs jq; `static` is the static package set to build for.
+      staticTests =
+        buildPkgs: static:
+        let
+          target = static.stdenv.hostPlatform.rust.rustcTarget;
+        in
+        (creeprs static).overrideAttrs (old: {
+          pname = "creeprs-static-tests";
+          nativeBuildInputs = old.nativeBuildInputs ++ [ buildPkgs.jq ];
+          doCheck = false;
+          buildPhase = ''
+            runHook preBuild
+            cargo test --lib --release --offline --no-run --target ${target} \
+              --message-format=json > build.json
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin
+            cp "$(jq -r 'select(.profile.test == true) | .executable' build.json)" \
+              $out/bin/creeprs-tests
+            runHook postInstall
+          '';
+        });
     in
     {
       packages = forAllSystems (pkgs: {
         default = creeprs pkgs;
         # pkgsStatic builds against musl and links statically.
         static = creeprs pkgs.pkgsStatic;
-        # The unit test binary, linked statically so it runs in the test VMs.
         # Run the privileged tests with `just vm-test`.
-        static-tests =
-          let
-            static = pkgs.pkgsStatic;
-            target = static.stdenv.hostPlatform.rust.rustcTarget;
-          in
-          (creeprs static).overrideAttrs (old: {
-            pname = "creeprs-static-tests";
-            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.jq ];
-            doCheck = false;
-            buildPhase = ''
-              runHook preBuild
-              cargo test --lib --release --offline --no-run --target ${target} \
-                --message-format=json > build.json
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              mkdir -p $out/bin
-              cp "$(jq -r 'select(.profile.test == true) | .executable' build.json)" \
-                $out/bin/creeprs-tests
-              runHook postInstall
-            '';
-          });
-      });
+        static-tests = staticTests pkgs pkgs.pkgsStatic;
+      }
+      // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") (
+        let
+          # Cross-compiled for the arm64 test VM. Only the cross rustc is
+          # built locally; the aarch64 C toolchain comes from the cache.
+          aarch64 = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
+        in
+        {
+          static-aarch64 = creeprs aarch64;
+          static-tests-aarch64 = staticTests pkgs aarch64;
+        }
+      ));
 
       checks = forAllSystems (pkgs: {
         build = creeprs pkgs;

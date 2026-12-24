@@ -1,0 +1,15 @@
+# arm64 test VM on a current kernel (6.12), emulated with qemu (TCG) on an
+# x86_64 host, so it is slow: build tests out on the x86_64 VMs first. No
+# host mounts: like a real host, it only gets the binary we copy in.
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/debian-13
+arch: aarch64
+vmType: qemu
+cpus: 4
+memory: 2GiB
+disk: 10GiB
+mounts: []
+containerd:
+  system: false
+  user: false
