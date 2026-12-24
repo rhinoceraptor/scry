@@ -144,8 +144,9 @@ pub enum Value {
 /// The limits a run was held to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
-    /// The run stops after this long.
-    pub duration: Duration,
+    /// The run stops after this long. `None` runs until a signal, `exit()`
+    /// or another limit.
+    pub duration: Option<Duration>,
     /// How many entries each keyed map can hold.
     pub map_entries: u32,
     /// The run is refused if the maps are estimated to need more kernel
@@ -160,6 +161,8 @@ pub struct Limits {
 pub enum StopReason {
     /// The time limit ran out.
     TimeLimit,
+    /// There were no probes or intervals to wait for, and no time limit.
+    NothingToTrace,
     /// A signal asked us to stop, such as SIGINT from Ctrl-C.
     Signal { name: String },
     /// The script called `exit()`.

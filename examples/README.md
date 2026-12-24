@@ -12,7 +12,7 @@ From this repository, `just vm-example VM NAME DURATION` builds the static
 binary and runs an example as root in a Lima VM, for example
 `just vm-example debian-13 opens 10s`.
 
-Every run stops after `--duration` (30s by default) or on Ctrl-C, and maps
+A run stops on Ctrl-C, on `exit()`, or after `--duration` if you give one, and maps
 are printed when it stops. Scripts that print each event stop after
 `--max-events` (10,000 by default).
 

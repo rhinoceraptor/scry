@@ -25,13 +25,6 @@ use crate::syntax::span::Span;
 use crate::types::{AttachPoint, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
 use signals::StopSignals;
 
-/// How long a run lasts unless the user says otherwise.
-pub const DEFAULT_DURATION: Duration = Duration::from_secs(30);
-
-/// The longest run we allow, even when asked. Longer investigations can be
-/// split into several runs.
-pub const MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// The map memory a run may use unless the user raises it, in bytes.
 pub const DEFAULT_MAX_MAP_MEMORY: u64 = 64 << 20;
 
@@ -43,17 +36,20 @@ pub const DEFAULT_MAX_EVENTS: u64 = 10_000;
 /// each event, so this bounds how late output appears.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Runs `compiled` until `limits.duration` passes or a signal (SIGINT,
-/// SIGTERM or SIGHUP) asks it to stop, then reports each map's contents.
+/// How long to wait for a signal at a time when nothing else is due.
+const IDLE_WAIT: Duration = Duration::from_secs(3600);
+
+/// Runs `compiled` until `limits.duration` passes (if set), `exit()`, an
+/// event limit, or a signal (SIGINT, SIGTERM or SIGHUP) asks it to stop,
+/// then reports each map's contents.
 ///
 /// The probes are detached before the maps are read, so the results are a
 /// consistent snapshot. They are also detached if this returns early or the
 /// process dies, because the kernel ties them to our file descriptors.
 pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) -> Result<()> {
     ensure!(
-        !limits.duration.is_zero() && limits.duration <= MAX_DURATION,
-        "the time limit must be between 1s and {}s",
-        MAX_DURATION.as_secs()
+        limits.duration != Some(Duration::ZERO),
+        "the time limit can't be zero"
     );
     let cpus = nr_cpus().map_err(|(path, err)| anyhow::anyhow!("can't read {path}: {err}"))?;
     let estimated_map_memory = check_map_memory(compiled, limits, cpus.get())?;
@@ -106,7 +102,11 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         malformed: 0,
     };
     let started = Instant::now();
-    let deadline = started + limits.duration;
+    let deadline = limits.duration.map(|d| started + d);
+    // With nothing attached, no intervals and no time limit, nothing could
+    // happen after BEGIN.
+    let idle =
+        compiled.object.programs.is_empty() && compiled.intervals.is_empty() && deadline.is_none();
     // When each `interval` block runs next.
     let mut next_runs: Vec<Instant> = compiled
         .intervals
@@ -116,13 +116,17 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     let begin = session.run_userspace(&compiled.begin, emit)?;
     let reason = match begin {
         Some(reason) => reason,
+        None if idle => StopReason::NothingToTrace,
         None => 'run: loop {
             let now = Instant::now();
-            let remaining = deadline.saturating_duration_since(now);
-            if remaining.is_zero() {
-                break StopReason::TimeLimit;
+            let mut wait = IDLE_WAIT;
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    break StopReason::TimeLimit;
+                }
+                wait = remaining;
             }
-            let mut wait = remaining;
             if ring.is_some() {
                 wait = wait.min(POLL_INTERVAL);
             }
@@ -573,7 +577,7 @@ mod tests {
 
     fn limits(duration: Duration) -> Limits {
         Limits {
-            duration,
+            duration: Some(duration),
             map_entries: DEFAULT_MAP_ENTRIES,
             max_map_memory: DEFAULT_MAX_MAP_MEMORY,
             max_events: DEFAULT_MAX_EVENTS,
@@ -606,19 +610,17 @@ mod tests {
     }
 
     #[test]
-    fn refuses_durations_outside_the_limits() {
+    fn refuses_a_zero_time_limit() {
         let compiled = compile_with(
             "tracepoint:a:b { @ = count(); }",
             &EveryTracepoint,
             DEFAULT_MAP_ENTRIES,
         );
-        for duration in [Duration::ZERO, MAX_DURATION + Duration::from_secs(1)] {
-            let err = run(&compiled, &limits(duration), &mut |_| {
-                panic!("nothing should run")
-            })
-            .unwrap_err();
-            assert!(err.to_string().contains("time limit"), "{err}");
-        }
+        let err = run(&compiled, &limits(Duration::ZERO), &mut |_| {
+            panic!("nothing should run")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("time limit"), "{err}");
     }
 
     // Runs `compiled` for a moment while a thread named "syscaller" makes
@@ -1169,6 +1171,33 @@ mod tests {
             panic!()
         };
         assert!(switched > 10, "{switched}");
+    }
+
+    // Needs root. Without a time limit, a run with nothing to wait for
+    // stops after BEGIN, and one with an interval runs until exit().
+    #[test]
+    #[ignore]
+    fn runs_without_a_time_limit() {
+        let unlimited = Limits {
+            duration: None,
+            ..limits(Duration::from_secs(1))
+        };
+        let run_messages = |text: &str| {
+            let compiled = compile_with(text, &LocalTarget, DEFAULT_MAP_ENTRIES);
+            let mut messages = Vec::new();
+            run(&compiled, &unlimited, &mut |m| messages.push(m)).unwrap();
+            messages
+        };
+        let messages = run_messages("BEGIN { printf(\"hi\\n\"); }");
+        assert_eq!(*finished(&messages).0, StopReason::NothingToTrace);
+        assert_eq!(printfs(&messages).len(), 1);
+
+        let messages = run_messages(
+            "tracepoint:raw_syscalls:sys_enter { @n = count(); } interval:ms:200 { exit(); }",
+        );
+        let (reason, elapsed, _) = finished(&messages);
+        assert_eq!(*reason, StopReason::Exit);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 
     // Needs root. Reads char[16] and int arguments: when a thread is switched

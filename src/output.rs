@@ -157,10 +157,13 @@ impl<'a> Output<'a> {
             }
         }
         let limits = &report.limits;
+        let time = match limits.duration {
+            Some(duration) => format!("stop after {}", format_duration(duration)),
+            None => "no time limit".to_string(),
+        };
         writeln!(
             self.out,
-            "limits: stop after {} or {} printf and print events, {} entries per map, {} of map memory",
-            format_duration(limits.duration),
+            "limits: {time}, {} printf and print events, {} entries per map, {} of map memory",
             limits.max_events,
             limits.map_entries,
             format_bytes(limits.max_map_memory),
@@ -177,12 +180,12 @@ impl<'a> Output<'a> {
     fn human_message(&mut self, message: &Message) -> io::Result<()> {
         match message {
             Message::Started { probes, limits, .. } => {
+                let stopping = match limits.duration {
+                    Some(duration) => format!(" Stopping after {}.", format_duration(duration)),
+                    None => String::new(),
+                };
                 if probes.is_empty() {
-                    return writeln!(
-                        self.status,
-                        "No probes to attach. Stopping after {} or on Ctrl-C.",
-                        format_duration(limits.duration),
-                    );
+                    return writeln!(self.status, "No probes to attach.{stopping}");
                 }
                 let list = if probes.len() <= 3 {
                     format!(": {}", probes.join(", "))
@@ -192,9 +195,8 @@ impl<'a> Output<'a> {
                 let plural = if probes.len() == 1 { "" } else { "s" };
                 writeln!(
                     self.status,
-                    "Attached {} probe{plural}{list}. Stopping after {} or on Ctrl-C.",
+                    "Attached {} probe{plural}{list}.{stopping}",
                     probes.len(),
-                    format_duration(limits.duration),
                 )
             }
             Message::Printf { format, args } => match self.render_printf(*format, args) {
@@ -216,6 +218,7 @@ impl<'a> Output<'a> {
                 }
                 let why = match reason {
                     StopReason::TimeLimit => "the time limit was reached".to_string(),
+                    StopReason::NothingToTrace => "no probes or intervals to wait for".to_string(),
                     StopReason::Signal { name } if name == "SIGINT" => "Ctrl-C".to_string(),
                     StopReason::Signal { name } => format!("received {name}"),
                     StopReason::Exit => "the script called exit()".to_string(),
@@ -332,6 +335,7 @@ impl Output<'_> {
             } => {
                 let (reason, signal) = match reason {
                     StopReason::TimeLimit => ("time_limit", None),
+                    StopReason::NothingToTrace => ("nothing_to_trace", None),
                     StopReason::Signal { name } => ("signal", Some(name)),
                     StopReason::Exit => ("exit", None),
                     StopReason::EventLimit => ("event_limit", None),
@@ -432,7 +436,7 @@ fn power_of_two(p: u32) -> String {
 
 fn json_limits(limits: &Limits) -> Json {
     json!({
-        "duration_ms": limits.duration.as_millis() as u64,
+        "duration_ms": limits.duration.map(|d| d.as_millis() as u64),
         "map_entries": limits.map_entries,
         "max_map_memory": limits.max_map_memory,
         "max_events": limits.max_events,
@@ -546,7 +550,7 @@ mod tests {
 
     fn limits() -> Limits {
         Limits {
-            duration: Duration::from_secs(30),
+            duration: Some(Duration::from_secs(30)),
             map_entries: 4096,
             max_map_memory: 64 << 20,
             max_events: 10_000,
@@ -680,9 +684,51 @@ mod tests {
         assert_eq!(out, "@[bash]: 12\n@[sshd]: 340\n\n");
         assert_eq!(
             status,
-            "Attached 1 probe: tracepoint:raw_syscalls:sys_enter. Stopping after 30s or on Ctrl-C.\n\
+            "Attached 1 probe: tracepoint:raw_syscalls:sys_enter. Stopping after 30s.\n\
              Stopped after 4.2s (Ctrl-C).\n"
         );
+    }
+
+    #[test]
+    fn says_nothing_about_stopping_without_a_time_limit() {
+        let Message::Started {
+            version,
+            probes,
+            maps,
+            formats,
+            estimated_map_memory,
+            ..
+        } = started()
+        else {
+            unreachable!()
+        };
+        let unlimited = |probes: Vec<String>| Message::Started {
+            version,
+            probes,
+            maps: maps.clone(),
+            formats: formats.clone(),
+            limits: Limits {
+                duration: None,
+                ..limits()
+            },
+            estimated_map_memory,
+        };
+        let (_, status) = render(
+            Format::Human,
+            &[
+                unlimited(probes),
+                unlimited(Vec::new()),
+                finished(StopReason::NothingToTrace),
+            ],
+        );
+        assert_eq!(
+            status,
+            "Attached 1 probe: tracepoint:raw_syscalls:sys_enter.\n\
+             No probes to attach.\n\
+             Stopped after 4.2s (no probes or intervals to wait for).\n"
+        );
+        let (out, _) = render(Format::Json, &[unlimited(Vec::new())]);
+        assert!(out.contains(r#""duration_ms":null"#), "{out}");
     }
 
     #[test]

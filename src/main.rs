@@ -10,7 +10,7 @@ use creeprs::codegen::lower::{Compiled, DEFAULT_MAP_ENTRIES, compile};
 use creeprs::input::{ScriptInput, read_script};
 use creeprs::output::{CheckReport, Format, Output};
 use creeprs::protocol::{Limits, MapMeta};
-use creeprs::runtime::{self, DEFAULT_MAX_EVENTS, MAX_DURATION, MapMemoryLimit, VerifierRejected};
+use creeprs::runtime::{self, DEFAULT_MAX_EVENTS, MapMemoryLimit, VerifierRejected};
 use creeprs::syntax::diagnostic::{Code, ScriptError};
 use creeprs::syntax::parser::parse;
 use creeprs::syntax::span::Source;
@@ -27,7 +27,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a script until its time limit or Ctrl-C, then print its maps
+    /// Run a script until it is stopped, then print its maps
     Run(CommonArgs),
     /// Check a script and show what it would trace. Loads and attaches nothing
     Check(CommonArgs),
@@ -59,9 +59,10 @@ struct ScriptArgs {
 // test checks that they match the library's defaults.
 #[derive(Args)]
 struct LimitArgs {
-    /// Stop after this long, such as 30s, 5m or 1h (at most 24h)
-    #[arg(long, value_name = "TIME", default_value = "30s", value_parser = parse_duration)]
-    duration: Duration,
+    /// Stop after this long, such as 30s, 5m or 1h. With no time limit, a
+    /// run stops on Ctrl-C, exit() or --max-events
+    #[arg(long, value_name = "TIME", value_parser = parse_duration)]
+    duration: Option<Duration>,
     /// How many keys each map can hold. Memory for them is reserved up front
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAP_ENTRIES,
           value_parser = clap::value_parser!(u32).range(1..=1 << 24))]
@@ -242,12 +243,6 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
     if duration.is_zero() {
         return Err("the time limit can't be zero".to_string());
     }
-    if duration > MAX_DURATION {
-        return Err(
-            "the time limit can be at most 24h; split longer investigations into several runs"
-                .to_string(),
-        );
-    }
     Ok(duration)
 }
 
@@ -276,7 +271,7 @@ fn parse_size(text: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
-    use creeprs::runtime::{DEFAULT_DURATION, DEFAULT_MAX_MAP_MEMORY};
+    use creeprs::runtime::DEFAULT_MAX_MAP_MEMORY;
 
     use super::*;
 
@@ -286,8 +281,7 @@ mod tests {
         assert_eq!(parse_duration("45"), Ok(Duration::from_secs(45)));
         assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
         assert_eq!(parse_duration("5m"), Ok(Duration::from_secs(300)));
-        assert_eq!(parse_duration("24h"), Ok(MAX_DURATION));
-        assert!(parse_duration("25h").unwrap_err().contains("at most 24h"));
+        assert_eq!(parse_duration("48h"), Ok(Duration::from_secs(48 * 3600)));
         assert!(parse_duration("0s").unwrap_err().contains("zero"));
         assert!(
             parse_duration("1d")
@@ -314,7 +308,7 @@ mod tests {
         let Command::Check(args) = cli.command else {
             unreachable!()
         };
-        assert_eq!(args.limits.duration, DEFAULT_DURATION);
+        assert_eq!(args.limits.duration, None);
         assert_eq!(args.limits.max_map_memory, DEFAULT_MAX_MAP_MEMORY);
         assert_eq!(args.limits.map_entries, DEFAULT_MAP_ENTRIES);
         assert_eq!(args.limits.max_events, DEFAULT_MAX_EVENTS);

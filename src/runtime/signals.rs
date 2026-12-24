@@ -52,7 +52,7 @@ impl StopSignals {
             let remaining = deadline.saturating_duration_since(Instant::now());
             // `as _` rather than naming the field types: musl is changing
             // `time_t` to 64 bits, and the libc crate deprecates the name
-            // there. A run lasts at most a day, so the value fits either way.
+            // there. Waits are at most an hour, so the value fits either way.
             // SAFETY: timespec is plain integers, so all zeroes is valid.
             let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
             ts.tv_sec = remaining.as_secs() as _;
