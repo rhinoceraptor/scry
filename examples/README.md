@@ -34,6 +34,9 @@ are printed when it stops. Scripts that print each event stop after
 | `tcp-states` | TCP state changes, and new outgoing connections |
 | `open-processes` | Opens per process, forgetting processes as they exit (`delete`) |
 | `variables` | Read sizes in KiB, using scratch variables and `/=` |
+| `files-read` | Bytes read, by process and file name (`fexit`, struct members) |
+| `tcp-sends` | TCP send sizes, and failed sends by error (`kprobe`, `kretprobe`) |
+| `vfs-calls` | Calls to each `vfs_*` kernel function (a kprobe wildcard) |
 
 A few things to know:
 

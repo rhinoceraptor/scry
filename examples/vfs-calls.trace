@@ -1,0 +1,5 @@
+// Calls to each vfs_* kernel function, by process.
+
+kprobe:vfs_* {
+    @[probe, comm] = count();
+}

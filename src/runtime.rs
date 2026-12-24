@@ -1120,7 +1120,7 @@ mod tests {
 
     // The scripts in examples/, built into the test binary so the root tests
     // can load them inside a VM that has no copy of the source.
-    const EXAMPLES: [(&str, &str); 16] = [
+    const EXAMPLES: [(&str, &str); 19] = [
         ("block-io", include_str!("../examples/block-io.trace")),
         (
             "context-switches",
@@ -1131,6 +1131,7 @@ mod tests {
             "failed-opens",
             include_str!("../examples/failed-opens.trace"),
         ),
+        ("files-read", include_str!("../examples/files-read.trace")),
         ("open-calls", include_str!("../examples/open-calls.trace")),
         (
             "open-processes",
@@ -1152,8 +1153,10 @@ mod tests {
             "syscalls-per-second",
             include_str!("../examples/syscalls-per-second.trace"),
         ),
+        ("tcp-sends", include_str!("../examples/tcp-sends.trace")),
         ("tcp-states", include_str!("../examples/tcp-states.trace")),
         ("variables", include_str!("../examples/variables.trace")),
+        ("vfs-calls", include_str!("../examples/vfs-calls.trace")),
         ("write-stats", include_str!("../examples/write-stats.trace")),
     ];
 

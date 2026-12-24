@@ -1,0 +1,9 @@
+// How much each process asks TCP to send, and which sends fail and why.
+
+kprobe:tcp_sendmsg {
+    @bytes[comm] = hist(args.size);
+}
+
+kretprobe:tcp_sendmsg /retval < 0/ {
+    @errors[comm, -retval] = count();
+}

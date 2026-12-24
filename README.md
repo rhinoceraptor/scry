@@ -29,7 +29,7 @@ The project is young, and its name is a placeholder.
 |---|---|
 | `run` | Runs a script until Ctrl-C, `exit()`, `--duration` or another limit, then prints its maps |
 | `check` | Compiles a script against the host's kernel and shows what a run would do: probes, maps, limits, memory and a plan hash. Loads nothing |
-| `probes [PATTERN] [-v]` | Lists the host's tracepoints, such as `creeprs probes 'syscalls:*open*' -v`, with their arguments |
+| `probes [PATTERN] [-v]` | Lists the host's tracepoints and kernel functions, such as `creeprs probes 'syscalls:*open*' -v` or `creeprs probes 'fexit:vfs_read' -v`, with their arguments |
 | `doctor` | Checks whether a host can be traced: kernel, privileges, tracefs, BTF, lockdown |
 
 A script comes from `-e 'SCRIPT'`, a file, or stdin. Every command takes
@@ -39,7 +39,8 @@ object per line.
 ## Requirements
 
 - Linux 5.8 or later on x86_64 or aarch64, with BTF
-  (`/sys/kernel/btf/vmlinux`) for the kernel function probes to come.
+  (`/sys/kernel/btf/vmlinux`) to read kernel functions' arguments. `fentry`
+  and `fexit` probes need 6.0 or later on aarch64.
 - Root, or `CAP_BPF` and `CAP_PERFMON`, on the traced host. Over SSH: a root
   login, or `sudo` that works without a password.
 - For remote runs, the same architecture on both ends.

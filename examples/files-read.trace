@@ -1,0 +1,6 @@
+// Bytes read, by process and the name of the file, from the kernel's
+// struct file. fexit sees the arguments as well as the return value.
+
+fexit:vfs_read /retval > 0/ {
+    @bytes[comm, str(args.file->f_path.dentry->d_name.name)] = sum(retval);
+}

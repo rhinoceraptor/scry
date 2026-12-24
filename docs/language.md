@@ -22,6 +22,9 @@ starting with `#!` is ignored, so scripts can be made executable.
 | Probe | Fires |
 |---|---|
 | `tracepoint:CATEGORY:NAME` | When the kernel passes that tracepoint. `creeprs probes` lists them |
+| `kprobe:FUNCTION` | When a kernel function is called |
+| `kretprobe:FUNCTION` | When a kernel function returns |
+| `fentry:FUNCTION`, `fexit:FUNCTION` | The same, through a BPF trampoline: cheaper, and `fexit` sees the arguments as well as the return value |
 | `BEGIN` | Once, before the other probes start |
 | `END` | Once, after they stop |
 | `interval:s:N`, `interval:ms:N` | Every N seconds or milliseconds, from 10ms to 24 hours. Also written `interval:5s` |
@@ -35,8 +38,9 @@ tracepoint:sched:sched_process_fork, tracepoint:sched:sched_process_exit {
 ```
 
 A tracepoint can use the wildcards `*` and `?` in its category or name:
-`tracepoint:syscalls:sys_enter_open*` attaches to every match. A script may
-attach to 100 probes unless `--max-probes` allows more.
+`tracepoint:syscalls:sys_enter_open*` attaches to every match, and so can a
+kernel function: `kprobe:vfs_*`. A script may attach to 100 probes unless
+`--max-probes` allows more. The probes in one block must all be of one kind.
 
 `BEGIN`, `END` and `interval` blocks run in creeprs itself rather than in
 the kernel, so they can't read anything about a traced event: no `pid`,
@@ -74,6 +78,7 @@ There are two types: 64-bit integers, signed or unsigned, and strings.
 | `tid` | Its thread ID |
 | `comm` | Its name, up to 15 characters |
 | `probe` | The probe that fired, such as `tracepoint:sched:sched_switch`, or `BEGIN` |
+| `retval` | The return value, in `kretprobe` and `fexit` blocks |
 
 `pid` and `tid` are as the kernel's initial PID namespace sees them, which
 differs from the IDs inside a container.
@@ -87,13 +92,53 @@ signedness. `char` arrays, such as `args.comm`, are strings.
 When a block has several tracepoints, a field must be at the same place with
 the same type in all of them.
 
+### Kernel functions
+
+Kernel function probes read their types from the kernel's BTF
+(`/sys/kernel/btf/vmlinux`), so `args` and `retval` are typed as the
+kernel declares them. `creeprs probes -v 'fexit:vfs_read'` lists them.
+
+| Probe | `args.NAME` | `retval` |
+|---|---|---|
+| `kprobe` | The first six arguments (eight on aarch64), from registers | |
+| `kretprobe` | | Yes |
+| `fentry` | Every argument | |
+| `fexit` | Every argument | Yes |
+
+A kretprobe can't see the arguments, because the registers that held them
+are reused by the time the function returns; `fexit` can.
+
+`fentry` and `fexit` need Linux 6.0 or later on aarch64. Each function they
+trace gets its own program, so a wildcard loads one program per match.
+`creeprs doctor` says whether they are available.
+
+### Kernel structs
+
+A pointer from a kernel function, or a struct reached through one, can be
+followed to its members with `->` or `.` (either follows a pointer):
+
+```
+fentry:vfs_open {
+    @opens[comm, str(args.path->dentry->d_name.name)] = count();
+}
+```
+
+- Integer and enum members keep their size and signedness. Pointers are
+  addresses, which can be compared with 0 or passed to `str()`.
+- `char` arrays are strings.
+- Each pointer is read with `bpf_probe_read_kernel`, so a NULL pointer along
+  the way gives 0 rather than an error.
+- Member offsets come from the traced host's own BTF, since creeprs compiles
+  on that host.
+- Bitfields aren't supported yet.
+
 ### `str()`
 
 `str(ptr)` reads a NUL-terminated string from a pointer argument, up to 64
 bytes; `str(ptr, n)` reads up to `n` bytes, at most 256. Pointers from
 `syscalls:*` tracepoints are read as user memory, and others as kernel
-memory. A string read when a system call starts can come back empty if its
-page hasn't been touched yet.
+memory, as are pointers from kernel functions. A string read when a system
+call starts can come back empty if its page hasn't been touched yet.
 
 ### Operators
 
