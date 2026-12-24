@@ -784,6 +784,7 @@ impl Lower<'_> {
                     });
                     done += size;
                 }
+                self.truncate_at_nul(off, *len);
             }
             TypedExprKind::ReadStr { ptr, user } => {
                 self.expr(ptr)?;
@@ -816,6 +817,61 @@ impl Lower<'_> {
             other => unreachable!("{other:?} isn't a string"),
         }
         Ok(())
+    }
+
+    // Zeroes the bytes after the first NUL of the `len`-byte string at `off`
+    // in scratch, a multiple of 8. Kernels copy `char[N]` fields whole, so
+    // bytes past the NUL can hold anything, and in a key they would split
+    // one string into several entries that print the same.
+    //
+    // There are no loops: in each 8-byte word, `(w - 0x01..01) & !w &
+    // 0x80..80` has its lowest set bit in the first zero byte, and every
+    // word after that one is zeroed.
+    fn truncate_at_nul(&mut self, off: i16, len: u32) {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const HIGHS: u64 = 0x8080_8080_8080_8080;
+        let (word, zeros, temp, seen) = (Reg::R0, Reg::R1, Reg::R2, Reg::R3);
+        self.mov(seen, Operand::Imm(0));
+        for at in (0..len as i16).step_by(8) {
+            let at = off + at;
+            let (next, clear) = (self.b.label(), self.b.label());
+            self.b.jump_if(JmpOp::Ne, seen, Operand::Imm(0), clear);
+            self.b.emit(Insn::Load {
+                size: Size::U64,
+                dst: word,
+                src: Reg::R7,
+                off: at,
+            });
+            self.mov(zeros, Operand::Reg(word));
+            self.load_const(temp, ONES);
+            self.alu(AluOp::Sub, zeros, Operand::Reg(temp));
+            self.mov(temp, Operand::Reg(word));
+            self.alu(AluOp::Xor, temp, Operand::Imm(-1));
+            self.alu(AluOp::And, zeros, Operand::Reg(temp));
+            self.load_const(temp, HIGHS);
+            self.alu(AluOp::And, zeros, Operand::Reg(temp));
+            self.b.jump_if(JmpOp::Eq, zeros, Operand::Imm(0), next);
+            // Keep the bytes up to the zero byte: isolate its bit, then make
+            // a mask of every bit below and including it. For the last byte
+            // the shift overflows to 0, and 0 - 1 keeps the whole word.
+            self.mov(temp, Operand::Reg(zeros));
+            self.b.emit(Insn::Neg64 { dst: temp });
+            self.alu(AluOp::And, zeros, Operand::Reg(temp));
+            self.alu(AluOp::Lsh, zeros, Operand::Imm(1));
+            self.alu(AluOp::Sub, zeros, Operand::Imm(1));
+            self.alu(AluOp::And, word, Operand::Reg(zeros));
+            self.store_u64(Reg::R7, at, word);
+            self.mov(seen, Operand::Imm(1));
+            self.b.jump(next);
+            self.b.bind(clear);
+            self.b.emit(Insn::StoreImm {
+                size: Size::U64,
+                dst: Reg::R7,
+                off: at,
+                imm: 0,
+            });
+            self.b.bind(next);
+        }
     }
 
     // Evaluates an integer expression into r0.
@@ -1304,6 +1360,18 @@ mod tests {
         assert!(listing.contains("*(u64 *)(r7 + 40) = 0"), "{listing}");
         assert!(listing.contains("r0 = *(u64 *)(r7 + 40)"), "{listing}");
         assert!(listing.contains("r0 = *(u64 *)(r7 + 24)"), "{listing}");
+    }
+
+    #[test]
+    fn truncates_char_arrays_at_the_nul() {
+        let compiled = compile_ok("tracepoint:a:b { @[args.name] = count(); }");
+        let listing = listing(&compiled.object.programs[0]);
+        // `char name[13]` takes two words, each checked for a zero byte.
+        assert_eq!(
+            listing.matches("0x8080808080808080").count(),
+            2,
+            "{listing}"
+        );
     }
 
     #[test]

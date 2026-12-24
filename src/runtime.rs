@@ -988,6 +988,53 @@ mod tests {
         assert_eq!(prints, 2, "{messages:?}");
     }
 
+    // Needs root. `block_rq_issue` copies its `char rwbs[8]` whole, leaving
+    // whatever was in the trace buffer after the NUL. Those bytes must not
+    // reach the key, or one kind of request shows up as several entries that
+    // print the same. Skips if the tracepoint is missing.
+    #[test]
+    #[ignore]
+    fn ignores_bytes_after_the_nul_in_char_arrays() {
+        if !std::path::Path::new("/sys/kernel/tracing/events/block/block_rq_issue").exists() {
+            eprintln!("skipped: no block:block_rq_issue");
+            return;
+        }
+        let compiled = compile_with(
+            // sched_switch's next_comm overlaps the bytes after rwbs in the
+            // per-CPU trace buffer, so attaching it leaves names there.
+            "tracepoint:block:block_rq_issue { @[args.rwbs] = count(); }
+             tracepoint:sched:sched_switch { @switches = count(); }",
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let writer = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(50));
+            // /tmp may be a tmpfs, so write somewhere on disk.
+            let path = "/var/tmp/creeprs-block-test";
+            for _ in 0..5 {
+                let status = std::process::Command::new("dd")
+                    .args(["if=/dev/zero", &format!("of={path}"), "bs=64k", "count=8"])
+                    .args(["oflag=direct,sync", "status=none"])
+                    .status();
+                if status.is_err() {
+                    break;
+                }
+            }
+            let _ = std::fs::remove_file(path);
+        });
+        let messages = run_briefly(&compiled);
+        writer.join().unwrap();
+        let keys: Vec<&Vec<Value>> = snapshots(&messages)
+            .first()
+            .map(|s| s.entries.iter().map(|e| &e.key).collect())
+            .unwrap_or_default();
+        assert!(!keys.is_empty(), "no block requests seen: {messages:?}");
+        let mut unique = keys.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), keys.len(), "{keys:?}");
+    }
+
     // Needs root. Reads char[16] and int arguments: when a thread is switched
     // out, `prev_comm` and `prev_pid` describe the current thread.
     #[test]
