@@ -1,0 +1,800 @@
+//! Reading kernel types from BTF, such as `/sys/kernel/btf/vmlinux`.
+//!
+//! The type checker uses this to find a kernel function's parameters and
+//! return type, and the offsets of struct members. Offsets are read from
+//! the BTF of the machine being traced and written into the program as
+//! constants, so no CO-RE relocations are needed.
+//!
+//! The format: a header, a type section and a string section. Each type is
+//! a 12-byte record followed by data that depends on its kind. Type IDs
+//! count from 1 in the order the types appear; 0 means `void`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::OnceLock;
+
+/// Where the running kernel describes its own types.
+pub const VMLINUX: &str = "/sys/kernel/btf/vmlinux";
+
+const MAGIC: u16 = 0xeb9f;
+const HEADER_LEN: usize = 24;
+/// Nesting of anonymous structs and unions, typedefs and modifiers that a
+/// lookup follows before it gives up. Real kernels stay far below this.
+const MAX_DEPTH: usize = 32;
+
+/// A type's ID in a [`Btf`]. 0 is `void`.
+pub type TypeId = u32;
+
+/// Kernel types read from BTF.
+pub struct Btf {
+    strings: Vec<u8>,
+    // Index 0 is `void`, so a type's ID is its index.
+    types: Vec<Kind>,
+    members: Vec<Member>,
+    params: Vec<Param>,
+    functions: OnceLock<HashMap<String, TypeId>>,
+}
+
+/// What a type is. Names are offsets into the string section; read them
+/// with [`Btf::name`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Void,
+    Int {
+        name: u32,
+        size: u32,
+        signed: bool,
+        /// A bool or char, as BTF marks them.
+        bool: bool,
+    },
+    Ptr {
+        to: TypeId,
+    },
+    Array {
+        elem: TypeId,
+        len: u32,
+    },
+    Struct(Composite),
+    Union(Composite),
+    Enum {
+        name: u32,
+        size: u32,
+        signed: bool,
+    },
+    /// A struct or union declared but not defined here.
+    Fwd {
+        name: u32,
+        union: bool,
+    },
+    Typedef {
+        name: u32,
+        to: TypeId,
+    },
+    /// `const`, `volatile`, `restrict`, or a type tag: the same type for
+    /// reading.
+    Modifier {
+        to: TypeId,
+        what: &'static str,
+    },
+    Func {
+        name: u32,
+        proto: TypeId,
+    },
+    FuncProto {
+        ret: TypeId,
+        params: (u32, u32),
+    },
+    Float {
+        name: u32,
+        size: u32,
+    },
+    /// Variables, data sections and declaration tags: not needed here.
+    Other,
+}
+
+/// A struct or union: its name, size in bytes, and a range of
+/// [`Btf::members`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Composite {
+    pub name: u32,
+    pub size: u32,
+    members: (u32, u32),
+}
+
+/// A member of a struct or union.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    /// 0 for an anonymous struct or union member.
+    pub name: u32,
+    pub ty: TypeId,
+    pub bit_offset: u32,
+    /// Non-zero for a bitfield.
+    pub bitfield_size: u32,
+}
+
+/// A function parameter. Its name is 0 when the BTF doesn't give one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Param {
+    pub name: u32,
+    pub ty: TypeId,
+}
+
+/// A kernel function's signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    pub params: Vec<(String, TypeId)>,
+    /// 0 for `void`.
+    pub ret: TypeId,
+}
+
+/// A member found by [`Btf::member`], with its offset from the start of the
+/// outer struct, through any anonymous structs and unions in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoundMember {
+    pub ty: TypeId,
+    pub bit_offset: u32,
+    pub bitfield_size: u32,
+}
+
+impl fmt::Debug for Btf {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Btf {{ {} types }}", self.types.len())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtfError(String);
+
+impl fmt::Display for BtfError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BtfError {}
+
+fn error(message: impl Into<String>) -> BtfError {
+    BtfError(message.into())
+}
+
+// Reads little pieces of a byte slice, failing rather than panicking on
+// truncated data.
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Reader<'_> {
+    fn u32(&mut self) -> Result<u32, BtfError> {
+        let bytes = self
+            .data
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| error("the type section ends in the middle of a type"))?;
+        self.pos += 4;
+        Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
+    }
+}
+
+impl Btf {
+    /// Reads the running kernel's types.
+    pub fn vmlinux() -> Result<Btf, BtfError> {
+        let data =
+            std::fs::read(VMLINUX).map_err(|err| error(format!("can't read {VMLINUX}: {err}")))?;
+        Btf::parse(&data)
+    }
+
+    /// Parses BTF in this machine's byte order.
+    pub fn parse(data: &[u8]) -> Result<Btf, BtfError> {
+        let field = |at: usize, len: usize| {
+            data.get(at..at + len)
+                .ok_or_else(|| error("the BTF header is cut short"))
+        };
+        let magic = u16::from_ne_bytes(field(0, 2)?.try_into().unwrap());
+        if magic != MAGIC {
+            return Err(error(if magic == MAGIC.swap_bytes() {
+                "the BTF is in the other byte order"
+            } else {
+                "this isn't BTF"
+            }));
+        }
+        let word = |at| Ok::<u32, BtfError>(u32::from_ne_bytes(field(at, 4)?.try_into().unwrap()));
+        let header_len = word(4)? as usize;
+        if header_len < HEADER_LEN {
+            return Err(error("the BTF header is too short"));
+        }
+        let section = |off: u32, len: u32| {
+            let start = header_len
+                .checked_add(off as usize)
+                .ok_or_else(|| error("a BTF section is out of bounds"))?;
+            data.get(start..start.saturating_add(len as usize))
+                .filter(|s| s.len() == len as usize)
+                .ok_or_else(|| error("a BTF section is out of bounds"))
+        };
+        let type_section = section(word(8)?, word(12)?)?;
+        let strings = section(word(16)?, word(20)?)?.to_vec();
+
+        let mut btf = Btf {
+            strings,
+            types: vec![Kind::Void],
+            members: Vec::new(),
+            params: Vec::new(),
+            functions: OnceLock::new(),
+        };
+        let mut reader = Reader {
+            data: type_section,
+            pos: 0,
+        };
+        while reader.pos < type_section.len() {
+            let kind = btf.read_type(&mut reader)?;
+            btf.types.push(kind);
+        }
+        Ok(btf)
+    }
+
+    fn read_type(&mut self, r: &mut Reader) -> Result<Kind, BtfError> {
+        let name = r.u32()?;
+        let info = r.u32()?;
+        let size_or_type = r.u32()?;
+        let vlen = info & 0xffff;
+        let kind_flag = info >> 31 != 0;
+        Ok(match (info >> 24) & 0x1f {
+            1 => {
+                let encoding = r.u32()? >> 24;
+                Kind::Int {
+                    name,
+                    size: size_or_type,
+                    signed: encoding & 1 != 0,
+                    bool: encoding & 4 != 0,
+                }
+            }
+            2 => Kind::Ptr { to: size_or_type },
+            3 => {
+                let elem = r.u32()?;
+                let _index = r.u32()?;
+                let len = r.u32()?;
+                Kind::Array { elem, len }
+            }
+            kind @ (4 | 5) => {
+                let start = self.members.len() as u32;
+                for _ in 0..vlen {
+                    let name = r.u32()?;
+                    let ty = r.u32()?;
+                    let offset = r.u32()?;
+                    let (bit_offset, bitfield_size) = if kind_flag {
+                        (offset & 0xff_ffff, offset >> 24)
+                    } else {
+                        (offset, 0)
+                    };
+                    self.members.push(Member {
+                        name,
+                        ty,
+                        bit_offset,
+                        bitfield_size,
+                    });
+                }
+                let composite = Composite {
+                    name,
+                    size: size_or_type,
+                    members: (start, self.members.len() as u32),
+                };
+                if kind == 4 {
+                    Kind::Struct(composite)
+                } else {
+                    Kind::Union(composite)
+                }
+            }
+            kind @ (6 | 19) => {
+                // The values aren't needed, only the size.
+                let words = if kind == 6 { 2 } else { 3 };
+                for _ in 0..vlen * words {
+                    r.u32()?;
+                }
+                Kind::Enum {
+                    name,
+                    size: size_or_type,
+                    signed: kind_flag,
+                }
+            }
+            7 => Kind::Fwd {
+                name,
+                union: kind_flag,
+            },
+            8 => Kind::Typedef {
+                name,
+                to: size_or_type,
+            },
+            9 => Kind::Modifier {
+                to: size_or_type,
+                what: "volatile",
+            },
+            10 => Kind::Modifier {
+                to: size_or_type,
+                what: "const",
+            },
+            11 => Kind::Modifier {
+                to: size_or_type,
+                what: "restrict",
+            },
+            12 => Kind::Func {
+                name,
+                proto: size_or_type,
+            },
+            13 => {
+                let start = self.params.len() as u32;
+                for _ in 0..vlen {
+                    let name = r.u32()?;
+                    let ty = r.u32()?;
+                    self.params.push(Param { name, ty });
+                }
+                Kind::FuncProto {
+                    ret: size_or_type,
+                    params: (start, self.params.len() as u32),
+                }
+            }
+            14 => {
+                r.u32()?;
+                Kind::Other
+            }
+            15 => {
+                for _ in 0..vlen * 3 {
+                    r.u32()?;
+                }
+                Kind::Other
+            }
+            16 => Kind::Float {
+                name,
+                size: size_or_type,
+            },
+            17 => {
+                r.u32()?;
+                Kind::Other
+            }
+            18 => Kind::Modifier {
+                to: size_or_type,
+                what: "type tag",
+            },
+            other => return Err(error(format!("unknown BTF kind {other}"))),
+        })
+    }
+
+    /// How many types there are, `void` included.
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
+
+    /// Whether there are no types but `void`.
+    pub fn is_empty(&self) -> bool {
+        self.types.len() <= 1
+    }
+
+    /// The type with this ID. Unknown IDs read as `void`.
+    pub fn kind(&self, id: TypeId) -> &Kind {
+        self.types.get(id as usize).unwrap_or(&Kind::Void)
+    }
+
+    /// The string at `offset` in the string section, or "" if it is out of
+    /// bounds or not UTF-8.
+    pub fn name(&self, offset: u32) -> &str {
+        let Some(rest) = self.strings.get(offset as usize..) else {
+            return "";
+        };
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        std::str::from_utf8(&rest[..end]).unwrap_or("")
+    }
+
+    /// The members of a struct or union.
+    pub fn members(&self, composite: &Composite) -> &[Member] {
+        let (start, end) = composite.members;
+        self.members
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
+    }
+
+    /// Follows typedefs and modifiers to the type they name.
+    pub fn resolve(&self, mut id: TypeId) -> TypeId {
+        for _ in 0..MAX_DEPTH {
+            match self.kind(id) {
+                Kind::Typedef { to, .. } | Kind::Modifier { to, .. } => id = *to,
+                _ => return id,
+            }
+        }
+        id
+    }
+
+    /// The size of a value of this type in bytes, if it has one.
+    pub fn size(&self, id: TypeId) -> Option<u32> {
+        match self.kind(self.resolve(id)) {
+            Kind::Int { size, .. } | Kind::Enum { size, .. } | Kind::Float { size, .. } => {
+                Some(*size)
+            }
+            Kind::Ptr { .. } => Some(8),
+            Kind::Struct(c) | Kind::Union(c) => Some(c.size),
+            Kind::Array { elem, len } => self.size(*elem)?.checked_mul(*len),
+            _ => None,
+        }
+    }
+
+    /// The names of the functions described, in no particular order.
+    pub fn function_names(&self) -> impl Iterator<Item = &str> {
+        self.function_index().keys().map(String::as_str)
+    }
+
+    fn function_index(&self) -> &HashMap<String, TypeId> {
+        self.functions.get_or_init(|| {
+            let mut index = HashMap::new();
+            for (id, kind) in self.types.iter().enumerate() {
+                if let Kind::Func { name, .. } = kind {
+                    // A name can appear twice (static functions in two
+                    // files); the first is kept.
+                    index
+                        .entry(self.name(*name).to_string())
+                        .or_insert(id as TypeId);
+                }
+            }
+            index
+        })
+    }
+
+    /// A function's parameters and return type.
+    pub fn function(&self, name: &str) -> Option<Signature> {
+        let id = *self.function_index().get(name)?;
+        let Kind::Func { proto, .. } = self.kind(id) else {
+            return None;
+        };
+        let Kind::FuncProto { ret, params } = self.kind(*proto) else {
+            return None;
+        };
+        let params = self
+            .params
+            .get(params.0 as usize..params.1 as usize)
+            .unwrap_or(&[])
+            .iter()
+            // A trailing `...` is a parameter of type 0.
+            .filter(|p| p.ty != 0)
+            .map(|p| (self.name(p.name).to_string(), p.ty))
+            .collect();
+        Some(Signature { params, ret: *ret })
+    }
+
+    /// Finds the member `name` of the struct or union `id`, looking inside
+    /// anonymous members too, as C does.
+    pub fn member(&self, id: TypeId, name: &str) -> Option<FoundMember> {
+        self.member_at(id, name, 0)
+    }
+
+    fn member_at(&self, id: TypeId, name: &str, depth: usize) -> Option<FoundMember> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let (Kind::Struct(composite) | Kind::Union(composite)) = self.kind(self.resolve(id)) else {
+            return None;
+        };
+        for member in self.members(composite) {
+            if member.name == 0 {
+                if let Some(found) = self.member_at(member.ty, name, depth + 1) {
+                    return Some(FoundMember {
+                        bit_offset: found.bit_offset + member.bit_offset,
+                        ..found
+                    });
+                }
+            } else if self.name(member.name) == name {
+                return Some(FoundMember {
+                    ty: member.ty,
+                    bit_offset: member.bit_offset,
+                    bitfield_size: member.bitfield_size,
+                });
+            }
+        }
+        None
+    }
+
+    /// The type as C would write it, such as `struct file *` or
+    /// `unsigned char[16]`.
+    pub fn describe(&self, id: TypeId) -> String {
+        self.describe_at(id, 0)
+    }
+
+    fn describe_at(&self, id: TypeId, depth: usize) -> String {
+        if depth > MAX_DEPTH {
+            return "...".to_string();
+        }
+        let named = |prefix: &str, name: u32| {
+            let name = self.name(name);
+            if name.is_empty() {
+                format!("{prefix} (anonymous)")
+            } else {
+                format!("{prefix} {name}")
+            }
+        };
+        match self.kind(id) {
+            Kind::Void => "void".to_string(),
+            Kind::Int { name, .. } | Kind::Float { name, .. } | Kind::Typedef { name, .. } => {
+                self.name(*name).to_string()
+            }
+            Kind::Ptr { to } => {
+                let inner = self.describe_at(*to, depth + 1);
+                if inner.ends_with('*') {
+                    format!("{inner}*")
+                } else {
+                    format!("{inner} *")
+                }
+            }
+            Kind::Array { elem, len } => format!("{}[{len}]", self.describe_at(*elem, depth + 1)),
+            Kind::Struct(c) => named("struct", c.name),
+            Kind::Union(c) => named("union", c.name),
+            Kind::Enum { name, .. } => named("enum", *name),
+            Kind::Fwd { name, union } => named(if *union { "union" } else { "struct" }, *name),
+            Kind::Modifier { to, what } => match *what {
+                "const" | "volatile" => format!("{what} {}", self.describe_at(*to, depth + 1)),
+                _ => self.describe_at(*to, depth + 1),
+            },
+            Kind::Func { name, .. } => self.name(*name).to_string(),
+            Kind::FuncProto { .. } => "function".to_string(),
+            Kind::Other => "?".to_string(),
+        }
+    }
+}
+
+/// Writes BTF, for tests: a target with a handful of made-up kernel types.
+#[cfg(test)]
+pub mod builder {
+    use super::TypeId;
+
+    #[derive(Default)]
+    pub struct Builder {
+        types: Vec<u8>,
+        strings: Vec<u8>,
+        count: u32,
+    }
+
+    impl Builder {
+        pub fn new() -> Builder {
+            Builder {
+                strings: vec![0],
+                ..Builder::default()
+            }
+        }
+
+        fn string(&mut self, s: &str) -> u32 {
+            if s.is_empty() {
+                return 0;
+            }
+            let at = self.strings.len() as u32;
+            self.strings.extend_from_slice(s.as_bytes());
+            self.strings.push(0);
+            at
+        }
+
+        fn record(
+            &mut self,
+            name: &str,
+            kind: u32,
+            vlen: u32,
+            kind_flag: bool,
+            size_or_type: u32,
+        ) -> TypeId {
+            let name = self.string(name);
+            let info = (kind << 24) | vlen | if kind_flag { 1 << 31 } else { 0 };
+            for word in [name, info, size_or_type] {
+                self.types.extend_from_slice(&word.to_ne_bytes());
+            }
+            self.count += 1;
+            self.count
+        }
+
+        fn word(&mut self, word: u32) {
+            self.types.extend_from_slice(&word.to_ne_bytes());
+        }
+
+        pub fn int(&mut self, name: &str, size: u32, signed: bool) -> TypeId {
+            let id = self.record(name, 1, 0, false, size);
+            self.word(((signed as u32) << 24) | (size * 8));
+            id
+        }
+
+        pub fn ptr(&mut self, to: TypeId) -> TypeId {
+            self.record("", 2, 0, false, to)
+        }
+
+        pub fn array(&mut self, elem: TypeId, len: u32) -> TypeId {
+            let id = self.record("", 3, 0, false, 0);
+            self.word(elem);
+            self.word(elem);
+            self.word(len);
+            id
+        }
+
+        pub fn typedef(&mut self, name: &str, to: TypeId) -> TypeId {
+            self.record(name, 8, 0, false, to)
+        }
+
+        pub fn constant(&mut self, to: TypeId) -> TypeId {
+            self.record("", 10, 0, false, to)
+        }
+
+        /// A struct, or a union if `union`. Members are (name, type, bit
+        /// offset, bitfield size).
+        pub fn composite(
+            &mut self,
+            name: &str,
+            size: u32,
+            union: bool,
+            members: &[(&str, TypeId, u32, u32)],
+        ) -> TypeId {
+            let bitfields = members.iter().any(|m| m.3 != 0);
+            let id = self.record(
+                name,
+                if union { 5 } else { 4 },
+                members.len() as u32,
+                bitfields,
+                size,
+            );
+            for &(name, ty, offset, bits) in members {
+                let name = self.string(name);
+                self.word(name);
+                self.word(ty);
+                self.word(if bitfields {
+                    (bits << 24) | offset
+                } else {
+                    offset
+                });
+            }
+            id
+        }
+
+        /// Reserves an ID for a struct defined later, so structs can point
+        /// at each other: returns a forward declaration's ID.
+        pub fn fwd(&mut self, name: &str) -> TypeId {
+            self.record(name, 7, 0, false, 0)
+        }
+
+        pub fn enumeration(&mut self, name: &str, size: u32) -> TypeId {
+            let id = self.record(name, 6, 1, false, size);
+            let value = self.string("VALUE");
+            self.word(value);
+            self.word(1);
+            id
+        }
+
+        /// A function with these parameters and return type.
+        pub fn function(&mut self, name: &str, params: &[(&str, TypeId)], ret: TypeId) -> TypeId {
+            let proto = self.record("", 13, params.len() as u32, false, ret);
+            for &(name, ty) in params {
+                let name = self.string(name);
+                self.word(name);
+                self.word(ty);
+            }
+            self.record(name, 12, 1, false, proto)
+        }
+
+        pub fn build(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            for word in [0xeb9f_u16 as u32 | (1 << 16), 24] {
+                out.extend_from_slice(&word.to_ne_bytes());
+            }
+            let type_len = self.types.len() as u32;
+            for word in [0, type_len, type_len, self.strings.len() as u32] {
+                out.extend_from_slice(&word.to_ne_bytes());
+            }
+            out.extend_from_slice(&self.types);
+            out.extend_from_slice(&self.strings);
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::builder::Builder;
+    use super::*;
+
+    fn sample() -> (Btf, TypeId, TypeId) {
+        let mut b = Builder::new();
+        let int = b.int("int", 4, true);
+        let uint = b.int("unsigned int", 4, false);
+        let char = b.int("char", 1, true);
+        let ulong = b.int("long unsigned int", 8, false);
+        let size_t = b.typedef("size_t", ulong);
+        let comm = b.array(char, 16);
+        // struct task { int pid; union { unsigned int a; unsigned int b; };
+        //               char comm[16]; unsigned int flag:1; struct task *parent; }
+        let task_fwd = b.fwd("task");
+        let anon = b.composite("", 4, true, &[("a", uint, 0, 0), ("b", uint, 0, 0)]);
+        let parent = b.ptr(task_fwd);
+        let task = b.composite(
+            "task",
+            40,
+            false,
+            &[
+                ("pid", int, 0, 0),
+                ("", anon, 32, 0),
+                ("comm", comm, 64, 0),
+                ("flag", uint, 192, 1),
+                ("parent", parent, 256, 0),
+            ],
+        );
+        let const_task = b.constant(task);
+        let task_ptr = b.ptr(const_task);
+        b.function("do_thing", &[("t", task_ptr), ("len", size_t)], int);
+        b.function("noop", &[], 0);
+        (Btf::parse(&b.build()).unwrap(), task, task_ptr)
+    }
+
+    #[test]
+    fn reads_functions() {
+        let (btf, _, task_ptr) = sample();
+        let sig = btf.function("do_thing").unwrap();
+        assert_eq!(sig.params.len(), 2);
+        assert_eq!(sig.params[0], ("t".to_string(), task_ptr));
+        assert_eq!(btf.describe(sig.params[0].1), "const struct task *");
+        assert_eq!(btf.describe(sig.params[1].1), "size_t");
+        assert_eq!(btf.size(sig.params[1].1), Some(8));
+        assert_eq!(btf.describe(sig.ret), "int");
+        let noop = btf.function("noop").unwrap();
+        assert!(noop.params.is_empty());
+        assert_eq!(noop.ret, 0);
+        assert_eq!(btf.function("missing"), None);
+        let mut names: Vec<&str> = btf.function_names().collect();
+        names.sort();
+        assert_eq!(names, ["do_thing", "noop"]);
+    }
+
+    #[test]
+    fn finds_members() {
+        let (btf, task, task_ptr) = sample();
+        let pid = btf.member(task, "pid").unwrap();
+        assert_eq!((pid.bit_offset, btf.describe(pid.ty).as_str()), (0, "int"));
+        // Inside the anonymous union.
+        let b = btf.member(task, "b").unwrap();
+        assert_eq!(b.bit_offset, 32);
+        let comm = btf.member(task, "comm").unwrap();
+        assert_eq!(btf.describe(comm.ty), "char[16]");
+        assert_eq!(btf.size(comm.ty), Some(16));
+        let flag = btf.member(task, "flag").unwrap();
+        assert_eq!((flag.bit_offset, flag.bitfield_size), (192, 1));
+        assert_eq!(btf.member(task, "nope"), None);
+        // Through the const pointer's target.
+        let Kind::Ptr { to } = btf.kind(task_ptr) else {
+            panic!()
+        };
+        assert_eq!(btf.resolve(*to), task);
+        assert!(btf.member(*to, "parent").is_some());
+        assert_eq!(btf.size(task), Some(40));
+    }
+
+    #[test]
+    fn refuses_bad_data() {
+        assert!(Btf::parse(b"").is_err());
+        assert!(Btf::parse(&[0u8; 24]).unwrap_err().0.contains("isn't BTF"));
+        let mut b = Builder::new();
+        b.int("int", 4, true);
+        let mut data = b.build();
+        data.truncate(data.len() - 8);
+        assert!(Btf::parse(&data).is_err());
+        let mut swapped = b.build();
+        swapped[..2].copy_from_slice(&MAGIC.swap_bytes().to_ne_bytes());
+        assert!(Btf::parse(&swapped).unwrap_err().0.contains("byte order"));
+    }
+
+    #[test]
+    fn reads_this_kernel() {
+        // World-readable on most kernels, but not in the nix build sandbox.
+        let Ok(btf) = Btf::vmlinux() else {
+            return;
+        };
+        assert!(btf.len() > 1000);
+        let sig = btf
+            .function("vfs_read")
+            .expect("vfs_read is in every kernel");
+        let names: Vec<&str> = sig.params.iter().map(|p| p.0.as_str()).collect();
+        assert_eq!(names, ["file", "buf", "count", "pos"]);
+        assert_eq!(btf.describe(sig.params[0].1), "struct file *");
+        assert_eq!(btf.describe(sig.ret), "ssize_t");
+        let Kind::Ptr { to } = btf.kind(sig.params[0].1) else {
+            panic!()
+        };
+        let path = btf.member(*to, "f_path").unwrap();
+        assert!(btf.describe(path.ty).ends_with("struct path"));
+        assert!(btf.member(path.ty, "dentry").is_some());
+    }
+}
