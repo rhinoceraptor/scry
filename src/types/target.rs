@@ -36,6 +36,14 @@ pub trait Target {
         Err("this target has no BTF".to_string())
     }
 
+    /// The file a uprobe names, as a path, and its functions. See
+    /// [`crate::symbols::find_binary`].
+    fn user_functions(&self, name: &str) -> Result<(PathBuf, crate::symbols::SymbolTable), String> {
+        let path = crate::symbols::find_binary(name)?;
+        let table = crate::symbols::SymbolTable::read(&path)?;
+        Ok((path, table))
+    }
+
     /// The kernel functions that can be traced, in name order, or why they
     /// can't be listed.
     fn kernel_functions(&self) -> Result<Vec<String>, String> {

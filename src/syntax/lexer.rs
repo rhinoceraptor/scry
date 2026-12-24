@@ -257,6 +257,18 @@ impl<'a> Lexer<'a> {
         while self.peek().is_some_and(is_probe_char) {
             self.pos += 1;
         }
+        // User probes name a file, so their names can have `/` in them, but
+        // only before the last part: `uprobe:/bin/bash:readline`. A `/`
+        // after a space still starts a predicate.
+        let kind = &self.text[start..self.pos];
+        if USER_PROBES
+            .iter()
+            .any(|k| kind.strip_prefix(k) == Some(":"))
+        {
+            while self.peek().is_some_and(|c| is_probe_char(c) || c == b'/') {
+                self.pos += 1;
+            }
+        }
         if self.pos == start {
             let c = self.text[start..].chars().next().unwrap_or_default();
             return Err(Diagnostic::new(
@@ -456,6 +468,9 @@ fn is_ident_continue(c: u8) -> bool {
 /// Characters allowed in a probe: identifiers plus `:` between parts, `*` and
 /// `?` for wildcards, `.` for names like `foo.isra.0`, and `+`/`-` for offsets
 /// like `+0x10`.
+// Probes whose second part is a file's path.
+const USER_PROBES: [&str; 3] = ["uprobe", "uretprobe", "usdt"];
+
 fn is_probe_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'*' | b'?' | b'+' | b'-')
 }
@@ -646,6 +661,11 @@ mod tests {
             probes("kprobe:vfs_*,kprobe:foo.isra.0+0x10 {"),
             ["kprobe:vfs_*", "kprobe:foo.isra.0+0x10"]
         );
+        assert_eq!(
+            probes("uprobe:/bin/bash:readline, uretprobe:libc:malloc /pid/"),
+            ["uprobe:/bin/bash:readline", "uretprobe:libc:malloc"]
+        );
+        assert_eq!(probes("kprobe:foo/pid/"), ["kprobe:foo"]);
         assert_eq!(probes("BEGIN{"), ["BEGIN"]);
         assert_eq!(probes("  // nothing\n"), Vec::<String>::new());
     }

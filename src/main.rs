@@ -78,7 +78,8 @@ struct ProbesArgs {
     /// What to list: CATEGORY:NAME with * and ? wildcards, such as
     /// 'syscalls:sys_enter_open*', or a word to find anywhere. Kernel
     /// functions too, as kprobes; 'kprobe:vfs_*' (or kretprobe:, fentry:,
-    /// fexit:) lists only them, and 'tracepoint:...' only tracepoints. All
+    /// fexit:) lists only them, and 'tracepoint:...' only tracepoints.
+    /// 'uprobe:BINARY:PATTERN' lists a program's or library's functions. All
     /// without one
     pattern: Option<String>,
     /// Show each probe's arguments and their types

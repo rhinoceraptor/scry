@@ -408,6 +408,7 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
         let result = match loaded {
             AyaProgram::TracePoint(p) => p.load(),
             AyaProgram::KProbe(p) => p.load(),
+            AyaProgram::UProbe(p) => p.load(),
             AyaProgram::FEntry(p) => p.load(
                 function.expect("one function"),
                 kernel_btf.as_ref().expect("read above"),
@@ -459,6 +460,17 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
                 }
                 (AyaProgram::KProbe(p), AttachPoint::Function { function, .. }) => {
                     p.attach(function, 0).with_context(failed)?;
+                }
+                (AyaProgram::UProbe(p), AttachPoint::User { binary, offset, .. }) => {
+                    // The checker found the offset, so what is attached is
+                    // what `check` showed.
+                    let at = aya::programs::uprobe::UProbeAttachLocation::AbsoluteOffset(*offset);
+                    p.attach(
+                        [at],
+                        binary,
+                        aya::programs::uprobe::UProbeScope::AllProcesses,
+                    )
+                    .with_context(failed)?;
                 }
                 (AyaProgram::FEntry(p), AttachPoint::Function { .. }) => {
                     p.attach().with_context(failed)?;
@@ -1513,6 +1525,63 @@ mod tests {
         assert_eq!(key, &[Value::Int(1)]);
         assert_eq!(calls, i128::from(reads));
         assert_eq!(value("@returns").1, i128::from(reads));
+    }
+
+    // What the uprobe test traces, in this test binary.
+    #[inline(never)]
+    #[unsafe(no_mangle)]
+    extern "C" fn creeprs_uprobe_target(n: u64, name: *const u8) -> u64 {
+        std::hint::black_box(name);
+        std::hint::black_box(n) * 2
+    }
+
+    // Needs root. A uprobe sees a function's arguments, reading strings
+    // from user memory, and a uretprobe its return value.
+    #[test]
+    #[ignore]
+    fn traces_user_functions() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let compiled = compile_with(
+            &format!(
+                "uprobe:{exe}:creeprs_uprobe_target /pid == {pid}/ {{ @calls[args.arg0, str(args.arg1)] = count(); }}
+                 uretprobe:{exe}:creeprs_uprobe_* /pid == {pid}/ {{ @returns[retval] = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            let target: extern "C" fn(u64, *const u8) -> u64 =
+                std::hint::black_box(creeprs_uprobe_target);
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..30 {
+                assert_eq!(target(21, c"hello uprobe".as_ptr().cast()), 42);
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let entry = |name: &str| {
+            let map = maps
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{messages:?}"));
+            assert_eq!(map.entries.len(), 1, "{map:?}");
+            (map.entries[0].key.clone(), map.entries[0].value.magnitude())
+        };
+        assert_eq!(
+            entry("@calls"),
+            (
+                vec![Value::Uint(21), Value::Str(b"hello uprobe".to_vec())],
+                30
+            )
+        );
+        assert_eq!(entry("@returns"), (vec![Value::Int(42)], 30));
     }
 
     // Needs root. fentry sees the arguments, and fexit sees them and the

@@ -17,6 +17,9 @@ pub const MAX_PROBES: usize = 20_000;
 /// kprobes.
 pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     let text = pattern.unwrap_or("");
+    if let Some((kind @ ("uprobe" | "uretprobe"), rest)) = text.split_once(':') {
+        return user_functions(kind, rest, with_args);
+    }
     let (kind, rest) = match text.split_once(':') {
         Some(("tracepoint", rest)) => (Some(None), rest),
         Some((kind, rest)) => match FunctionProbe::from_name(kind) {
@@ -108,6 +111,41 @@ fn kernel_functions(
         });
     }
     Ok(())
+}
+
+// `uprobe:BINARY:PATTERN`: the functions of a program or library.
+fn user_functions(kind: &str, text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
+    let (binary, pattern) = text.rsplit_once(':').unwrap_or((text, "*"));
+    let pattern = if pattern.contains(['*', '?']) {
+        pattern.to_string()
+    } else {
+        format!("*{pattern}*")
+    };
+    let (path, table) = LocalTarget.user_functions(binary)?;
+    let path = path.display();
+    let mut names: Vec<&str> = table
+        .functions()
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|name| glob(&pattern, name))
+        .collect();
+    names.sort_unstable();
+    names.truncate(MAX_PROBES);
+    let (args, retval) = crate::types::user_fields(kind == "uretprobe");
+    Ok(names
+        .into_iter()
+        .map(|name| ProbeInfo {
+            name: format!("{kind}:{path}:{name}"),
+            args: with_args.then(|| {
+                args.as_ref()
+                    .map(|a| a.iter().map(describe_field).collect())
+                    .unwrap_or_default()
+            }),
+            retval: with_args
+                .then(|| retval.as_ref().ok().map(describe_field))
+                .flatten(),
+        })
+        .collect())
 }
 
 // A tracepoint's arguments as a script sees them.

@@ -99,6 +99,15 @@ pub enum AttachPoint {
         probe: FunctionProbe,
         span: Span,
     },
+    /// `uprobe:BINARY:SYMBOL`, or `uretprobe:...` if `ret`: a function in a
+    /// program or library, at `offset` bytes into the file.
+    User {
+        binary: String,
+        symbol: String,
+        offset: u64,
+        ret: bool,
+        span: Span,
+    },
 }
 
 /// The ways to trace a kernel function.
@@ -156,13 +165,24 @@ impl AttachPoint {
             AttachPoint::Function {
                 function, probe, ..
             } => format!("{}:{function}", probe.name()),
+            AttachPoint::User {
+                binary,
+                symbol,
+                ret,
+                ..
+            } => format!(
+                "{}:{binary}:{symbol}",
+                if *ret { "uretprobe" } else { "uprobe" }
+            ),
         }
     }
 
     /// The probe in the script that this came from.
     pub fn span(&self) -> Span {
         match self {
-            AttachPoint::Tracepoint { span, .. } | AttachPoint::Function { span, .. } => *span,
+            AttachPoint::Tracepoint { span, .. }
+            | AttachPoint::Function { span, .. }
+            | AttachPoint::User { span, .. } => *span,
         }
     }
 
@@ -173,6 +193,8 @@ impl AttachPoint {
         match self {
             AttachPoint::Tracepoint { .. } => "tracepoint",
             AttachPoint::Function { probe, .. } => probe.name(),
+            AttachPoint::User { ret: false, .. } => "uprobe",
+            AttachPoint::User { ret: true, .. } => "uretprobe",
         }
     }
 }
@@ -445,7 +467,7 @@ const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 /// be told to read.
 pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
-const LATER_PROBES: [&str; 5] = ["uprobe", "uretprobe", "usdt", "profile", "hardware"];
+const LATER_PROBES: [&str; 3] = ["usdt", "profile", "hardware"];
 
 // The most argument slots a trampoline passes a program.
 const MAX_TRAMPOLINE_SLOTS: u32 = 12;
@@ -504,7 +526,7 @@ pub fn function_fields(
             })
         }
     };
-    let no_retval = || Err("only kretprobe and fexit blocks have `retval`".to_string());
+    let no_retval = || Err("only kretprobe, fexit and uretprobe blocks have `retval`".to_string());
     match kind {
         FunctionProbe::Kprobe => {
             let fields = sig
@@ -535,6 +557,36 @@ pub fn function_fields(
             (Ok(trampoline_fields), retval)
         }
     }
+}
+
+/// A user function's arguments and return value: registers, without types.
+pub fn user_fields(ret: bool) -> FunctionFields {
+    let register = |name: String, offset: u32, kind: FieldKind| Field {
+        name,
+        c_type: "u64, untyped".to_string(),
+        offset,
+        kind,
+        btf_type: None,
+        indirect: false,
+    };
+    if ret {
+        return (
+            Err("a uretprobe can't see the arguments, since the registers that held them are reused by then".to_string()),
+            Ok(register("retval".to_string(), crate::arch::RETVAL_OFFSET, FieldKind::Int { size: 8, signed: true })),
+        );
+    }
+    let fields = (0..crate::arch::REGISTER_ARGS)
+        .map(|i| {
+            let offset = crate::arch::arg_offset(i).expect("a register argument");
+            // A pointer, as far as `str()` is concerned, and a number
+            // otherwise.
+            register(format!("arg{i}"), offset, FieldKind::Pointer)
+        })
+        .collect();
+    (
+        Ok(fields),
+        Err("only kretprobe, fexit and uretprobe blocks have `retval`".to_string()),
+    )
 }
 
 // A value with a type from the kernel's BTF, and where it is.
@@ -873,8 +925,8 @@ struct ProbeArgs {
     what: String,
     // For notes that compare probes: "sched:sched_switch".
     label: String,
-    // A syscall tracepoint, whose pointers point to user memory.
-    syscalls: bool,
+    // A syscall tracepoint or a uprobe, whose pointers point to user memory.
+    user_memory: bool,
     fields: Result<Vec<Field>, String>,
     retval: Result<Field, String>,
 }
@@ -1038,6 +1090,9 @@ impl Checker<'_> {
         if let Some(function_probe) = FunctionProbe::from_name(kind) {
             return self.kprobe(probe, function_probe, attach);
         }
+        if kind == "uprobe" || kind == "uretprobe" {
+            return self.uprobe(probe, kind == "uretprobe", attach);
+        }
         if kind != "tracepoint" {
             let (code, message) = if LATER_PROBES.contains(&kind) {
                 (
@@ -1049,7 +1104,7 @@ impl Checker<'_> {
             };
             return Err(Diagnostic::new(code, probe.span, message)
                 .with_note(
-                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, interval, BEGIN and END probes",
+                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, interval, BEGIN and END probes",
                 ));
         }
 
@@ -1145,7 +1200,7 @@ impl Checker<'_> {
         self.probes.push(ProbeArgs {
             what: format!("tracepoint `{category}:{name}`"),
             label: format!("{category}:{name}"),
-            syscalls: category == "syscalls",
+            user_memory: category == "syscalls",
             fields,
             retval: Err("tracepoints have no return value".to_string()),
         });
@@ -1225,6 +1280,100 @@ impl Checker<'_> {
         Ok(())
     }
 
+    // `uprobe:BINARY:SYMBOL` and `uretprobe:BINARY:SYMBOL`, where SYMBOL
+    // may have wildcards. User programs have no BTF, so the arguments are
+    // the registers that carry them, as 64-bit values.
+    fn uprobe(
+        &mut self,
+        probe: &ast::Probe,
+        ret: bool,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let kind = &probe.parts[0];
+        let invalid = |note: &str| {
+            Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid {kind}"),
+            )
+            .with_note(note.to_string())
+        };
+        let [_, binary, symbol] = probe.parts.as_slice() else {
+            return Err(invalid(&format!(
+                "a {kind} looks like {kind}:/bin/bash:readline or {kind}:libc:malloc"
+            )));
+        };
+        if symbol.is_empty()
+            || !symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'*' | b'?'))
+        {
+            return Err(invalid(
+                "symbol names only use letters, digits, `_`, `.` and `$`",
+            ));
+        }
+        let (path, table) = self.target.user_functions(binary).map_err(|reason| {
+            Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("can't use `{binary}` for {kind} `{spec}`: {reason}"),
+            )
+        })?;
+        let Some(path) = path.to_str().map(str::to_string) else {
+            return Err(invalid("the file's path must be UTF-8"));
+        };
+        let matches: Vec<&crate::symbols::Function> = if symbol.contains(['*', '?']) {
+            table
+                .functions()
+                .iter()
+                .filter(|f| pattern::glob(symbol, &f.name))
+                .collect()
+        } else {
+            table.function(symbol).into_iter().collect()
+        };
+        if matches.is_empty() {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("{path} has no function matching `{symbol}`"),
+            )
+            .with_note("its symbol table may have been stripped; `creeprs probes 'uprobe:PATH:*'` lists what it has"));
+        }
+        for function in matches {
+            let Some(offset) = table.file_offset(function.address) else {
+                return Err(Diagnostic::new(
+                    Code::ProbeNotFound,
+                    probe.span,
+                    format!(
+                        "`{}` in {path} isn't in a part of the file that is loaded",
+                        function.name
+                    ),
+                ));
+            };
+            let point = AttachPoint::User {
+                binary: path.clone(),
+                symbol: function.name.clone(),
+                offset,
+                ret,
+                span: probe.span,
+            };
+            if attach.contains(&point) {
+                continue;
+            }
+            let (fields, retval) = user_fields(ret);
+            self.probes.push(ProbeArgs {
+                what: format!("{kind} `{}`", function.name),
+                label: point.name(),
+                user_memory: true,
+                fields,
+                retval,
+            });
+            attach.push(point);
+        }
+        Ok(())
+    }
+
     // Adds one kernel function, with its arguments (at entry) or return
     // value (at return), from its BTF signature.
     fn kernel_function(
@@ -1266,7 +1415,7 @@ impl Checker<'_> {
         self.probes.push(ProbeArgs {
             what: point.name().replacen(':', " `", 1) + "`",
             label: point.name(),
-            syscalls: false,
+            user_memory: false,
             fields,
             retval,
         });
@@ -1904,10 +2053,10 @@ impl Checker<'_> {
             }
         }
         let (field, _) = found.expect("a kernel block has at least one probe");
-        let syscalls = self.probes.iter().filter(|p| p.syscalls).count();
-        let user = if syscalls == self.probes.len() {
+        let user = self.probes.iter().filter(|p| p.user_memory).count();
+        let user = if user == self.probes.len() {
             Some(true)
-        } else if syscalls == 0 {
+        } else if user == 0 {
             Some(false)
         } else {
             None
@@ -1975,19 +2124,35 @@ impl Checker<'_> {
                 Type::Str { len },
             ));
         }
-        let ExprKind::Field { base, field, .. } = &ptr.kind else {
-            return Err(unsupported(
-                ptr.span,
-                "`str()` only reads pointer arguments such as `args.filename` so far",
-            ));
+        let (found, user, field) = match &ptr.kind {
+            ExprKind::Field { base, field, .. } => {
+                let (found, user) = self.arg(base, field, ptr.span)?;
+                (found, user, format!("args.{field}"))
+            }
+            ExprKind::Ident(name) if name == "retval" => {
+                let found = self.retval_field(ptr.span)?;
+                let user = self.probes.iter().all(|p| p.user_memory).then_some(true);
+                // A uretprobe's retval is an integer to scripts, but may
+                // be a pointer.
+                let found = Field {
+                    kind: FieldKind::Pointer,
+                    ..found
+                };
+                (found, user, "retval".to_string())
+            }
+            _ => {
+                return Err(unsupported(
+                    ptr.span,
+                    "`str()` only reads pointer arguments such as `args.filename` so far",
+                ));
+            }
         };
-        let (found, user) = self.arg(base, field, ptr.span)?;
         if found.kind != FieldKind::Pointer {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
                 ptr.span,
                 format!(
-                    "`str()` needs a pointer, but `args.{field}` is `{}`",
+                    "`str()` needs a pointer, but `{field}` is `{}`",
                     found.c_type
                 ),
             ));
@@ -2755,6 +2920,24 @@ mod tests {
             }
             Ok(&self.btf)
         }
+
+        fn user_functions(
+            &self,
+            name: &str,
+        ) -> Result<(std::path::PathBuf, crate::symbols::SymbolTable), String> {
+            match name {
+                "/bin/fake" | "fake" => Ok((
+                    "/bin/fake".into(),
+                    crate::symbols::SymbolTable::fake(&[
+                        ("main", 0x401000),
+                        ("readline", 0x402000),
+                        ("read_history", 0x403000),
+                        ("elsewhere", 0x900000),
+                    ]),
+                )),
+                _ => Err(format!("can't open {name}: No such file or directory")),
+            }
+        }
     }
 
     fn check_with(text: &str, target: &FakeTarget) -> Result<Checked, Diagnostic> {
@@ -2856,7 +3039,7 @@ mod tests {
             (
                 "kprobe:vfs_read { @[retval] = count(); }",
                 Code::Unsupported,
-                "kprobe `vfs_read` has no `retval`: only kretprobe and fexit blocks have `retval`",
+                "kprobe `vfs_read` has no `retval`: only kretprobe, fexit and uretprobe blocks have `retval`",
             ),
             (
                 "kretprobe:do_exit { @[retval] = count(); }",
@@ -3029,7 +3212,8 @@ mod tests {
         );
         let err = check_err("fentry:vfs_read { @[retval] = count(); }");
         assert!(
-            err.message.contains("only kretprobe and fexit blocks"),
+            err.message
+                .contains("only kretprobe, fexit and uretprobe blocks"),
             "{}",
             err.message
         );
@@ -3044,6 +3228,91 @@ mod tests {
         assert!(script.blocks.iter().all(|b| b.attach.len() == 1));
         let script = check_ok("kprobe:vfs_* { @[comm] = count(); }");
         assert_eq!(script.blocks.len(), 1);
+    }
+
+    #[test]
+    fn types_user_function_arguments() {
+        let script = check_ok("uprobe:fake:readline { @[args.arg1, str(args.arg0)] = count(); }");
+        assert_eq!(
+            script.blocks[0].attach,
+            [AttachPoint::User {
+                binary: "/bin/fake".to_string(),
+                symbol: "readline".to_string(),
+                offset: 0x2000,
+                ret: false,
+                span: Span::new(0, 20),
+            }]
+        );
+        let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+            panic!()
+        };
+        assert_eq!(
+            keys[0].kind,
+            TypedExprKind::Arg {
+                offset: crate::arch::arg_offset(1).unwrap(),
+                size: 8
+            }
+        );
+        assert_eq!(keys[0].ty, Type::U64);
+        assert!(matches!(
+            keys[1].kind,
+            TypedExprKind::ReadStr { user: true, .. }
+        ));
+        // A wildcard matches each function.
+        let script = check_ok("uretprobe:/bin/fake:read* { @[probe, retval] = count(); }");
+        let names: Vec<String> = script.blocks.iter().map(|b| b.attach[0].name()).collect();
+        assert_eq!(
+            names,
+            [
+                "uretprobe:/bin/fake:readline",
+                "uretprobe:/bin/fake:read_history"
+            ]
+        );
+        let script = check_ok("uretprobe:fake:readline { @[str(retval)] = count(); }");
+        assert!(matches!(
+            first_key(&script).kind,
+            TypedExprKind::ReadStr { user: true, .. }
+        ));
+    }
+
+    #[test]
+    fn explains_what_user_probes_cant_see() {
+        for (text, code, message) in [
+            (
+                "uprobe:fake:nope { @ = count(); }",
+                Code::ProbeNotFound,
+                "/bin/fake has no function matching `nope`",
+            ),
+            (
+                "uprobe:nothing:main { @ = count(); }",
+                Code::ProbeNotFound,
+                "can't use `nothing`",
+            ),
+            (
+                "uprobe:fake { @ = count(); }",
+                Code::InvalidProbe,
+                "`uprobe:fake` isn't a valid uprobe",
+            ),
+            (
+                "uprobe:fake:elsewhere { @ = count(); }",
+                Code::ProbeNotFound,
+                "`elsewhere` in /bin/fake isn't in a part of the file that is loaded",
+            ),
+            (
+                "uretprobe:fake:main { @[args.arg0] = count(); }",
+                Code::ProbeUnverified,
+                "can't read the arguments of uretprobe `main`",
+            ),
+            (
+                "uprobe:fake:main { @[retval] = count(); }",
+                Code::Unsupported,
+                "uprobe `main` has no `retval`",
+            ),
+        ] {
+            let err = check_err(text);
+            assert_eq!(err.code, code, "{text}: {}", err.message);
+            assert!(err.message.starts_with(message), "{text}: {}", err.message);
+        }
     }
 
     #[test]
