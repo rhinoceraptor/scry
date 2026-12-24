@@ -474,6 +474,9 @@ pub enum TypedStmt {
     },
     /// `print(@map)`: print the map now. Userspace only, for now.
     Print { map: MapId, span: Span },
+    /// `print(open(NAME))`: print pair `pair`'s open starts, with their
+    /// ages. Userspace only.
+    PrintOpen { pair: usize, span: Span },
     /// `clear(@map)`: remove every entry. Userspace only, for now.
     Clear { map: MapId, span: Span },
 }
@@ -1430,7 +1433,10 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                     handler.stmts = inner.stmts;
                 }
             }
-            TypedStmt::Exit { .. } | TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {}
+            TypedStmt::Exit { .. }
+            | TypedStmt::Print { .. }
+            | TypedStmt::PrintOpen { .. }
+            | TypedStmt::Clear { .. } => {}
         }
     }
 }
@@ -2977,6 +2983,12 @@ impl Checker<'_> {
                 format!("`{action}()` takes one map, as in `{action}(@name)`"),
             ));
         };
+        if let ExprKind::Call { name, args } = &arg.kind
+            && name == "open"
+            && action == "print"
+        {
+            return self.print_open(args, span);
+        }
         let ExprKind::Map { name, keys } = &arg.kind else {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
@@ -3011,6 +3023,37 @@ impl Checker<'_> {
         } else {
             TypedStmt::Clear { map, span }
         })
+    }
+
+    // `print(open(NAME))`: the starts of a pair with no end yet.
+    fn print_open(&mut self, args: &[ast::Expr], span: Span) -> Result<TypedStmt, Diagnostic> {
+        let [
+            ast::Expr {
+                kind: ExprKind::Ident(name),
+                span: name_span,
+            },
+        ] = args
+        else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                "`open()` takes a pair's name, as in `open(read)`",
+            ));
+        };
+        let Some(pair) = self.pairs.iter().position(|p| &p.decl.name == name) else {
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                *name_span,
+                format!("there is no pair called `{name}`"),
+            ));
+        };
+        if !self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "`print()` can only be used in BEGIN, END and interval blocks so far",
+            ));
+        }
+        Ok(TypedStmt::PrintOpen { pair, span })
     }
 
     // `delete(@map[keys])`.
@@ -4529,6 +4572,13 @@ mod tests {
             "pair x = tracepoint:sched:sched_wakeup[args.comm] -> tracepoint:sched:sched_switch[args.next_comm]",
         );
         assert_eq!(script.pairs[0].key, [Type::Str { len: 16 }]);
+        let script = check_ok(
+            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read interval:s:5 { print(open(x)); }",
+        );
+        assert!(matches!(
+            script.blocks.last().unwrap().stmts[..],
+            [TypedStmt::PrintOpen { pair: 0, .. }]
+        ));
         for (text, code, message) in [
             (
                 "pair x = kprobe:a -> kprobe:b",
@@ -4584,6 +4634,16 @@ mod tests {
                 "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read x:end { $a = 1; } x:end { @ = sum($a); }",
                 Code::UnsetVariable,
                 "`$a`",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read END { print(open(y)); }",
+                Code::UnknownName,
+                "no pair called `y`",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read kprobe:vfs_write { print(open(x)); }",
+                Code::Unsupported,
+                "BEGIN, END and interval",
             ),
         ] {
             let err = check_err(text);

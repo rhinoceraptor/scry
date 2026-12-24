@@ -437,6 +437,7 @@ impl<'a> Output<'a> {
                     value_text(v)
                 }
                 Aggregate::Avg { average, .. } => value_text(average),
+                Aggregate::Age(ns) => format!("open for {}", format_age(*ns)),
                 Aggregate::Hist(buckets) => {
                     writeln!(self.out, "{name}:")?;
                     self.out.write_all(histogram(buckets).as_bytes())?;
@@ -558,6 +559,7 @@ fn json_entry(entry: &MapEntry) -> Json {
         Aggregate::Min(v) => json!({ "key": key, "min": json_value(v) }),
         Aggregate::Max(v) => json!({ "key": key, "max": json_value(v) }),
         Aggregate::Value(v) => json!({ "key": key, "value": json_value(v) }),
+        Aggregate::Age(ns) => json!({ "key": key, "age_ns": ns }),
         Aggregate::Avg { average, count } => {
             json!({ "key": key, "avg": json_value(average), "count": count })
         }
@@ -781,8 +783,27 @@ fn format_elapsed(elapsed: Duration) -> String {
     format!("{:.1}s", elapsed.as_secs_f64())
 }
 
+// An age in the largest unit that keeps it readable: `850us`, `12.3ms`,
+// `4.0s`, `2m30s`.
+fn format_age(ns: u64) -> String {
+    match ns {
+        0..1_000_000 => format!("{}us", ns / 1_000),
+        1_000_000..1_000_000_000 => format!("{:.1}ms", ns as f64 / 1e6),
+        1_000_000_000..60_000_000_000 => format!("{:.1}s", ns as f64 / 1e9),
+        _ => format!("{}m{}s", ns / 60_000_000_000, ns / 1_000_000_000 % 60),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn formats_ages() {
+        assert_eq!(super::format_age(850_000), "850us");
+        assert_eq!(super::format_age(12_345_678), "12.3ms");
+        assert_eq!(super::format_age(4_000_000_000), "4.0s");
+        assert_eq!(super::format_age(150_000_000_000), "2m30s");
+    }
+
     use super::*;
     use crate::protocol::Process;
     use crate::syntax::diagnostic::Code;

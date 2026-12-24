@@ -29,6 +29,7 @@ starting with `#!` is ignored, so scripts can be made executable.
 | `uretprobe:FILE:FUNCTION` | When it returns |
 | `usdt:FILE:PROVIDER:NAME` | When a program passes a USDT probe it declares. `usdt:FILE:NAME` matches any provider |
 | `profile:hz:N` | N times a second on every CPU, at most 1000. Also `profile:ms:N`, `profile:us:N`, `profile:s:N` and `profile:99hz` |
+| `NAME:end` | When pair `NAME` ends: see [Pairs](#pairs) |
 | `BEGIN` | Once, before the other probes start |
 | `END` | Once, after they stop |
 | `interval:s:N`, `interval:ms:N` | Every N seconds or milliseconds, from 10ms to 24 hours. Also written `interval:5s` |
@@ -322,6 +323,70 @@ never came back. Maps hold only integers so far. Reading and assigning
 aren't one step, so `@n[k] = @n[k] + 1` on two CPUs at once can lose an
 update; `count()` never does. A map's key can't read another map, and
 `BEGIN`, `END` and `interval` blocks can't read or assign maps yet.
+
+## Pairs
+
+A pair is the time between two probes, matched by a key. It replaces the
+start-time map of the pattern above:
+
+```
+pair read[tid] = tracepoint:syscalls:sys_enter_read -> tracepoint:syscalls:sys_exit_read
+
+read:end {
+    @us[comm] = hist(read.ns / 1000);
+}
+```
+
+`pair NAME[KEY] = START -> END` declares it. The key is evaluated at each
+probe on its own, in that probe's context, and an end is matched with the
+start that had the same key. Work that moves between threads needs a key
+other than `tid`. When the two probes need different expressions, each gets
+its own key instead:
+
+```
+pair req = kprobe:start_request[args.req] -> kprobe:finish_request[args.rq]
+```
+
+`NAME:end` blocks run each time the pair ends, with `NAME.ns`, the
+nanoseconds since its start. A pair can have any number of them, each with
+its own predicate. Other builtins, `args` and `retval` are the end probe's.
+
+`with { NAME = expr, ... }` keeps values from the start, which the end
+blocks read as `PAIR.NAME`:
+
+```
+pair read[tid] = tracepoint:syscalls:sys_enter_read with { fd = args.fd }
+    -> tracepoint:syscalls:sys_exit_read
+
+read:end /read.ns > 100000000/ {
+    printf("%s: fd %d took %d ms\n", comm, read.fd, read.ns / 1000000);
+}
+```
+
+A pair can keep up to 8 values, all integers so far, and a script can have
+up to 16 pairs.
+
+`print(open(NAME))` in a `BEGIN`, `END` or `interval` block lists the
+starts with no end yet, by key, with how long ago each started: the place
+to look when something seems stuck.
+
+```
+interval:s:5 { print(open(read)); }
+```
+
+Nothing is lost silently. When the run stops, creeprs prints, for each
+pair, the starts still open, the ends with no start, the starts that came
+again before their end, and the starts the full map couldn't keep:
+
+- A key that starts again before it ends replaces the earlier start, and
+  is counted. Recursion therefore times the innermost call's end against
+  the latest start, which is wrong; nesting isn't supported yet.
+- Open starts are kept until they end, however old: the oldest may be the
+  hung operations you are looking for. A full map refuses new starts and
+  counts them; `--map-entries` makes it larger.
+- Some keys aren't unique. Block requests matched by `(args.dev,
+  args.sector)` are a good illustration, but flush requests carry no
+  meaningful sector, and a request completed in parts ends more than once.
 
 ## Actions
 

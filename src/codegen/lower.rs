@@ -638,7 +638,10 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
             TypedStmt::Printf { args, .. } => exprs.extend(args),
             TypedStmt::Let { value, .. } => exprs.push(value),
             TypedStmt::Delete { keys, .. } => exprs.extend(keys),
-            TypedStmt::Exit { .. } | TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {}
+            TypedStmt::Exit { .. }
+            | TypedStmt::Print { .. }
+            | TypedStmt::PrintOpen { .. }
+            | TypedStmt::Clear { .. } => {}
         }
     }
     exprs.into_iter().map(compare_depth).max().unwrap_or(0)
@@ -727,7 +730,7 @@ impl Lower<'_> {
                 | TypedStmt::Delete { .. }
                 | TypedStmt::PairStart { .. }
                 | TypedStmt::PairEnd { .. } => true,
-                TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
+                TypedStmt::Print { .. } | TypedStmt::PrintOpen { .. } | TypedStmt::Clear { .. } => {
                     unreachable!("print() and clear() only appear in userspace blocks")
                 }
             });
@@ -804,7 +807,7 @@ impl Lower<'_> {
                     // don't generate the statements after this.
                     return Ok(true);
                 }
-                TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
+                TypedStmt::Print { .. } | TypedStmt::PrintOpen { .. } | TypedStmt::Clear { .. } => {
                     unreachable!("print() and clear() only appear in userspace blocks")
                 }
             }

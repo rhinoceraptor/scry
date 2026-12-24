@@ -1,0 +1,19 @@
+// How long read() takes, per program, with a pair: its start and end are
+// matched by thread, and read.ns is the time between them. Slow reads are
+// printed with the file descriptor kept from the start. At the end, reads
+// still waiting are listed with how long they have waited.
+
+pair read[tid] = tracepoint:syscalls:sys_enter_read with { fd = args.fd }
+    -> tracepoint:syscalls:sys_exit_read
+
+read:end {
+    @us[comm] = hist(read.ns / 1000);
+}
+
+read:end /read.ns > 100000000/ {
+    printf("%-16s fd %-4d %d ms\n", comm, read.fd, read.ns / 1000000);
+}
+
+END {
+    print(open(read));
+}

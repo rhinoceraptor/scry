@@ -39,6 +39,8 @@ are printed when it stops. Scripts that print each event stop after
 | `vfs-calls` | Calls to each `vfs_*` kernel function (a kprobe wildcard) |
 | `bash-commands` | Commands typed into bash (`uretprobe`, `str(retval)`) |
 | `malloc-sizes` | Sizes asked of `malloc`, by process (`uprobe` in a library) |
+| `read-pairs` | The same with a pair, plus slow reads and reads still waiting (`pair`, `open()`) |
+| `block-latency` | How long block I/O takes, matched by device and sector (a pair keyed on two values) |
 | `read-latency` | How long `read()` takes, per program (a start time kept in a map) |
 | `cpu-stacks` | What runs on the CPUs, with kernel and user stacks (`profile`, `kstack`, `ustack`) |
 

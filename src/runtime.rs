@@ -334,6 +334,30 @@ impl Session<'_> {
                 TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
                     unreachable!("pairs are only in kernel probes")
                 }
+                TypedStmt::PrintOpen { pair, .. } => {
+                    let now = monotonic_ns();
+                    let name = &self.compiled.pairs[*pair].info.name;
+                    let entries = self
+                        .open_pairs(*pair)?
+                        .into_iter()
+                        .map(|(key, start)| crate::protocol::MapEntry {
+                            key,
+                            value: Aggregate::Age(now.saturating_sub(start)),
+                        })
+                        .collect();
+                    emit(Message::Map(MapSnapshot {
+                        name: format!("open({name})"),
+                        entries,
+                        failed_updates: self.read_errors(
+                            self.compiled
+                                .pair_counter_index(*pair, PairCounter::Dropped),
+                        )?,
+                    }));
+                    self.printed += 1;
+                    if self.printed >= self.limits.max_events {
+                        return Ok(Some(StopReason::EventLimit));
+                    }
+                }
                 TypedStmt::Print { map, .. } => {
                     emit(Message::Map(self.snapshot(map.0)?));
                     // A print counts toward the event limit like a printf,
@@ -1332,12 +1356,16 @@ mod tests {
 
     // The scripts in examples/, built into the test binary so the root tests
     // can load them inside a VM that has no copy of the source.
-    const EXAMPLES: [(&str, &str); 23] = [
+    const EXAMPLES: [(&str, &str); 25] = [
         (
             "bash-commands",
             include_str!("../examples/bash-commands.trace"),
         ),
         ("block-io", include_str!("../examples/block-io.trace")),
+        (
+            "block-latency",
+            include_str!("../examples/block-latency.trace"),
+        ),
         (
             "context-switches",
             include_str!("../examples/context-switches.trace"),
@@ -1368,6 +1396,7 @@ mod tests {
             "read-latency",
             include_str!("../examples/read-latency.trace"),
         ),
+        ("read-pairs", include_str!("../examples/read-pairs.trace")),
         ("read-sizes", include_str!("../examples/read-sizes.trace")),
         ("signals", include_str!("../examples/signals.trace")),
         (
@@ -2365,7 +2394,8 @@ mod tests {
             gp:end { @ok[gp.ns > 0, gp.ns < 1000000000, gp.who == pid, gp.twice == tid * 2] = count(); }
             gp:end /gp.ns > 0/ { @handlers = count(); }
             pair lonely[tid] = tracepoint:syscalls:sys_enter_getpgid -> tracepoint:syscalls:sys_exit_getppid
-            pair hang[tid, comm] = tracepoint:syscalls:sys_enter_getppid -> tracepoint:syscalls:sys_enter_getpgid";
+            pair hang[tid, comm] = tracepoint:syscalls:sys_enter_getppid -> tracepoint:syscalls:sys_enter_getpgid
+            END { print(open(hang)); }";
         let source = Source::new("-e", script).unwrap();
         let checked = parse(&source)
             .and_then(|s| check(&source, &s, &LocalTarget))
@@ -2402,6 +2432,17 @@ mod tests {
             [(vec![Value::Int(1); 4], Aggregate::Count(3))]
         );
         assert_eq!(entries("@handlers"), [(vec![], Aggregate::Count(3))]);
+        // The one start still open, with how long ago it was.
+        let open = entries("open(hang)");
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert!(
+            matches!(&open[0].0[..], [Value::Uint(_), Value::Str(_)]),
+            "{open:?}"
+        );
+        assert!(
+            matches!(open[0].1, Aggregate::Age(ns) if ns > 0 && ns < 10_000_000_000),
+            "{open:?}"
+        );
         let stats: Vec<&PairStats> = messages
             .iter()
             .filter_map(|m| match m {

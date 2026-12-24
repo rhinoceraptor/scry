@@ -129,6 +129,8 @@ pub enum Aggregate {
     Hist(Vec<Bucket>),
     /// The value last assigned.
     Value(Value),
+    /// How long ago something started, in nanoseconds: an open pair.
+    Age(u64),
 }
 
 /// One histogram bucket: how many values fell in it. Bucket 0 holds
@@ -156,7 +158,7 @@ impl Aggregate {
     /// The number to sort entries by.
     pub fn magnitude(&self) -> i128 {
         let value = match self {
-            Aggregate::Count(n) => return i128::from(*n),
+            Aggregate::Count(n) | Aggregate::Age(n) => return i128::from(*n),
             Aggregate::Hist(buckets) => return buckets.iter().map(|b| i128::from(b.count)).sum(),
             Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) | Aggregate::Value(v) => v,
             Aggregate::Avg { average, .. } => average,

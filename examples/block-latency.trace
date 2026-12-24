@@ -1,0 +1,11 @@
+// How long block I/O requests take, from issue to completion, matched by
+// device and sector. Flush requests have no meaningful sector, and a
+// request completed in parts ends more than once, so expect a few ends
+// without a start.
+
+pair io[args.dev, args.sector] =
+    tracepoint:block:block_rq_issue -> tracepoint:block:block_rq_complete
+
+io:end {
+    @us = hist(io.ns / 1000);
+}

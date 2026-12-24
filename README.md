@@ -63,7 +63,7 @@ use ahead of time, and follow your normal change process.
 
 ## Documentation
 
-- [The language](docs/language.md): probes, predicates, maps and actions
+- [The language](docs/language.md): probes, predicates, maps, pairs and actions
 - [Remote mode](docs/remote.md): exactly what happens on a host you trace
   over SSH, and what it records
 - [Examples](examples/): scripts to start from
