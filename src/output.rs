@@ -345,6 +345,10 @@ impl<'a> Output<'a> {
                     StopReason::Signal { name } if name == "SIGINT" => "Ctrl-C".to_string(),
                     StopReason::Signal { name } => format!("received {name}"),
                     StopReason::Exit => "the script called exit()".to_string(),
+                    StopReason::Disconnected => {
+                        "the connection to this machine was lost; the agent detached the probes"
+                            .to_string()
+                    }
                     StopReason::EventLimit => format!(
                         "printed {} events, the limit; raise it with --max-events",
                         self.max_events
@@ -571,6 +575,7 @@ pub fn json_stop_reason(reason: &StopReason) -> (&'static str, Option<&str>) {
         StopReason::Signal { name } => ("signal", Some(name)),
         StopReason::Exit => ("exit", None),
         StopReason::EventLimit => ("event_limit", None),
+        StopReason::Disconnected => ("disconnected", None),
     }
 }
 

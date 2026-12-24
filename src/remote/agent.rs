@@ -10,6 +10,13 @@
 //! is gone (killed, or the connection dropped), and the agent stops the run
 //! at once, so the probes are detached. Both reach the runtime as signals
 //! to the thread running the request, which waits for them anyway.
+//!
+//! A connection can also go quiet without closing, when a laptop sleeps or
+//! a network drops packets, and sshd may never notice. So the local side
+//! sends [`Control::Ping`] every [`PING_INTERVAL`], and the agent stops the
+//! run if it hears nothing for [`LINK_TIMEOUT`]. If it is still running
+//! [`LINK_GRACE`] after that, stuck sending results nobody receives, it
+//! exits, which detaches everything just as `kill -9` would.
 
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -17,13 +24,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::output::escape_text;
 use crate::protocol::wire::{read_frame, write_frame};
-use crate::protocol::{Control, Hello, Message, Reply, Request, StopReason, VERSION};
+use crate::protocol::{
+    Control, Hello, LINK_TIMEOUT, Message, PING_INTERVAL, Reply, Request, StopReason, VERSION,
+};
 use crate::runtime::signals::{StopSignals, Thread};
 use crate::session;
 
@@ -69,12 +78,23 @@ fn serve_blocked(
     output: impl Write + Send,
     _signals: &StopSignals,
 ) -> Result<()> {
+    let link = Arc::new(Link::new(Thread::current()));
+    {
+        let link = Arc::clone(&link);
+        thread::spawn(move || {
+            monitor(&link, LINK_TIMEOUT, LINK_GRACE, || {
+                // SAFETY: exits at once, without running anything else.
+                unsafe { libc::_exit(1) }
+            })
+        });
+    }
     let mut input = BufReader::new(input);
     let mut output = BufWriter::new(output);
     write_frame(&mut output, &Hello { version: VERSION })?;
     output.flush()?;
     let hello: Hello =
         read_frame(&mut input)?.ok_or_else(|| anyhow!("the input closed before the hello"))?;
+    link.heard();
     ensure!(
         hello.version == VERSION,
         "the local side speaks protocol version {}, but this agent speaks {VERSION}",
@@ -82,7 +102,8 @@ fn serve_blocked(
     );
     let request: Request =
         read_frame(&mut input)?.ok_or_else(|| anyhow!("the input closed before the request"))?;
-    let finished = watch(input, Thread::current());
+    link.heard();
+    watch(input, Arc::clone(&link));
 
     // Replies go through a bounded queue to a writer thread, so a slow
     // connection can't hold up the run: when the queue is full, printf
@@ -99,8 +120,15 @@ fn serve_blocked(
                     }
                     return;
                 }
-                Reply::Message(Message::Finished { dropped_events, .. }) => {
+                Reply::Message(Message::Finished {
+                    dropped_events,
+                    reason,
+                    ..
+                }) => {
                     *dropped_events = dropped;
+                    if link.is_lost() {
+                        *reason = StopReason::Disconnected;
+                    }
                 }
                 _ => {}
             }
@@ -112,7 +140,7 @@ fn serve_blocked(
         drop(queue);
         writer.join().expect("the writer doesn't panic")
     });
-    *finished.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    link.finish();
     written.context("sending a reply failed")
 }
 
@@ -138,32 +166,118 @@ fn write_replies(replies: mpsc::Receiver<Reply>, mut output: impl Write) -> std:
     }
 }
 
-// Reads the rest of `input` on another thread, and signals `runner` when
-// the local side asks to stop (SIGINT) or goes away (SIGHUP). Once the
-// returned flag is set, no more signals are sent: the flag is checked and
-// the signal sent under its lock, so after setting it the caller can clear
-// any that are pending.
-fn watch(mut input: impl Read + Send + 'static, runner: Thread) -> Arc<Mutex<bool>> {
-    let finished = Arc::new(Mutex::new(false));
-    let flag = Arc::clone(&finished);
-    let send = move |signal| {
-        let finished = flag.lock().unwrap_or_else(|e| e.into_inner());
-        if !*finished {
-            let _ = runner.signal(signal);
+/// How long an agent that lost its link may keep running, sending its
+/// results in case the link comes back, before it exits.
+const LINK_GRACE: Duration = Duration::from_secs(10);
+
+// What the agent knows about the local side: when it was last heard from,
+// and the thread to signal when it asks to stop (SIGINT) or is gone
+// (SIGHUP). Once finished, no more signals are sent: the flag is checked
+// and the signal sent under its lock, so after setting it the caller can
+// clear any that are pending.
+struct Link {
+    runner: Thread,
+    finished: Mutex<bool>,
+    heard: Mutex<Instant>,
+    // Set before the run is stopped for losing the local side.
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl Link {
+    fn new(runner: Thread) -> Link {
+        Link {
+            runner,
+            finished: Mutex::new(false),
+            heard: Mutex::new(Instant::now()),
+            lost: std::sync::atomic::AtomicBool::new(false),
         }
-    };
+    }
+
+    // Stops the run because the local side is gone.
+    fn lose(&self) {
+        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.signal(libc::SIGHUP);
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn heard(&self) {
+        *self.heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn quiet_for(&self) -> Duration {
+        self.heard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        let finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
+        if !*finished {
+            let _ = self.runner.signal(signal);
+        }
+    }
+
+    fn finish(&self) {
+        *self.finished.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    fn is_finished(&self) -> bool {
+        *self.finished.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+// Reads the rest of `input` on another thread, noting each frame on `link`
+// and passing on requests to stop.
+fn watch(mut input: impl Read + Send + 'static, link: Arc<Link>) {
     thread::spawn(move || {
         // Signal masks are inherited, so the stop signals are blocked here
         // too, and a stray one can't be taken by this thread instead.
         loop {
             match read_frame::<Control>(&mut input) {
-                Ok(Some(Control::Stop)) => send(libc::SIGINT),
+                Ok(Some(control)) => {
+                    link.heard();
+                    if control == Control::Stop {
+                        link.signal(libc::SIGINT);
+                    }
+                }
                 // The stream ended or broke: the local side is gone.
-                Ok(None) | Err(_) => break send(libc::SIGHUP),
+                Ok(None) | Err(_) => break link.lose(),
             }
         }
     });
-    finished
+}
+
+// Stops the run when nothing has been heard for `timeout`, and calls
+// `give_up` if it still hasn't finished `grace` later. Returns once the run
+// has finished.
+fn monitor(link: &Link, timeout: Duration, grace: Duration, give_up: impl FnOnce()) {
+    let tick = (timeout / 10).min(Duration::from_secs(1));
+    while !link.is_finished() {
+        thread::sleep(tick);
+        if link.quiet_for() < timeout {
+            continue;
+        }
+        notice(
+            format!(
+                "creeprs agent: nothing heard from the local side for {}s, so stopping\n",
+                timeout.as_secs()
+            )
+            .as_bytes(),
+        );
+        link.lose();
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if link.is_finished() {
+                return;
+            }
+            thread::sleep(tick);
+        }
+        return give_up();
+    }
 }
 
 /// Starts an agent with `command`, sends it `preamble` (the binary, for a
@@ -256,7 +370,12 @@ impl Stopper {
                 return;
             };
             let mut asked = false;
+            let mut pinged = Instant::now();
             while !*flag.lock().unwrap_or_else(|e| e.into_inner()) {
+                if pinged.elapsed() >= PING_INTERVAL {
+                    pinged = Instant::now();
+                    let _ = write_frame(&mut agent, &Control::Ping).and_then(|()| agent.flush());
+                }
                 match signals.wait(Duration::from_millis(100)) {
                     Ok(Some(_)) if !asked => {
                         asked = true;
@@ -344,6 +463,10 @@ fn clean(reply: &mut Reply) {
         Reply::Plan(plan) => {
             plan.probes.iter_mut().for_each(text);
             names(&mut plan.maps);
+            text(&mut plan.target.hostname);
+            text(&mut plan.target.kernel);
+            text(&mut plan.target.arch);
+            text(&mut plan.hash);
         }
         Reply::Message(Message::Started {
             probes,
@@ -451,6 +574,79 @@ mod tests {
         .unwrap();
         let err = serve(std::io::Cursor::new(input), Vec::new()).unwrap_err();
         assert!(err.to_string().contains("protocol version"), "{err}");
+    }
+
+    #[test]
+    fn stops_when_the_local_side_goes_quiet() {
+        use crate::runtime::signals::StopSignals;
+
+        // A stand-in for the run: waits for a stop signal, then either
+        // finishes or, to test the grace period, hangs.
+        let run = |finish: bool| {
+            let (tx, rx) = mpsc::channel();
+            let runner = thread::spawn(move || {
+                let signals = StopSignals::block().unwrap();
+                tx.send(Thread::current()).unwrap();
+                let signal = signals.wait(Duration::from_secs(5)).unwrap();
+                (signal, finish)
+            });
+            (Arc::new(Link::new(rx.recv().unwrap())), runner)
+        };
+
+        // Heard from in time: nothing happens until the run finishes.
+        let (link, runner) = run(true);
+        let pinger = {
+            let link = Arc::clone(&link);
+            thread::spawn(move || {
+                for _ in 0..6 {
+                    thread::sleep(Duration::from_millis(50));
+                    link.heard();
+                }
+                link.signal(libc::SIGINT);
+                link.finish();
+            })
+        };
+        monitor(
+            &link,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            || panic!("gave up on a live link"),
+        );
+        pinger.join().unwrap();
+        assert_eq!(runner.join().unwrap().0, Some(libc::SIGINT));
+
+        // Quiet: the run is stopped with SIGHUP, and finishing in time
+        // means no giving up.
+        let (link, runner) = run(true);
+        let finisher = {
+            let link = Arc::clone(&link);
+            thread::spawn(move || {
+                let result = runner.join().unwrap();
+                link.finish();
+                result
+            })
+        };
+        monitor(
+            &link,
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            || panic!("gave up on a run that finished"),
+        );
+        assert_eq!(finisher.join().unwrap().0, Some(libc::SIGHUP));
+
+        // Quiet, and the run never finishes: give up after the grace.
+        let (link, runner) = run(false);
+        let started = Instant::now();
+        let mut gave_up = false;
+        monitor(
+            &link,
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            || gave_up = true,
+        );
+        assert!(gave_up);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(runner.join().unwrap().0, Some(libc::SIGHUP));
     }
 
     #[test]

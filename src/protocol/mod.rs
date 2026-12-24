@@ -194,6 +194,9 @@ pub enum StopReason {
     Exit,
     /// The script printed `Limits::max_events` events.
     EventLimit,
+    /// An agent lost its connection to the local side: its input closed,
+    /// or nothing came for [`LINK_TIMEOUT`].
+    Disconnected,
 }
 
 /// The first frame an agent sends, before it reads anything, so the local
@@ -237,7 +240,19 @@ pub enum Action {
 pub enum Control {
     /// Stop the run as a local Ctrl-C would, and send the results.
     Stop,
+    /// Sent every [`PING_INTERVAL`], so the agent knows the local side is
+    /// still there. A connection can go quiet without closing, such as
+    /// when a laptop sleeps; the agent stops after [`LINK_TIMEOUT`] without
+    /// hearing anything.
+    Ping,
 }
+
+/// How often the local side sends [`Control::Ping`].
+pub const PING_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long an agent waits to hear from the local side before it stops
+/// the run as if its input had closed.
+pub const LINK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What came of a [`Request`], in order. A request ends with
 /// [`Reply::Done`] or [`Reply::Failed`].

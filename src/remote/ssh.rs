@@ -15,6 +15,10 @@ use anyhow::{Context, Result, bail};
 /// How long `ssh` may take to connect before it gives up.
 const CONNECT_TIMEOUT_SECS: u32 = 15;
 
+/// How often `ssh` checks that the host still answers when nothing else is
+/// sent. Three missed answers in a row end the connection.
+const SERVER_ALIVE_SECS: u32 = 15;
+
 /// How long a master connection we started stays up after its last session,
 /// so follow-up queries skip the login.
 const CONTROL_PERSIST: &str = "10m";
@@ -59,6 +63,12 @@ impl Ssh {
                 "-T".to_string(),
                 "-o".to_string(),
                 format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
+                // Notice a dead connection rather than wait on it forever.
+                // (The agent notices from its side through pings.)
+                "-o".to_string(),
+                format!("ServerAliveInterval={SERVER_ALIVE_SECS}"),
+                "-o".to_string(),
+                "ServerAliveCountMax=3".to_string(),
             ];
             if !ssh.has_control_master()? {
                 let dir = control_dir()?;
