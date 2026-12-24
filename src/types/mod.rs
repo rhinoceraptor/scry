@@ -379,6 +379,9 @@ pub enum MapValue {
     /// The value last assigned, as in `@start[tid] = nsecs`. Unlike the
     /// aggregates, it is shared by all CPUs, so a probe can read it back.
     Value { signed: bool },
+    /// The string last assigned, as in `@file[tid] = str(args.filename)`,
+    /// shared like [`MapValue::Value`]. `len` is the longest assigned.
+    Str { len: usize },
 }
 
 impl MapValue {
@@ -410,6 +413,7 @@ impl MapValue {
                 );
             }
             MapValue::Value { signed } => return Type::Int { signed }.name().to_string(),
+            MapValue::Str { len } => return Type::Str { len }.name(),
         };
         format!("{function}({})", Type::Int { signed }.name())
     }
@@ -417,7 +421,7 @@ impl MapValue {
     /// Whether the values are signed. Counts aren't.
     pub fn is_signed(self) -> bool {
         match self {
-            MapValue::Count => false,
+            MapValue::Count | MapValue::Str { .. } => false,
             MapValue::Sum { signed }
             | MapValue::Min { signed }
             | MapValue::Max { signed }
@@ -484,6 +488,7 @@ impl MapValue {
                 log,
             },
             (Value { signed: a }, Value { signed: b }) => Value { signed: a || b },
+            (Str { len: a }, Str { len: b }) => Str { len: a.max(b) },
             _ => return None,
         })
     }
@@ -2044,8 +2049,10 @@ impl Checker<'_> {
             .map(|key| self.expr(key))
             .collect::<Result<Vec<_>, _>>()?;
         // The map exists before its value is checked, so the value can read
-        // it, as in `@calls[tid] = @calls[tid] + 1`.
-        if !self.maps.iter().any(|m| &m.name == name) {
+        // it, as in `@calls[tid] = @calls[tid] + 1`. What it holds is
+        // settled by the value.
+        let created = !self.maps.iter().any(|m| &m.name == name);
+        if created {
             self.map(
                 name,
                 &keys,
@@ -2055,18 +2062,22 @@ impl Checker<'_> {
             )?;
         }
         let typed = self.expr(value)?;
-        if !typed.ty.is_int() {
-            return Err(unsupported(
-                value.span,
-                format!(
-                    "maps can only hold integers so far, but this is {}",
-                    typed.ty.describe()
-                ),
-            ));
-        }
-        let map_value = MapValue::Value {
-            signed: typed.ty.is_signed(),
+        let map_value = match typed.ty {
+            Type::Int { signed } => MapValue::Value { signed },
+            Type::Str { len } => MapValue::Str { len },
+            other => {
+                return Err(unsupported(
+                    value.span,
+                    format!(
+                        "maps can only hold integers and strings, but this is {}",
+                        other.describe()
+                    ),
+                ));
+            }
         };
+        if created && let Some(info) = self.maps.iter_mut().find(|m| &m.name == name) {
+            info.value = map_value;
+        }
         let map = self.map(name, &keys, map_value, place_span, value.span)?;
         Ok(TypedStmt::Update {
             map,
@@ -2100,6 +2111,7 @@ impl Checker<'_> {
         let userspace = self.context.in_userspace();
         let ty = match value {
             MapValue::Value { signed } => Type::Int { signed },
+            MapValue::Str { len } => Type::Str { len },
             MapValue::Count if userspace => Type::U64,
             MapValue::Sum { signed }
             | MapValue::Min { signed }
@@ -2507,6 +2519,7 @@ impl Checker<'_> {
             | MapValue::Max { signed }
             | MapValue::Avg { signed }
             | MapValue::Value { signed } => Type::Int { signed },
+            MapValue::Str { len } => Type::Str { len },
             other => {
                 return Err(Diagnostic::new(
                     Code::TypeMismatch,
@@ -2674,6 +2687,20 @@ impl Checker<'_> {
             }
             None => None,
         };
+        // A string has no size to rank by, and nothing to divide or zero.
+        if matches!(self.maps[map.0].value, MapValue::Str { .. })
+            && matches!(action, "zero" | "trunc" | "normalize")
+            && !(action == "trunc" && top.is_none())
+        {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                args[0].span,
+                format!(
+                    "`{}` holds strings, so `{action}()` can't work on it",
+                    self.maps[map.0].display_name()
+                ),
+            ));
+        }
         let keep = match (action, top) {
             ("print", _) => return Ok(TypedStmt::Print { map, top, span }),
             ("normalize", Some(by)) => {
@@ -3892,6 +3919,7 @@ fn aggregate_name(value: MapValue) -> &'static str {
         MapValue::Lhist { .. } => "`lhist()`",
         MapValue::Llhist { .. } => "`llhist()`",
         MapValue::Value { .. } => "assigned",
+        MapValue::Str { .. } => "string",
     }
 }
 

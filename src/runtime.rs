@@ -6,7 +6,7 @@
 pub mod command;
 mod maps;
 mod memlock;
-mod pairs;
+mod raw;
 mod refcount;
 mod shown;
 pub mod signals;
@@ -529,17 +529,20 @@ impl Session<'_> {
         let key = maps::encode_key(compiled, &keys);
         let found = maps::lookup(compiled, &self.maps[map.0], &key)
             .with_context(|| format!("reading {} failed", compiled.info.display_name()))?;
-        let value = if matches!(expr.kind, TypedExprKind::HasKey { .. }) {
-            u64::from(found.is_some())
+        let found = if matches!(expr.kind, TypedExprKind::HasKey { .. }) {
+            Some(Value::Uint(u64::from(found.is_some())))
         } else {
-            // A key that isn't there, or holds nothing yet, reads as 0.
-            match found.flatten().and_then(Aggregate::number) {
-                Some(Value::Int(n)) => n as u64,
-                Some(Value::Uint(n)) => n,
-                _ => 0,
-            }
+            found.flatten().and_then(Aggregate::number)
         };
-        expr.kind = TypedExprKind::Int(value);
+        // A key that isn't there, or holds nothing yet, reads as 0 or an
+        // empty string.
+        expr.kind = match found {
+            Some(Value::Int(n)) => TypedExprKind::Int(n as u64),
+            Some(Value::Uint(n)) => TypedExprKind::Int(n),
+            Some(Value::Str(bytes)) => TypedExprKind::Str(bytes),
+            _ if matches!(expr.ty, Type::Str { .. }) => TypedExprKind::Str(Vec::new()),
+            _ => TypedExprKind::Int(0),
+        };
         Ok(())
     }
 
@@ -709,7 +712,7 @@ impl Session<'_> {
     fn open_pairs(&self, pair: usize) -> Result<Vec<(Vec<Value>, u64)>> {
         let compiled = &self.compiled.pairs[pair];
         let words = compiled.map_value_size() as usize / 8;
-        let entries = pairs::entries(&self.pair_maps[pair], compiled.key.size as usize, words)
+        let entries = raw::entries(&self.pair_maps[pair], compiled.key.size as usize, words)
             .with_context(|| format!("reading pair {} failed", compiled.info.name))?;
         let record = compiled.value.size as usize / 8;
         let mut open = Vec::new();

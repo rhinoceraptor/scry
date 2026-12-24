@@ -55,7 +55,7 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 | `codegen/` | `insn` (encoding, helper allowlist, disassembler), `lower` (typed script to programs), `mod` (`Compiled`, map definitions) |
 | `elf` | In-memory ELF object for aya |
 | `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
-| `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `pairs`, `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`. Emits messages, never prints |
+| `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `raw` (maps with values of varying size, through `bpf(2)`), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`. Emits messages, never prints |
 | `protocol/` | Versioned messages (`VERSION` 9); `wire`: postcard frames for remote mode |
 | `output` | Human text or JSON Lines from messages; escapes traced text |
 | `session` | Runs one `Request` (run, check, probes, doctor) for both local runs and the agent |
@@ -119,6 +119,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - A map's value kind is fixed by its first use. Key types unify across uses: integer parts become signed if any use is, and string parts take the longest use's length.
 - `min`/`max` keep a value and a set flag per CPU; `avg` and `stats` keep sum and count. `hist`, `lhist` and `llhist` add a `u64` bucket to the key. `llhist`'s bucket bounds come from `protocol::LogLinear::bounds`, shared by codegen (a forward-only binary tree of comparisons) and output.
 - Plain values (`@m[k] = expr`) are `MapValue::Value` in a shared `HASH`. Reads are `MapRead` (0 if missing), built in their own scratch area (`lookup_base`), one area per level for reads in a read's key (`MAX_READ_DEPTH` = 4). `@n[k] = @n[k] + 1` isn't atomic across CPUs (documented).
+- Strings as values (`MapValue::Str { len }`, the longest assigned) are shared like plain values, with the string after the key in scratch for the update. A keyless one is a hash under 8 zero bytes. A read copies whole words from the map's value into the string's space, which the caller zeroed.
 - In userspace blocks, `Session::read_maps` replaces each `MapRead` and `HasKey`, innermost first, just before its statement runs: the key is laid out by `maps::encode_key` (integers and strings only) and looked up, and aggregates merge across CPUs as `print()` does. Probes can't read aggregates, since they see only their CPU's part (`bpf_map_lookup_percpu_elem` needs 5.19).
 - `self->x` is the map `self->x[tid]`, made by the parser.
 - `has_key` runs in probes; `len` and `print(@m, N)` in userspace. `clear`, `zero` and `trunc` are one `TypedStmt::Clear` with a `Keep`; `zero` replaces values with `BPF_EXIST`, so nothing a probe deleted comes back. `normalize` divides in `Session::snapshot`, and the snapshot says so (`divided_by`). `printa` registers a format whose arguments are the key's types with the value's inserted at `value_at` (`%@`, else last), and sends each entry as a printf message.
@@ -286,7 +287,7 @@ aya 0.16.0, aya-obj 0.6.0, object 0.40.0:
 - aya-obj finds programs in executable sections named like `tracepoint/...`, one per `SymbolKind::Text` symbol with a non-zero size. Legacy maps go in a `maps` section, one `SymbolKind::Data` symbol per map, holding a `bpf_map_def` of at least 20 bytes. The license goes in a `license` section. No `.BTF` section is needed.
 - Map relocations: aya only checks the target symbol. Use `R_BPF_64_64` on the `ld_imm64`. object writes BPF relocations as REL with the addend in the section data, so the addend must always be 0.
 - aya raises `RLIMIT_MEMLOCK` to unlimited on EPERM before 5.11. We raise it first by what the run needs (`runtime/memlock.rs`), so it stays bounded unless that isn't enough.
-- aya's typed maps need key sizes known at compile time, so the runtime dispatches on key size. Pair maps, with varying value sizes, use raw `bpf(2)`.
+- aya's typed maps need key sizes known at compile time, so the runtime dispatches on key size. Pair maps and maps of strings, with varying value sizes, use raw `bpf(2)` (`runtime/raw.rs`).
 - aya-obj's BTF internals are crate-private, hence our own `btf`.
 
 Kernel:
@@ -315,9 +316,7 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 ### Language
 - [ ] Loops with bounds known only at run time (verifier-checked bounded loops, 5.3+), and `break`.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
-- [ ] Map values: strings as values.
 - [ ] Lift "a map must be assigned above a `delete` of it" with a second checker pass, if it bites.
-- [ ] `self->x` holding strings.
 - [ ] Reading pair values outside handlers.
 - [ ] Indexes that aren't constants (a bounds check against the array's length, or a cap for pointers).
 

@@ -214,6 +214,26 @@ export def tests []: nothing -> list<record> {
             expect equal (value $run "@has").value 1 "has_key() with reads in its key"
         }}
 
+        {name: "strings in maps", run: { |ctx|
+            # comm and a user string kept in maps and thread variables, read
+            # back in probes, as keys and in END.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { @who[args.fd] = comm; self->who = comm; @last = comm; @gone[tid] = comm; }
+            tracepoint:syscalls:sys_exit_read /self->who == "dd"/ { @back[self->who] = count(); delete(self->who); }
+            tracepoint:syscalls:sys_enter_openat /comm == "dd"/ { self->path = str(args.filename); }
+            tracepoint:syscalls:sys_exit_openat /comm == "dd"/ { @opened[self->path] = count(); delete(self->path); }
+            END { printf("%s %s %d\n", @who[0], @last, has_key(@who[1])); clear(@gone); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            # Empty once cleared, so not printed.
+            expect equal ($run.messages | where { |m| $m.type == map and $m.name == "@gone" }) [] "a map of strings, cleared"
+            expect equal ($run.printed | str join "") "dd dd 0\n" "strings read in END"
+            expect equal (value $run "@back") {key: [dd], count: 3} "a string read back as a key"
+            expect equal (value $run "@who") {key: [0], value: dd} "a map of strings"
+            expect equal (value $run "@last") {key: [], value: dd} "a keyless map of strings"
+            let zero = entries $run "@opened" | where { |e| $e.key == ["/dev/zero"] }
+            expect equal ($zero | get count) [1] "a user string kept in a thread variable"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'

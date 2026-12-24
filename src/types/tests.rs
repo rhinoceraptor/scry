@@ -1010,9 +1010,9 @@ fn keeps_and_reads_map_values() {
             "unknown map `@nope`",
         ),
         (
-            "tracepoint:raw_syscalls:sys_enter { @x = comm; }",
+            "tracepoint:raw_syscalls:sys_enter { @x = kstack; }",
             Code::Unsupported,
-            "only hold integers",
+            "only hold integers and strings",
         ),
         (
             "tracepoint:raw_syscalls:sys_enter { @x = 1; @x = count(); }",
@@ -1039,6 +1039,41 @@ fn keeps_and_reads_map_values() {
             err.message
         );
     }
+}
+
+#[test]
+fn keeps_strings_in_maps() {
+    let script = check_ok(
+        "tracepoint:raw_syscalls:sys_enter { @name[tid] = comm; self->who = comm; }
+         kprobe:vfs_read /@name[tid] == \"sh\"/ {
+             @long[1] = str(args.buf); @long[2] = @name[tid];
+             printf(\"%s %s\\n\", @name[tid], self->who);
+         }
+         END { printf(\"%s\\n\", @long[2]); }",
+    );
+    assert_eq!(script.maps[0].value, MapValue::Str { len: COMM_LEN });
+    assert_eq!(script.maps[1].value, MapValue::Str { len: COMM_LEN });
+    // The longest string assigned.
+    assert_eq!(script.maps[2].value, MapValue::Str { len: 64 });
+    assert_eq!(script.maps[2].value.name(), "string[64]");
+    for (text, message) in [
+        ("@s = comm; @s = 1", "holds string values"),
+        ("@s = 1; @s = comm", "holds assigned values"),
+        ("@s = comm; zero(@s)", "holds strings, so `zero()`"),
+        ("@s[1] = comm; trunc(@s, 1)", "holds strings, so `trunc()`"),
+        (
+            "@s = comm; normalize(@s, 2)",
+            "holds strings, so `normalize()`",
+        ),
+        ("@s = comm; @t = @s + 1", "string"),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    // trunc() with no count only empties it.
+    check_ok(&format!(
+        "{SYS_ENTER} {{ @s = comm; trunc(@s); clear(@s); }}"
+    ));
 }
 
 #[test]

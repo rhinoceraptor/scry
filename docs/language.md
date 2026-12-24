@@ -448,7 +448,10 @@ tracepoint:syscalls:sys_exit_read /@start[tid] != 0/ {
 ```
 
 Delete entries once they are used, or the map fills up with threads that
-never came back. Maps hold only integers so far. Reading and assigning
+never came back. A map holds integers or strings, as in
+`@file[tid] = str(args.filename)`, and a string read where there is none
+is empty. A map of strings is as long as the longest string assigned to it,
+and can't be zeroed, truncated or normalized. Reading and assigning
 aren't one step, so `@n[k] = @n[k] + 1` on two CPUs at once can lose an
 update; `count()` never does. A key can read another map, as in
 `@bytes[@fd[tid]]`, up to 4 reads deep. `BEGIN`, `END` and `interval` blocks
@@ -458,8 +461,9 @@ can read maps but not assign them.
 ### Thread variables
 
 `self->name` is a variable for each thread, kept from one probe to the next:
-the map `@name[tid]` by another name, without the `@`. It holds an integer,
-reads as 0 where the thread hasn't set it, and works with `delete()` and
+the map `@name[tid]` by another name, without the `@`. It holds an integer
+or a string, reads as 0 or an empty string where the thread hasn't set it,
+and works with `delete()` and
 `has_key()`. Unlike maps, thread variables aren't printed with the results.
 
 ```

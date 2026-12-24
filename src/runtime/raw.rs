@@ -1,9 +1,7 @@
-//! Reading the maps of open pair starts.
-//!
-//! A pair's value is a start time and up to [`MAX_CAPTURES`] kept values,
-//! so its size varies more than aya's typed maps can follow. These maps are
-//! read with `bpf(2)` directly: `BPF_MAP_GET_NEXT_KEY` and
-//! `BPF_MAP_LOOKUP_ELEM` only, which change nothing.
+//! Hash maps whose values vary in size more than aya's typed maps can
+//! follow, through `bpf(2)` directly: the maps of open pair starts, whose
+//! values are a start time and up to [`MAX_CAPTURES`] kept values, and maps
+//! of strings. Only our own maps are changed, by [`delete`].
 //!
 //! [`MAX_CAPTURES`]: crate::types::MAX_CAPTURES
 
@@ -14,19 +12,16 @@ use anyhow::{Result, bail};
 use aya::maps::Map;
 
 const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
 const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 
-/// The most entries read from one pair map, which holds at most
+/// The most entries read from one map, which holds at most
 /// `--map-entries` anyway.
 const MAX_ENTRIES: usize = 1 << 24;
 
-/// Every open start in a pair's map: its key bytes and its value as `u64`s,
-/// the start time first.
+/// Every entry in a hash map: its key bytes and its value as `u64`s.
 pub fn entries(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
-    let Map::HashMap(data) = map else {
-        bail!("a pair's map should be a hash map");
-    };
-    let fd = data.fd().as_fd();
+    let fd = hash_fd(map)?;
     let mut found = Vec::new();
     let mut key: Option<Vec<u8>> = None;
     loop {
@@ -45,6 +40,35 @@ pub fn entries(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Ve
         key = Some(next);
     }
     Ok(found)
+}
+
+/// The value under one key, as `u64`s, or `None` if it isn't there.
+pub fn get(map: &Map, key: &[u8], value_words: usize) -> Result<Option<Vec<u64>>> {
+    let mut value = vec![0u64; value_words];
+    Ok(lookup(hash_fd(map)?, key, &mut value)?.then_some(value))
+}
+
+/// Deletes a key. One that is gone already, perhaps deleted by a probe, is
+/// no error.
+pub fn delete(map: &Map, key: &[u8]) -> Result<()> {
+    call(
+        BPF_MAP_DELETE_ELEM,
+        &KeyAttr {
+            map_fd: hash_fd(map)?.as_raw_fd() as u32,
+            pad: 0,
+            key: key.as_ptr() as u64,
+            out: 0,
+            flags: 0,
+        },
+    )?;
+    Ok(())
+}
+
+fn hash_fd(map: &Map) -> Result<BorrowedFd<'_>> {
+    let Map::HashMap(data) = map else {
+        bail!("expected a hash map");
+    };
+    Ok(data.fd().as_fd())
 }
 
 #[repr(C)]

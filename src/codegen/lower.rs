@@ -240,7 +240,15 @@ impl CompiledMap {
     /// Whether the map holds assigned values, which all CPUs share, rather
     /// than aggregates, which each CPU keeps apart.
     pub fn is_shared(&self) -> bool {
-        matches!(self.info.value, MapValue::Value { .. })
+        matches!(
+            self.info.value,
+            MapValue::Value { .. } | MapValue::Str { .. }
+        )
+    }
+
+    /// Whether the map holds strings.
+    pub fn is_string(&self) -> bool {
+        matches!(self.info.value, MapValue::Str { .. })
     }
 
     /// Whether the map is a one-entry array: a map with no key, other than a
@@ -311,6 +319,7 @@ pub fn value_size(value: MapValue) -> u32 {
         | MapValue::Lhist { .. }
         | MapValue::Llhist { .. }
         | MapValue::Value { .. } => 8,
+        MapValue::Str { len } => (len as u32).next_multiple_of(8),
         MapValue::Min { .. }
         | MapValue::Max { .. }
         | MapValue::Avg { .. }
@@ -341,9 +350,11 @@ pub fn compile(
     let mut defs = Vec::new();
     for (index, info) in script.maps.iter().enumerate() {
         let mut key = KeyLayout::new(&info.key);
-        if info.key.is_empty() && info.deleted && !info.value.is_hist() {
+        let string = matches!(info.value, MapValue::Str { .. });
+        if info.key.is_empty() && (info.deleted || string) && !info.value.is_hist() {
             // A one-entry hash under a key of 8 zero bytes, so a delete
-            // empties it on every CPU.
+            // empties it on every CPU, and a string, which an array can't
+            // be read as, is read like any other key's.
             key.size = 8;
         }
         let map = CompiledMap {
@@ -511,9 +522,17 @@ pub fn compile(
         .max(if prints { RECORD_HEADER_SIZE + 8 } else { 0 });
     // Keys and records are built at the start of scratch, and scratch
     // variables go after them.
+    // A string's update has its value after the key.
     let vars_base = maps
         .iter()
-        .map(CompiledMap::kernel_key_size)
+        .map(|m| {
+            m.kernel_key_size()
+                + if m.is_string() {
+                    value_size(m.info.value)
+                } else {
+                    0
+                }
+        })
         .chain(pairs.iter().map(|p| p.key.size))
         .max()
         .unwrap_or(0)
@@ -1318,6 +1337,13 @@ impl Lower<'_> {
         let done = self.b.label();
         let aggregate = map.info.value;
 
+        if map.is_string() {
+            let value = value.expect("a string map is assigned a value");
+            self.assign_string(map, keys, value, span)?;
+            self.b.set_span(previous);
+            return Ok(());
+        }
+
         // The argument goes on the stack, where it survives the helper calls
         // that build the key.
         if let Some(value) = value {
@@ -1384,7 +1410,9 @@ impl Lower<'_> {
             | MapValue::Max { .. }
             | MapValue::Avg { .. }
             | MapValue::Stats { .. } => (None, Some(1)),
-            MapValue::Value { .. } => unreachable!("assign() stores values"),
+            MapValue::Value { .. } | MapValue::Str { .. } => {
+                unreachable!("assign() stores values")
+            }
         };
         for (off, imm) in [(UPDATE, first), (UPDATE + 8, second)] {
             if let Some(imm) = imm {
@@ -1440,22 +1468,49 @@ impl Lower<'_> {
         }
         self.zero_scratch(map.key.size);
         self.write_values(0, &map.key, keys, span)?;
+        self.update_elem(map, Reg::R10, UPDATE);
+        Ok(())
+    }
+
+    // `@map[keys] = string`: the key in scratch, the string after it, then
+    // one update.
+    fn assign_string(
+        &mut self,
+        map: &CompiledMap,
+        keys: &[TypedExpr],
+        value: &TypedExpr,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let MapValue::Str { len } = map.info.value else {
+            unreachable!("a string map holds strings")
+        };
+        let key_size = map.kernel_key_size();
+        self.zero_scratch(key_size + value_size(map.info.value));
+        self.write_values(0, &map.key, keys, span)?;
+        self.string(value, key_size as i16, len as i32)?;
+        self.b.set_span(span);
+        self.update_elem(map, Reg::R7, key_size as i16);
+        Ok(())
+    }
+
+    // Sets the map's entry for the key at the start of scratch to the value
+    // at `base` + `off`. A failure means the map is full: count it.
+    fn update_elem(&mut self, map: &CompiledMap, base: Reg, off: i16) {
+        let done = self.b.label();
         self.b.emit(Insn::LoadMap {
             dst: Reg::R1,
             map: map.map,
         });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
-        self.mov(Reg::R3, Operand::Reg(Reg::R10));
-        self.alu(AluOp::Add, Reg::R3, Operand::Imm(UPDATE.into()));
+        self.mov(Reg::R3, Operand::Reg(base));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(off.into()));
         self.mov(Reg::R4, Operand::Imm(BPF_ANY));
         self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
-        // The map is full. Count it.
         self.lookup_array(self.errors, map.map.0 as i32);
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
         self.increment_r0();
         self.b.bind(done);
-        Ok(())
     }
 
     // `@map[keys]` as a value, into r0: 0 if the key isn't there.
@@ -1466,27 +1521,9 @@ impl Lower<'_> {
         span: Span,
         exists: bool,
     ) -> Result<(), Diagnostic> {
-        let map = &self.maps[map.0];
         let missing = self.b.label();
         let done = self.b.label();
-        if map.is_array() {
-            self.lookup_array(map.map, 0);
-        } else {
-            let base = self.lookup_base + self.read_level * self.lookup_size;
-            self.zero_range(base, map.key.size);
-            self.read_level += 1;
-            let written = self.write_values(base, &map.key, keys, span);
-            self.read_level -= 1;
-            written?;
-            self.b.set_span(span);
-            self.b.emit(Insn::LoadMap {
-                dst: Reg::R1,
-                map: map.map,
-            });
-            self.mov(Reg::R2, Operand::Reg(Reg::R7));
-            self.alu(AluOp::Add, Reg::R2, Operand::Imm(base.into()));
-            self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
-        }
+        self.lookup_key(map, keys, span)?;
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
         if exists {
             self.mov(Reg::R0, Operand::Imm(1));
@@ -1502,6 +1539,36 @@ impl Lower<'_> {
         self.b.bind(missing);
         self.mov(Reg::R0, Operand::Imm(0));
         self.b.bind(done);
+        Ok(())
+    }
+
+    // Looks up `@map[keys]`, leaving a pointer to its value in r0, or 0 if
+    // the key isn't there. The key is built in this level's lookup area.
+    fn lookup_key(
+        &mut self,
+        map: crate::types::MapId,
+        keys: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let map = &self.maps[map.0];
+        if map.is_array() {
+            self.lookup_array(map.map, 0);
+            return Ok(());
+        }
+        let base = self.lookup_base + self.read_level * self.lookup_size;
+        self.zero_range(base, map.key.size);
+        self.read_level += 1;
+        let written = self.write_values(base, &map.key, keys, span);
+        self.read_level -= 1;
+        written?;
+        self.b.set_span(span);
+        self.b.emit(Insn::LoadMap {
+            dst: Reg::R1,
+            map: map.map,
+        });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.alu(AluOp::Add, Reg::R2, Operand::Imm(base.into()));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
         Ok(())
     }
 
@@ -1638,7 +1705,9 @@ impl Lower<'_> {
             | MapValue::Hist { .. }
             | MapValue::Lhist { .. }
             | MapValue::Llhist { .. } => self.increment_r0(),
-            MapValue::Value { .. } => unreachable!("assign() stores values"),
+            MapValue::Value { .. } | MapValue::Str { .. } => {
+                unreachable!("assign() stores values")
+            }
             MapValue::Sum { .. } => {
                 load(&mut self.b, Reg::R1, Reg::R0, 0);
                 load(&mut self.b, Reg::R2, Reg::R10, UPDATE);
@@ -1999,6 +2068,25 @@ impl Lower<'_> {
                 self.b.bind(other_side);
                 self.string(otherwise, off, len)?;
                 self.b.bind(end);
+            }
+            TypedExprKind::MapRead { map, keys } => {
+                // The caller zeroed the space, so a missing key leaves an
+                // empty string. The map's strings are zero after their NUL
+                // too, so copy whole words, as many as both have room for.
+                let own = value_size(self.maps[map.0].info.value) as i32;
+                let missing = self.b.label();
+                self.lookup_key(*map, keys, value.span)?;
+                self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
+                for done in (0..own.min(len) as i16).step_by(8) {
+                    self.b.emit(Insn::Load {
+                        size: Size::U64,
+                        dst: Reg::R1,
+                        src: Reg::R0,
+                        off: done,
+                    });
+                    self.store_u64(Reg::R7, off + done, Reg::R1);
+                }
+                self.b.bind(missing);
             }
             other => unreachable!("{other:?} isn't a string"),
         }
@@ -3107,6 +3195,33 @@ mod tests {
             scratch(&compile_ok("tracepoint:a:b { @[tid] = hist(1); }")),
             16
         );
+    }
+
+    #[test]
+    fn keeps_strings_after_their_keys() {
+        let compiled =
+            compile_ok("tracepoint:a:b { @s[tid] = comm; @t = @s[tid]; printf(\"%s\", @s[tid]); }");
+        // A keyless map of strings is a hash under 8 zero bytes.
+        assert!(!compiled.maps[1].is_array());
+        assert_eq!(compiled.maps[1].kernel_key_size(), 8);
+        let def = |name: &str| {
+            compiled
+                .object
+                .maps
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap()
+        };
+        assert_eq!(def("m0").value_size, 16);
+        let text = listing(&compiled.object.programs[0]);
+        // comm goes after the 8-byte key, and the update's value is there.
+        assert!(
+            text.contains("r1 += 8\n") || text.contains("r1 += 8"),
+            "{text}"
+        );
+        assert!(text.contains("r3 += 8"), "{text}");
+        // A read copies the map's two words.
+        assert_eq!(text.matches("r1 = *(u64 *)(r0 + 8)").count(), 2, "{text}");
     }
 
     #[test]
