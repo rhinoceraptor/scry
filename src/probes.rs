@@ -213,6 +213,7 @@ fn describe_field(field: &Field) -> ProbeArg {
             FieldKind::Int { signed: false, .. } => "uint".to_string(),
             FieldKind::Pointer => "pointer".to_string(),
             FieldKind::CharArray { len } => format!("string[{len}]"),
+            FieldKind::DataLoc => format!("string[{}]", crate::types::DEFAULT_STR_LEN),
             FieldKind::Unsupported(why) => format!("unsupported: {why}"),
         },
         name: field.name.clone(),

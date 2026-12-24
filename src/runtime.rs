@@ -2694,6 +2694,44 @@ mod tests {
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
     }
 
+    // Needs root. A `__data_loc` string, read from where the record says.
+    #[test]
+    #[ignore]
+    fn reads_dynamic_strings_in_the_kernel() {
+        let pid = std::process::id();
+        let script = format!(
+            "tracepoint:sched:sched_process_exec /ppid == {pid}/ {{ @[args.filename, comm] = count(); }}"
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..2 {
+                std::process::Command::new("/bin/true").status().unwrap();
+            }
+        });
+        let messages = run_briefly(&compiled);
+        worker.join().unwrap();
+        let map = snapshots(&messages)
+            .into_iter()
+            .find(|m| m.name == "@")
+            .expect("@");
+        let entries: Vec<_> = map
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        assert_eq!(
+            entries,
+            [(
+                vec![
+                    Value::Str(b"/bin/true".to_vec()),
+                    Value::Str(b"true".to_vec())
+                ],
+                Aggregate::Count(2)
+            )]
+        );
+    }
+
     // Needs root. lhist() buckets values below, inside and above its range,
     // signed and unsigned.
     #[test]

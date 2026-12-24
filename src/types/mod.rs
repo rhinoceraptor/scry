@@ -608,6 +608,11 @@ pub enum TypedExprKind {
     /// arguments with [`TypedExprKind::Load`]: a direct load would give
     /// the verifier a typed pointer that it won't let us compute with.
     Context,
+    /// A `__data_loc char[]` tracepoint argument: a `u32` at `offset` whose
+    /// low 16 bits say where in the record the string is.
+    DataLocArg {
+        offset: u32,
+    },
     /// A `char[len]` tracepoint argument at `offset`, as a string.
     CharArrayArg {
         offset: u32,
@@ -1262,6 +1267,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
             | TypedExprKind::Builtin(_)
             | TypedExprKind::Arg { .. }
             | TypedExprKind::CharArrayArg { .. }
+            | TypedExprKind::DataLocArg { .. }
             | TypedExprKind::MapLen { .. }
             | TypedExprKind::Var(_) => {}
         }

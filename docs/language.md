@@ -132,7 +132,9 @@ traced task, so of the builtins they have only `probe`, `nsecs` and
 
 `args.NAME` reads a tracepoint's field. `creeprs probes -v 'CATEGORY:NAME'`
 lists the fields and their types. Integer fields keep their size and
-signedness. `char` arrays, such as `args.comm`, are strings.
+signedness. `char` arrays, such as `args.comm`, are strings, and so are
+dynamic strings (`__data_loc char[]`), such as `sched_process_exec`'s
+`args.filename`: creeprs reads up to 64 bytes of them.
 
 When a block has several tracepoints, a field must be at the same place with
 the same type in all of them.

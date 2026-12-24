@@ -145,6 +145,14 @@ pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
             },
             Type::Str { len: len as usize },
         ),
+        FieldKind::DataLoc => (
+            TypedExprKind::DataLocArg {
+                offset: field.offset,
+            },
+            Type::Str {
+                len: super::DEFAULT_STR_LEN,
+            },
+        ),
         FieldKind::Unsupported(_) => unreachable!("callers refuse these"),
     }
 }

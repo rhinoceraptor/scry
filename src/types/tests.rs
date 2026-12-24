@@ -1854,11 +1854,6 @@ fn explains_bad_arguments() {
             "tracepoint `sched:sched_switch` has no argument `nope`",
         ),
         (
-            "tracepoint:sched:sched_process_exec { @[args.filename] = count(); }",
-            Code::Unsupported,
-            "`args.filename` is `__data_loc char[]`, and dynamic strings (`__data_loc`) aren't supported yet",
-        ),
-        (
             "tracepoint:raw_syscalls:sys_enter { @[args.args] = count(); }",
             Code::Unsupported,
             "arrays other than `char[N]` aren't supported yet",
@@ -2402,4 +2397,23 @@ fn checks_print_with_a_count() {
         ));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
+}
+
+#[test]
+fn reads_dynamic_strings() {
+    let script = check_ok("tracepoint:sched:sched_process_exec { @[args.filename] = count(); }");
+    assert_eq!(
+        script.maps[0].key,
+        [Type::Str {
+            len: DEFAULT_STR_LEN
+        }]
+    );
+    assert_eq!(
+        parse_format(
+            "\tfield:__data_loc char[] name;\toffset:8;\tsize:4;\tsigned:0;",
+            "x"
+        )[0]
+        .kind,
+        FieldKind::DataLoc
+    );
 }

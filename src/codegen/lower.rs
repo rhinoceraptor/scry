@@ -1655,6 +1655,24 @@ impl Lower<'_> {
                 }
                 self.truncate_at_nul(off, *len);
             }
+            TypedExprKind::DataLocArg { offset } => {
+                // The low 16 bits are the string's offset in the record,
+                // which starts at the context.
+                self.b.emit(Insn::Load {
+                    size: Size::U32,
+                    dst: Reg::R3,
+                    src: Reg::R6,
+                    off: *offset as i16,
+                });
+                self.alu(AluOp::And, Reg::R3, Operand::Imm(0xffff));
+                self.alu(AluOp::Add, Reg::R3, Operand::Reg(Reg::R6));
+                self.mov(Reg::R1, Operand::Reg(Reg::R7));
+                self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
+                self.mov(Reg::R2, Operand::Imm(len));
+                // A failed read leaves the zeroed bytes, an empty string.
+                self.b
+                    .emit(Insn::Call(BpfHelperFunction::ProbeReadKernelStr));
+            }
             TypedExprKind::ReadStr { ptr, user } => {
                 self.expr(ptr)?;
                 self.b.set_span(value.span);
@@ -2019,6 +2037,7 @@ impl Lower<'_> {
             }
             TypedExprKind::Builtin(Builtin::Comm)
             | TypedExprKind::CharArrayArg { .. }
+            | TypedExprKind::DataLocArg { .. }
             | TypedExprKind::ReadStr { .. } => {
                 unreachable!("the type checker keeps strings out of integer expressions")
             }

@@ -47,6 +47,8 @@ pub enum FieldKind {
     Pointer,
     /// A fixed-size `char` array, read as a string.
     CharArray { len: u32 },
+    /// A `__data_loc char[]`: a string stored later in the record.
+    DataLoc,
     /// A field we can't read yet. The text says why.
     Unsupported(&'static str),
 }
@@ -95,8 +97,12 @@ fn parse_field(line: &str, syscall: bool) -> Option<Field> {
         Some((name, rest)) => (name, Some(rest.trim_end_matches(']'))),
         None => (name, None),
     };
-    let kind = if c_type.starts_with("__data_loc") {
-        FieldKind::Unsupported("dynamic strings (`__data_loc`)")
+    let kind = if let Some(element) = c_type.strip_prefix("__data_loc") {
+        // The location is a u32: offset, then length.
+        match (element.trim(), array, size) {
+            ("char[]", None, 4) => FieldKind::DataLoc,
+            _ => FieldKind::Unsupported("dynamic arrays (`__data_loc`) other than strings"),
+        }
     } else if let Some(len) = array {
         match (c_type, len.parse::<u32>()) {
             ("char" | "unsigned char" | "signed char" | "u8" | "__u8", Ok(len)) if len == size => {
@@ -263,7 +269,7 @@ print fmt: \"prev_comm=%s prev_pid=%d\", REC->prev_comm, REC->prev_pid
 
     #[test]
     fn marks_fields_it_cant_read() {
-        let text = "\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;
+        let text = "\tfield:__data_loc u32[] lengths;\toffset:8;\tsize:4;\tsigned:0;
 \tfield:u32 ids[4];\toffset:12;\tsize:16;\tsigned:0;
 \tfield:struct foo bar;\toffset:28;\tsize:12;\tsigned:0;
 \tfield:char*name;\toffset:40;\tsize:8;\tsigned:0;
@@ -276,8 +282,8 @@ print fmt: \"prev_comm=%s prev_pid=%d\", REC->prev_comm, REC->prev_pid
             kinds,
             [
                 (
-                    "filename".to_string(),
-                    FieldKind::Unsupported("dynamic strings (`__data_loc`)")
+                    "lengths".to_string(),
+                    FieldKind::Unsupported("dynamic arrays (`__data_loc`) other than strings")
                 ),
                 (
                     "ids".to_string(),
