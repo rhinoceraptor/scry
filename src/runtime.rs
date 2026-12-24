@@ -2234,9 +2234,38 @@ mod tests {
         }
     }
 
+    // The same probe on aarch64, where sys/sdt.h writes operands as `x0`,
+    // `w1` and `[x2]`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn creeprs_usdt_site(a: u64, b: i32, c: &i64) {
+        // SAFETY: a nop, and data in a note section that isn't loaded.
+        unsafe {
+            std::arch::asm!(
+                "990: nop",
+                ".pushsection .note.stapsdt,\"\",%note",
+                ".balign 4",
+                ".4byte 992f-991f, 994f-993f, 3",
+                "991: .asciz \"stapsdt\"",
+                "992: .balign 4",
+                "993: .8byte 990b",
+                ".8byte 0",
+                ".8byte 0",
+                ".asciz \"creeprs\"",
+                ".asciz \"test\"",
+                ".asciz \"8@{a} -4@{b:w} -8@[{c}]\"",
+                "994: .balign 4",
+                ".popsection",
+                a = in(reg) a,
+                b = in(reg) b,
+                c = in(reg) c,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+    }
+
     // Needs root. A USDT probe's arguments are read from where its note
     // says: registers, and memory.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore]
     fn reads_usdt_arguments() {
