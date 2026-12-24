@@ -19,8 +19,8 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    Builtin, MapInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt,
-    operation_is_signed,
+    BlockKind, Builtin, MapInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
+    TypedStmt, operation_is_signed,
 };
 
 /// How many entries each keyed map holds unless the user says otherwise. Hash
@@ -69,8 +69,16 @@ pub struct Compiled {
     /// A per-CPU array of error counts: one `u64` per script map for failed
     /// updates, then one for events lost because the ring buffer was full.
     pub errors: MapId,
-    /// The ring buffer and its formats, if the script sends any events.
-    pub events: Option<Events>,
+    /// Every `printf` format, in the order of [`TypedScript::formats`].
+    pub formats: Vec<CompiledFormat>,
+    /// The ring buffer that carries `printf` and `exit()` from the kernel,
+    /// if any kernel probe uses them.
+    pub ring: Option<MapId>,
+    /// The statements of every `BEGIN` block, in order, for userspace to
+    /// run once the probes are attached.
+    pub begin: Vec<TypedStmt>,
+    /// The same for `END`, run after the probes are detached.
+    pub end: Vec<TypedStmt>,
 }
 
 impl Compiled {
@@ -78,14 +86,6 @@ impl Compiled {
     pub fn lost_events_index(&self) -> u32 {
         self.maps.len() as u32
     }
-}
-
-/// The ring buffer that carries `printf` and `exit()` to userspace.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Events {
-    pub ring: MapId,
-    /// The same order as [`TypedScript::formats`].
-    pub formats: Vec<CompiledFormat>,
 }
 
 /// A `printf` format, and where its arguments sit in a record, after the
@@ -183,12 +183,19 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         max_entries: script.maps.len() as u32 + 1,
     });
 
-    let sends_events = script
-        .blocks
+    let formats: Vec<CompiledFormat> = script
+        .formats
         .iter()
+        .map(|f| CompiledFormat {
+            text: f.text.clone(),
+            args: KeyLayout::new(&f.args),
+        })
+        .collect();
+    let kernel_blocks = || script.blocks.iter().filter(|b| b.kind == BlockKind::Probe);
+    let sends_events = kernel_blocks()
         .flat_map(|b| &b.stmts)
         .any(|stmt| matches!(stmt, TypedStmt::Printf { .. } | TypedStmt::Exit { .. }));
-    let events = sends_events.then(|| {
+    let ring = sends_events.then(|| {
         defs.push(MapDef {
             name: "events".to_string(),
             kind: MapType::RingBuf,
@@ -196,23 +203,12 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
             value_size: 0,
             max_entries: RING_BUFFER_SIZE,
         });
-        Events {
-            ring: MapId(defs.len() - 1),
-            formats: script
-                .formats
-                .iter()
-                .map(|f| CompiledFormat {
-                    text: f.text.clone(),
-                    args: KeyLayout::new(&f.args),
-                })
-                .collect(),
-        }
+        MapId(defs.len() - 1)
     });
 
     let scratch = MapId(defs.len());
-    let largest_record = events
+    let largest_record = formats
         .iter()
-        .flat_map(|e| &e.formats)
         .map(|f| RECORD_HEADER_SIZE + f.args.size)
         .max()
         .unwrap_or(RECORD_HEADER_SIZE);
@@ -230,9 +226,7 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         max_entries: 1,
     });
 
-    let programs = script
-        .blocks
-        .iter()
+    let programs = kernel_blocks()
         .enumerate()
         .map(|(index, block)| {
             Lower {
@@ -240,13 +234,22 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
                 maps: &maps,
                 errors,
                 lost_events_index: maps.len() as i32,
-                events: events.as_ref(),
+                formats: &formats,
+                ring,
                 scratch,
                 temps: 0,
             }
             .block(index, block)
         })
         .collect::<Result<_, _>>()?;
+    let userspace = |kind| {
+        script
+            .blocks
+            .iter()
+            .filter(|b| b.kind == kind)
+            .flat_map(|b| b.stmts.iter().cloned())
+            .collect()
+    };
 
     Ok(Compiled {
         object: Object {
@@ -255,7 +258,10 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         },
         maps,
         errors,
-        events,
+        formats,
+        ring,
+        begin: userspace(BlockKind::Begin),
+        end: userspace(BlockKind::End),
     })
 }
 
@@ -264,7 +270,8 @@ struct Lower<'a> {
     maps: &'a [CompiledMap],
     errors: MapId,
     lost_events_index: i32,
-    events: Option<&'a Events>,
+    formats: &'a [CompiledFormat],
+    ring: Option<MapId>,
     scratch: MapId,
     // Temporary stack slots in use.
     temps: usize,
@@ -278,6 +285,9 @@ impl Lower<'_> {
         let uses_scratch = block.stmts.iter().any(|stmt| match stmt {
             TypedStmt::Count { keys, .. } => !keys.is_empty(),
             TypedStmt::Printf { .. } | TypedStmt::Exit { .. } => true,
+            TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
+                unreachable!("print() and clear() only appear in userspace blocks")
+            }
         });
         if uses_scratch {
             self.lookup_array(self.scratch, 0);
@@ -303,6 +313,9 @@ impl Lower<'_> {
                     // The kernel rejects programs with unreachable code, so
                     // don't generate the statements after this.
                     break;
+                }
+                TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
+                    unreachable!("print() and clear() only appear in userspace blocks")
                 }
             }
         }
@@ -391,8 +404,7 @@ impl Lower<'_> {
     // ring buffer.
     fn printf(&mut self, format: usize, args: &[TypedExpr], span: Span) -> Result<(), Diagnostic> {
         let previous = self.b.set_span(span);
-        let events = self.events.expect("a script with printf has a ring buffer");
-        let layout = &events.formats[format].args;
+        let layout = &self.formats[format].args;
         let size = RECORD_HEADER_SIZE + layout.size;
         self.zero_scratch(size);
         self.write_values(RECORD_HEADER_SIZE as i16, layout, args, span)?;
@@ -405,8 +417,8 @@ impl Lower<'_> {
     // of scratch to the ring buffer. If the buffer is full, the event is
     // counted as lost.
     fn send_record(&mut self, kind: u32, format: i32, size: u32) {
-        let events = self
-            .events
+        let ring = self
+            .ring
             .expect("a script that sends records has a ring buffer");
         for (off, imm) in [(0, kind as i32), (4, format)] {
             self.b.emit(Insn::StoreImm {
@@ -419,7 +431,7 @@ impl Lower<'_> {
         let done = self.b.label();
         self.b.emit(Insn::LoadMap {
             dst: Reg::R1,
-            map: events.ring,
+            map: ring,
         });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.mov(Reg::R3, Operand::Imm(size as i32));
@@ -960,14 +972,11 @@ mod tests {
     fn sends_printf_and_exit_through_the_ring_buffer() {
         let compiled =
             compile_ok(r#"tracepoint:a:b { printf("%d %s\n", pid, comm); exit(); @x = count(); }"#);
-        let events = compiled.events.as_ref().expect("a ring buffer");
-        assert_eq!(compiled.object.maps[events.ring.0].kind, MapType::RingBuf);
-        assert_eq!(
-            compiled.object.maps[events.ring.0].max_entries,
-            RING_BUFFER_SIZE
-        );
-        assert_eq!(events.formats[0].text, "%d %s\n");
-        assert_eq!(events.formats[0].args.size, 24);
+        let ring = compiled.ring.expect("a ring buffer");
+        assert_eq!(compiled.object.maps[ring.0].kind, MapType::RingBuf);
+        assert_eq!(compiled.object.maps[ring.0].max_entries, RING_BUFFER_SIZE);
+        assert_eq!(compiled.formats[0].text, "%d %s\n");
+        assert_eq!(compiled.formats[0].args.size, 24);
         let text = listing(&compiled.object.programs[0]);
         let body: Vec<&str> = text
             .lines()
@@ -1015,7 +1024,7 @@ mod tests {
     #[test]
     fn has_no_ring_buffer_without_events() {
         let compiled = compile_ok("tracepoint:a:b { @x = count(); }");
-        assert!(compiled.events.is_none());
+        assert!(compiled.ring.is_none());
         assert!(
             compiled
                 .object

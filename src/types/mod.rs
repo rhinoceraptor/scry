@@ -36,10 +36,30 @@ pub const MAX_PRINTF_ARGS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedBlock {
+    pub kind: BlockKind,
+    /// Empty for `BEGIN` and `END`.
     pub attach: Vec<AttachPoint>,
     pub predicate: Option<TypedExpr>,
     pub stmts: Vec<TypedStmt>,
     pub span: Span,
+}
+
+/// Where a block runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    /// In the kernel, as an eBPF program attached to probes.
+    Probe,
+    /// In userspace, once every probe is attached.
+    Begin,
+    /// In userspace, after the probes are detached and before the maps are
+    /// printed.
+    End,
+}
+
+impl BlockKind {
+    pub fn in_userspace(self) -> bool {
+        self != BlockKind::Probe
+    }
 }
 
 /// Where a block's program gets attached.
@@ -151,6 +171,10 @@ pub enum TypedStmt {
     /// `exit()`: stop the run once userspace sees this, and skip the rest of
     /// the block.
     Exit { span: Span },
+    /// `print(@map)`: print the map now. Userspace only, for now.
+    Print { map: MapId, span: Span },
+    /// `clear(@map)`: remove every entry. Userspace only, for now.
+    Clear { map: MapId, span: Span },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,15 +225,7 @@ const LATER_BUILTINS: [&str; 10] = [
     "uid", "gid", "nsecs", "cpu", "args", "retval", "probe", "func", "kstack", "ustack",
 ];
 const LATER_FUNCTIONS: [&str; 7] = ["sum", "min", "max", "avg", "hist", "str", "delete"];
-const LATER_PROBES: [&str; 7] = [
-    "BEGIN",
-    "END",
-    "interval",
-    "kprobe",
-    "kretprobe",
-    "fentry",
-    "fexit",
-];
+const LATER_PROBES: [&str; 5] = ["interval", "kprobe", "kretprobe", "fentry", "fexit"];
 
 /// The result of a successful check: the typed script, plus any warnings to
 /// show the user.
@@ -232,12 +248,19 @@ pub fn check(
         maps: Vec::new(),
         formats: Vec::new(),
         warnings: Vec::new(),
+        context: BlockKind::Probe,
     };
-    let blocks = script
-        .probes
-        .iter()
-        .map(|block| checker.block(block))
-        .collect::<Result<_, _>>()?;
+    // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
+    // a map that a later probe creates.
+    let mut blocks: Vec<Option<TypedBlock>> = vec![None; script.probes.len()];
+    for userspace in [false, true] {
+        for (index, block) in script.probes.iter().enumerate() {
+            if block_kind(block).in_userspace() == userspace {
+                blocks[index] = Some(checker.block(block)?);
+            }
+        }
+    }
+    let blocks = blocks.into_iter().map(Option::unwrap).collect();
     Ok(Checked {
         script: TypedScript {
             blocks,
@@ -254,15 +277,48 @@ struct Checker<'a> {
     maps: Vec<MapInfo>,
     formats: Vec<FormatInfo>,
     warnings: Vec<Diagnostic>,
+    // The kind of block being checked.
+    context: BlockKind,
+}
+
+// `BEGIN` or `END` alone makes a userspace block. Mixing them with other
+// probes is an error the checker reports.
+fn block_kind(block: &ast::ProbeBlock) -> BlockKind {
+    match block.probes[0].parts.as_slice() {
+        [name] if name == "BEGIN" => BlockKind::Begin,
+        [name] if name == "END" => BlockKind::End,
+        _ => BlockKind::Probe,
+    }
 }
 
 impl Checker<'_> {
     fn block(&mut self, block: &ast::ProbeBlock) -> Result<TypedBlock, Diagnostic> {
-        let attach = block
-            .probes
-            .iter()
-            .map(|probe| self.probe(probe))
-            .collect::<Result<_, _>>()?;
+        let kind = block_kind(block);
+        self.context = kind;
+        let attach = if kind.in_userspace() {
+            let name = &block.probes[0].parts[0];
+            if let Some(other) = block.probes.get(1) {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    other.span,
+                    format!("`{name}` must be the only probe in its block"),
+                ));
+            }
+            if let Some(predicate) = &block.predicate {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    predicate.span,
+                    format!("`{name}` blocks can't have a predicate"),
+                ));
+            }
+            Vec::new()
+        } else {
+            block
+                .probes
+                .iter()
+                .map(|probe| self.probe(probe))
+                .collect::<Result<_, _>>()?
+        };
         let predicate = match &block.predicate {
             Some(expr) => Some(self.int_expr(expr, "a predicate")?),
             None => None,
@@ -287,6 +343,7 @@ impl Checker<'_> {
             ));
         }
         Ok(TypedBlock {
+            kind,
             attach,
             predicate,
             stmts,
@@ -299,6 +356,13 @@ impl Checker<'_> {
         // the lexer, so it's safe to quote in messages.
         let spec = probe.parts.join(":");
         let kind = probe.parts[0].as_str();
+        if kind == "BEGIN" || kind == "END" {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{kind}` must be the only probe in its block"),
+            ));
+        }
         if kind != "tracepoint" {
             let (code, message) = if LATER_PROBES.contains(&kind) {
                 (
@@ -309,7 +373,7 @@ impl Checker<'_> {
                 (Code::InvalidProbe, format!("unknown probe type `{kind}`"))
             };
             return Err(Diagnostic::new(code, probe.span, message)
-                .with_note("this version supports tracepoint probes"));
+                .with_note("this version supports tracepoint, BEGIN and END probes"));
         }
 
         let [_, category, name] = probe.parts.as_slice() else {
@@ -367,6 +431,7 @@ impl Checker<'_> {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     match name.as_str() {
                         "printf" => return self.printf(args, stmt.span),
+                        "print" | "clear" => return self.map_action(name, args, stmt.span),
                         "exit" => {
                             if let Some(arg) = args.first() {
                                 return Err(Diagnostic::new(
@@ -434,6 +499,12 @@ impl Checker<'_> {
             }
         }
 
+        if self.context.in_userspace() {
+            return Err(unsupported(
+                stmt.span,
+                "maps can only be updated in kernel probes so far",
+            ));
+        }
         let keys = keys
             .iter()
             .map(|key| self.expr(key))
@@ -518,6 +589,57 @@ impl Checker<'_> {
             format: self.formats.len() - 1,
             args: typed,
             span,
+        })
+    }
+
+    // `print(@map)` or `clear(@map)`. The map must be one the script counts
+    // into somewhere.
+    fn map_action(
+        &mut self,
+        action: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<TypedStmt, Diagnostic> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                format!("`{action}()` takes one map, as in `{action}(@name)`"),
+            ));
+        };
+        let ExprKind::Map { name, keys } = &arg.kind else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                arg.span,
+                format!("`{action}()` takes a map, as in `{action}(@name)`"),
+            ));
+        };
+        if !keys.is_empty() {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                arg.span,
+                format!("`{action}()` takes a whole map, without a key"),
+            ));
+        }
+        if !self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                format!("`{action}()` can only be used in BEGIN and END blocks so far"),
+            ));
+        }
+        let Some(index) = self.maps.iter().position(|m| &m.name == name) else {
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                arg.span,
+                format!("unknown map `{}`", map_name(name)),
+            )
+            .with_note("a map exists once a probe assigns to it, as in `@name = count()`"));
+        };
+        let map = MapId(index);
+        Ok(if action == "print" {
+            TypedStmt::Print { map, span }
+        } else {
+            TypedStmt::Clear { map, span }
         })
     }
 
@@ -610,6 +732,15 @@ impl Checker<'_> {
                     )
                     .with_note("the builtins are pid, tid and comm"));
                 };
+                if self.context.in_userspace() {
+                    return Err(Diagnostic::new(
+                        Code::Unsupported,
+                        expr.span,
+                        format!(
+                            "`{name}` describes the traced event, so BEGIN and END blocks don't have it"
+                        ),
+                    ));
+                }
                 (TypedExprKind::Builtin(builtin), ty)
             }
             ExprKind::Unary { op, operand } => {
@@ -688,6 +819,68 @@ impl Checker<'_> {
             ty,
             span: expr.span,
         })
+    }
+}
+
+/// Evaluates an integer expression in userspace, with the same results as
+/// the code `codegen` generates for it: 64-bit wrapping arithmetic, division
+/// by zero giving 0, `%` by zero giving the dividend, and shift counts taken
+/// modulo 64.
+///
+/// It is for `BEGIN` and `END` blocks, where the type checker rules out
+/// builtins, so it panics on one.
+pub fn evaluate(expr: &TypedExpr) -> u64 {
+    match &expr.kind {
+        TypedExprKind::Int(value) => *value,
+        TypedExprKind::Builtin(builtin) => {
+            panic!("{builtin:?} can't be evaluated in userspace")
+        }
+        TypedExprKind::Unary { op, operand } => {
+            let value = evaluate(operand);
+            match op {
+                UnaryOp::Neg => value.wrapping_neg(),
+                UnaryOp::BitNot => !value,
+                UnaryOp::Not => u64::from(value == 0),
+            }
+        }
+        TypedExprKind::Binary { op, lhs, rhs } => {
+            // `&&` and `||` skip the right side when the left decides.
+            match op {
+                BinaryOp::And => return u64::from(evaluate(lhs) != 0 && evaluate(rhs) != 0),
+                BinaryOp::Or => return u64::from(evaluate(lhs) != 0 || evaluate(rhs) != 0),
+                _ => {}
+            }
+            let (a, b) = (evaluate(lhs), evaluate(rhs));
+            let signed = operation_is_signed(*op, lhs.ty, rhs.ty);
+            let (sa, sb) = (a as i64, b as i64);
+            let compare = |unsigned: bool, signed_result: bool| {
+                u64::from(if signed { signed_result } else { unsigned })
+            };
+            match op {
+                BinaryOp::Add => a.wrapping_add(b),
+                BinaryOp::Sub => a.wrapping_sub(b),
+                BinaryOp::Mul => a.wrapping_mul(b),
+                BinaryOp::Div if b == 0 => 0,
+                BinaryOp::Div if signed => sa.wrapping_div(sb) as u64,
+                BinaryOp::Div => a / b,
+                BinaryOp::Mod if b == 0 => a,
+                BinaryOp::Mod if signed => sa.wrapping_rem(sb) as u64,
+                BinaryOp::Mod => a % b,
+                BinaryOp::Shl => a.wrapping_shl(b as u32),
+                BinaryOp::Shr if signed => sa.wrapping_shr(b as u32) as u64,
+                BinaryOp::Shr => a.wrapping_shr(b as u32),
+                BinaryOp::BitAnd => a & b,
+                BinaryOp::BitOr => a | b,
+                BinaryOp::BitXor => a ^ b,
+                BinaryOp::Eq => u64::from(a == b),
+                BinaryOp::Ne => u64::from(a != b),
+                BinaryOp::Lt => compare(a < b, sa < sb),
+                BinaryOp::Le => compare(a <= b, sa <= sb),
+                BinaryOp::Gt => compare(a > b, sa > sb),
+                BinaryOp::Ge => compare(a >= b, sa >= sb),
+                BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
+            }
+        }
     }
 }
 
@@ -913,7 +1106,7 @@ mod tests {
             ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
             ("tracepoint:raw_syscalls:sys_* { }", Code::UnsupportedProbe),
             ("kprobe:vfs_read { }", Code::UnsupportedProbe),
-            ("BEGIN { }", Code::UnsupportedProbe),
+            ("interval:s:1 { }", Code::UnsupportedProbe),
             ("tracepint:a:b { }", Code::InvalidProbe),
         ] {
             let err = check_with(text, &target).expect_err(text);
@@ -1060,6 +1253,104 @@ mod tests {
         };
         assert_eq!(warning.code, Code::UnreachableCode);
         assert_eq!(&text[warning.span.range()], "@a = count(); @b = count()");
+    }
+
+    // The same expressions as the kernel test `computes_integers_in_the_kernel`
+    // in runtime.rs, so userspace and the kernel are known to agree.
+    #[test]
+    fn evaluates_like_the_kernel() {
+        for (expr, expected) in [
+            ("-7 / 2", -3),
+            ("-7 % 2", -1),
+            ("7 / -2", -3),
+            ("7 % -2", 1),
+            ("-7 / -2", 3),
+            ("-7 % -2", -1),
+            ("-7 / 0", 0),
+            ("-7 % 0", -7),
+            ("(-9223372036854775807 - 1) / -1", i64::MIN),
+            ("-8 >> 1", -4),
+            ("-1 < 1", 1),
+            ("-1 >= 0", 0),
+            ("~0 / 2", 0),
+            ("18446744073709551615 / 18446744073709551615", 1),
+            ("18446744073709551615 > 1 + 0", 0),
+            ("1 << 65", 2),
+            ("0 && 1 / 0", 0),
+            ("2 || 0", 1),
+            ("!5 + !0", 1),
+        ] {
+            let script = check_ok(&format!("BEGIN {{ printf(\"%d\", {expr}); }}"));
+            let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[0] else {
+                panic!()
+            };
+            assert_eq!(evaluate(&args[0]) as i64, expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn checks_begin_and_end_blocks() {
+        let script = check_ok(&format!(
+            "END {{ print(@n); clear(@n); exit(); }} BEGIN {{ printf(\"hi\\n\"); }} {SYS_ENTER} {{ @n = count(); }}"
+        ));
+        let kinds: Vec<_> = script.blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(kinds, [BlockKind::End, BlockKind::Begin, BlockKind::Probe]);
+        assert_eq!(
+            script.blocks[0].stmts[..2],
+            [
+                TypedStmt::Print {
+                    map: MapId(0),
+                    span: Span::new(6, 15)
+                },
+                TypedStmt::Clear {
+                    map: MapId(0),
+                    span: Span::new(17, 26)
+                },
+            ]
+        );
+        for (text, code, message) in [
+            (
+                "BEGIN { printf(\"%d\", pid); }",
+                Code::Unsupported,
+                "BEGIN and END blocks don't have it",
+            ),
+            (
+                "BEGIN { @x = count(); }",
+                Code::Unsupported,
+                "only be updated in kernel probes",
+            ),
+            (
+                "BEGIN { print(@nope); }",
+                Code::UnknownName,
+                "unknown map `@nope`",
+            ),
+            ("BEGIN { print(1); }", Code::TypeMismatch, "takes a map"),
+            ("BEGIN { clear(); }", Code::WrongArgCount, "takes one map"),
+            (
+                "BEGIN, END { }",
+                Code::InvalidProbe,
+                "must be the only probe",
+            ),
+            (
+                &format!("{SYS_ENTER}, BEGIN {{ }}"),
+                Code::InvalidProbe,
+                "must be the only probe",
+            ),
+            (
+                "BEGIN /1/ { }",
+                Code::InvalidProbe,
+                "can't have a predicate",
+            ),
+            (
+                &format!("{SYS_ENTER} {{ @n = count(); print(@n); }}"),
+                Code::Unsupported,
+                "only be used in BEGIN and END",
+            ),
+        ] {
+            let err = check_err(text);
+            assert_eq!(err.code, code, "{text}");
+            assert!(err.message.contains(message), "{text}: {}", err.message);
+        }
     }
 
     #[test]

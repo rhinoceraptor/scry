@@ -165,6 +165,13 @@ impl<'a> Output<'a> {
     fn human_message(&mut self, message: &Message) -> io::Result<()> {
         match message {
             Message::Started { probes, limits, .. } => {
+                if probes.is_empty() {
+                    return writeln!(
+                        self.status,
+                        "No probes to attach. Stopping after {} or on Ctrl-C.",
+                        format_duration(limits.duration),
+                    );
+                }
                 let list = if probes.len() <= 3 {
                     format!(": {}", probes.join(", "))
                 } else {

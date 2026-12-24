@@ -10,19 +10,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use aya::Ebpf;
-use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap, RingBuf};
+use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues, RingBuf};
 use aya::programs::{ProgramError, TracePoint};
 use aya::util::nr_cpus;
 
 use crate::codegen::Program;
 use crate::codegen::lower::{
-    Compiled, CompiledMap, Events, KeyLayout, MAX_KEY_SIZE, RECORD_EXIT, RECORD_HEADER_SIZE,
-    RECORD_PRINTF,
+    Compiled, CompiledFormat, CompiledMap, KeyLayout, MAX_KEY_SIZE, RECORD_EXIT,
+    RECORD_HEADER_SIZE, RECORD_PRINTF,
 };
 use crate::elf::build_object;
 use crate::protocol::{self, Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::syntax::span::Span;
-use crate::types::{AttachPoint, Type};
+use crate::types::{AttachPoint, Type, TypedStmt, evaluate};
 use signals::StopSignals;
 
 /// How long a run lasts unless the user says otherwise.
@@ -68,11 +68,8 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
     }
     let errors = take_map(&mut ebpf, compiled, compiled.errors.0)?;
-    let mut ring = match &compiled.events {
-        Some(events) => {
-            let map = take_map(&mut ebpf, compiled, events.ring.0)?;
-            Some((events, RingBuf::try_from(map)?))
-        }
+    let mut ring = match compiled.ring {
+        Some(ring) => Some(RingBuf::try_from(take_map(&mut ebpf, compiled, ring.0)?)?),
         None => None,
     };
 
@@ -93,69 +90,72 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
                 key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
             })
             .collect(),
-        formats: compiled
-            .events
-            .iter()
-            .flat_map(|e| &e.formats)
-            .map(|f| f.text.clone())
-            .collect(),
+        formats: compiled.formats.iter().map(|f| f.text.clone()).collect(),
         limits: limits.clone(),
         estimated_map_memory,
     });
 
-    let started = Instant::now();
-    let deadline = started + limits.duration;
-    let mut reader = EventReader {
+    let mut session = Session {
+        compiled,
         limits,
+        cpus: cpus.get() as usize,
+        maps,
+        errors,
         printed: 0,
         malformed: 0,
     };
-    let reason = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break StopReason::TimeLimit;
-        }
-        let wait = if ring.is_some() {
-            remaining.min(POLL_INTERVAL)
-        } else {
-            remaining
-        };
-        if let Some(signal) = signals.wait(wait).context("waiting for signals failed")? {
-            break StopReason::Signal {
-                name: signals::name(signal).to_string(),
+    let started = Instant::now();
+    let deadline = started + limits.duration;
+    let begin = session.run_userspace(&compiled.begin, emit)?;
+    let reason = match begin {
+        Some(reason) => reason,
+        None => loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break StopReason::TimeLimit;
+            }
+            let wait = if ring.is_some() {
+                remaining.min(POLL_INTERVAL)
+            } else {
+                remaining
             };
-        }
-        if let Some((events, ring)) = &mut ring
-            && let Some(reason) = reader.drain(events, ring, emit)
-        {
-            break reason;
-        }
+            if let Some(signal) = signals.wait(wait).context("waiting for signals failed")? {
+                break StopReason::Signal {
+                    name: signals::name(signal).to_string(),
+                };
+            }
+            if let Some(ring) = &mut ring
+                && let Some(reason) = session.drain(ring, emit)
+            {
+                break reason;
+            }
+        },
     };
     let elapsed = started.elapsed();
 
-    // Detach and unload the programs. The maps live on in `maps`.
+    // Detach and unload the programs. The maps live on in `session`.
     drop(ebpf);
 
     // Print what was sent before the probes were detached, unless the script
     // already asked to stop.
-    if let (StopReason::TimeLimit | StopReason::Signal { .. }, Some((events, ring))) =
-        (&reason, &mut ring)
-    {
-        reader.drain(events, ring, emit);
+    if let (StopReason::TimeLimit | StopReason::Signal { .. }, Some(ring)) = (&reason, &mut ring) {
+        session.drain(ring, emit);
     }
 
-    let errors: PerCpuArray<&MapData, u64> = (&errors).try_into()?;
-    for (index, (compiled_map, map)) in compiled.maps.iter().zip(&maps).enumerate() {
-        let failed_updates = sum(&errors.get(&(index as u32), 0)?);
-        emit(Message::Map(MapSnapshot {
-            name: compiled_map.info.display_name(),
-            entries: read_map(compiled_map, map)
-                .with_context(|| format!("reading {} failed", compiled_map.info.display_name()))?,
-            failed_updates,
-        }));
+    // `END` runs to its end or to an `exit()`, which has nothing left to stop.
+    session.run_userspace(&compiled.end, emit)?;
+
+    // Print every map that has something in it. A map that `END` cleared is
+    // skipped, as is one no probe ever updated.
+    for index in 0..compiled.maps.len() {
+        let snapshot = session.snapshot(index)?;
+        let empty = snapshot.entries.iter().all(|e| e.count == 0);
+        if !empty || snapshot.failed_updates > 0 {
+            emit(Message::Map(snapshot));
+        }
     }
 
-    let lost_events = sum(&errors.get(&compiled.lost_events_index(), 0)?) + reader.malformed;
+    let lost_events = session.read_errors(compiled.lost_events_index())? + session.malformed;
     emit(Message::Finished {
         reason,
         elapsed,
@@ -164,32 +164,80 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     Ok(())
 }
 
-// Turns ring buffer records into messages, and stops the run when the
-// script calls `exit()` or has printed too much.
-struct EventReader<'a> {
+// What a run holds once its programs are loaded: the maps, and the counts
+// of events printed and lost.
+struct Session<'a> {
+    compiled: &'a Compiled,
     limits: &'a Limits,
+    cpus: usize,
+    maps: Vec<Map>,
+    errors: Map,
     printed: u64,
     // Records too short for their format, which would be a bug. They are
     // reported as lost rather than ending the run.
     malformed: u64,
 }
 
-impl EventReader<'_> {
+impl Session<'_> {
+    // Runs `BEGIN` or `END` statements. Returns why to stop, if one says to.
+    fn run_userspace(
+        &mut self,
+        stmts: &[TypedStmt],
+        emit: &mut dyn FnMut(Message),
+    ) -> Result<Option<StopReason>> {
+        for stmt in stmts {
+            match stmt {
+                TypedStmt::Printf { format, args, .. } => {
+                    let args = args
+                        .iter()
+                        .map(|arg| {
+                            let value = evaluate(arg);
+                            if arg.ty.is_signed() {
+                                Value::Int(value as i64)
+                            } else {
+                                Value::Uint(value)
+                            }
+                        })
+                        .collect();
+                    if let Some(reason) = self.printf(*format as u32, args, emit) {
+                        return Ok(Some(reason));
+                    }
+                }
+                TypedStmt::Print { map, .. } => emit(Message::Map(self.snapshot(map.0)?)),
+                TypedStmt::Clear { map, .. } => self.clear(map.0)?,
+                TypedStmt::Exit { .. } => return Ok(Some(StopReason::Exit)),
+                TypedStmt::Count { .. } => {
+                    unreachable!("the type checker keeps map updates out of userspace")
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    // Reports a `printf`, and stops the run once enough have been printed.
+    fn printf(
+        &mut self,
+        format: u32,
+        args: Vec<Value>,
+        emit: &mut dyn FnMut(Message),
+    ) -> Option<StopReason> {
+        emit(Message::Printf { format, args });
+        self.printed += 1;
+        (self.printed >= self.limits.max_events).then_some(StopReason::EventLimit)
+    }
+
     // Reads every record now in the ring buffer. Returns why to stop, if a
     // record says to.
     fn drain(
         &mut self,
-        events: &Events,
         ring: &mut RingBuf<MapData>,
         emit: &mut dyn FnMut(Message),
     ) -> Option<StopReason> {
         while let Some(record) = ring.next() {
-            match decode_record(events, &record) {
+            match decode_record(&self.compiled.formats, &record) {
                 Some(Record::Printf { format, args }) => {
-                    emit(Message::Printf { format, args });
-                    self.printed += 1;
-                    if self.printed >= self.limits.max_events {
-                        return Some(StopReason::EventLimit);
+                    if let Some(reason) = self.printf(format, args, emit) {
+                        return Some(reason);
                     }
                 }
                 Some(Record::Exit) => return Some(StopReason::Exit),
@@ -198,6 +246,57 @@ impl EventReader<'_> {
         }
         None
     }
+
+    fn snapshot(&self, index: usize) -> Result<MapSnapshot> {
+        let compiled_map = &self.compiled.maps[index];
+        let name = compiled_map.info.display_name();
+        Ok(MapSnapshot {
+            entries: read_map(compiled_map, &self.maps[index])
+                .with_context(|| format!("reading {name} failed"))?,
+            failed_updates: self.read_errors(index as u32)?,
+            name,
+        })
+    }
+
+    // Removes every entry of a map, and zeroes its count of failed updates.
+    fn clear(&mut self, index: usize) -> Result<()> {
+        let compiled_map = &self.compiled.maps[index];
+        let map = &mut self.maps[index];
+        if compiled_map.key.fields.is_empty() {
+            let mut array: PerCpuArray<&mut MapData, u64> = map.try_into()?;
+            array.set(0, PerCpuValues::try_from(vec![0; self.cpus])?, 0)?;
+        } else {
+            macro_rules! clear_sized {
+                ($($size:literal)*) => {
+                    match compiled_map.key.size {
+                        $($size => clear_hash::<$size>(map)?,)*
+                        size => unreachable!("key size {size} isn't a multiple of 8 up to {MAX_KEY_SIZE}"),
+                    }
+                };
+            }
+            clear_sized!(8 16 24 32 40 48 56 64 72 80 88 96 104 112 120 128);
+        }
+        let mut errors: PerCpuArray<&mut MapData, u64> = (&mut self.errors).try_into()?;
+        errors.set(index as u32, PerCpuValues::try_from(vec![0; self.cpus])?, 0)?;
+        Ok(())
+    }
+
+    // Sums one slot of the errors map across CPUs.
+    fn read_errors(&self, index: u32) -> Result<u64> {
+        let errors: PerCpuArray<&MapData, u64> = (&self.errors).try_into()?;
+        Ok(sum(&errors.get(&index, 0)?))
+    }
+}
+
+fn clear_hash<const N: usize>(map: &mut Map) -> Result<()> {
+    let mut hash: PerCpuHashMap<&mut MapData, [u8; N], u64> = map.try_into()?;
+    // Collect the keys first: removing while iterating could skip some.
+    let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
+    for key in keys {
+        // A key can't vanish under us, since only we remove keys.
+        hash.remove(&key)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -208,13 +307,13 @@ enum Record {
 
 // Decodes a record written by the code in `codegen::lower`: a `u32` kind, a
 // `u32` format index, and then the arguments.
-fn decode_record(events: &Events, bytes: &[u8]) -> Option<Record> {
+fn decode_record(formats: &[CompiledFormat], bytes: &[u8]) -> Option<Record> {
     let header = RECORD_HEADER_SIZE as usize;
     let word = |at: usize| Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     match word(0)? {
         RECORD_PRINTF => {
             let format = word(4)?;
-            let layout = &events.formats.get(format as usize)?.args;
+            let layout = &formats.get(format as usize)?.args;
             let args = bytes.get(header..header + layout.size as usize)?;
             Some(Record::Printf {
                 format,
@@ -656,7 +755,7 @@ mod tests {
             &EveryTracepoint,
             DEFAULT_MAP_ENTRIES,
         );
-        let events = compiled.events.as_ref().unwrap();
+        let events = &compiled.formats;
         let mut record = vec![0; 32];
         record[0..4].copy_from_slice(&RECORD_PRINTF.to_ne_bytes());
         record[8..16].copy_from_slice(&(-5i64).to_ne_bytes());
@@ -742,6 +841,65 @@ mod tests {
         let messages = run_briefly_with(&compiled, &limits);
         assert_eq!(*finished(&messages).0, StopReason::EventLimit);
         assert_eq!(printfs(&messages).len(), 5);
+    }
+
+    // Needs root. BEGIN runs before any event is printed, END after the
+    // probes are detached, and a map END clears isn't printed at the end.
+    #[test]
+    #[ignore]
+    fn runs_begin_and_end_in_userspace() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                r#"BEGIN {{ printf("start %d %u\n", 1 + 2, 18446744073709551615); }}
+                   tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{ @n = count(); @m[tid] = count(); }}
+                   END {{ print(@n); clear(@m); printf("end\n"); }}"#
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let messages = run_briefly(&compiled);
+        let kinds: Vec<String> = messages
+            .iter()
+            .map(|m| match m {
+                Message::Started { .. } => "started".to_string(),
+                Message::Printf { format, .. } => format!("printf {format}"),
+                Message::Map(snapshot) => format!("map {}", snapshot.name),
+                Message::Finished { .. } => "finished".to_string(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "started", "printf 0", "map @n", "printf 1", "map @n", "finished"
+            ]
+        );
+        assert_eq!(
+            printfs(&messages)[0],
+            [Value::Int(3), Value::Uint(u64::MAX)]
+        );
+        assert!(snapshots(&messages)[0].entries[0].count > 0);
+    }
+
+    // Needs root. A script that is only BEGIN and exit() attaches nothing and
+    // ends at once.
+    #[test]
+    #[ignore]
+    fn exits_from_begin() {
+        let compiled = compile_with(
+            r#"BEGIN { printf("hi\n"); exit(); }"#,
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_secs(20)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap();
+        let (reason, elapsed, _) = finished(&messages);
+        assert_eq!(*reason, StopReason::Exit);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(printfs(&messages).len(), 1);
     }
 
     fn snapshots(messages: &[Message]) -> Vec<&MapSnapshot> {
@@ -836,6 +994,8 @@ mod tests {
             ("-7 % 0", Value::Int(-7)),
             ("(-9223372036854775807 - 1) / -1", Value::Int(i64::MIN)),
             ("-8 >> 1", Value::Int(-4)),
+            ("1 << 65", Value::Int(2)),
+            ("-1 >> 65", Value::Int(-1)),
             ("-1 < 1", Value::Int(1)),
             ("-1 >= 0", Value::Int(0)),
             ("pid > -1", Value::Int(1)),
