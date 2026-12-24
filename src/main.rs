@@ -9,6 +9,8 @@ use creeprs::input::{ScriptInput, read_script};
 use creeprs::runtime::{MAX_DURATION, count_tracepoint};
 use creeprs::syntax::diagnostic::ScriptError;
 use creeprs::syntax::parser::parse;
+use creeprs::types::target::LocalTarget;
+use creeprs::types::{self, AttachPoint};
 
 /// How long `count-syscalls` runs when no duration is given.
 const DEFAULT_SECONDS: u64 = 5;
@@ -23,7 +25,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Parse a script and show what it would trace. Loads and attaches nothing
+    /// Check a script and show what it would trace. Loads and attaches nothing
     Check(ScriptArgs),
     /// Milestone 0 demo: count raw_syscalls:sys_enter events (needs root)
     CountSyscalls {
@@ -86,21 +88,37 @@ fn run(command: Command) -> Result<()> {
 
 fn check(args: &ScriptArgs) -> Result<()> {
     let source = read_script(args.input())?;
-    let script = match parse(&source) {
-        Ok(script) => script,
-        Err(diagnostic) => return Err(ScriptError { source, diagnostic }.into()),
+    let script_error = |diagnostic| ScriptError {
+        source: source.clone(),
+        diagnostic,
     };
+    let script = parse(&source).map_err(script_error)?;
+    let checked = types::check(&source, &script, &LocalTarget).map_err(script_error)?;
+    for warning in &checked.warnings {
+        eprint!("{}", warning.render(&source));
+    }
 
-    println!("script {:?} parsed", source.name());
+    println!("script {:?} is valid", source.name());
     println!("probes:");
-    for block in &script.probes {
-        for probe in &block.probes {
-            // Probes only contain ASCII letters, digits and a few symbols, so
-            // they are safe to print as they are.
-            println!("  {}", probe.parts.join(":"));
+    for block in &checked.script.blocks {
+        for attach in &block.attach {
+            let AttachPoint::Tracepoint { category, name, .. } = attach;
+            println!("  tracepoint:{category}:{name}");
         }
     }
-    println!("not checked yet: probe names, types, map memory and limits");
+    if !checked.script.maps.is_empty() {
+        println!("maps:");
+        for map in &checked.script.maps {
+            let key: Vec<_> = map.key.iter().map(|ty| ty.name()).collect();
+            let key = if key.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", key.join(", "))
+            };
+            println!("  {}{key} = count()", map.display_name());
+        }
+    }
+    println!("not checked yet: map memory and limits");
     println!("nothing was loaded or attached");
     Ok(())
 }

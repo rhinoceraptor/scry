@@ -20,6 +20,16 @@ pub enum Code {
     EmptyScript,
     NestingTooDeep,
     InvalidAssignTarget,
+    InvalidProbe,
+    UnsupportedProbe,
+    ProbeNotFound,
+    ProbeUnverified,
+    UnknownName,
+    UnknownFunction,
+    Unsupported,
+    TypeMismatch,
+    WrongArgCount,
+    MapKeyMismatch,
 }
 
 impl Code {
@@ -37,14 +47,42 @@ impl Code {
             Code::EmptyScript => "empty-script",
             Code::NestingTooDeep => "nesting-too-deep",
             Code::InvalidAssignTarget => "invalid-assign-target",
+            Code::InvalidProbe => "invalid-probe",
+            Code::UnsupportedProbe => "unsupported-probe",
+            Code::ProbeNotFound => "probe-not-found",
+            Code::ProbeUnverified => "probe-unverified",
+            Code::UnknownName => "unknown-name",
+            Code::UnknownFunction => "unknown-function",
+            Code::Unsupported => "unsupported",
+            Code::TypeMismatch => "type-mismatch",
+            Code::WrongArgCount => "wrong-arg-count",
+            Code::MapKeyMismatch => "map-key-mismatch",
         }
     }
 }
 
-/// One error about a script: what went wrong, where, and optional notes
+/// Whether a [`Diagnostic`] stops the script from running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    /// Something the user should know about, which doesn't stop the run.
+    Warning,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        }
+    }
+}
+
+/// One error or warning about a script: what went wrong, where, and optional notes
 /// on how to fix it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
+    pub severity: Severity,
     pub code: Code,
     pub span: Span,
     pub message: String,
@@ -54,10 +92,19 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn new(code: Code, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic {
+            severity: Severity::Error,
             code,
             span,
             message: message.into(),
             notes: Vec::new(),
+        }
+    }
+
+    /// Like [`Diagnostic::new`], but for a warning.
+    pub fn warning(code: Code, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            severity: Severity::Warning,
+            ..Diagnostic::new(code, span, message)
         }
     }
 
@@ -93,7 +140,13 @@ impl Diagnostic {
 
         let gutter = line.to_string().len();
         let mut out = String::new();
-        let _ = writeln!(out, "error[{}]: {}", self.code.as_str(), self.message);
+        let _ = writeln!(
+            out,
+            "{}[{}]: {}",
+            self.severity.as_str(),
+            self.code.as_str(),
+            self.message
+        );
         let _ = writeln!(
             out,
             "{:gutter$}--> {}:{line}:{col}",
