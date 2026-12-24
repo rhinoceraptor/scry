@@ -115,6 +115,7 @@ fn fake_btf() -> crate::btf::Btf {
             ("f_inode", inode_ptr, 192, 0),
             ("f_op", ops_ptr, 256, 0),
             ("f_mode", u32_, 320, 3),
+            ("f_sbits", int, 323, 6),
         ],
     );
     let file_ptr = b.ptr(file);
@@ -1329,11 +1330,6 @@ fn explains_struct_access_errors() {
             "args.count.x",
             Code::TypeMismatch,
             "this is `size_t`, which has no members",
-        ),
-        (
-            "args.file->f_mode",
-            Code::Unsupported,
-            "`f_mode` is a bitfield",
         ),
         (
             "args.file->f_op->read",
@@ -2611,6 +2607,73 @@ fn checks_formatted_values() {
         let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
+}
+
+#[test]
+fn reads_bitfields() {
+    use crate::syntax::ast::BinaryOp;
+    let script =
+        check_ok("kprobe:vfs_read { @[args.file->f_mode, args.file->f_sbits] = count(); }");
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    // f_mode: 3 unsigned bits at bit 320, so byte 40: (byte >> 0) & 7.
+    let TypedExprKind::Binary {
+        op: BinaryOp::BitAnd,
+        lhs,
+        rhs,
+    } = &keys[0].kind
+    else {
+        panic!("{:?}", keys[0])
+    };
+    assert_eq!(rhs.kind, TypedExprKind::Int(7));
+    let TypedExprKind::Binary {
+        op: BinaryOp::Shr,
+        lhs: load,
+        rhs: shift,
+    } = &lhs.kind
+    else {
+        panic!("{lhs:?}")
+    };
+    assert_eq!(shift.kind, TypedExprKind::Int(0));
+    assert!(matches!(
+        load.kind,
+        TypedExprKind::Load {
+            offset: 40,
+            size: 1,
+            ..
+        }
+    ));
+    assert_eq!(keys[0].ty, Type::Int { signed: false });
+    // f_sbits: 6 signed bits from bit 323, crossing into byte 41: a 2-byte
+    // load, shifted up to the top and back down arithmetically.
+    let TypedExprKind::Binary {
+        op: BinaryOp::Shr,
+        lhs,
+        rhs,
+    } = &keys[1].kind
+    else {
+        panic!("{:?}", keys[1])
+    };
+    assert_eq!(rhs.kind, TypedExprKind::Int(58));
+    let TypedExprKind::Binary {
+        op: BinaryOp::Shl,
+        lhs: load,
+        rhs: up,
+    } = &lhs.kind
+    else {
+        panic!("{lhs:?}")
+    };
+    assert_eq!(up.kind, TypedExprKind::Int(64 - 3 - 6));
+    assert!(matches!(
+        load.kind,
+        TypedExprKind::Load {
+            offset: 40,
+            size: 2,
+            ..
+        }
+    ));
+    assert_eq!(keys[1].ty, Type::Int { signed: true });
 }
 
 #[test]

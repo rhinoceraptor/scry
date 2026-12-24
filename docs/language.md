@@ -197,7 +197,7 @@ fentry:vfs_open {
   the way gives 0 rather than an error.
 - Member offsets come from the traced host's own BTF, since creeprs compiles
   on that host.
-- Bitfields aren't supported yet.
+- Bitfields read as integers of their own width, signed if their type is.
 
 A cast gives a kernel address a type, so a `void *` or an integer can be
 followed too:

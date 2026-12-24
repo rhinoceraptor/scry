@@ -107,6 +107,23 @@ export def tests []: nothing -> list<record> {
             expect contains $check.stdout "is in kernel module `virtio_blk`"
         }}
 
+        {name: "bitfields in kernel structs", run: { |ctx|
+            # A TCP socket with SO_RCVBUF set connects to a closed port.
+            # sk_kern_sock is a 1-bit field, 0 for a user's socket.
+            # sk_userlocks is 4 bits on 5.10 (a whole byte later), where
+            # SO_RCVBUF sets SOCK_RCVBUF_LOCK, 2.
+            let python = "import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+try:
+    s.connect(('127.0.0.1', 1))
+except OSError:
+    pass"
+            let run = trace $ctx 'kprobe:tcp_connect { @[args.sk->sk_userlocks, args.sk->sk_kern_sock, args.sk->sk_no_check_tx] = count(); }' -c $"exec python3 -c (vm quote $python)"
+            ok $run
+            expect equal (keys $run "@") [[2, 0, 0]] "the socket's lock bits"
+        }}
+
         {name: "kernel struct casts", run: { |ctx|
             let run = trace $ctx 'kprobe:vfs_read /args.count == 777/ { @[((struct file *)args.file)->f_flags & 3] = count(); }' -c (dd 1)
             ok $run

@@ -13,7 +13,19 @@ pub(super) enum Location {
     // Already read, such as a register.
     Value(TypedExpr),
     // In kernel memory, `offset` bytes past the address `ptr` gives.
-    Memory { ptr: TypedExpr, offset: u32 },
+    Memory {
+        ptr: TypedExpr,
+        offset: u32,
+    },
+    // A bitfield: `bits` bits, starting `shift` bits into the byte at
+    // `offset` past `ptr`, counting from the least significant bit, as
+    // little-endian machines lay them out.
+    Bits {
+        ptr: TypedExpr,
+        offset: u32,
+        shift: u32,
+        bits: u32,
+    },
 }
 
 impl KernelPlace {
@@ -34,6 +46,7 @@ impl KernelPlace {
     pub(super) fn load(self, size: u32, span: Span) -> TypedExpr {
         match self.place {
             Location::Value(value) => value,
+            Location::Bits { .. } => unreachable!("bitfields are integers, read by finish_place"),
             Location::Memory { ptr, offset } => TypedExpr {
                 kind: TypedExprKind::Load {
                     ptr: Box::new(ptr),
@@ -46,6 +59,61 @@ impl KernelPlace {
             },
         }
     }
+}
+
+// The bitfield of `bits` bits, `shift` bits into the byte at `offset` past
+// `ptr`: the smallest load that covers it, then shifted down and masked,
+// or shifted up and back down arithmetically when signed, which extends
+// its sign.
+fn read_bits(
+    ptr: TypedExpr,
+    offset: u32,
+    shift: u32,
+    bits: u32,
+    signed: bool,
+    span: Span,
+) -> (TypedExprKind, Type) {
+    let size = [1, 2, 4, 8]
+        .into_iter()
+        .find(|size| size * 8 >= shift + bits)
+        .expect("bitfields within 8 bytes are checked");
+    let loaded = TypedExpr {
+        kind: TypedExprKind::Load {
+            ptr: Box::new(ptr),
+            offset,
+            size,
+            user: false,
+        },
+        ty: Type::Int { signed },
+        span,
+    };
+    let int = |value: u64| TypedExpr {
+        kind: TypedExprKind::Int(value),
+        ty: Type::U64,
+        span,
+    };
+    let binary = |op, lhs: TypedExpr, rhs: TypedExpr| TypedExpr {
+        kind: TypedExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        ty: Type::Int { signed },
+        span,
+    };
+    let value = if signed {
+        let up = binary(BinaryOp::Shl, loaded, int(u64::from(64 - shift - bits)));
+        binary(BinaryOp::Shr, up, int(u64::from(64 - bits)))
+    } else {
+        let down = binary(BinaryOp::Shr, loaded, int(u64::from(shift)));
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1 << bits) - 1
+        };
+        binary(BinaryOp::BitAnd, down, int(mask))
+    };
+    (value.kind, Type::Int { signed })
 }
 
 // `ptr + offset`, as an address.
@@ -330,7 +398,9 @@ impl Checker<'_> {
             }
             Kind::Struct(_) | Kind::Union(_) => match place.place {
                 Location::Memory { ptr, offset } => (ptr, offset, ty),
-                Location::Value(_) => unreachable!("structs passed by value are refused"),
+                Location::Value(_) | Location::Bits { .. } => {
+                    unreachable!("structs passed by value are refused, and bitfields are integers")
+                }
             },
             _ => {
                 return Err(Diagnostic::new(
@@ -388,10 +458,26 @@ impl Checker<'_> {
             )));
         };
         if found.bitfield_size != 0 || found.bit_offset % 8 != 0 {
-            return Err(unsupported(
-                span,
-                format!("`{name}` is a bitfield, and bitfields aren't supported yet"),
-            ));
+            let bits = match found.bitfield_size {
+                0 => btf.size(found.ty).unwrap_or(0) * 8,
+                bits => bits,
+            };
+            let shift = found.bit_offset % 8;
+            if bits == 0 || shift + bits > 64 {
+                return Err(unsupported(
+                    span,
+                    format!("`{name}` is a bitfield spread over more than 8 bytes"),
+                ));
+            }
+            return Ok(KernelPlace {
+                place: Location::Bits {
+                    ptr,
+                    offset: offset + found.bit_offset / 8,
+                    shift,
+                    bits,
+                },
+                ty: found.ty,
+            });
         }
         Ok(KernelPlace {
             place: Location::Memory {
@@ -412,6 +498,19 @@ impl Checker<'_> {
         use crate::btf::Kind;
         let btf = self.btf(span)?;
         let ty = btf.resolve(place.ty);
+        if let Location::Bits {
+            ptr,
+            offset,
+            shift,
+            bits,
+        } = place.place
+        {
+            let signed = match btf.kind(ty) {
+                Kind::Int { signed, .. } | Kind::Enum { signed, .. } => *signed,
+                _ => false,
+            };
+            return Ok(read_bits(ptr, offset, shift, bits, signed, span));
+        }
         let (size, signed) = match btf.kind(ty) {
             Kind::Int { size, signed, .. } | Kind::Enum { size, signed, .. }
                 if matches!(size, 1 | 2 | 4 | 8) =>

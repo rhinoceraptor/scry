@@ -107,7 +107,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - **kprobe/kretprobe:** arguments named from BTF, read from `pt_regs` (`arch`). Arguments on the stack are refused. Wildcards use BTF functions intersected with `available_filter_functions`.
 - **Module functions:** `available_filter_functions` says which module a function is in (`NAME [MODULE]`). The module's split BTF continues vmlinux's type IDs and strings, so a split `Btf` refers to its base (`&'static`, read once and leaked, like vmlinux's) rather than copying it. A block uses its module's BTF for every type; a block spanning two modules is checked a probe at a time, since their type IDs overlap. Pair captures of a module's own types become plain numbers. Without module BTF, the function attaches by name with no `args`. fentry/fexit on them is refused.
 - **fentry/fexit:** arguments from the trampoline's u64 slots (read with `Load`, since the verifier refuses arithmetic on a direct ctx load), `retval` after them. aya loads a trampoline per function, so each gets its own program. Blocks with one program per probe are type-checked once per attach point.
-- **Struct access:** `->` and `.` on BTF-typed values become `Load { ptr, offset, size }` (one `bpf_probe_read_kernel` per pointer, so NULL reads as 0) or `ReadStr` for `char` arrays. Codegen needs no BTF. Casts to `(struct NAME *)` work on kernel pointers.
+- **Struct access:** `->` and `.` on BTF-typed values become `Load { ptr, offset, size }` (one `bpf_probe_read_kernel` per pointer, so NULL reads as 0) or `ReadStr` for `char` arrays. A bitfield (`Location::Bits`) is the smallest load covering it, then a shift and a mask, or a shift up and an arithmetic shift down when signed (little-endian bit order). Codegen needs no BTF. Casts to `(struct NAME *)` work on kernel pointers.
 - **uprobe/uretprobe:** `symbols` reads `.symtab`/`.dynsym` and maps addresses to file offsets. `find_binary` takes a path, a program in `PATH`, or `libNAME.so*` in the usual library directories. Arguments are untyped `args.arg0..5`, user memory for `str()`.
 - **USDT:** `.note.stapsdt` sites attach as uprobes. Arguments are `Location::{Register, Memory, Constant}`. A probe guarded by a semaphore carries the semaphore's file offset, and `runtime/refcount.rs` opens its uprobe with `perf_event_open` and `ref_ctr_offset` (aya passes that only on its 6.6+ multi-uprobe path), attaching the program with `PERF_EVENT_IOC_SET_BPF`. `Loaded.uprobes` holds those descriptors; dropping them detaches and lowers the semaphore. The checker warns `usdt-semaphore`.
 - **profile:** a CPU clock perf event per online CPU, at most 1000 Hz.
@@ -320,7 +320,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] `self->x` holding strings.
 - [ ] Reading pair values outside handlers.
 - [ ] Non-char array tracepoint fields.
-- [ ] Bitfields in kernel structs (refused now).
 - [ ] `print`/`clear` from kernel probes (userspace blocks only now).
 
 ### Probes
