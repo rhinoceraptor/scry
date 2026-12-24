@@ -37,14 +37,19 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn script(&mut self) -> Result<Script, Diagnostic> {
         let mut probes = Vec::new();
+        let mut pairs = Vec::new();
         loop {
             let token = self.probe_token()?;
             if token.kind == TokenKind::Eof {
                 break;
             }
+            if token.kind == TokenKind::Probe("pair".to_string()) {
+                pairs.push(self.pair(token.span)?);
+                continue;
+            }
             probes.push(self.probe_block(token)?);
         }
-        if probes.is_empty() {
+        if probes.is_empty() && pairs.is_empty() {
             let end = self.source.text().len();
             return Err(Diagnostic::new(
                 Code::EmptyScript,
@@ -53,7 +58,94 @@ impl Parser<'_> {
             )
             .with_note("for example: tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }"));
         }
-        Ok(Script { probes })
+        Ok(Script { probes, pairs })
+    }
+
+    // `pair NAME[KEYS] = START[KEYS] with { NAME = expr, ... } -> END[KEYS]`,
+    // after `pair`. Ends without reading ahead, since a probe comes next.
+    fn pair(&mut self, start_span: Span) -> Result<Pair, Diagnostic> {
+        let token = self.bump()?;
+        let TokenKind::Ident(name) = token.kind else {
+            return Err(self.unexpected(&token, "the pair's name after `pair`"));
+        };
+        let keys = if self.peek()?.kind == TokenKind::LBracket {
+            Some(self.bracketed_keys()?)
+        } else {
+            None
+        };
+        self.expect(TokenKind::Assign, "`=` and the pair's two probes")?;
+        let start = self.pair_side()?;
+        let mut captures = Vec::new();
+        if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "with") {
+            self.bump()?;
+            self.expect(TokenKind::LBrace, "`{` to start the values to keep")?;
+            loop {
+                if self.peek()?.kind == TokenKind::RBrace {
+                    self.bump()?;
+                    break;
+                }
+                let token = self.bump()?;
+                let TokenKind::Ident(field) = token.kind else {
+                    return Err(self.unexpected(&token, "a name for a value to keep, or `}`"));
+                };
+                self.expect(TokenKind::Assign, "`=` after the name")?;
+                captures.push((field, self.expr()?));
+                let token = self.bump()?;
+                match token.kind {
+                    TokenKind::Comma | TokenKind::Semi => {}
+                    TokenKind::RBrace => break,
+                    _ => return Err(self.unexpected(&token, "`,` or `}`")),
+                }
+            }
+        }
+        let arrow = self.bump()?;
+        if arrow.kind != TokenKind::Arrow {
+            return Err(self.unexpected(&arrow, "`->` and the probe that ends the pair"));
+        }
+        let end = self.pair_side()?;
+        let last = end
+            .keys
+            .as_ref()
+            .and_then(|k| k.last())
+            .map_or(end.probe.span, |k| k.span);
+        Ok(Pair {
+            name,
+            keys,
+            start,
+            end,
+            captures,
+            span: start_span.to(last),
+        })
+    }
+
+    // A pair's probe, and its own key if `[` follows. Reads nothing past
+    // the probe otherwise.
+    fn pair_side(&mut self) -> Result<PairSide, Diagnostic> {
+        let token = self.probe_token()?;
+        if token.kind == TokenKind::Eof {
+            return Err(Diagnostic::new(
+                Code::ExpectedProbe,
+                token.span,
+                "expected a probe for the pair",
+            ));
+        }
+        let probe = probe(token);
+        let keys = if self.lexer.next_is(b'[')? {
+            Some(self.bracketed_keys()?)
+        } else {
+            None
+        };
+        Ok(PairSide { probe, keys })
+    }
+
+    // `[expr, ...]`, which must not be empty.
+    fn bracketed_keys(&mut self) -> Result<Vec<Expr>, Diagnostic> {
+        self.expect(TokenKind::LBracket, "`[`")?;
+        if self.peek()?.kind == TokenKind::RBracket {
+            let close = self.peek()?.clone();
+            return Err(self.unexpected(&close, "a key"));
+        }
+        Ok(self.list(TokenKind::RBracket, "`]` to end the key")?.0)
     }
 
     fn probe_block(&mut self, first: Token) -> Result<ProbeBlock, Diagnostic> {
@@ -496,6 +588,31 @@ mod tests {
     // shape in one line.
     fn sexpr(script: &Script) -> String {
         let mut out = String::new();
+        let keys = |keys: &Option<Vec<Expr>>| match keys {
+            Some(keys) => format!("[{}]", keys.iter().map(expr).collect::<Vec<_>>().join(" ")),
+            None => String::new(),
+        };
+        for pair in &script.pairs {
+            write!(
+                out,
+                "(pair {}{} {}{}",
+                pair.name,
+                keys(&pair.keys),
+                pair.start.probe.parts.join(":"),
+                keys(&pair.start.keys)
+            )
+            .unwrap();
+            for (name, value) in &pair.captures {
+                write!(out, " ({name} {})", expr(value)).unwrap();
+            }
+            write!(
+                out,
+                " -> {}{})",
+                pair.end.probe.parts.join(":"),
+                keys(&pair.end.keys)
+            )
+            .unwrap();
+        }
         for block in &script.probes {
             let probes: Vec<_> = block.probes.iter().map(|p| p.parts.join(":")).collect();
             write!(out, "(probe [{}]", probes.join(" ")).unwrap();
@@ -512,6 +629,9 @@ mod tests {
                             Place::Var { name, .. } => format!("${name}"),
                         };
                         format!("({op:?} {target} {})", expr(value))
+                    }
+                    StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
+                        unreachable!("the parser doesn't make these")
                     }
                 });
             }
@@ -625,6 +745,30 @@ mod tests {
         assert_eq!(parse_expr("(1 + 2) * 3"), "(* (+ 1 2) 3)");
         assert_eq!(parse_expr("-a * !b"), "(* (Neg a) (Not b))");
         assert_eq!(parse_expr("~~x"), "(BitNot (BitNot x))");
+    }
+
+    #[test]
+    fn parses_pairs() {
+        assert_eq!(
+            parse_ok(
+                "pair read[tid] = kprobe:vfs_read -> kretprobe:vfs_read\nread:end /read.ns > 10/ { @ = hist(read.ns); }"
+            ),
+            "(pair read[tid] kprobe:vfs_read -> kretprobe:vfs_read)(probe [read:end] /(> (. read ns) 10)/ (Assign @ (hist (. read ns))))"
+        );
+        assert_eq!(
+            parse_ok(
+                "pair io = tracepoint:block:a[args.dev, args.sector] with { bytes = args.bytes, op = 1 }->tracepoint:block:b[args.dev, args.sector] BEGIN {}"
+            ),
+            "(pair io tracepoint:block:a[(. args dev) (. args sector)] (bytes (. args bytes)) (op 1) -> tracepoint:block:b[(. args dev) (. args sector)])(probe [BEGIN])"
+        );
+        assert_eq!(
+            parse_err("pair x[tid] = kprobe:a kretprobe:a").message,
+            "expected `->` and the probe that ends the pair, found `kretprobe`"
+        );
+        assert_eq!(
+            parse_err("pair x[tid] kprobe:a -> kprobe:b").message,
+            "expected `=` and the pair's two probes, found `kprobe`"
+        );
     }
 
     #[test]

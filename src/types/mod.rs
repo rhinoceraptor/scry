@@ -1035,6 +1035,9 @@ pub fn check_with_params(
         probes: Vec::new(),
         vars: Vec::new(),
     };
+    if let Some(pair) = script.pairs.first() {
+        return Err(unsupported(pair.span, "pairs aren't supported yet"));
+    }
     // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
     // a map that a later probe creates.
     let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; script.probes.len()];
@@ -2281,6 +2284,9 @@ impl Checker<'_> {
     fn stmt(&mut self, stmt: &ast::Stmt) -> Result<TypedStmt, Diagnostic> {
         let (target, op, value) = match &stmt.kind {
             StmtKind::Assign { target, op, value } => (target, op, value),
+            StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
+                unreachable!("pairs are refused before their blocks are checked")
+            }
             StmtKind::Expr(expr) => {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     match name.as_str() {

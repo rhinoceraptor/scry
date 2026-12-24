@@ -258,7 +258,8 @@ impl<'a> Lexer<'a> {
         if self.peek().is_none() {
             return Ok(self.token(TokenKind::Eof, start));
         }
-        while self.peek().is_some_and(is_probe_char) {
+        // `->` ends a probe, as in `pair x = kprobe:a->kretprobe:a`.
+        while self.peek().is_some_and(is_probe_char) && !self.text[self.pos..].starts_with("->") {
             self.pos += 1;
         }
         // User probes name a file, so their names can have `/` in them, but
@@ -284,6 +285,13 @@ impl<'a> Lexer<'a> {
         }
         let spec = self.text[start..self.pos].to_string();
         Ok(self.token(TokenKind::Probe(spec), start))
+    }
+
+    /// Whether the next character after whitespace and comments is `c`,
+    /// without reading a token: for what may follow a probe.
+    pub fn next_is(&mut self, c: u8) -> Result<bool, Diagnostic> {
+        self.skip_trivia()?;
+        Ok(self.peek() == Some(c))
     }
 
     /// Skips whitespace and comments, plus a `#!` line at the very start of the

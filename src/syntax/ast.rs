@@ -10,6 +10,28 @@ use super::span::Span;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
     pub probes: Vec<ProbeBlock>,
+    pub pairs: Vec<Pair>,
+}
+
+/// `pair NAME[KEYS] = START with { CAPTURES } -> END`: two probes matched by
+/// a key, timed between them. The key is either the pair's, evaluated at
+/// each probe, or each probe's own: `pair NAME = START[K] -> END[K]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pair {
+    pub name: String,
+    pub keys: Option<Vec<Expr>>,
+    pub start: PairSide,
+    pub end: PairSide,
+    /// Values kept at the start, as `NAME = expr`, read as `PAIR.NAME`.
+    pub captures: Vec<(String, Expr)>,
+    pub span: Span,
+}
+
+/// One probe of a pair, and its own key if it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairSide {
+    pub probe: Probe,
+    pub keys: Option<Vec<Expr>>,
 }
 
 /// One or more probes sharing an optional predicate and a body, as in
@@ -52,6 +74,15 @@ pub enum StmtKind {
         target: Place,
         op: AssignOp,
         value: Expr,
+    },
+    /// Records the start of pair number `pair`. Made by the type checker for
+    /// the pair's start probe; scripts can't write it.
+    PairStart { pair: usize },
+    /// Ends pair number `pair`, then runs its `NAME:end` handlers. Made by
+    /// the type checker for the pair's end probe.
+    PairEnd {
+        pair: usize,
+        handlers: Vec<ProbeBlock>,
     },
 }
 
