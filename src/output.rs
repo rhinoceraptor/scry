@@ -13,8 +13,8 @@ use serde_json::{Value as Json, json};
 
 use crate::format;
 use crate::protocol::{
-    Aggregate, Bucket, CheckStatus, DoctorCheck, Limits, Linear, MapEntry, MapMeta, MapSnapshot,
-    Message, PairMeta, Plan, ProbeInfo, StopReason, Value,
+    Aggregate, Bucket, CheckStatus, DoctorCheck, Limits, MapEntry, MapMeta, MapSnapshot, Message,
+    PairMeta, Plan, ProbeInfo, StopReason, Value,
 };
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
@@ -495,7 +495,13 @@ impl<'a> Output<'a> {
                 }
                 Aggregate::Lhist { linear, buckets } => {
                     writeln!(self.out, "{name}:")?;
-                    let label = |index| linear_label(linear, index);
+                    let label = |index| range_label(linear.range(index));
+                    self.out.write_all(histogram(buckets, label).as_bytes())?;
+                    continue;
+                }
+                Aggregate::Llhist { log, buckets } => {
+                    writeln!(self.out, "{name}:")?;
+                    let label = |index| range_label(log.range(index));
                     self.out.write_all(histogram(buckets, label).as_bytes())?;
                     continue;
                 }
@@ -686,6 +692,16 @@ fn json_entry(entry: &MapEntry) -> Json {
                 .collect::<Vec<_>>();
             json!({ "key": key, "lhist": buckets })
         }
+        Aggregate::Llhist { log, buckets } => {
+            let buckets = buckets
+                .iter()
+                .map(|b| {
+                    let (min, max) = log.range(b.index);
+                    json!({ "min": min.map(json_int), "max": max.map(json_int), "count": b.count })
+                })
+                .collect::<Vec<_>>();
+            json!({ "key": key, "llhist": buckets })
+        }
     }
 }
 
@@ -726,9 +742,9 @@ fn histogram(buckets: &[Bucket], bucket_label: impl Fn(u32) -> String) -> String
 }
 
 // `(..., 0)` below the smallest value, `[0, 10)` and so on, then `[100, ...)`
-// from the largest.
-fn linear_label(linear: &Linear, index: u32) -> String {
-    match linear.range(index) {
+// from the largest, for a bucket with this smallest and largest value.
+fn range_label(range: (Option<i128>, Option<i128>)) -> String {
+    match range {
         (None, Some(high)) => format!("(..., {})", high + 1),
         (Some(low), None) => format!("[{low}, ...)"),
         (Some(low), Some(high)) if low == high => format!("[{low}]"),
@@ -992,6 +1008,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::protocol::LogLinear;
     use crate::protocol::Process;
     use crate::syntax::diagnostic::Code;
     use crate::syntax::span::Span;
@@ -1318,12 +1335,13 @@ mod tests {
 
     #[test]
     fn labels_linear_buckets() {
+        use crate::protocol::Linear;
         let linear = Linear {
             min: 0,
             max: 25,
             step: 10,
         };
-        let labels: Vec<String> = (0..5).map(|i| linear_label(&linear, i)).collect();
+        let labels: Vec<String> = (0..5).map(|i| range_label(linear.range(i))).collect();
         assert_eq!(
             labels,
             ["(..., 0)", "[0, 10)", "[10, 20)", "[20, 25)", "[25, ...)"]
@@ -1333,8 +1351,67 @@ mod tests {
             max: 1,
             step: 1,
         };
-        assert_eq!(linear_label(&ones, 1), "[-2]");
+        assert_eq!(range_label(ones.range(1)), "[-2]");
         assert_eq!(ones.range(4), (Some(1), None));
+    }
+
+    #[test]
+    fn labels_log_linear_buckets() {
+        // Powers of 10 from 1 to 1000, 5 buckets in each.
+        let log = LogLinear {
+            factor: 10,
+            low: 0,
+            high: 2,
+            steps: 5,
+        };
+        assert_eq!(
+            log.bounds(),
+            [
+                1, 2, 4, 6, 8, 10, 20, 40, 60, 80, 100, 200, 400, 600, 800, 1000
+            ]
+        );
+        let labels: Vec<String> = [0, 1, 5, 6, 15, 16]
+            .into_iter()
+            .map(|i| range_label(log.range(i)))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "(..., 1)",
+                "[1]",
+                "[8, 10)",
+                "[10, 20)",
+                "[800, 1000)",
+                "[1000, ...)"
+            ]
+        );
+        // A power's buckets are a quarter of the next power wide here, and
+        // those below the power itself are left out: from 2 to 4, two
+        // buckets 1 wide, then from 4 to 8, two buckets 2 wide.
+        let narrow = LogLinear {
+            factor: 2,
+            low: 1,
+            high: 2,
+            steps: 4,
+        };
+        assert_eq!(narrow.bounds(), [2, 3, 4, 6, 8]);
+        // Shapes the checker refuses give no bounds rather than panicking.
+        for (factor, steps) in [(1, 1), (10, 0), (10, 1000)] {
+            let odd = LogLinear {
+                factor,
+                low: 0,
+                high: 1,
+                steps,
+            };
+            assert!(odd.bounds().len() <= 1, "{odd:?}");
+        }
+        let huge = LogLinear {
+            factor: u64::MAX,
+            low: 0,
+            high: u32::MAX,
+            steps: 1,
+        };
+        assert!(huge.bounds().len() <= 2);
     }
 
     #[test]

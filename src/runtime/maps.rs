@@ -342,6 +342,7 @@ fn merge_hist(
                     linear: Linear { min, max, step },
                     buckets,
                 },
+                MapValue::Llhist { log, .. } => Aggregate::Llhist { log, buckets },
                 _ => Aggregate::Hist(buckets),
             };
             MapEntry {
@@ -364,7 +365,7 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
     };
     let total = |word: usize| cpus.iter().fold(0u64, |t, v| t.wrapping_add(v[word]));
     Some(match value {
-        MapValue::Hist { .. } | MapValue::Lhist { .. } => {
+        MapValue::Hist { .. } | MapValue::Lhist { .. } | MapValue::Llhist { .. } => {
             unreachable!("histograms are merged by merge_hist")
         }
         MapValue::Count => Aggregate::Count(cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]))),

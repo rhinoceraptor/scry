@@ -423,6 +423,7 @@ read. Probes can't read them back.
 | `stats(x)` | How many values, their average and their total |
 | `hist(x)` | A power-of-two histogram of `x` |
 | `lhist(x, min, max, step)` | A histogram of `x` in buckets `step` wide from `min` to `max`, plus one below and one above. The bounds must be constants, with at most 1000 buckets between them |
+| `llhist(x, factor, low, high, steps)` | A log-linear histogram, like DTrace's `llquantize`: each power of `factor` from `factor^low` up to `factor^(high+1)` is split into buckets `factor^(m+1)/steps` wide, plus one below and one above. `llhist(us, 10, 0, 5, 10)` counts 1 to 9 one at a time, 10 to 90 in tens, and so on up to a million, so both fast and slow operations keep detail. `steps` must divide `factor^(low+1)`, and the buckets below each power are left out. At most 1000 buckets. Constants only |
 
 Each map keeps one aggregate, and the same key types, wherever it is used.
 Maps hold 4096 keys unless `--map-entries` says otherwise; a full map counts
@@ -612,7 +613,7 @@ again before their end, and the starts the full map couldn't keep:
 | `zero(@map)` | Sets every value to zero and keeps the keys, so a quiet key still shows. Entries of `avg()`, `stats()`, `min()`, `max()` and histograms then hold nothing, so they aren't shown until they are updated again |
 | `normalize(@map, N)` | From now on, shows the map's values divided by `N`, rounded toward zero, as in `normalize(@bytes, 1024)` for KiB, or a count per second in an `interval:s:5` block with `normalize(@calls, 5)`. The output says what it divided by. Not for histograms. An `avg()` or `stats()` keeps its count of values as it is |
 | `trunc(@map, N)` | Keeps the map's `N` largest entries, the ones `print(@map, N)` shows, and removes the rest. `trunc(@map)` empties it like `clear()` |
-| `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map with no key. For a histogram it removes every bucket of the entry: 66 deletes for `hist()`, and one per bucket for `lhist()`, so it costs more |
+| `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map with no key. For a histogram it removes every bucket of the entry: 66 deletes for `hist()`, and one per bucket for `lhist()` and `llhist()`, so it costs more |
 | `exit()` | Stops the run, as Ctrl-C would |
 
 `printf` events are sent from the kernel through a ring buffer and formatted

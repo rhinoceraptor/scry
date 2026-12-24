@@ -309,6 +309,7 @@ pub fn value_size(value: MapValue) -> u32 {
         | MapValue::Sum { .. }
         | MapValue::Hist { .. }
         | MapValue::Lhist { .. }
+        | MapValue::Llhist { .. }
         | MapValue::Value { .. } => 8,
         MapValue::Min { .. }
         | MapValue::Max { .. }
@@ -1307,6 +1308,9 @@ impl Lower<'_> {
                 max,
                 step,
             } => self.lhist_bucket(map.key.size as i16, signed, min, max, step),
+            MapValue::Llhist { signed, log } => {
+                self.llhist_bucket(map.key.size as i16, signed, &log.bounds())
+            }
             _ => {}
         }
 
@@ -1328,7 +1332,10 @@ impl Lower<'_> {
         // right.
         self.b.bind(insert);
         let (first, second) = match aggregate {
-            MapValue::Count | MapValue::Hist { .. } | MapValue::Lhist { .. } => (Some(1), None),
+            MapValue::Count
+            | MapValue::Hist { .. }
+            | MapValue::Lhist { .. }
+            | MapValue::Llhist { .. } => (Some(1), None),
             MapValue::Sum { .. } => (None, None),
             MapValue::Min { .. }
             | MapValue::Max { .. }
@@ -1519,6 +1526,56 @@ impl Lower<'_> {
         self.store_u64(Reg::R7, off, bucket);
     }
 
+    // Stores the `llhist()` bucket of the value at `UPDATE` at r7+off: how
+    // many of `bounds` it is at or above. A binary search unrolled into a
+    // tree of comparisons, jumping only forward, so each value takes about
+    // log2(buckets) of them. The bounds fit an i64, so a signed comparison
+    // puts negative values in bucket 0.
+    fn llhist_bucket(&mut self, off: i16, signed: bool, bounds: &[u64]) {
+        let (value, bucket) = (Reg::R1, Reg::R0);
+        let at_least = if signed { JmpOp::Sge } else { JmpOp::Ge };
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst: value,
+            src: Reg::R10,
+            off: UPDATE,
+        });
+        let store = self.b.label();
+        self.bucket_tree(bounds, 0, bounds.len(), at_least, store);
+        self.b.bind(store);
+        self.store_u64(Reg::R7, off, bucket);
+    }
+
+    // Sets r0 to the bucket of r1, known to be from `low` to `high`, then
+    // jumps to `store`, unless this is the tree's last leaf, which falls
+    // through to it. Clobbers r2.
+    fn bucket_tree(
+        &mut self,
+        bounds: &[u64],
+        low: usize,
+        high: usize,
+        at_least: JmpOp,
+        store: Label,
+    ) {
+        if low == high {
+            self.mov(Reg::R0, Operand::Imm(low as i32));
+            if high != bounds.len() {
+                self.b.jump(store);
+            }
+            return;
+        }
+        // The bucket is `middle` or above when the value reaches the bound
+        // that starts bucket `middle`.
+        let middle = (low + high).div_ceil(2);
+        let above = self.b.label();
+        self.load_const(Reg::R2, bounds[middle - 1]);
+        self.b
+            .jump_if(at_least, Reg::R1, Operand::Reg(Reg::R2), above);
+        self.bucket_tree(bounds, low, middle - 1, at_least, store);
+        self.b.bind(above);
+        self.bucket_tree(bounds, middle, high, at_least, store);
+    }
+
     // Updates the value r0 points to, with the argument from the stack.
     // Clobbers r1 and r2.
     fn apply(&mut self, aggregate: MapValue, done: Label) {
@@ -1531,7 +1588,10 @@ impl Lower<'_> {
             })
         };
         match aggregate {
-            MapValue::Count | MapValue::Hist { .. } | MapValue::Lhist { .. } => self.increment_r0(),
+            MapValue::Count
+            | MapValue::Hist { .. }
+            | MapValue::Lhist { .. }
+            | MapValue::Llhist { .. } => self.increment_r0(),
             MapValue::Value { .. } => unreachable!("assign() stores values"),
             MapValue::Sum { .. } => {
                 load(&mut self.b, Reg::R1, Reg::R0, 0);
@@ -1653,6 +1713,7 @@ impl Lower<'_> {
             MapValue::Lhist { min, max, step, .. } => {
                 Some(MapValue::lhist_buckets(min, max, step) + 2)
             }
+            MapValue::Llhist { log, .. } => Some(log.bounds().len() as u64 + 1),
             _ => None,
         };
         for bucket in 0..buckets.unwrap_or(1) {
@@ -3000,6 +3061,55 @@ mod tests {
             scratch(&compile_ok("tracepoint:a:b { @[tid] = hist(1); }")),
             16
         );
+    }
+
+    #[test]
+    fn finds_log_linear_buckets_with_a_tree() {
+        // Bounds 1, 2, 4, 6, 8 and 10: buckets 0 to 6.
+        let compiled = compile_ok("tracepoint:a:b { @ = llhist(pid, 10, 0, 0, 5); }");
+        let text = listing(&compiled.object.programs[0]);
+        let tree = text
+            .lines()
+            .skip_while(|line| !line.contains("r1 = *(u64 *)(r10 - 24)"))
+            .skip(1)
+            .take_while(|line| !line.contains("*(u64 *)(r7 + 0) = r0"))
+            .map(|line| line.split_once(": ").unwrap().1)
+            .collect::<Vec<_>>();
+        // Halve the buckets at 4, then at 1 and 2, or at 8, 6 and 10. Every
+        // leaf but the last jumps to the store after the tree.
+        assert_eq!(
+            tree,
+            [
+                "r2 = 4",
+                "if r1 >= r2 goto +10",
+                "r2 = 1",
+                "if r1 >= r2 goto +2",
+                "r0 = 0",
+                "goto +19",
+                "r2 = 2",
+                "if r1 >= r2 goto +2",
+                "r0 = 1",
+                "goto +15",
+                "r0 = 2",
+                "goto +13",
+                "r2 = 8",
+                "if r1 >= r2 goto +6",
+                "r2 = 6",
+                "if r1 >= r2 goto +2",
+                "r0 = 3",
+                "goto +7",
+                "r0 = 4",
+                "goto +5",
+                "r2 = 10",
+                "if r1 >= r2 goto +2",
+                "r0 = 5",
+                "goto +1",
+                "r0 = 6",
+            ]
+        );
+        // A signed value compares signed, so negative ones go in bucket 0.
+        let signed = compile_ok("tracepoint:a:b { @ = llhist(pid - 5, 10, 0, 0, 5); }");
+        assert!(listing(&signed.object.programs[0]).contains("if r1 s>= r2 goto +10"));
     }
 
     #[test]

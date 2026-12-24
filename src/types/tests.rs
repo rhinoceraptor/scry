@@ -2583,6 +2583,56 @@ fn checks_linear_histograms() {
 }
 
 #[test]
+fn checks_log_linear_histograms() {
+    let script = check_ok("kprobe:vfs_read { @[comm] = llhist(args.count, 10, 1, 4, 10); }");
+    assert_eq!(
+        script.maps[0].value,
+        MapValue::Llhist {
+            signed: false,
+            log: LogLinear {
+                factor: 10,
+                low: 1,
+                high: 4,
+                steps: 10
+            }
+        }
+    );
+    assert_eq!(script.maps[0].value.name(), "llhist(uint, 10, 1, 4, 10)");
+    for (text, message) in [
+        (
+            "@ = llhist(pid, 10, 0, 3)",
+            "takes a value, then the factor",
+        ),
+        ("@ = llhist(pid, pid, 0, 3, 10)", "must be a constant"),
+        ("@ = llhist(pid, 1, 0, 3, 1)", "factor must be at least 2"),
+        ("@ = llhist(pid, 10, 3, 2, 10)", "the lowest first"),
+        ("@ = llhist(pid, 10, -1, 2, 10)", "0 or more"),
+        ("@ = llhist(pid, 10, 0, 2, 0)", "at least 1 bucket"),
+        (
+            "@ = llhist(pid, 10, 0, 18, 10)",
+            "10 to the power 19 doesn't fit",
+        ),
+        (
+            "@ = llhist(pid, 10, 0, 2, 3)",
+            "must divide 10, 10 to the power 1",
+        ),
+        (
+            "@ = llhist(pid, 2, 10, 20, 2048)",
+            "buckets, more than 1000",
+        ),
+        (
+            "@ = llhist(pid, 10, 0, 2, 10); @ = llhist(pid, 10, 0, 3, 10)",
+            "llhist",
+        ),
+    ] {
+        let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    // 10^18 is the largest power of 10 an i64 holds.
+    check_ok("kprobe:vfs_read { @ = llhist(pid, 10, 17, 17, 10); }");
+}
+
+#[test]
 fn checks_print_with_a_count() {
     let script = check_ok("kprobe:vfs_read { @[comm] = count(); } END { print(@, 5 * 2); }");
     assert!(matches!(

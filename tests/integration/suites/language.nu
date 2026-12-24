@@ -166,6 +166,23 @@ export def tests []: nothing -> list<record> {
             expect equal ($run.printed | str join "") "from a probe: 3 dd 0\ndd   fd 0: 3\n" "each entry through the format"
         }}
 
+        {name: "log-linear histograms", run: { |ctx|
+            # dd's three reads of 777 bytes land in [700, 800), and -777 below
+            # the first power. @wide has 962 buckets, the most the verifier
+            # gets here.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @ll = llhist(args.count, 10, 0, 3, 10);
+                @neg = llhist(0 - args.count, 10, 0, 3, 10);
+                @wide[comm] = llhist(args.count, 2, 6, 35, 64);
+            }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            let map = { |name| $run.messages | where { |m| $m.type == map and $m.name == $name } | last }
+            expect equal ((do $map "@ll").entries.0.llhist) [{min: 700, max: 799, count: 3}] "777 in [700, 800)"
+            expect equal ((do $map "@neg").entries.0.llhist) [{min: null, max: 0, count: 3}] "-777 below 1"
+            expect equal ((do $map "@wide").entries.0.llhist) [{min: 768, max: 783, count: 3}] "777 in [768, 784), buckets 16 wide from 512"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'

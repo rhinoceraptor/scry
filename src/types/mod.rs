@@ -17,7 +17,7 @@ pub mod tracepoint;
 use std::time::Duration;
 
 use crate::format;
-use crate::protocol::Value;
+use crate::protocol::{LogLinear, Value};
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::{Source, Span};
@@ -371,6 +371,11 @@ pub enum MapValue {
         max: i64,
         step: i64,
     },
+    /// How many values fell in each bucket of a log-linear histogram,
+    /// from `llhist(x, factor, low, high, steps)`. Kept like `hist()`,
+    /// bucket `i` holding the values below [`LogLinear::bounds`]`[i]` and
+    /// at or above the bound before it.
+    Llhist { signed: bool, log: LogLinear },
     /// The value last assigned, as in `@start[tid] = nsecs`. Unlike the
     /// aggregates, it is shared by all CPUs, so a probe can read it back.
     Value { signed: bool },
@@ -397,6 +402,13 @@ impl MapValue {
                 let ty = Type::Int { signed }.name();
                 return format!("lhist({ty}, {min}, {max}, {step})");
             }
+            MapValue::Llhist { signed, log } => {
+                let ty = Type::Int { signed }.name();
+                return format!(
+                    "llhist({ty}, {}, {}, {}, {})",
+                    log.factor, log.low, log.high, log.steps
+                );
+            }
             MapValue::Value { signed } => return Type::Int { signed }.name().to_string(),
         };
         format!("{function}({})", Type::Int { signed }.name())
@@ -413,6 +425,7 @@ impl MapValue {
             | MapValue::Stats { signed }
             | MapValue::Hist { signed }
             | MapValue::Lhist { signed, .. }
+            | MapValue::Llhist { signed, .. }
             | MapValue::Value { signed } => signed,
         }
     }
@@ -424,7 +437,10 @@ impl MapValue {
 
     /// Whether the map is a histogram, keyed by bucket as well.
     pub fn is_hist(self) -> bool {
-        matches!(self, MapValue::Hist { .. } | MapValue::Lhist { .. })
+        matches!(
+            self,
+            MapValue::Hist { .. } | MapValue::Lhist { .. } | MapValue::Llhist { .. }
+        )
     }
 
     // The same function with values of both signednesses becomes signed.
@@ -456,6 +472,16 @@ impl MapValue {
                 min,
                 max,
                 step,
+            },
+            (
+                Llhist { signed: a, log },
+                Llhist {
+                    signed: b,
+                    log: log2,
+                },
+            ) if log == log2 => Llhist {
+                signed: a || b,
+                log,
             },
             (Value { signed: a }, Value { signed: b }) => Value { signed: a || b },
             _ => return None,
@@ -1849,19 +1875,28 @@ impl Checker<'_> {
             .with_note("aggregate in a map such as `@name[tid]`"));
         }
         let wants_value = function != "count";
-        let (args, limits) = if function == "lhist" {
-            match args.as_slice() {
-                [value, min, max, step] => (std::slice::from_ref(value), Some([min, max, step])),
-                _ => {
-                    return Err(Diagnostic::new(
-                        Code::WrongArgCount,
-                        value.span,
-                        "`lhist()` takes a value, then the smallest, the largest and the step, as in `lhist(x, 0, 100, 10)`",
-                    ));
-                }
+        let (args, limits) = match (function, args.as_slice()) {
+            ("lhist", [value, limits @ ..]) if limits.len() == 3 => {
+                (std::slice::from_ref(value), limits)
             }
-        } else {
-            (args.as_slice(), None)
+            ("lhist", _) => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    value.span,
+                    "`lhist()` takes a value, then the smallest, the largest and the step, as in `lhist(x, 0, 100, 10)`",
+                ));
+            }
+            ("llhist", [value, limits @ ..]) if limits.len() == 4 => {
+                (std::slice::from_ref(value), limits)
+            }
+            ("llhist", _) => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    value.span,
+                    "`llhist()` takes a value, then the factor, the lowest and highest powers of it, and the buckets per power, as in `llhist(x, 10, 0, 6, 10)`",
+                ));
+            }
+            _ => (args.as_slice(), &[][..]),
         };
         match (wants_value, args) {
             (false, []) | (true, [_]) => {}
@@ -1903,19 +1938,12 @@ impl Checker<'_> {
             "avg" => MapValue::Avg { signed },
             "stats" => MapValue::Stats { signed },
             "hist" => MapValue::Hist { signed },
+            "llhist" => self.llhist(signed, limits)?,
             "lhist" => {
-                let [min, max, step] = limits.expect("lhist has limits");
-                let mut constant = |expr: &ast::Expr, what: &str| -> Result<i64, Diagnostic> {
-                    let typed = self.int_expr(expr, what)?;
-                    if !is_constant(&typed) {
-                        return Err(Diagnostic::new(
-                            Code::TypeMismatch,
-                            expr.span,
-                            format!("{what} must be a constant"),
-                        ));
-                    }
-                    Ok(evaluate::evaluate(&typed, &[]) as i64)
+                let [min, max, step] = limits else {
+                    unreachable!("lhist has three limits")
                 };
+                let mut constant = |expr: &ast::Expr, what: &str| self.constant(expr, what);
                 let (min_value, max_value, step_value) = (
                     constant(min, "`lhist()`'s smallest value")?,
                     constant(max, "`lhist()`'s largest value")?,
@@ -2309,6 +2337,92 @@ impl Checker<'_> {
             args: typed,
             span,
         })
+    }
+
+    // An argument that must be a constant, such as `lhist()`'s step.
+    fn constant(&mut self, expr: &ast::Expr, what: &str) -> Result<i64, Diagnostic> {
+        let typed = self.int_expr(expr, what)?;
+        if !is_constant(&typed) {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                expr.span,
+                format!("{what} must be a constant"),
+            ));
+        }
+        Ok(evaluate::evaluate(&typed, &[]) as i64)
+    }
+
+    // The shape of `llhist(x, factor, low, high, steps)`, from the four
+    // constants after the value.
+    fn llhist(&mut self, signed: bool, limits: &[ast::Expr]) -> Result<MapValue, Diagnostic> {
+        let [factor, low, high, steps] = limits else {
+            unreachable!("llhist has four limits")
+        };
+        let factor_value = self.constant(factor, "`llhist()`'s factor")?;
+        let low_value = self.constant(low, "`llhist()`'s lowest power")?;
+        let high_value = self.constant(high, "`llhist()`'s highest power")?;
+        let steps_value = self.constant(steps, "`llhist()`'s buckets per power")?;
+        let refuse =
+            |span: Span, message: String| Err(Diagnostic::new(Code::TypeMismatch, span, message));
+        if factor_value < 2 {
+            return refuse(
+                factor.span,
+                "`llhist()`'s factor must be at least 2".to_string(),
+            );
+        }
+        if low_value < 0 || low_value > high_value {
+            return refuse(
+                low.span.to(high.span),
+                "`llhist()`'s powers must be 0 or more, the lowest first".to_string(),
+            );
+        }
+        if steps_value < 1 {
+            return refuse(
+                steps.span,
+                "`llhist()` needs at least 1 bucket per power".to_string(),
+            );
+        }
+        let (factor_value, steps_value) = (factor_value as u64, steps_value as u64);
+        let power = |p: i64| {
+            u32::try_from(p + 1)
+                .ok()
+                .and_then(|p| factor_value.checked_pow(p))
+        };
+        if power(high_value).is_none_or(|top| top > i64::MAX as u64) {
+            return refuse(
+                high.span,
+                format!(
+                    "{factor_value} to the power {} doesn't fit a 64-bit integer",
+                    high_value + 1
+                ),
+            );
+        }
+        let first = power(low_value).expect("below the highest power");
+        if first % steps_value != 0 {
+            return refuse(
+                steps.span,
+                format!(
+                    "`llhist()`'s buckets per power must divide {first}, {factor_value} to the power {}, so every bucket is a whole number wide",
+                    low_value + 1
+                ),
+            );
+        }
+        let log = LogLinear {
+            factor: factor_value,
+            low: low_value as u32,
+            high: high_value as u32,
+            steps: steps_value,
+        };
+        let buckets = log.bounds().len() as u64 + 1;
+        if buckets > MAX_LHIST_BUCKETS {
+            return refuse(
+                steps.span,
+                format!(
+                    "`llhist()` would have {buckets} buckets, more than {MAX_LHIST_BUCKETS}; use fewer powers or fewer buckets per power"
+                ),
+            );
+        }
+        Ok(MapValue::Llhist { signed, log })
     }
 
     // `printa(format, @map)`: a line per entry, with the key's parts and
@@ -3691,8 +3805,8 @@ fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
 }
 
 // The functions whose results only a map can hold.
-const AGGREGATES: [&str; 8] = [
-    "count", "sum", "min", "max", "avg", "stats", "hist", "lhist",
+const AGGREGATES: [&str; 9] = [
+    "count", "sum", "min", "max", "avg", "stats", "hist", "lhist", "llhist",
 ];
 
 /// The most buckets an `lhist()` can have between its smallest and largest
@@ -3735,6 +3849,7 @@ fn aggregate_name(value: MapValue) -> &'static str {
         MapValue::Stats { .. } => "`stats()`",
         MapValue::Hist { .. } => "`hist()`",
         MapValue::Lhist { .. } => "`lhist()`",
+        MapValue::Llhist { .. } => "`llhist()`",
         MapValue::Value { .. } => "assigned",
     }
 }

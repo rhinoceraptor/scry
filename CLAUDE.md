@@ -56,7 +56,7 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 | `elf` | In-memory ELF object for aya |
 | `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
 | `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `pairs`, `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`. Emits messages, never prints |
-| `protocol/` | Versioned messages (`VERSION` 8); `wire`: postcard frames for remote mode |
+| `protocol/` | Versioned messages (`VERSION` 9); `wire`: postcard frames for remote mode |
 | `output` | Human text or JSON Lines from messages; escapes traced text |
 | `session` | Runs one `Request` (run, check, probes, doctor) for both local runs and the agent |
 | `remote/` | `ssh` (command line, ControlMaster), `preflight`, `bootstrap` (memfd or temp file), `agent` (both ends of the link) |
@@ -117,7 +117,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 
 - Keyed aggregates use a preallocated `PERCPU_HASH`, keyless ones a one-entry `PERCPU_ARRAY`, unless something deletes from them (`MapInfo.deleted`): then a one-entry hash under 8 zero bytes, since only a hash delete reaches every CPU. Deleting a histogram entry deletes each bucket key, unrolled. Keys are built in scratch, zeroed first. A failed insert increments `errors[map]`, shown next to the map.
 - A map's value kind is fixed by its first use. Key types unify across uses: integer parts become signed if any use is, and string parts take the longest use's length.
-- `min`/`max` keep a value and a set flag per CPU; `avg` and `stats` keep sum and count. `hist` and `lhist` add a `u64` bucket to the key.
+- `min`/`max` keep a value and a set flag per CPU; `avg` and `stats` keep sum and count. `hist`, `lhist` and `llhist` add a `u64` bucket to the key. `llhist`'s bucket bounds come from `protocol::LogLinear::bounds`, shared by codegen (a forward-only binary tree of comparisons) and output.
 - Plain values (`@m[k] = expr`) are `MapValue::Value` in a shared `HASH`. Reads are `MapRead` (0 if missing), built in their own scratch area (`lookup_base`). `@n[k] = @n[k] + 1` isn't atomic across CPUs (documented).
 - `self->x` is the map `self->x[tid]`, made by the parser.
 - `has_key` runs in probes; `len` and `print(@m, N)` in userspace. `clear`, `zero` and `trunc` are one `TypedStmt::Clear` with a `Keep`; `zero` replaces values with `BPF_EXIST`, so nothing a probe deleted comes back. `normalize` divides in `Session::snapshot`, and the snapshot says so (`divided_by`). `printa` registers a format whose arguments are the key's types with the value's inserted at `value_at` (`%@`, else last), and sends each entry as a printf message.
@@ -313,7 +313,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 
 ### Language
 - [ ] Loops with bounds known only at run time (verifier-checked bounded loops, 5.3+), and `break`.
-- [ ] More aggregates: DTrace's `llquantize`.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
 - [ ] Map values: strings as values, reads in userspace blocks, reads nested in read keys, reading aggregates in expressions.
 - [ ] Lift "a map must be assigned above a `delete` of it" with a second checker pass, if it bites.

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -148,6 +148,12 @@ pub enum Aggregate {
         linear: Linear,
         buckets: Vec<Bucket>,
     },
+    /// A log-linear histogram's buckets that have counts, in order. See
+    /// [`LogLinear::range`] for what each holds.
+    Llhist {
+        log: LogLinear,
+        buckets: Vec<Bucket>,
+    },
     /// The value last assigned.
     Value(Value),
     /// How long ago something started, in nanoseconds: an open pair.
@@ -205,6 +211,76 @@ impl Linear {
     }
 }
 
+/// The shape of a log-linear histogram, from
+/// `llhist(x, factor, low, high, steps)`. Each power of `factor` from
+/// `factor^low` up to `factor^(high + 1)` is split into buckets
+/// `factor^(m + 1) / steps` wide, so their bounds are round numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLinear {
+    pub factor: u64,
+    pub low: u32,
+    pub high: u32,
+    pub steps: u64,
+}
+
+impl LogLinear {
+    /// The most bounds [`LogLinear::bounds`] gives, whatever the agent
+    /// sent.
+    const MAX_BOUNDS: usize = 10_000;
+
+    /// Where each bucket after the first starts, smallest first: bucket 0
+    /// holds values below `factor^low`, bucket `i` those from `bounds[i - 1]`
+    /// up to the next bound, and the last one those from `factor^(high + 1)`
+    /// up. The checker refuses shapes whose bounds don't fit an `i64` or
+    /// whose widths aren't whole; for those this stops early.
+    pub fn bounds(&self) -> Vec<u64> {
+        let mut bounds = Vec::new();
+        if self.factor < 2 || self.steps == 0 || self.low > self.high {
+            return bounds;
+        }
+        for m in self.low..=self.high {
+            let (Some(start), Some(end)) =
+                (self.factor.checked_pow(m), self.factor.checked_pow(m + 1))
+            else {
+                return bounds;
+            };
+            let width = end / self.steps;
+            if width == 0 {
+                return bounds;
+            }
+            // The magnitude's own start, then every multiple of the width
+            // above it, up to the next magnitude.
+            bounds.push(start);
+            let mut next = (start / width + 1) * width;
+            while next < end {
+                if bounds.len() >= Self::MAX_BOUNDS {
+                    return bounds;
+                }
+                bounds.push(next);
+                next += width;
+            }
+        }
+        if let Some(last) = self.factor.checked_pow(self.high + 1) {
+            bounds.push(last);
+        }
+        bounds
+    }
+
+    /// The smallest and largest value in a bucket, or `None` on the side
+    /// with no bound: bucket 0 has no smallest, and the last has no
+    /// largest.
+    pub fn range(&self, index: u32) -> (Option<i128>, Option<i128>) {
+        let bounds = self.bounds();
+        let index = index as usize;
+        let low = index
+            .checked_sub(1)
+            .and_then(|i| bounds.get(i))
+            .map(|&b| i128::from(b));
+        let high = bounds.get(index).map(|&b| i128::from(b) - 1);
+        (low, high)
+    }
+}
+
 impl Aggregate {
     /// The number to sort entries by.
     /// The value with its numbers divided by `by`, rounding toward zero,
@@ -236,14 +312,19 @@ impl Aggregate {
                 average: divide(average),
                 total: divide(total),
             },
-            other @ (Aggregate::Hist(_) | Aggregate::Lhist { .. } | Aggregate::Age(_)) => other,
+            other @ (Aggregate::Hist(_)
+            | Aggregate::Lhist { .. }
+            | Aggregate::Llhist { .. }
+            | Aggregate::Age(_)) => other,
         }
     }
 
     pub fn magnitude(&self) -> i128 {
         let value = match self {
             Aggregate::Count(n) | Aggregate::Age(n) => return i128::from(*n),
-            Aggregate::Hist(buckets) | Aggregate::Lhist { buckets, .. } => {
+            Aggregate::Hist(buckets)
+            | Aggregate::Lhist { buckets, .. }
+            | Aggregate::Llhist { buckets, .. } => {
                 return buckets.iter().map(|b| i128::from(b.count)).sum();
             }
             Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) | Aggregate::Value(v) => v,
