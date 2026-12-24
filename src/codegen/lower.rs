@@ -1163,6 +1163,7 @@ impl Lower<'_> {
                     self.alu(AluOp::Arsh, Reg::R0, Operand::Imm(shift));
                 }
             }
+            TypedExprKind::Context => self.mov(Reg::R0, Operand::Reg(Reg::R6)),
             TypedExprKind::Load { ptr, offset, size } => {
                 // bpf_probe_read_kernel(slot, size, ptr + offset). A read
                 // that faults zeroes the slot, so it reads as 0.

@@ -384,13 +384,38 @@ pub fn check_map_memory(
 pub fn load(compiled: &Compiled) -> Result<Ebpf> {
     let elf = build_object(&compiled.object).context("building the ELF object failed")?;
     let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
+    // aya reads the kernel's BTF itself to load trampolines, once.
+    let mut kernel_btf = None;
     for program in &compiled.object.programs {
+        // A trampoline is loaded for the one function it attaches to.
+        let function = match program.attach.as_slice() {
+            [
+                AttachPoint::Function {
+                    function, probe, ..
+                },
+            ] if probe.one_function_per_program() => {
+                if kernel_btf.is_none() {
+                    kernel_btf =
+                        Some(aya::Btf::from_sys_fs().context("reading the kernel's BTF failed")?);
+                }
+                Some(function.as_str())
+            }
+            _ => None,
+        };
         let loaded = ebpf
             .program_mut(&program.name)
             .with_context(|| format!("program {:?} is missing from the object", program.name))?;
         let result = match loaded {
             AyaProgram::TracePoint(p) => p.load(),
             AyaProgram::KProbe(p) => p.load(),
+            AyaProgram::FEntry(p) => p.load(
+                function.expect("one function"),
+                kernel_btf.as_ref().expect("read above"),
+            ),
+            AyaProgram::FExit(p) => p.load(
+                function.expect("one function"),
+                kernel_btf.as_ref().expect("read above"),
+            ),
             other => bail!(
                 "program {:?} has an unexpected type {:?}",
                 program.name,
@@ -412,6 +437,15 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
                 }
                 .into());
             }
+            // ENOTSUPP (524): no trampolines on this kernel or architecture.
+            Err(ProgramError::SyscallError(err))
+                if function.is_some() && err.io_error.raw_os_error() == Some(524) =>
+            {
+                bail!(
+                    "this kernel can't attach fentry and fexit probes to {} (arm64 needs Linux 6.0 or later); use kprobe and kretprobe instead",
+                    program.attach[0].name()
+                );
+            }
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("loading program {:?} failed", program.name));
@@ -423,8 +457,14 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
                 (AyaProgram::TracePoint(p), AttachPoint::Tracepoint { category, name, .. }) => {
                     p.attach(category, name).with_context(failed)?;
                 }
-                (AyaProgram::KProbe(p), AttachPoint::Kprobe { function, .. }) => {
+                (AyaProgram::KProbe(p), AttachPoint::Function { function, .. }) => {
                     p.attach(function, 0).with_context(failed)?;
+                }
+                (AyaProgram::FEntry(p), AttachPoint::Function { .. }) => {
+                    p.attach().with_context(failed)?;
+                }
+                (AyaProgram::FExit(p), AttachPoint::Function { .. }) => {
+                    p.attach().with_context(failed)?;
                 }
                 _ => bail!(
                     "program {:?} can't attach to {}",
@@ -1470,6 +1510,48 @@ mod tests {
         assert_eq!(key, &[Value::Int(1)]);
         assert_eq!(calls, i128::from(reads));
         assert_eq!(value("@returns").1, i128::from(reads));
+    }
+
+    // Needs root. fentry sees the arguments, and fexit sees them and the
+    // return value, from the trampoline's slots.
+    #[test]
+    #[ignore]
+    fn reads_trampoline_arguments() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "fentry:vfs_read /pid == {pid} && args.count == 777/ {{ @calls[args.file != 0] = count(); }}
+                 fexit:vfs_read /pid == {pid} && args.count == 777/ {{ @returns[retval] = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(move || {
+            use std::io::Read;
+            let mut zero = std::fs::File::open("/dev/zero").unwrap();
+            let mut buf = [0u8; 777];
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..100 {
+                zero.read_exact(&mut buf).unwrap();
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let entry = |name: &str| {
+            let map = maps
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{messages:?}"));
+            assert_eq!(map.entries.len(), 1, "{map:?}");
+            (map.entries[0].key.clone(), map.entries[0].value.magnitude())
+        };
+        assert_eq!(entry("@calls"), (vec![Value::Int(1)], 100));
+        assert_eq!(entry("@returns"), (vec![Value::Int(777)], 100));
     }
 
     // Needs root. Members of kernel structs are read through pointers, with

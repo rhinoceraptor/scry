@@ -20,6 +20,9 @@ pub struct Field {
     /// The type in the kernel's BTF, for a kernel function's arguments, so
     /// members of what it points to can be read.
     pub btf_type: Option<u32>,
+    /// Read from memory at `offset` past the context rather than loaded
+    /// from the context: a trampoline's arguments.
+    pub indirect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +114,7 @@ fn parse_field(line: &str, syscall: bool) -> Option<Field> {
         offset,
         kind,
         btf_type: None,
+        indirect: false,
     })
 }
 
@@ -187,6 +191,7 @@ print fmt: \"prev_comm=%s prev_pid=%d\", REC->prev_comm, REC->prev_pid
             offset,
             kind,
             btf_type: None,
+            indirect: false,
         }
     }
 
