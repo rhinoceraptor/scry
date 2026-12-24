@@ -201,6 +201,13 @@ impl AttachPoint {
         }
     }
 
+    /// Whether each attach point of this kind gets a program of its own:
+    /// trampolines are loaded for one function, and each USDT site has its
+    /// own argument locations.
+    pub fn one_per_program(&self) -> bool {
+        matches!(self, AttachPoint::Function { probe, .. } if probe.one_function_per_program())
+    }
+
     /// The probe in the script that this came from.
     pub fn span(&self) -> Span {
         match self {
@@ -834,8 +841,11 @@ pub fn check(
     for userspace in [false, true] {
         for (index, block) in script.probes.iter().enumerate() {
             if block_kind(block).in_userspace() == userspace {
-                let typed = checker.block(block)?;
-                blocks[index] = Some(split_by_probe(typed, block)?);
+                let mut split = Vec::new();
+                for typed in checker.block(block)? {
+                    split.extend(split_by_probe(typed, block)?);
+                }
+                blocks[index] = Some(split);
             }
         }
     }
@@ -858,8 +868,7 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
     for_each_expr(&mut block, &mut |expr| {
         uses_probe |= expr.kind == TypedExprKind::Builtin(Builtin::Probe);
     });
-    let per_function = matches!(block.attach.first(), Some(AttachPoint::Function { probe, .. }) if probe.one_function_per_program());
-    if !uses_probe && !(per_function && block.attach.len() > 1) {
+    if !uses_probe {
         return Ok(vec![block]);
     }
     let named = |name: String, mut block: TypedBlock| {
@@ -964,6 +973,7 @@ struct VarInfo {
 }
 
 // A probe's arguments and return value, or why we couldn't read them.
+#[derive(Clone)]
 struct ProbeArgs {
     // For messages: "tracepoint `sched:sched_switch`".
     what: String,
@@ -1087,7 +1097,10 @@ fn profile_rate(probe: &ast::Probe) -> Result<ProfileRate, Diagnostic> {
 }
 
 impl Checker<'_> {
-    fn block(&mut self, block: &ast::ProbeBlock) -> Result<TypedBlock, Diagnostic> {
+    // Checks a block. Probes that each get a program of their own, where
+    // `args` can be in a different place for each, are checked one at a
+    // time, giving a block each.
+    fn block(&mut self, block: &ast::ProbeBlock) -> Result<Vec<TypedBlock>, Diagnostic> {
         let mut kind = block_kind(block);
         if let BlockKind::Interval { period } = &mut kind {
             *period = interval_period(&block.probes[0])?;
@@ -1132,6 +1145,34 @@ impl Checker<'_> {
             }
             attach
         };
+        if attach.len() < 2 || !attach[0].one_per_program() {
+            return Ok(vec![self.body(block, kind, attach)?]);
+        }
+        let probes = std::mem::take(&mut self.probes);
+        // Where the first probe's warnings end: the same warnings again for
+        // each probe would only be noise.
+        let mut warnings_end = None;
+        let mut typed = Vec::new();
+        for (point, probe) in attach.into_iter().zip(probes) {
+            self.probes = vec![probe];
+            self.vars.clear();
+            typed.push(self.body(block, kind, vec![point])?);
+            match warnings_end {
+                None => warnings_end = Some(self.warnings.len()),
+                Some(end) => self.warnings.truncate(end),
+            }
+        }
+        Ok(typed)
+    }
+
+    // Checks a block's predicate and statements for the probes in
+    // `self.probes`.
+    fn body(
+        &mut self,
+        block: &ast::ProbeBlock,
+        kind: BlockKind,
+        attach: Vec<AttachPoint>,
+    ) -> Result<TypedBlock, Diagnostic> {
         let predicate = match &block.predicate {
             Some(expr) => Some(self.int_expr(expr, "a predicate")?),
             None => None,
@@ -3361,6 +3402,19 @@ mod tests {
         );
         let err = check_err("kretprobe:vfs_read { @[args.count] = count(); }");
         assert!(err.message.contains("fexit can"), "{}", err.message);
+    }
+
+    #[test]
+    fn checks_each_trampoline_against_its_own_function() {
+        // retval is ssize_t in one and a pointer in the other.
+        let text = "fexit:vfs_read, fexit:get_file { @[retval] = count(); exit(); @x = count(); }";
+        let source = Source::new("-e", text).unwrap();
+        let script = parse(&source).unwrap();
+        let checked = check(&source, &script, &FakeTarget::new()).unwrap();
+        assert_eq!(checked.script.blocks.len(), 2);
+        assert_eq!(checked.script.maps[0].key, [Type::I64]);
+        // The unreachable statement is reported once, not once per probe.
+        assert_eq!(checked.warnings.len(), 1, "{:?}", checked.warnings);
     }
 
     #[test]
