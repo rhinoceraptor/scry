@@ -49,13 +49,16 @@ vm-shell vm=default_vm:
 vm-info vm=default_vm:
     limactl shell --workdir /tmp creeprs-{{vm}} sh -c 'uname -mr; ls -l /sys/kernel/btf/vmlinux'
 
-# Build the static binary, copy it into the VM and run count-syscalls as root.
+default_script := "tracepoint:raw_syscalls:sys_enter /pid != 0/ { @[comm] = count(); }"
+
+# Build the static binary, copy it into the VM and run a script there as root,
+# for example: just vm-run debian-11 10s 'tracepoint:sched:sched_switch { @[comm] = count(); }'
 # The old copy is removed first: it is read-only, like everything in the nix
 # store, and scp (used when the VM has no rsync) can't overwrite it.
-vm-run vm=default_vm seconds="5": static
+vm-run vm=default_vm duration="5s" script=default_script *flags="": static
     limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs
     limactl copy result/bin/creeprs creeprs-{{vm}}:/tmp/creeprs
-    limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs count-syscalls {{seconds}}
+    limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs run --duration {{duration}} {{flags}} -e {{quote(script)}}
 
 # Build the static test binary, copy it into the VM and run the #[ignore] root tests
 vm-test vm=default_vm: static-tests

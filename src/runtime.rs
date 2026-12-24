@@ -8,7 +8,7 @@ mod signals;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use aya::Ebpf;
 use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap};
 use aya::programs::{ProgramError, TracePoint};
@@ -45,16 +45,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         MAX_DURATION.as_secs()
     );
     let cpus = nr_cpus().map_err(|(path, err)| anyhow::anyhow!("can't read {path}: {err}"))?;
-    let estimated_map_memory = compiled.object.estimated_memory(cpus.get());
-    if estimated_map_memory > limits.max_map_memory {
-        bail!(
-            "the maps would need about {} of kernel memory on {cpus} CPUs, over the limit of {}\n\
-             lower --map-entries (now {}), or raise --max-map-memory if the host can spare it",
-            format_bytes(estimated_map_memory),
-            format_bytes(limits.max_map_memory),
-            limits.map_entries,
-        );
-    }
+    let estimated_map_memory = check_map_memory(compiled, limits, cpus.get())?;
 
     // Block the stop signals before loading, so a Ctrl-C from here on is
     // handled by us and never kills the process halfway through.
@@ -118,6 +109,24 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     Ok(())
 }
 
+/// Estimates the map memory `compiled` needs on `cpus` possible CPUs, and
+/// refuses if it is over the limit.
+pub fn check_map_memory(
+    compiled: &Compiled,
+    limits: &Limits,
+    cpus: u32,
+) -> Result<u64, MapMemoryLimit> {
+    let estimated = compiled.object.estimated_memory(cpus);
+    if estimated > limits.max_map_memory {
+        return Err(MapMemoryLimit {
+            estimated,
+            limits: limits.clone(),
+            cpus,
+        });
+    }
+    Ok(estimated)
+}
+
 /// Loads every program in `compiled` and attaches it to its probes. The
 /// programs stay attached until the returned [`Ebpf`] is dropped or the
 /// process exits.
@@ -160,6 +169,30 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
     }
     Ok(ebpf)
 }
+
+/// The maps would need more kernel memory than the limit allows.
+#[derive(Debug)]
+pub struct MapMemoryLimit {
+    pub estimated: u64,
+    pub limits: Limits,
+    pub cpus: u32,
+}
+
+impl fmt::Display for MapMemoryLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the maps would need about {} of kernel memory on {} CPUs, over the limit of {}\n\
+             lower --map-entries (now {}), or raise --max-map-memory if the host can spare it",
+            format_bytes(self.estimated),
+            self.cpus,
+            format_bytes(self.limits.max_map_memory),
+            self.limits.map_entries,
+        )
+    }
+}
+
+impl std::error::Error for MapMemoryLimit {}
 
 /// The kernel's verifier refused a program. That is a bug in our code
 /// generation, not in the script, but `span` points at the part of the
@@ -295,11 +328,9 @@ pub fn format_bytes(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    if value.fract() == 0.0 {
-        format!("{value} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    // Round to one decimal first, so 447.99 shows as 448, not 448.0.
+    let rounded = format!("{value:.1}");
+    format!("{} {}", rounded.trim_end_matches(".0"), UNITS[unit])
 }
 
 #[cfg(test)]
@@ -377,6 +408,7 @@ mod tests {
         assert_eq!(format_bytes(512), "512 bytes");
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(64 << 20), "64 MiB");
+        assert_eq!(format_bytes(458_740), "448 KiB");
     }
 
     struct EveryTracepoint;
@@ -403,8 +435,6 @@ mod tests {
         }
     }
 
-    // The memory estimate is checked before anything is loaded, so this
-    // doesn't need root.
     #[test]
     fn refuses_to_run_over_the_memory_limit() {
         let compiled = compile_with(
@@ -412,12 +442,22 @@ mod tests {
             &EveryTracepoint,
             DEFAULT_MAP_ENTRIES,
         );
-        let limits = Limits {
+        let estimate = compiled.object.estimated_memory(4);
+        let fits = Limits {
+            max_map_memory: estimate,
+            ..limits(Duration::from_secs(1))
+        };
+        assert_eq!(check_map_memory(&compiled, &fits, 4).unwrap(), estimate);
+        let too_small = Limits {
             max_map_memory: 1024,
             ..limits(Duration::from_secs(1))
         };
-        let err = run(&compiled, &limits, &mut |_| panic!("nothing should run")).unwrap_err();
-        assert!(err.to_string().contains("over the limit of 1 KiB"), "{err}");
+        let err = check_map_memory(&compiled, &too_small, 4).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("on 4 CPUs, over the limit of 1 KiB"),
+            "{err}"
+        );
     }
 
     #[test]

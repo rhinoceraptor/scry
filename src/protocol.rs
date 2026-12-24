@@ -63,7 +63,9 @@ pub struct MapEntry {
 /// A value read from the kernel. Strings are raw bytes: they come from
 /// traced processes, so they may be invalid UTF-8 or contain anything at
 /// all. `output` decides how to show them safely.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Values order integers numerically and strings bytewise, for stable output.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Value {
     Int(u64),

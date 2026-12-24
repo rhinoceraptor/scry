@@ -1,0 +1,580 @@
+//! Turns protocol messages and diagnostics into text for people or JSON for
+//! programs.
+//!
+//! Everything traced is untrusted: a process can name itself anything,
+//! including terminal escape codes or text aimed at whoever reads the output.
+//! Human output escapes such characters. JSON output keeps traced values in
+//! their own fields, where JSON's own escaping applies.
+
+use std::io::{self, Write};
+use std::time::Duration;
+
+use serde_json::{Value as Json, json};
+
+use crate::protocol::{Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value};
+use crate::runtime::format_bytes;
+use crate::syntax::diagnostic::Diagnostic;
+use crate::syntax::span::Source;
+
+/// The version of the JSON output. Bump it on any change a consumer would
+/// misread. Every JSON line carries it.
+pub const SCHEMA: u32 = 1;
+
+/// Human output prints at most this many entries per map: the ones with the
+/// largest counts.
+pub const MAX_PRINTED_ENTRIES: usize = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Results on `out`, status and errors on `status`.
+    Human,
+    /// One JSON object per line, all on `out`.
+    Json,
+}
+
+/// What `check` found, for [`Output::check_report`].
+pub struct CheckReport<'a> {
+    pub source: &'a str,
+    pub probes: Vec<String>,
+    pub maps: Vec<MapMeta>,
+    pub limits: Limits,
+    pub estimated_map_memory: u64,
+    pub cpus: u32,
+}
+
+pub struct Output<'a> {
+    format: Format,
+    out: &'a mut dyn Write,
+    status: &'a mut dyn Write,
+}
+
+impl<'a> Output<'a> {
+    pub fn new(format: Format, out: &'a mut dyn Write, status: &'a mut dyn Write) -> Output<'a> {
+        Output {
+            format,
+            out,
+            status,
+        }
+    }
+
+    pub fn message(&mut self, message: &Message) -> io::Result<()> {
+        match self.format {
+            Format::Human => self.human_message(message),
+            Format::Json => self.json_line(json_message(message)),
+        }
+    }
+
+    /// Reports an error or warning about the script.
+    pub fn diagnostic(&mut self, source: &Source, diagnostic: &Diagnostic) -> io::Result<()> {
+        match self.format {
+            Format::Human => self.status.write_all(diagnostic.render(source).as_bytes()),
+            Format::Json => {
+                let (line, column) = source.line_col(diagnostic.span.start);
+                self.json_line(json!({
+                    "type": diagnostic.severity.as_str(),
+                    "code": diagnostic.code.as_str(),
+                    "message": diagnostic.message,
+                    "source": source.name(),
+                    "line": line,
+                    "column": column,
+                    "notes": diagnostic.notes,
+                }))
+            }
+        }
+    }
+
+    /// Reports an error that isn't about a place in the script. `code` must
+    /// be stable, like a diagnostic code.
+    pub fn error(&mut self, code: &str, message: &str) -> io::Result<()> {
+        match self.format {
+            Format::Human => writeln!(self.status, "error: {message}"),
+            Format::Json => self.json_line(json!({
+                "type": "error",
+                "code": code,
+                "message": message,
+            })),
+        }
+    }
+
+    pub fn check_report(&mut self, report: &CheckReport) -> io::Result<()> {
+        if self.format == Format::Json {
+            return self.json_line(json!({
+                "type": "check",
+                "source": report.source,
+                "probes": report.probes,
+                "maps": report.maps.iter().map(json_map_meta).collect::<Vec<_>>(),
+                "limits": json_limits(&report.limits),
+                "estimated_map_memory": report.estimated_map_memory,
+                "cpus": report.cpus,
+                "loaded": false,
+            }));
+        }
+        writeln!(self.out, "script {:?} is valid", report.source)?;
+        writeln!(self.out, "probes:")?;
+        for probe in &report.probes {
+            writeln!(self.out, "  {probe}")?;
+        }
+        if !report.maps.is_empty() {
+            writeln!(self.out, "maps:")?;
+            for map in &report.maps {
+                writeln!(self.out, "  {} = count()", describe_map(map))?;
+            }
+        }
+        let limits = &report.limits;
+        writeln!(
+            self.out,
+            "limits: stop after {}, {} entries per map, {} of map memory",
+            format_duration(limits.duration),
+            limits.map_entries,
+            format_bytes(limits.max_map_memory),
+        )?;
+        writeln!(
+            self.out,
+            "estimated map memory: {} on {} CPUs",
+            format_bytes(report.estimated_map_memory),
+            report.cpus,
+        )?;
+        writeln!(self.out, "nothing was loaded or attached")
+    }
+
+    fn human_message(&mut self, message: &Message) -> io::Result<()> {
+        match message {
+            Message::Started { probes, limits, .. } => {
+                let list = if probes.len() <= 3 {
+                    format!(": {}", probes.join(", "))
+                } else {
+                    String::new()
+                };
+                let plural = if probes.len() == 1 { "" } else { "s" };
+                writeln!(
+                    self.status,
+                    "Attached {} probe{plural}{list}. Stopping after {} or on Ctrl-C.",
+                    probes.len(),
+                    format_duration(limits.duration),
+                )
+            }
+            Message::Map(snapshot) => self.human_map(snapshot),
+            Message::Finished { reason, elapsed } => {
+                let why = match reason {
+                    StopReason::TimeLimit => "the time limit was reached".to_string(),
+                    StopReason::Signal { name } if name == "SIGINT" => "Ctrl-C".to_string(),
+                    StopReason::Signal { name } => format!("received {name}"),
+                };
+                writeln!(
+                    self.status,
+                    "Stopped after {} ({why}).",
+                    format_elapsed(*elapsed)
+                )
+            }
+        }
+    }
+
+    fn human_map(&mut self, snapshot: &MapSnapshot) -> io::Result<()> {
+        let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
+        if entries.is_empty() {
+            writeln!(self.out, "{}: (empty)", snapshot.name)?;
+        }
+        // Largest counts last, where they stay on screen. Ties are ordered by
+        // key so the output is stable.
+        entries.sort_by(|a, b| a.count.cmp(&b.count).then_with(|| a.key.cmp(&b.key)));
+        let hidden = entries.len().saturating_sub(MAX_PRINTED_ENTRIES);
+        if hidden > 0 {
+            writeln!(
+                self.out,
+                "{}: {hidden} entries with smaller counts not shown",
+                snapshot.name
+            )?;
+        }
+        for entry in &entries[hidden..] {
+            writeln!(
+                self.out,
+                "{}: {}",
+                entry_name(&snapshot.name, entry),
+                entry.count
+            )?;
+        }
+        if snapshot.failed_updates > 0 {
+            writeln!(
+                self.out,
+                "{}: {} events were not counted because the map was full (raise --map-entries)",
+                snapshot.name, snapshot.failed_updates
+            )?;
+        }
+        writeln!(self.out)
+    }
+
+    fn json_line(&mut self, mut value: Json) -> io::Result<()> {
+        // Put the schema first in every object, so a reader sees it early.
+        let mut object = serde_json::Map::new();
+        object.insert("schema".to_string(), json!(SCHEMA));
+        if let Json::Object(fields) = &mut value {
+            object.append(fields);
+        }
+        serde_json::to_writer(&mut *self.out, &Json::Object(object))?;
+        writeln!(self.out)
+    }
+}
+
+fn json_message(message: &Message) -> Json {
+    match message {
+        Message::Started {
+            probes,
+            maps,
+            limits,
+            estimated_map_memory,
+            ..
+        } => json!({
+            "type": "started",
+            "probes": probes,
+            "maps": maps.iter().map(json_map_meta).collect::<Vec<_>>(),
+            "limits": json_limits(limits),
+            "estimated_map_memory": estimated_map_memory,
+        }),
+        Message::Map(snapshot) => {
+            let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
+            entries.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+            json!({
+                "type": "map",
+                "name": snapshot.name,
+                "entries": entries.iter().map(|e| json!({
+                    "key": e.key.iter().map(json_value).collect::<Vec<_>>(),
+                    "count": e.count,
+                })).collect::<Vec<_>>(),
+                "failed_updates": snapshot.failed_updates,
+            })
+        }
+        Message::Finished { reason, elapsed } => {
+            let (reason, signal) = match reason {
+                StopReason::TimeLimit => ("time_limit", None),
+                StopReason::Signal { name } => ("signal", Some(name)),
+            };
+            json!({
+                "type": "finished",
+                "reason": reason,
+                "signal": signal,
+                "elapsed_ms": elapsed.as_millis() as u64,
+            })
+        }
+    }
+}
+
+fn json_map_meta(map: &MapMeta) -> Json {
+    json!({ "name": map.name, "key_types": map.key_types })
+}
+
+fn json_limits(limits: &Limits) -> Json {
+    json!({
+        "duration_ms": limits.duration.as_millis() as u64,
+        "map_entries": limits.map_entries,
+        "max_map_memory": limits.max_map_memory,
+    })
+}
+
+// Strings become JSON strings. Bytes that aren't valid UTF-8 become U+FFFD.
+fn json_value(value: &Value) -> Json {
+    match value {
+        Value::Int(n) => json!(n),
+        Value::Str(bytes) => json!(String::from_utf8_lossy(bytes)),
+    }
+}
+
+fn describe_map(map: &MapMeta) -> String {
+    if map.key_types.is_empty() {
+        map.name.clone()
+    } else {
+        format!("{}[{}]", map.name, map.key_types.join(", "))
+    }
+}
+
+// `@name[key, key]`, or just `@name` for a map with no key.
+fn entry_name(map: &str, entry: &MapEntry) -> String {
+    if entry.key.is_empty() {
+        return map.to_string();
+    }
+    let parts: Vec<String> = entry
+        .key
+        .iter()
+        .map(|value| match value {
+            Value::Int(n) => n.to_string(),
+            Value::Str(bytes) => escape(bytes),
+        })
+        .collect();
+    format!("{map}[{}]", parts.join(", "))
+}
+
+/// Makes traced bytes safe to print to a terminal. Control characters,
+/// backslashes, and invisible or reordering Unicode characters become escapes,
+/// and bytes that aren't UTF-8 become `\xNN`.
+pub fn escape(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                c if (c as u32) < 0x80 && c.is_control() => {
+                    out.push_str(&format!("\\x{:02x}", c as u32))
+                }
+                c if c.is_control() || is_invisible(c) => {
+                    out.push_str(&format!("\\u{{{:x}}}", c as u32))
+                }
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out
+}
+
+// Characters that change how surrounding text is displayed without showing
+// themselves: zero-width characters, bidirectional overrides and isolates,
+// and the byte order mark.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// Formats a limit such as `30s`, `5m` or `1h30m`.
+pub fn format_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if duration.subsec_millis() != 0 || secs == 0 {
+        return format!("{}ms", duration.as_millis());
+    }
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let mut out = String::new();
+    for (value, unit) in [(h, "h"), (m, "m"), (s, "s")] {
+        if value > 0 {
+            out.push_str(&format!("{value}{unit}"));
+        }
+    }
+    out
+}
+
+// Formats a measured time to a tenth of a second, such as `4.2s`.
+fn format_elapsed(elapsed: Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::diagnostic::Code;
+    use crate::syntax::span::Span;
+
+    fn limits() -> Limits {
+        Limits {
+            duration: Duration::from_secs(30),
+            map_entries: 4096,
+            max_map_memory: 64 << 20,
+        }
+    }
+
+    fn started() -> Message {
+        Message::Started {
+            version: 1,
+            probes: vec!["tracepoint:raw_syscalls:sys_enter".to_string()],
+            maps: vec![MapMeta {
+                name: "@".to_string(),
+                key_types: vec!["string[16]".to_string()],
+            }],
+            limits: limits(),
+            estimated_map_memory: 2048,
+        }
+    }
+
+    fn snapshot(entries: Vec<(Vec<Value>, u64)>, failed_updates: u64) -> Message {
+        Message::Map(MapSnapshot {
+            name: "@".to_string(),
+            entries: entries
+                .into_iter()
+                .map(|(key, count)| MapEntry { key, count })
+                .collect(),
+            failed_updates,
+        })
+    }
+
+    fn finished(reason: StopReason) -> Message {
+        Message::Finished {
+            reason,
+            elapsed: Duration::from_millis(4210),
+        }
+    }
+
+    fn render(format: Format, messages: &[Message]) -> (String, String) {
+        let (mut out, mut status) = (Vec::new(), Vec::new());
+        let mut output = Output::new(format, &mut out, &mut status);
+        for message in messages {
+            output.message(message).unwrap();
+        }
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(status).unwrap(),
+        )
+    }
+
+    fn comm(name: &[u8]) -> Vec<Value> {
+        vec![Value::Str(name.to_vec())]
+    }
+
+    #[test]
+    fn prints_a_run_for_people() {
+        let (out, status) = render(
+            Format::Human,
+            &[
+                started(),
+                snapshot(vec![(comm(b"sshd"), 340), (comm(b"bash"), 12)], 0),
+                finished(StopReason::Signal {
+                    name: "SIGINT".to_string(),
+                }),
+            ],
+        );
+        assert_eq!(out, "@[bash]: 12\n@[sshd]: 340\n\n");
+        assert_eq!(
+            status,
+            "Attached 1 probe: tracepoint:raw_syscalls:sys_enter. Stopping after 30s or on Ctrl-C.\n\
+             Stopped after 4.2s (Ctrl-C).\n"
+        );
+    }
+
+    #[test]
+    fn prints_keys_of_every_shape() {
+        let (out, _) = render(
+            Format::Human,
+            &[
+                Message::Map(MapSnapshot {
+                    name: "@total".to_string(),
+                    entries: vec![MapEntry {
+                        key: Vec::new(),
+                        count: 7,
+                    }],
+                    failed_updates: 0,
+                }),
+                snapshot(
+                    vec![(vec![Value::Int(42), Value::Str(b"bash".to_vec())], 3)],
+                    0,
+                ),
+                snapshot(Vec::new(), 0),
+            ],
+        );
+        assert_eq!(out, "@total: 7\n\n@[42, bash]: 3\n\n@: (empty)\n\n");
+    }
+
+    #[test]
+    fn reports_failed_updates_next_to_the_map() {
+        let (out, _) = render(Format::Human, &[snapshot(vec![(comm(b"a"), 1)], 5)]);
+        assert_eq!(
+            out,
+            "@[a]: 1\n@: 5 events were not counted because the map was full (raise --map-entries)\n\n"
+        );
+    }
+
+    #[test]
+    fn caps_printed_entries_at_the_largest() {
+        let entries = (0..MAX_PRINTED_ENTRIES as u64 + 5)
+            .map(|n| (vec![Value::Int(n)], n))
+            .collect();
+        let (out, _) = render(Format::Human, &[snapshot(entries, 0)]);
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines[0], "@: 5 entries with smaller counts not shown");
+        assert_eq!(lines[1], "@[5]: 5");
+        assert_eq!(lines[MAX_PRINTED_ENTRIES], "@[1004]: 1004");
+    }
+
+    #[test]
+    fn escapes_traced_strings() {
+        assert_eq!(escape(b"bash"), "bash");
+        assert_eq!(escape(b"\x1b[31mred"), "\\x1b[31mred");
+        assert_eq!(escape(b"a\\b\nc\td"), "a\\\\b\\nc\\td");
+        assert_eq!(escape(b"\xff\xfeok"), "\\xff\\xfeok");
+        assert_eq!(escape("é\u{202e}txt".as_bytes()), "é\\u{202e}txt");
+        assert_eq!(escape("\u{85}".as_bytes()), "\\u{85}");
+        let (out, _) = render(
+            Format::Human,
+            &[snapshot(vec![(comm(b"\x1b]0;pwn\x07"), 1)], 0)],
+        );
+        assert!(!out.contains('\u{1b}'), "{out:?}");
+    }
+
+    #[test]
+    fn writes_one_json_object_per_line() {
+        let (out, status) = render(
+            Format::Json,
+            &[
+                started(),
+                snapshot(vec![(comm(b"bash"), 12), (comm(b"\x1b\xff"), 340)], 2),
+                finished(StopReason::TimeLimit),
+            ],
+        );
+        assert_eq!(status, "");
+        let lines: Vec<Json> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines[0],
+            json!({
+                "schema": 1,
+                "type": "started",
+                "probes": ["tracepoint:raw_syscalls:sys_enter"],
+                "maps": [{"name": "@", "key_types": ["string[16]"]}],
+                "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864},
+                "estimated_map_memory": 2048,
+            })
+        );
+        assert_eq!(
+            lines[1],
+            json!({
+                "schema": 1,
+                "type": "map",
+                "name": "@",
+                "entries": [
+                    {"key": ["\u{1b}\u{fffd}"], "count": 340},
+                    {"key": ["bash"], "count": 12},
+                ],
+                "failed_updates": 2,
+            })
+        );
+        assert_eq!(
+            lines[2],
+            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "elapsed_ms": 4210})
+        );
+        assert!(out.lines().all(|line| line.starts_with("{\"schema\":1,")));
+        assert!(!out.contains('\u{1b}'), "JSON escapes control characters");
+    }
+
+    #[test]
+    fn reports_diagnostics_as_json() {
+        let source = Source::new("-e", "BEGIN { }").unwrap();
+        let diagnostic =
+            Diagnostic::new(Code::UnsupportedProbe, Span::new(0, 5), "msg").with_note("a note");
+        let (mut out, mut status) = (Vec::new(), Vec::new());
+        Output::new(Format::Json, &mut out, &mut status)
+            .diagnostic(&source, &diagnostic)
+            .unwrap();
+        let line: Json = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            line,
+            json!({
+                "schema": 1,
+                "type": "error",
+                "code": "unsupported-probe",
+                "message": "msg",
+                "source": "-e",
+                "line": 1,
+                "column": 1,
+                "notes": ["a note"],
+            })
+        );
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(Duration::from_secs(30)), "30s");
+        assert_eq!(format_duration(Duration::from_secs(90)), "1m30s");
+        assert_eq!(format_duration(Duration::from_secs(3600)), "1h");
+        assert_eq!(format_duration(Duration::from_millis(1500)), "1500ms");
+    }
+}
