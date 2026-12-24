@@ -1010,11 +1010,6 @@ fn keeps_and_reads_map_values() {
             "unknown map `@nope`",
         ),
         (
-            "tracepoint:raw_syscalls:sys_enter { @x[pid] = 1; @y = @x[@x[pid]]; }",
-            Code::Unsupported,
-            "another map",
-        ),
-        (
             "tracepoint:raw_syscalls:sys_enter { @x = comm; }",
             Code::Unsupported,
             "only hold integers",

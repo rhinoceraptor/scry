@@ -562,8 +562,21 @@ pub fn compile(
         .map(|(m, _)| m.key.size)
         .max()
         .unwrap_or(0);
+    // A read inside a read's key builds its key in the next area.
+    let mut read_depth = 0;
+    for block in kernel_blocks() {
+        let depth = block_read_depth(block);
+        if depth > MAX_READ_DEPTH {
+            return Err(Diagnostic::new(
+                Code::ExpressionTooComplex,
+                block.span,
+                format!("map reads are nested {depth} deep, over the limit of {MAX_READ_DEPTH}"),
+            ));
+        }
+        read_depth = read_depth.max(depth);
+    }
     // A pair's start time and kept values are built last.
-    let pair_base = lookup_base + lookup_size;
+    let pair_base = lookup_base + lookup_size * read_depth.max(1);
     // A nested pair's start also needs room to make an empty stack.
     let pair_size = pairs
         .iter()
@@ -602,6 +615,8 @@ pub fn compile(
                 start,
                 stack_base: stack_base as i16,
                 lookup_base: lookup_base as i16,
+                lookup_size: lookup_size as i16,
+                read_level: 0,
                 pair_base: pair_base as i16,
                 pairs: &pairs,
                 scratch,
@@ -667,6 +682,30 @@ const STACK_HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// How deeply string comparisons can nest, through `str()` pointers.
 const MAX_COMPARE_DEPTH: u32 = 4;
+
+/// How deep map reads can be nested, one in another's key, in a probe.
+const MAX_READ_DEPTH: u32 = 4;
+
+// How deep map reads in a block are nested: 1 for `@a[tid]`, 2 for
+// `@a[@b[tid]]`.
+fn block_read_depth(block: &TypedBlock) -> u32 {
+    fn depth(expr: &TypedExpr) -> u32 {
+        let inner = crate::types::children(expr)
+            .into_iter()
+            .map(depth)
+            .max()
+            .unwrap_or(0);
+        match expr.kind {
+            TypedExprKind::MapRead { .. } | TypedExprKind::HasKey { .. } => inner + 1,
+            _ => inner,
+        }
+    }
+    let mut deepest = 0;
+    crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
+        deepest = deepest.max(depth(e))
+    });
+    deepest
+}
 /// The scratch space for one level of string comparisons: room for two
 /// operands of the longest string.
 const COMPARE_AREA: u32 = 2 * MAX_STR_LEN as u32;
@@ -797,8 +836,12 @@ struct Lower<'a> {
     start: Option<MapId>,
     // Where a stack's frames are read, in scratch.
     stack_base: i16,
-    // Where the key of a map read is built, in scratch.
+    // Where the key of a map read is built, in scratch, and how much room
+    // one takes. A read in a read's key uses the next area.
     lookup_base: i16,
+    lookup_size: i16,
+    // How many map reads are under way, one inside another's key.
+    read_level: i16,
     // Where a pair's start time and kept values are built, in scratch.
     pair_base: i16,
     pairs: &'a [CompiledPair],
@@ -1429,9 +1472,12 @@ impl Lower<'_> {
         if map.is_array() {
             self.lookup_array(map.map, 0);
         } else {
-            let base = self.lookup_base;
+            let base = self.lookup_base + self.read_level * self.lookup_size;
             self.zero_range(base, map.key.size);
-            self.write_values(base, &map.key, keys, span)?;
+            self.read_level += 1;
+            let written = self.write_values(base, &map.key, keys, span);
+            self.read_level -= 1;
+            written?;
             self.b.set_span(span);
             self.b.emit(Insn::LoadMap {
                 dst: Reg::R1,
@@ -3061,6 +3107,33 @@ mod tests {
             scratch(&compile_ok("tracepoint:a:b { @[tid] = hist(1); }")),
             16
         );
+    }
+
+    #[test]
+    fn builds_nested_read_keys_in_their_own_areas() {
+        let scratch = |compiled: &Compiled| {
+            let def = compiled.object.maps.iter().find(|d| d.name == "scratch");
+            def.unwrap().value_size
+        };
+        let one = compile_ok("tracepoint:a:b { @x[tid] = 1; @y = @x[tid]; }");
+        let two = compile_ok("tracepoint:a:b { @x[tid] = 1; @y = @x[@x[tid]]; }");
+        // One more 8-byte key area.
+        assert_eq!(scratch(&two), scratch(&one) + 8);
+        let text = listing(&two.object.programs[0]);
+        // The outer key at the first area, the inner one at the next, and
+        // the inner read's result stored into the outer key.
+        let base = scratch(&one) as usize - 8;
+        let inner = format!("*(u64 *)(r7 + {}) = r0", base + 8);
+        let outer = format!("*(u64 *)(r7 + {base}) = r0");
+        let (inner_at, outer_at) = (text.find(&inner), text.rfind(&outer));
+        assert!(inner_at.is_some() && outer_at > inner_at, "{text}");
+
+        let source_text = "tracepoint:a:b { @x[tid] = 1; @y = @x[@x[@x[@x[@x[tid]]]]]; }";
+        let source = Source::new("-e", source_text).unwrap();
+        let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
+        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap_err();
+        assert_eq!(err.code, Code::ExpressionTooComplex);
+        assert!(err.message.contains("nested 5 deep"), "{}", err.message);
     }
 
     #[test]

@@ -1178,7 +1178,6 @@ pub fn check_with_params(
         maps: Vec::new(),
         formats: Vec::new(),
         time_formats: Vec::new(),
-        reading_map: false,
         warnings: Vec::new(),
         context: BlockKind::Probe,
         probes: Vec::new(),
@@ -1399,6 +1398,38 @@ pub fn map_exprs(stmts: &mut [TypedStmt], f: &mut dyn FnMut(&mut TypedExpr)) {
 
 /// The expressions directly inside `expr`, such as a binary operation's
 /// two sides or a map read's keys.
+pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
+    match &expr.kind {
+        TypedExprKind::ReadStr { ptr, .. }
+        | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
+        | TypedExprKind::Load { ptr, .. }
+        | TypedExprKind::Join { ptr, .. } => vec![&**ptr],
+        TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
+            keys.iter().collect()
+        }
+        TypedExprKind::Unary { operand, .. } => vec![&**operand],
+        TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
+            vec![&**lhs, &**rhs]
+        }
+        TypedExprKind::Cond {
+            cond,
+            then,
+            otherwise,
+        } => vec![&**cond, &**then, &**otherwise],
+        TypedExprKind::Int(_)
+        | TypedExprKind::Context
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Builtin(_)
+        | TypedExprKind::Arg { .. }
+        | TypedExprKind::CharArrayArg { .. }
+        | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
+        | TypedExprKind::DataLocArg { .. }
+        | TypedExprKind::MapLen { .. }
+        | TypedExprKind::Var(_) => Vec::new(),
+    }
+}
+
+/// [`children`], to change them.
 pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
     match &mut expr.kind {
         TypedExprKind::ReadStr { ptr, .. }
@@ -1513,8 +1544,6 @@ struct Checker<'a> {
     probes: Vec<ProbeArgs>,
     // The scratch variables of the block being checked.
     vars: Vec<VarInfo>,
-    // Whether the keys of a map read are being checked.
-    reading_map: bool,
     // The script's arguments.
     params: &'a [String],
     // The script's pairs, with what checking has learned of them.
@@ -2108,25 +2137,14 @@ impl Checker<'_> {
         Ok((TypedExprKind::MapRead { map, keys }, ty))
     }
 
-    // The keys of a map read or `has_key()`. In a probe they can't read a
-    // map themselves, since there is one place to build a read's key. In
-    // userspace they can, but they must be integers or strings, the only
-    // keys userspace can make.
+    // The keys of a map read or `has_key()`. In userspace they must be
+    // integers or strings, the only keys userspace can make.
     fn read_keys(&mut self, keys: &[ast::Expr]) -> Result<Vec<TypedExpr>, Diagnostic> {
         let userspace = self.context.in_userspace();
-        if self.reading_map && !userspace {
-            return Err(unsupported(
-                keys.first().map_or(Span::new(0, 0), |k| k.span),
-                "a map's key can't read another map yet; use a scratch variable",
-            ));
-        }
-        let outer = std::mem::replace(&mut self.reading_map, true);
         let typed = keys
             .iter()
             .map(|key| self.expr(key))
-            .collect::<Result<Vec<_>, _>>();
-        self.reading_map = outer;
-        let typed = typed?;
+            .collect::<Result<Vec<_>, _>>()?;
         if userspace
             && let Some(key) = typed
                 .iter()

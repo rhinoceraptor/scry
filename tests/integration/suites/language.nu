@@ -201,6 +201,19 @@ export def tests []: nothing -> list<record> {
             expect equal ($run.printed | str join "") "3 0 2331 777 5 1 0\n0\n" "values read in END"
         }}
 
+        {name: "a map read inside a read's key", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @fd[tid] = args.fd + 10;
+                @by[10] = args.count;
+                @got = @by[@fd[tid]];
+                @has = has_key(@by[@fd[tid] + @fd[tid] - 10]);
+            }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (value $run "@got").value 777 "@by[@fd[tid]]"
+            expect equal (value $run "@has").value 1 "has_key() with reads in its key"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'
