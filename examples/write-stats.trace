@@ -1,0 +1,9 @@
+// How much each process asks write(2) to write: the smallest, largest and
+// average request, and the total.
+
+tracepoint:syscalls:sys_enter_write {
+    @min[comm] = min(args.count);
+    @max[comm] = max(args.count);
+    @avg[comm] = avg(args.count);
+    @total[comm] = sum(args.count);
+}

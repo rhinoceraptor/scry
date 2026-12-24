@@ -1,0 +1,6 @@
+// Count system calls by process name until Ctrl-C or the time limit.
+// The busiest processes are printed last.
+
+tracepoint:raw_syscalls:sys_enter /pid != 0/ {
+    @[comm] = count();
+}

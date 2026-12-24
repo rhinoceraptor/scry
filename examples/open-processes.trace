@@ -1,0 +1,12 @@
+// Count openat(2) calls per process, forgetting processes once they exit,
+// so the map only shows processes that are still running.
+
+tracepoint:syscalls:sys_enter_openat {
+    @opens[pid, comm] = count();
+}
+
+// sched_process_exit fires for every thread. The main thread's id is the
+// process id.
+tracepoint:sched:sched_process_exit /args.pid == pid/ {
+    delete(@opens[pid, args.comm]);
+}

@@ -1,0 +1,13 @@
+// Scratch variables: read sizes in KiB, and how far each read fell short
+// of what was asked for.
+
+tracepoint:syscalls:sys_enter_read {
+    $kib = args.count / 1024;
+    @asked_kib[comm] = sum($kib);
+}
+
+tracepoint:syscalls:sys_exit_read /args.ret >= 0/ {
+    $got = args.ret;
+    $got /= 1024;
+    @got_kib[comm] = sum($got);
+}

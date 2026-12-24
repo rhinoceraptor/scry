@@ -1035,6 +1035,78 @@ mod tests {
         assert_eq!(unique.len(), keys.len(), "{keys:?}");
     }
 
+    // The scripts in examples/, built into the test binary so the root tests
+    // can load them inside a VM that has no copy of the source.
+    const EXAMPLES: [(&str, &str); 14] = [
+        ("block-io", include_str!("../examples/block-io.trace")),
+        (
+            "context-switches",
+            include_str!("../examples/context-switches.trace"),
+        ),
+        ("execs", include_str!("../examples/execs.trace")),
+        (
+            "failed-opens",
+            include_str!("../examples/failed-opens.trace"),
+        ),
+        (
+            "open-processes",
+            include_str!("../examples/open-processes.trace"),
+        ),
+        ("opens", include_str!("../examples/opens.trace")),
+        (
+            "process-lifecycle",
+            include_str!("../examples/process-lifecycle.trace"),
+        ),
+        ("read-sizes", include_str!("../examples/read-sizes.trace")),
+        ("signals", include_str!("../examples/signals.trace")),
+        (
+            "syscalls-by-process",
+            include_str!("../examples/syscalls-by-process.trace"),
+        ),
+        (
+            "syscalls-per-second",
+            include_str!("../examples/syscalls-per-second.trace"),
+        ),
+        ("tcp-states", include_str!("../examples/tcp-states.trace")),
+        ("variables", include_str!("../examples/variables.trace")),
+        ("write-stats", include_str!("../examples/write-stats.trace")),
+    ];
+
+    #[test]
+    fn lists_and_parses_every_example() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter_map(|name| name.strip_suffix(".trace").map(str::to_string))
+            .collect();
+        on_disk.sort();
+        let listed: Vec<&str> = EXAMPLES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(on_disk, listed, "add new examples to EXAMPLES");
+        for (name, text) in EXAMPLES {
+            let source = Source::new(name, text).unwrap();
+            if let Err(d) = parse(&source) {
+                panic!("{}", d.render(&source));
+            }
+        }
+    }
+
+    // Needs root. Loads and runs every example briefly.
+    #[test]
+    #[ignore]
+    fn every_example_runs() {
+        for (name, text) in EXAMPLES {
+            let compiled = compile_with(text, &LocalTarget, DEFAULT_MAP_ENTRIES);
+            let mut messages = Vec::new();
+            run(&compiled, &limits(Duration::from_millis(300)), &mut |m| {
+                messages.push(m)
+            })
+            .unwrap_or_else(|err| panic!("{name}: {err:#}"));
+            let (reason, _, _) = finished(&messages);
+            assert_eq!(*reason, StopReason::TimeLimit, "{name}");
+        }
+    }
+
     // Needs root. Reads char[16] and int arguments: when a thread is switched
     // out, `prev_comm` and `prev_pid` describe the current thread.
     #[test]

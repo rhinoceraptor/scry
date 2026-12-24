@@ -60,6 +60,14 @@ vm-run vm=default_vm duration="5s" script=default_script *flags="": static
     limactl copy result/bin/creeprs creeprs-{{vm}}:/tmp/creeprs
     limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs run --duration {{duration}} {{flags}} -e {{quote(script)}}
 
+# Run a script from examples/ in the VM as root, for example:
+# just vm-example debian-13 opens 10s
+vm-example vm=default_vm name="syscalls-by-process" duration="10s" *flags="": static
+    limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs /tmp/creeprs-example.trace
+    limactl copy result/bin/creeprs creeprs-{{vm}}:/tmp/creeprs
+    limactl copy examples/{{name}}.trace creeprs-{{vm}}:/tmp/creeprs-example.trace
+    limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs run --duration {{duration}} {{flags}} /tmp/creeprs-example.trace
+
 # Build the static test binary, copy it into the VM and run the #[ignore] root tests
 vm-test vm=default_vm: static-tests
     limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs-tests

@@ -1,0 +1,11 @@
+// Print each program as it is started with execve(2).
+
+BEGIN {
+    printf("PID     PARENT           PROGRAM\n");
+}
+
+tracepoint:syscalls:sys_enter_execve {
+    // `comm` is still the old program's name here: the new one hasn't
+    // replaced it yet.
+    printf("%-7d %-16s %s\n", pid, comm, str(args.filename, 128));
+}

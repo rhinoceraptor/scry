@@ -1,0 +1,9 @@
+// Print every file opened with openat(2), and who opened it.
+
+BEGIN {
+    printf("PID     COMM             PATH\n");
+}
+
+tracepoint:syscalls:sys_enter_openat {
+    printf("%-7d %-16s %s\n", pid, comm, str(args.filename));
+}

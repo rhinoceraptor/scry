@@ -1,0 +1,5 @@
+// A histogram of how many bytes each successful read(2) returned, by process.
+
+tracepoint:syscalls:sys_exit_read /args.ret > 0/ {
+    @bytes[comm] = hist(args.ret);
+}

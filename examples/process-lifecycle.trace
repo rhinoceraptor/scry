@@ -1,0 +1,10 @@
+// Print processes and threads as they are created and as they exit.
+
+tracepoint:sched:sched_process_fork {
+    printf("fork  %-16s %-7d -> %-16s %d\n",
+           args.parent_comm, args.parent_pid, args.child_comm, args.child_pid);
+}
+
+tracepoint:sched:sched_process_exit {
+    printf("exit  %-16s %d\n", args.comm, args.pid);
+}

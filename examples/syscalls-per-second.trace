@@ -1,0 +1,14 @@
+// The busiest processes each second, for ten seconds.
+
+tracepoint:raw_syscalls:sys_enter {
+    @calls[comm] = count();
+}
+
+interval:s:1 {
+    print(@calls);
+    clear(@calls);
+}
+
+interval:s:10 {
+    exit();
+}

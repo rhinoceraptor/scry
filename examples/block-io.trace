@@ -1,0 +1,7 @@
+// Disk requests as they are issued: their sizes by process, and how many of
+// each kind (R read, W write, S sync, M metadata, F flush and so on).
+
+tracepoint:block:block_rq_issue {
+    @bytes[args.comm] = hist(args.bytes);
+    @kinds[args.rwbs] = count();
+}

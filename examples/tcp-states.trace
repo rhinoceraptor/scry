@@ -1,0 +1,13 @@
+// Count TCP state changes, and print new outgoing connections.
+// States: 1 ESTABLISHED, 2 SYN_SENT, 3 SYN_RECV, 4 FIN_WAIT1, 5 FIN_WAIT2,
+// 6 TIME_WAIT, 7 CLOSE, 8 CLOSE_WAIT, 9 LAST_ACK, 10 LISTEN, 11 CLOSING.
+
+tracepoint:sock:inet_sock_set_state /args.protocol == 6/ {
+    @changes[args.oldstate, args.newstate] = count();
+}
+
+// CLOSE -> SYN_SENT: a connect() has started.
+tracepoint:sock:inet_sock_set_state
+    /args.protocol == 6 && args.oldstate == 7 && args.newstate == 2/ {
+    printf("%-16s %-7d connecting to port %d\n", comm, pid, args.dport);
+}

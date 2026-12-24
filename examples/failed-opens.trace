@@ -1,0 +1,10 @@
+// Count failed openat(2) calls by process and error number.
+// openat returns -errno on failure: 2 is ENOENT, 13 is EACCES.
+
+tracepoint:syscalls:sys_exit_openat /args.ret < 0/ {
+    @errors[comm, -args.ret] = count();
+}
+
+END {
+    printf("@errors[process, errno]: 2 = ENOENT, 13 = EACCES, 24 = EMFILE\n");
+}

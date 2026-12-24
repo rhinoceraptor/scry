@@ -1,0 +1,14 @@
+// Who gets switched off the CPU most often, every two seconds.
+// A task that blocks (prev_state != 0) gave up the CPU; one still runnable
+// (prev_state == 0) was preempted.
+
+tracepoint:sched:sched_switch {
+    $preempted = args.prev_state == 0;
+    @switches[args.prev_comm, $preempted] = count();
+}
+
+interval:s:2 {
+    printf("[comm, preempted]\n");
+    print(@switches);
+    clear(@switches);
+}
