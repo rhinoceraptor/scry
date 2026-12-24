@@ -1,66 +1,128 @@
-//! Loads generated programs into the kernel, attaches them and reads their
-//! results back.
+//! Loads a compiled script, attaches it, waits, and reads the results back.
+//!
+//! The runtime never prints. It reports through [`protocol::Message`]s, so the
+//! same code can serve a local terminal and, later, a remote agent.
 
-use std::thread;
-use std::time::Duration;
+mod signals;
 
-use anyhow::{Context, Result};
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
 use aya::Ebpf;
-use aya::maps::PerCpuArray;
-use aya::programs::TracePoint;
+use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap};
+use aya::programs::{ProgramError, TracePoint};
+use aya::util::nr_cpus;
 
-use crate::codegen::count_object;
-use crate::codegen::lower::Compiled;
+use crate::codegen::Program;
+use crate::codegen::lower::{Compiled, CompiledMap, KeyLayout, MAX_KEY_SIZE};
 use crate::elf::build_object;
-use crate::types::AttachPoint;
+use crate::protocol::{self, Limits, MapEntry, MapMeta, MapSnapshot, Message, StopReason, Value};
+use crate::syntax::span::Span;
+use crate::types::{AttachPoint, Type};
+use signals::StopSignals;
 
-/// The longest a single run may last. Every run is bounded, so this is a hard
-/// cap rather than a default.
-pub const MAX_DURATION: Duration = Duration::from_secs(60);
+/// How long a run lasts unless the user says otherwise.
+pub const DEFAULT_DURATION: Duration = Duration::from_secs(30);
 
-/// Counts how many times the tracepoint `category:name` fires during
-/// `duration`, using the program from [`count_object`].
+/// The longest run we allow, even when asked. Longer investigations can be
+/// split into several runs.
+pub const MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The map memory a run may use unless the user raises it, in bytes.
+pub const DEFAULT_MAX_MAP_MEMORY: u64 = 64 << 20;
+
+/// Runs `compiled` until `limits.duration` passes or a signal (SIGINT,
+/// SIGTERM or SIGHUP) asks it to stop, then reports each map's contents.
 ///
-/// The program detaches when this returns or the process exits, because the
-/// tracepoint link is tied to a file descriptor. Needs root, or `CAP_BPF` and
-/// `CAP_PERFMON`.
-pub fn count_tracepoint(category: &str, name: &str, duration: Duration) -> Result<u64> {
-    anyhow::ensure!(
-        duration <= MAX_DURATION,
-        "duration {duration:?} is over the limit of {MAX_DURATION:?}",
+/// The probes are detached before the maps are read, so the results are a
+/// consistent snapshot. They are also detached if this returns early or the
+/// process dies, because the kernel ties them to our file descriptors.
+pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) -> Result<()> {
+    ensure!(
+        !limits.duration.is_zero() && limits.duration <= MAX_DURATION,
+        "the time limit must be between 1s and {}s",
+        MAX_DURATION.as_secs()
     );
+    let cpus = nr_cpus().map_err(|(path, err)| anyhow::anyhow!("can't read {path}: {err}"))?;
+    let estimated_map_memory = compiled.object.estimated_memory(cpus.get());
+    if estimated_map_memory > limits.max_map_memory {
+        bail!(
+            "the maps would need about {} of kernel memory on {cpus} CPUs, over the limit of {}\n\
+             lower --map-entries (now {}), or raise --max-map-memory if the host can spare it",
+            format_bytes(estimated_map_memory),
+            format_bytes(limits.max_map_memory),
+            limits.map_entries,
+        );
+    }
 
-    let object = count_object();
-    let program = &object.programs[0];
-    let elf = build_object(&object).context("building the ELF object failed")?;
-    let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
+    // Block the stop signals before loading, so a Ctrl-C from here on is
+    // handled by us and never kills the process halfway through.
+    let signals = StopSignals::block().context("blocking signals failed")?;
 
-    let tracepoint: &mut TracePoint = ebpf
-        .program_mut(&program.name)
-        .with_context(|| format!("program {:?} is missing from the object", program.name))?
-        .try_into()?;
-    tracepoint
-        .load()
-        .with_context(|| format!("the kernel rejected program {:?}", program.name))?;
-    tracepoint
-        .attach(category, name)
-        .with_context(|| format!("attaching to tracepoint {category}:{name} failed"))?;
+    let mut ebpf = load(compiled)?;
+    let mut maps = Vec::new();
+    for map in &compiled.maps {
+        maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
+    }
+    let errors = take_map(&mut ebpf, compiled, compiled.errors.0)?;
 
-    thread::sleep(duration);
+    emit(Message::Started {
+        version: protocol::VERSION,
+        probes: compiled
+            .object
+            .programs
+            .iter()
+            .flat_map(|p| &p.attach)
+            .map(describe_probe)
+            .collect(),
+        maps: compiled
+            .maps
+            .iter()
+            .map(|m| MapMeta {
+                name: m.info.display_name(),
+                key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
+            })
+            .collect(),
+        limits: limits.clone(),
+        estimated_map_memory,
+    });
 
-    let counts: PerCpuArray<_, u64> = ebpf
-        .map("counts")
-        .context("map \"counts\" is missing from the object")?
-        .try_into()?;
-    let per_cpu = counts.get(&0, 0).context("reading map \"counts\" failed")?;
-    Ok(per_cpu.iter().sum())
+    let started = Instant::now();
+    let reason = match signals
+        .wait(limits.duration)
+        .context("waiting for signals failed")?
+    {
+        Some(signal) => StopReason::Signal {
+            name: signals::name(signal).to_string(),
+        },
+        None => StopReason::TimeLimit,
+    };
+    let elapsed = started.elapsed();
+
+    // Detach and unload the programs. The maps live on in `maps`.
+    drop(ebpf);
+
+    let errors: PerCpuArray<&MapData, u64> = (&errors).try_into()?;
+    for (index, (compiled_map, map)) in compiled.maps.iter().zip(&maps).enumerate() {
+        let failed_updates = sum(&errors.get(&(index as u32), 0)?);
+        emit(Message::Map(MapSnapshot {
+            name: compiled_map.info.display_name(),
+            entries: read_map(compiled_map, map)
+                .with_context(|| format!("reading {} failed", compiled_map.info.display_name()))?,
+            failed_updates,
+        }));
+    }
+
+    emit(Message::Finished { reason, elapsed });
+    Ok(())
 }
 
 /// Loads every program in `compiled` and attaches it to its probes. The
 /// programs stay attached until the returned [`Ebpf`] is dropped or the
 /// process exits.
 ///
-/// If the verifier rejects a program, the error includes its full log.
+/// If the verifier rejects a program, the error is a [`VerifierRejected`].
 pub fn load(compiled: &Compiled) -> Result<Ebpf> {
     let elf = build_object(&compiled.object).context("building the ELF object failed")?;
     let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
@@ -69,9 +131,26 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
             .program_mut(&program.name)
             .with_context(|| format!("program {:?} is missing from the object", program.name))?
             .try_into()?;
-        tracepoint
-            .load()
-            .with_context(|| format!("the kernel rejected program {:?}", program.name))?;
+        match tracepoint.load() {
+            Ok(()) => {}
+            Err(ProgramError::LoadError {
+                io_error,
+                verifier_log,
+            }) => {
+                let log = verifier_log.to_string();
+                return Err(VerifierRejected {
+                    program: program.name.clone(),
+                    span: failing_span(program, &log),
+                    error: io_error.to_string(),
+                    log,
+                }
+                .into());
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("loading program {:?} failed", program.name));
+            }
+        }
         for attach in &program.attach {
             let AttachPoint::Tracepoint { category, name, .. } = attach;
             tracepoint
@@ -82,76 +161,345 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
     Ok(ebpf)
 }
 
+/// The kernel's verifier refused a program. That is a bug in our code
+/// generation, not in the script, but `span` points at the part of the
+/// script whose code failed, when the log says which instruction it was.
+#[derive(Debug)]
+pub struct VerifierRejected {
+    pub program: String,
+    pub span: Option<Span>,
+    /// The error from the `bpf()` syscall.
+    pub error: String,
+    /// The verifier's full log.
+    pub log: String,
+}
+
+impl fmt::Display for VerifierRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the kernel's verifier rejected program {:?} ({})\n\
+             this is a bug in creeprs; please report it with this log:\n{}",
+            self.program,
+            self.error,
+            self.log.trim_end()
+        )
+    }
+}
+
+impl std::error::Error for VerifierRejected {}
+
+// The verifier prints each instruction it checks as `N: (opcode) ...`, where
+// N is the slot. The last one it printed is where it stopped.
+fn failing_span(program: &Program, log: &str) -> Option<Span> {
+    let slot: usize = log
+        .lines()
+        .filter_map(|line| line.split_once(": (")?.0.trim().parse().ok())
+        .next_back()?;
+    let mut start = 0;
+    for (insn, span) in program.insns.iter().zip(&program.spans) {
+        if (start..start + insn.slots()).contains(&slot) {
+            return Some(*span);
+        }
+        start += insn.slots();
+    }
+    None
+}
+
+fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
+    let name = &compiled.object.maps[index].name;
+    ebpf.take_map(name)
+        .with_context(|| format!("map {name:?} is missing from the object"))
+}
+
+fn read_map(compiled: &CompiledMap, map: &Map) -> Result<Vec<MapEntry>> {
+    if compiled.key.fields.is_empty() {
+        let array: PerCpuArray<&MapData, u64> = map.try_into()?;
+        let count = sum(&array.get(&0, 0)?);
+        return Ok(vec![MapEntry {
+            key: Vec::new(),
+            count,
+        }]);
+    }
+
+    // aya reads keys through fixed-size arrays, so pick the array type that
+    // matches this map's key size.
+    macro_rules! read_sized {
+        ($($size:literal)*) => {
+            match compiled.key.size {
+                $($size => read_hash::<$size>(map)?,)*
+                size => unreachable!("key size {size} isn't a multiple of 8 up to {MAX_KEY_SIZE}"),
+            }
+        };
+    }
+    let raw = read_sized!(8 16 24 32 40 48 56 64 72 80 88 96 104 112 120 128);
+    Ok(raw
+        .into_iter()
+        .map(|(key, count)| MapEntry {
+            key: decode_key(&compiled.key, &key),
+            count,
+        })
+        .collect())
+}
+
+fn read_hash<const N: usize>(map: &Map) -> Result<Vec<(Vec<u8>, u64)>> {
+    let hash: PerCpuHashMap<&MapData, [u8; N], u64> = map.try_into()?;
+    hash.iter()
+        .map(|entry| {
+            let (key, values) = entry?;
+            Ok((key.to_vec(), sum(&values)))
+        })
+        .collect()
+}
+
+fn sum(values: &[u64]) -> u64 {
+    values.iter().fold(0, |sum, n| sum.saturating_add(*n))
+}
+
+fn decode_key(layout: &KeyLayout, bytes: &[u8]) -> Vec<Value> {
+    layout
+        .fields
+        .iter()
+        .map(|&(ty, offset)| {
+            let offset = offset as usize;
+            match ty {
+                Type::Int => {
+                    let mut int = [0; 8];
+                    int.copy_from_slice(&bytes[offset..offset + 8]);
+                    Value::Int(u64::from_le_bytes(int))
+                }
+                Type::Str { len } => {
+                    let field = &bytes[offset..offset + len];
+                    let end = field.iter().position(|&b| b == 0).unwrap_or(len);
+                    Value::Str(field[..end].to_vec())
+                }
+            }
+        })
+        .collect()
+}
+
+fn describe_probe(attach: &AttachPoint) -> String {
+    let AttachPoint::Tracepoint { category, name, .. } = attach;
+    format!("tracepoint:{category}:{name}")
+}
+
+/// Formats a byte count for people, such as `64 MiB` or `1.5 KiB`.
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value.fract() == 0.0 {
+        format!("{value} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use aya::maps::PerCpuHashMap;
-    use aya::util::nr_cpus;
+    use std::thread;
 
     use super::*;
+    use crate::codegen::insn::{AluOp, Insn, Operand, Reg};
     use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
     use crate::syntax::parser::parse;
     use crate::syntax::span::Source;
     use crate::types::check;
-    use crate::types::target::LocalTarget;
+    use crate::types::target::{LocalTarget, Lookup, Target};
 
-    fn compile_script(text: &str) -> Compiled {
+    #[test]
+    fn decodes_keys() {
+        let layout = KeyLayout::new(&[Type::Int, Type::Str { len: 16 }]);
+        let mut bytes = vec![0; 24];
+        bytes[..8].copy_from_slice(&42u64.to_le_bytes());
+        bytes[8..12].copy_from_slice(b"bash");
+        assert_eq!(
+            decode_key(&layout, &bytes),
+            [Value::Int(42), Value::Str(b"bash".to_vec())]
+        );
+        bytes[8..24].copy_from_slice(b"sixteen-byte-nam");
+        assert_eq!(
+            decode_key(&layout, &bytes)[1],
+            Value::Str(b"sixteen-byte-nam".to_vec())
+        );
+    }
+
+    #[test]
+    fn finds_the_failing_instruction_in_a_verifier_log() {
+        let mov = Insn::Alu64 {
+            op: AluOp::Mov,
+            dst: Reg::R0,
+            src: Operand::Imm(0),
+        };
+        let program = Program {
+            name: "p0".to_string(),
+            insns: vec![
+                mov,
+                Insn::LoadImm64 {
+                    dst: Reg::R1,
+                    imm: 1 << 40,
+                },
+                mov,
+                Insn::Exit,
+            ],
+            spans: vec![
+                Span::new(0, 1),
+                Span::new(2, 3),
+                Span::new(4, 5),
+                Span::new(6, 7),
+            ],
+            attach: Vec::new(),
+        };
+        let log = "0: R1=ctx() R10=fp0\n\
+                   0: (b7) r0 = 0                ; R0_w=0\n\
+                   1: (18) r1 = 0x10000000000\n\
+                   3: (b7) r0 = 0\n\
+                   R0 invalid mem access 'scalar'\n\
+                   processed 4 insns\n";
+        assert_eq!(failing_span(&program, log), Some(Span::new(4, 5)));
+        // Slot 2 is the second half of the 64-bit load.
+        assert_eq!(
+            failing_span(&program, "2: (00) ???\n"),
+            Some(Span::new(2, 3))
+        );
+        assert_eq!(failing_span(&program, "invalid argument\n"), None);
+    }
+
+    #[test]
+    fn formats_bytes() {
+        assert_eq!(format_bytes(512), "512 bytes");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(64 << 20), "64 MiB");
+    }
+
+    struct EveryTracepoint;
+
+    impl Target for EveryTracepoint {
+        fn tracepoint(&self, _: &str, _: &str) -> Lookup {
+            Lookup::Found
+        }
+    }
+
+    fn compile_with(text: &str, target: &dyn Target, map_entries: u32) -> Compiled {
         let source = Source::new("-e", text).unwrap();
         let result = parse(&source)
-            .and_then(|script| check(&source, &script, &LocalTarget))
-            .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES));
+            .and_then(|script| check(&source, &script, target))
+            .and_then(|checked| compile(&checked.script, map_entries));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
     }
 
-    // Runs `compiled` for a moment while making syscalls of our own.
-    fn run_briefly(compiled: &Compiled) -> Ebpf {
-        let ebpf = load(compiled).unwrap_or_else(|err| panic!("{err:#}"));
-        for _ in 0..1000 {
-            let _ = std::fs::metadata("/");
+    fn limits(duration: Duration) -> Limits {
+        Limits {
+            duration,
+            map_entries: DEFAULT_MAP_ENTRIES,
+            max_map_memory: DEFAULT_MAX_MAP_MEMORY,
         }
-        thread::sleep(Duration::from_millis(200));
-        ebpf
     }
 
-    fn hash_total<const N: usize>(ebpf: &Ebpf, map: &str) -> (usize, u64) {
-        let map: PerCpuHashMap<_, [u8; N], u64> = ebpf.map(map).unwrap().try_into().unwrap();
-        let entries: Vec<_> = map.iter().map(Result::unwrap).collect();
-        let total = entries.iter().flat_map(|(_, values)| values.iter()).sum();
-        (entries.len(), total)
+    // The memory estimate is checked before anything is loaded, so this
+    // doesn't need root.
+    #[test]
+    fn refuses_to_run_over_the_memory_limit() {
+        let compiled = compile_with(
+            "tracepoint:a:b { @[comm] = count(); }",
+            &EveryTracepoint,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let limits = Limits {
+            max_map_memory: 1024,
+            ..limits(Duration::from_secs(1))
+        };
+        let err = run(&compiled, &limits, &mut |_| panic!("nothing should run")).unwrap_err();
+        assert!(err.to_string().contains("over the limit of 1 KiB"), "{err}");
     }
 
-    fn array_total(ebpf: &Ebpf, map: &str, index: u32) -> u64 {
-        let map: PerCpuArray<_, u64> = ebpf.map(map).unwrap().try_into().unwrap();
-        map.get(&index, 0).unwrap().iter().sum()
-    }
-
-    fn assert_no_errors(ebpf: &Ebpf, compiled: &Compiled) {
-        for index in 0..compiled.maps.len() {
-            assert_eq!(array_total(ebpf, "errors", index as u32), 0, "map {index}");
+    #[test]
+    fn refuses_durations_outside_the_limits() {
+        let compiled = compile_with(
+            "tracepoint:a:b { @ = count(); }",
+            &EveryTracepoint,
+            DEFAULT_MAP_ENTRIES,
+        );
+        for duration in [Duration::ZERO, MAX_DURATION + Duration::from_secs(1)] {
+            let err = run(&compiled, &limits(duration), &mut |_| {
+                panic!("nothing should run")
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("time limit"), "{err}");
         }
+    }
+
+    // Runs `compiled` for a moment while a thread named "syscaller" makes
+    // syscalls, and returns every message.
+    fn run_briefly(compiled: &Compiled) -> Vec<Message> {
+        let worker = thread::Builder::new()
+            .name("syscaller".to_string())
+            .spawn(|| {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while Instant::now() < deadline {
+                    let _ = std::fs::metadata("/");
+                }
+            })
+            .unwrap();
+        let mut messages = Vec::new();
+        let result = run(compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        });
+        worker.join().unwrap();
+        result.unwrap_or_else(|err| panic!("{err:#}"));
+        messages
+    }
+
+    fn snapshots(messages: &[Message]) -> Vec<&MapSnapshot> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Map(snapshot) => Some(snapshot),
+                _ => None,
+            })
+            .collect()
     }
 
     // Needs root. Run it in a VM with `just vm-test`.
     #[test]
     #[ignore]
     fn counts_syscalls_by_comm() {
-        let compiled =
-            compile_script("tracepoint:raw_syscalls:sys_enter /pid != 0/ { @[comm] = count(); }");
-        let ebpf = run_briefly(&compiled);
-        let own_comm = std::fs::read_to_string("/proc/thread-self/comm").unwrap();
-        let mut expected = [0; 16];
-        expected[..own_comm.trim_end().len()].copy_from_slice(own_comm.trim_end().as_bytes());
+        let compiled = compile_with(
+            "tracepoint:raw_syscalls:sys_enter /pid != 0/ { @[comm] = count(); }",
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let messages = run_briefly(&compiled);
+        assert!(
+            matches!(&messages[0], Message::Started { probes, .. }
+                if probes == &["tracepoint:raw_syscalls:sys_enter"]),
+            "{messages:?}"
+        );
+        assert!(matches!(
+            messages.last(),
+            Some(Message::Finished {
+                reason: StopReason::TimeLimit,
+                ..
+            })
+        ));
 
-        let map: PerCpuHashMap<_, [u8; 16], u64> = ebpf.map("m0").unwrap().try_into().unwrap();
-        let mut ours = 0;
-        for entry in map.iter() {
-            let (comm, values) = entry.unwrap();
-            assert_eq!(values.len(), nr_cpus().unwrap().get() as usize);
-            if comm == expected {
-                ours += values.iter().sum::<u64>();
-            }
-        }
-        assert!(ours >= 1000, "counted {ours} of our own syscalls");
-        assert_no_errors(&ebpf, &compiled);
+        let [snapshot] = snapshots(&messages)[..] else {
+            panic!("{messages:?}");
+        };
+        assert_eq!(snapshot.failed_updates, 0);
+        let ours = snapshot
+            .entries
+            .iter()
+            .find(|e| e.key == [Value::Str(b"syscaller".to_vec())])
+            .map_or(0, |e| e.count);
+        assert!(ours >= 1000, "counted {ours} syscalls from our own thread");
     }
 
     // Needs root. Every operator, builtin and key shape, and two blocks
@@ -159,7 +507,7 @@ mod tests {
     #[test]
     #[ignore]
     fn every_construct_passes_the_verifier() {
-        let compiled = compile_script(
+        let compiled = compile_with(
             "tracepoint:raw_syscalls:sys_enter
              /(pid + 1) * 2 - 3 / 1 % 7 > 0 && !(tid == 0) || ~pid << 1 >> 1 & 3 | 4 ^ 5 != -1/
              {
@@ -169,27 +517,34 @@ mod tests {
                  @odd[pid / 0, pid % 0, 0x123456789abc, tid <= pid, tid >= 1, -tid < 1] = count();
              }
              tracepoint:sched:sched_switch { @by_comm[comm] = count(); }",
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
         );
-        let ebpf = run_briefly(&compiled);
-        assert!(hash_total::<16>(&ebpf, "m0").1 > 0);
-        assert!(hash_total::<32>(&ebpf, "m1").1 > 0);
-        assert!(array_total(&ebpf, "m2", 0) > 0);
-        assert!(hash_total::<48>(&ebpf, "m3").1 > 0);
-        assert_no_errors(&ebpf, &compiled);
+        let messages = run_briefly(&compiled);
+        let snapshots = snapshots(&messages);
+        assert_eq!(snapshots.len(), 4);
+        for snapshot in snapshots {
+            let total: u64 = snapshot.entries.iter().map(|e| e.count).sum();
+            assert!(total > 0, "{} counted nothing", snapshot.name);
+            assert_eq!(snapshot.failed_updates, 0, "{}", snapshot.name);
+        }
     }
 
-    #[test]
-    fn refuses_durations_over_the_limit() {
-        let err = count_tracepoint("raw_syscalls", "sys_enter", MAX_DURATION * 2).unwrap_err();
-        assert!(err.to_string().contains("over the limit"), "{err}");
-    }
-
-    // Needs root (or CAP_BPF and CAP_PERFMON). Run it in a VM with:
-    // cargo test -- --ignored counts_syscalls_in_the_kernel
+    // Needs root. A one-entry map fills at once, and the rest of the events
+    // must show up as failed updates rather than vanish.
     #[test]
     #[ignore]
-    fn counts_syscalls_in_the_kernel() {
-        let count = count_tracepoint("raw_syscalls", "sys_enter", Duration::from_secs(1)).unwrap();
-        assert!(count > 0, "no syscalls were counted");
+    fn counts_updates_that_fail_because_the_map_is_full() {
+        let compiled = compile_with(
+            "tracepoint:raw_syscalls:sys_enter { @[tid] = count(); }",
+            &LocalTarget,
+            1,
+        );
+        let messages = run_briefly(&compiled);
+        let [snapshot] = snapshots(&messages)[..] else {
+            panic!("{messages:?}");
+        };
+        assert_eq!(snapshot.entries.len(), 1);
+        assert!(snapshot.failed_updates > 0, "{snapshot:?}");
     }
 }

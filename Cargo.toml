@@ -10,8 +10,11 @@ publish = false
 anyhow = "1"
 aya = "0.16"
 clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.192"
 # aya 0.16 and aya-obj 0.6 both specifically depend on object 0.40
 object = { version = "0.40", default-features = false, features = ["std", "elf", "write"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [dev-dependencies]
 aya-obj = "0.6"
