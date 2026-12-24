@@ -50,6 +50,10 @@ impl Object {
                     // producer positions (counted as 64 KiB, the largest
                     // page size, to err high).
                     MapType::RingBuf => entries + 2 * (64 << 10),
+                    MapType::Hash => {
+                        let value = u64::from(map.value_size).next_multiple_of(8);
+                        entries * (64 + key + value) + entries.next_power_of_two() * 16
+                    }
                 }
             })
             .sum()
@@ -76,6 +80,8 @@ pub enum MapType {
     /// A ring buffer shared by all CPUs. `max_entries` is its size in bytes,
     /// and the key and value sizes are 0.
     RingBuf,
+    /// A hash map shared by all CPUs.
+    Hash,
 }
 
 impl MapType {
@@ -85,6 +91,7 @@ impl MapType {
             MapType::PerCpuHash => 5,
             MapType::PerCpuArray => 6,
             MapType::RingBuf => 27,
+            MapType::Hash => 1,
         }
     }
 }

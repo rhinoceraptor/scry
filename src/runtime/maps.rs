@@ -49,8 +49,17 @@ macro_rules! dispatch {
     };
 }
 
-/// Reads every entry of a map and merges each across CPUs.
-pub fn read_map(compiled: &CompiledMap, map: &Map) -> Result<Vec<MapEntry>> {
+/// Names a stack from its key: the hash of its frames, or the error that
+/// kept it from being recorded, and for a user stack the process ID.
+pub type StackNamer<'a> = &'a dyn Fn(u64, Option<u32>) -> Value;
+
+/// Reads every entry of a map and merges each across CPUs. `stacks` names
+/// the stacks in keys, if the map's keys have any.
+pub fn read_map(
+    compiled: &CompiledMap,
+    map: &Map,
+    stacks: Option<StackNamer>,
+) -> Result<Vec<MapEntry>> {
     let raw = if compiled.is_array() {
         if value_size(compiled.info.value) == 16 {
             read_array::<[u64; 2]>(map)?
@@ -61,13 +70,13 @@ pub fn read_map(compiled: &CompiledMap, map: &Map) -> Result<Vec<MapEntry>> {
         dispatch!(compiled, read_hash, map)?
     };
     if compiled.is_hist() {
-        return Ok(merge_hist(compiled, raw));
+        return Ok(merge_hist(compiled, raw, stacks));
     }
     Ok(raw
         .into_iter()
         .filter_map(|(key, cpus)| {
             Some(MapEntry {
-                key: decode_key(&compiled.key, &key),
+                key: decode_key(&compiled.key, &key, stacks),
                 value: merge(compiled.info.value, &cpus)?,
             })
         })
@@ -135,7 +144,7 @@ fn clear_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
 
 /// Gathers a histogram's entries, one per key and bucket, into one entry per
 /// key with its buckets in order.
-fn merge_hist(compiled: &CompiledMap, raw: Raw) -> Vec<MapEntry> {
+fn merge_hist(compiled: &CompiledMap, raw: Raw, stacks: Option<StackNamer>) -> Vec<MapEntry> {
     let key_size = compiled.key.size as usize;
     let mut keys: BTreeMap<Vec<u8>, Vec<Bucket>> = BTreeMap::new();
     for (key, cpus) in raw {
@@ -157,7 +166,7 @@ fn merge_hist(compiled: &CompiledMap, raw: Raw) -> Vec<MapEntry> {
         .map(|(key, mut buckets)| {
             buckets.sort_by_key(|b| b.index);
             MapEntry {
-                key: decode_key(&compiled.key, &key),
+                key: decode_key(&compiled.key, &key, stacks),
                 value: Aggregate::Hist(buckets),
             }
         })
@@ -216,7 +225,9 @@ pub fn sum(values: &[u64]) -> u64 {
 }
 
 /// Splits key or record bytes into values, as laid out by `layout`.
-pub fn decode_key(layout: &KeyLayout, bytes: &[u8]) -> Vec<Value> {
+/// `stacks` names stacks, which only keys have.
+pub fn decode_key(layout: &KeyLayout, bytes: &[u8], stacks: Option<StackNamer>) -> Vec<Value> {
+    let word = |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
     layout
         .fields
         .iter()
@@ -231,6 +242,10 @@ pub fn decode_key(layout: &KeyLayout, bytes: &[u8]) -> Vec<Value> {
                     } else {
                         Value::Uint(u64::from_le_bytes(int))
                     }
+                }
+                Type::Stack { user } => {
+                    let name = stacks.expect("a way to name stacks for a key with stacks");
+                    name(word(offset), user.then(|| word(offset + 8) as u32))
                 }
                 Type::Str { len } => {
                     let field = &bytes[offset..offset + len];
@@ -254,7 +269,7 @@ mod tests {
         bytes[8..12].copy_from_slice(b"bash");
         bytes[24..].copy_from_slice(&(-2i64).to_le_bytes());
         assert_eq!(
-            decode_key(&layout, &bytes),
+            decode_key(&layout, &bytes, None),
             [
                 Value::Uint(u64::MAX),
                 Value::Str(b"bash".to_vec()),
@@ -263,7 +278,7 @@ mod tests {
         );
         bytes[8..24].copy_from_slice(b"sixteen-byte-nam");
         assert_eq!(
-            decode_key(&layout, &bytes)[1],
+            decode_key(&layout, &bytes, None)[1],
             Value::Str(b"sixteen-byte-nam".to_vec())
         );
     }
@@ -289,7 +304,7 @@ mod tests {
             (key(7, 2), vec![[5, 0], [0, 0]]),
         ];
         assert_eq!(
-            merge_hist(&compiled, raw),
+            merge_hist(&compiled, raw, None),
             [MapEntry {
                 key: vec![Value::Uint(7)],
                 value: Aggregate::Hist(vec![

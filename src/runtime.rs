@@ -5,6 +5,7 @@
 
 mod maps;
 pub mod signals;
+mod stacks;
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -69,6 +70,12 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
     }
     let errors = take_map(&mut ebpf, compiled, compiled.errors.0)?;
+    let stacks = match compiled.stacks {
+        Some(map) => Some(stacks::Stacks::new(aya::maps::HashMap::try_from(
+            take_map(&mut ebpf, compiled, map.0)?,
+        )?)),
+        None => None,
+    };
     let mut ring = match compiled.ring {
         Some(ring) => Some(RingBuf::try_from(take_map(&mut ebpf, compiled, ring.0)?)?),
         None => None,
@@ -104,6 +111,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         cpus: cpus.get() as usize,
         maps,
         errors,
+        stacks,
         printed: 0,
         malformed: 0,
     };
@@ -227,6 +235,8 @@ struct Session<'a> {
     cpus: usize,
     maps: Vec<Map>,
     errors: Map,
+    // Names the frames of stacks, if the script keeps any.
+    stacks: Option<stacks::Stacks>,
     printed: u64,
     // Records too short for their format, which would be a bug. They are
     // reported as lost rather than ending the run.
@@ -312,9 +322,18 @@ impl Session<'_> {
     fn snapshot(&self, index: usize) -> Result<MapSnapshot> {
         let compiled_map = &self.compiled.maps[index];
         let name = compiled_map.info.display_name();
+        let namer = self
+            .stacks
+            .as_ref()
+            .map(|stacks| move |key, pid| stacks.name(key, pid));
+        let entries = maps::read_map(
+            compiled_map,
+            &self.maps[index],
+            namer.as_ref().map(|n| n as maps::StackNamer),
+        )
+        .with_context(|| format!("reading {name} failed"))?;
         Ok(MapSnapshot {
-            entries: maps::read_map(compiled_map, &self.maps[index])
-                .with_context(|| format!("reading {name} failed"))?,
+            entries,
             failed_updates: self.read_errors(index as u32)?,
             name,
         })
@@ -350,7 +369,7 @@ fn decode_record(formats: &[CompiledFormat], bytes: &[u8]) -> Option<Record> {
             let args = bytes.get(header..header + layout.size as usize)?;
             Some(Record::Printf {
                 format,
-                args: maps::decode_key(layout, args),
+                args: maps::decode_key(layout, args, None),
             })
         }
         RECORD_EXIT => Some(Record::Exit),
@@ -594,6 +613,7 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value]) -> Value {
         Type::Str { .. } => Value::Str(evaluate_str(expr, vars).to_vec()),
         Type::Int { signed: true } => Value::Int(evaluate(expr, vars) as i64),
         Type::Int { signed: false } => Value::Uint(evaluate(expr, vars)),
+        Type::Stack { .. } => unreachable!("the checker keeps stacks out of userspace"),
     }
 }
 
@@ -1591,6 +1611,73 @@ mod tests {
             "{seen:?}"
         );
         assert_eq!(seen.len(), cpus.len(), "{seen:?}");
+    }
+
+    // Needs root. Stacks are recorded in the kernel and named here: the
+    // kernel stack of a read, and the user stack of a uprobe in this
+    // binary.
+    #[test]
+    #[ignore]
+    fn names_stack_frames() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let compiled = compile_with(
+            &format!(
+                "kprobe:vfs_read /pid == {pid} && args.count == 333/ {{ @k[kstack] = count(); }}
+                 uprobe:{exe}:creeprs_uprobe_target /pid == {pid}/ {{ @u[ustack] = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            use std::io::Read;
+            let target: extern "C" fn(u64, *const u8) -> u64 =
+                std::hint::black_box(creeprs_uprobe_target);
+            let mut zero = std::fs::File::open("/dev/zero").unwrap();
+            let mut buf = [0u8; 333];
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..20 {
+                zero.read_exact(&mut buf).unwrap();
+                target(1, c"x".as_ptr().cast());
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        // Each map's stacks, after checking that every call was counted.
+        // The calls to the uprobe target can come from several places in
+        // the loop once the compiler unrolls it.
+        let stacks = |name: &str| -> Vec<Vec<String>> {
+            let map = maps
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{messages:?}"));
+            let total: i128 = map.entries.iter().map(|e| e.value.magnitude()).sum();
+            assert_eq!(total, 20, "{map:?}");
+            map.entries
+                .iter()
+                .map(|e| match &e.key[..] {
+                    [Value::Stack { frames, lost: None }] => frames.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        for kernel in stacks("@k") {
+            assert!(kernel[0].starts_with("vfs_read+"), "{kernel:?}");
+            assert!(kernel.iter().any(|f| f.contains("sys_read")), "{kernel:?}");
+        }
+        for user in stacks("@u") {
+            assert!(
+                user[0].starts_with("creeprs_uprobe_target+0x0 ("),
+                "{user:?}"
+            );
+            assert!(user[0].ends_with(&format!("({exe})")), "{user:?}");
+        }
     }
 
     // What the uprobe test traces, in this test binary.

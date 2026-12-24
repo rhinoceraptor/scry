@@ -314,6 +314,11 @@ pub enum Type {
     Int { signed: bool },
     /// A NUL-padded string of exactly `len` bytes, such as `comm`.
     Str { len: usize },
+    /// A stack trace: `kstack`, or `ustack` if `user`. It can only be a map
+    /// key. In the kernel it is 8 bytes: the stack's id in the stack map,
+    /// with the process ID above it for a user stack. Userspace names the
+    /// frames when it reads the map.
+    Stack { user: bool },
 }
 
 impl Type {
@@ -326,6 +331,8 @@ impl Type {
             Type::Int { signed: true } => "int".to_string(),
             Type::Int { signed: false } => "uint".to_string(),
             Type::Str { len } => format!("string[{len}]"),
+            Type::Stack { user: false } => "kstack".to_string(),
+            Type::Stack { user: true } => "ustack".to_string(),
         }
     }
 
@@ -334,6 +341,8 @@ impl Type {
         match self {
             Type::Int { .. } => "an integer".to_string(),
             Type::Str { len } => format!("a string of up to {len} bytes"),
+            Type::Stack { user: false } => "a kernel stack".to_string(),
+            Type::Stack { user: true } => "a user stack".to_string(),
         }
     }
 
@@ -464,6 +473,10 @@ pub enum Builtin {
     Comm,
     /// The CPU the probe fired on.
     Cpu,
+    /// The kernel stack, as a [`Type::Stack`].
+    KStack,
+    /// The user stack and process ID, as a [`Type::Stack`].
+    UStack,
     /// The probe that fired, as the script would name it, such as
     /// `tracepoint:sched:sched_switch`. The checker replaces it with a
     /// string constant, splitting a block with several probes into one per
@@ -478,8 +491,10 @@ pub const PROBE_LEN: usize = 64;
 /// The length of `comm`, the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
 
-const BUILTINS: [(&str, Builtin, Type); 5] = [
+const BUILTINS: [(&str, Builtin, Type); 7] = [
     ("pid", Builtin::Pid, Type::U64),
+    ("kstack", Builtin::KStack, Type::Stack { user: false }),
+    ("ustack", Builtin::UStack, Type::Stack { user: true }),
     ("cpu", Builtin::Cpu, Type::U64),
     ("tid", Builtin::Tid, Type::U64),
     ("comm", Builtin::Comm, Type::Str { len: COMM_LEN }),
@@ -488,7 +503,7 @@ const BUILTINS: [(&str, Builtin, Type); 5] = [
 
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
-const LATER_BUILTINS: [&str; 6] = ["uid", "gid", "nsecs", "func", "kstack", "ustack"];
+const LATER_BUILTINS: [&str; 4] = ["uid", "gid", "nsecs", "func"];
 // Functions that are statements of their own, and give no value.
 const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 
@@ -1941,6 +1956,7 @@ impl Checker<'_> {
         let mut typed = Vec::new();
         for (arg, conversion) in rest.iter().zip(conversions) {
             let arg = self.expr(arg)?;
+            self.refuse_stack(&arg)?;
             if conversion.kind.takes_string() != matches!(arg.ty, Type::Str { .. }) {
                 let wanted = if conversion.kind.takes_string() {
                     "a string"
@@ -2381,8 +2397,9 @@ impl Checker<'_> {
                 })?
             }
         };
+        self.refuse_stack(&value)?;
         let size = match value.ty {
-            Type::Int { .. } => 8,
+            Type::Int { .. } | Type::Stack { .. } => 8,
             Type::Str { len } => (len as u32).next_multiple_of(8),
         };
         let var = match self.vars.iter().position(|v| v.name == name) {
@@ -2436,6 +2453,23 @@ impl Checker<'_> {
     fn int_expr(&mut self, expr: &ast::Expr, what: &str) -> Result<TypedExpr, Diagnostic> {
         let typed = self.expr(expr)?;
         self.require_int(typed, what)
+    }
+
+    // Stacks can only be map keys, since only userspace can name their
+    // frames.
+    fn refuse_stack(&self, typed: &TypedExpr) -> Result<(), Diagnostic> {
+        match typed.ty {
+            Type::Stack { .. } => Err(Diagnostic::new(
+                Code::TypeMismatch,
+                typed.span,
+                format!(
+                    "{} can only be a map key, as in `@[{}] = count()`",
+                    typed.ty.describe(),
+                    typed.ty.name()
+                ),
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn require_int(&self, typed: TypedExpr, what: &str) -> Result<TypedExpr, Diagnostic> {
@@ -2561,6 +2595,8 @@ impl Checker<'_> {
                 let (lhs, rhs) = if let BinaryOp::Eq | BinaryOp::Ne = op {
                     // Equality also compares strings.
                     let (lhs, rhs) = (self.expr(lhs)?, self.expr(rhs)?);
+                    self.refuse_stack(&lhs)?;
+                    self.refuse_stack(&rhs)?;
                     if lhs.ty.is_int() != rhs.ty.is_int() {
                         return Err(Diagnostic::new(
                             Code::TypeMismatch,
@@ -2681,6 +2717,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
             Value::Int(n) => *n as u64,
             Value::Uint(n) => *n,
             Value::Str(_) => panic!("variable {var} holds a string"),
+            Value::Stack { .. } => panic!("variable {var} holds a stack"),
         },
         TypedExprKind::Str(_) => panic!("a string isn't an integer"),
         TypedExprKind::Builtin(_)
@@ -3418,6 +3455,40 @@ mod tests {
             assert_eq!(err.code, code, "{text}: {}", err.message);
             assert!(err.message.starts_with(message), "{text}: {}", err.message);
         }
+    }
+
+    #[test]
+    fn keeps_stacks_to_map_keys() {
+        let script = check_ok("profile:hz:99 { @[kstack, ustack, comm] = count(); }");
+        assert_eq!(
+            script.maps[0].key,
+            [
+                Type::Stack { user: false },
+                Type::Stack { user: true },
+                Type::Str { len: COMM_LEN }
+            ]
+        );
+        for text in [
+            "profile:hz:99 { printf(\"%d\\n\", kstack); }",
+            "profile:hz:99 { $s = ustack; }",
+            "profile:hz:99 /kstack == kstack/ { @ = count(); }",
+        ] {
+            let err = check_err(text);
+            assert_eq!(err.code, Code::TypeMismatch, "{text}");
+            assert!(
+                err.message
+                    .ends_with("can only be a map key, as in `@[kstack] = count()`")
+                    || err
+                        .message
+                        .ends_with("can only be a map key, as in `@[ustack] = count()`"),
+                "{text}: {}",
+                err.message
+            );
+        }
+        let err = check_err("profile:hz:99 { @ = sum(kstack); }");
+        assert_eq!(err.code, Code::TypeMismatch);
+        let err = check_err("BEGIN { @[kstack] = count(); }");
+        assert_eq!(err.code, Code::Unsupported, "{}", err.message);
     }
 
     #[test]

@@ -600,6 +600,7 @@ fn json_value(value: &Value) -> Json {
         Value::Int(n) => json!(n),
         Value::Uint(n) => json!(n),
         Value::Str(bytes) => json!(String::from_utf8_lossy(bytes)),
+        Value::Stack { frames, lost } => json!({ "frames": frames, "lost": lost }),
     }
 }
 
@@ -617,6 +618,27 @@ fn value_text(value: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Uint(n) => n.to_string(),
         Value::Str(bytes) => escape(bytes),
+        Value::Stack { .. } => key_text(value),
+    }
+}
+
+// One part of a key as text. A stack is a frame per line, indented.
+fn key_text(value: &Value) -> String {
+    match value {
+        Value::Int(n) => n.to_string(),
+        Value::Uint(n) => n.to_string(),
+        Value::Str(bytes) => escape(bytes),
+        Value::Stack {
+            lost: Some(reason), ..
+        } => format!("<stack lost: {}>", escape(reason.as_bytes())),
+        Value::Stack { frames, .. } if frames.is_empty() => "<empty stack>".to_string(),
+        Value::Stack { frames, .. } => {
+            frames
+                .iter()
+                .map(|frame| format!("\n    {}", escape(frame.as_bytes())))
+                .collect::<String>()
+                + "\n"
+        }
     }
 }
 
@@ -625,15 +647,7 @@ fn entry_name(map: &str, entry: &MapEntry) -> String {
     if entry.key.is_empty() {
         return map.to_string();
     }
-    let parts: Vec<String> = entry
-        .key
-        .iter()
-        .map(|value| match value {
-            Value::Int(n) => n.to_string(),
-            Value::Uint(n) => n.to_string(),
-            Value::Str(bytes) => escape(bytes),
-        })
-        .collect();
+    let parts: Vec<String> = entry.key.iter().map(key_text).collect();
     format!("{map}[{}]", parts.join(", "))
 }
 
@@ -946,6 +960,34 @@ mod tests {
             ],
         );
         assert_eq!(out, "@total: 7\n\n@[42, bash]: 3\n\n@: (empty)\n\n");
+    }
+
+    #[test]
+    fn prints_a_frame_per_line() {
+        let entry = |key| MapEntry {
+            key,
+            value: Aggregate::Count(3),
+        };
+        let stack = Value::Stack {
+            frames: vec!["vfs_read+0x5".to_string(), "evil\x1b[2J".to_string()],
+            lost: None,
+        };
+        assert_eq!(
+            entry_name("@", &entry(vec![stack.clone(), Value::Uint(1)])),
+            "@[\n    vfs_read+0x5\n    evil\\x1b[2J\n, 1]"
+        );
+        let lost = Value::Stack {
+            frames: Vec::new(),
+            lost: Some("the kernel couldn't walk the stack".to_string()),
+        };
+        assert_eq!(
+            entry_name("@", &entry(vec![lost])),
+            "@[<stack lost: the kernel couldn't walk the stack>]"
+        );
+        assert_eq!(
+            json_value(&stack),
+            json!({ "frames": ["vfs_read+0x5", "evil\u{1b}[2J"], "lost": null })
+        );
     }
 
     #[test]

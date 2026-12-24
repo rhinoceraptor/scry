@@ -77,6 +77,9 @@ pub struct Compiled {
     /// The ring buffer that carries `printf` and `exit()` from the kernel,
     /// if any kernel probe uses them.
     pub ring: Option<MapId>,
+    /// The map of stacks' frames, keyed by their hash, if a map's key holds
+    /// a stack.
+    pub stacks: Option<MapId>,
     /// The statements of every `BEGIN` block, in order, for userspace to
     /// run once the probes are attached.
     pub begin: Vec<TypedStmt>,
@@ -169,7 +172,9 @@ impl KeyLayout {
         for &ty in key {
             fields.push((ty, size));
             size += match ty {
-                Type::Int { .. } => 8,
+                Type::Int { .. } | Type::Stack { user: false } => 8,
+                // The stack's hash, then the process ID.
+                Type::Stack { user: true } => 16,
                 Type::Str { len } => (len as u32).next_multiple_of(8),
             };
         }
@@ -284,6 +289,21 @@ pub fn compile(
         MapId(defs.len() - 1)
     });
 
+    let uses_stacks = script
+        .maps
+        .iter()
+        .any(|m| m.key.iter().any(|t| matches!(t, Type::Stack { .. })));
+    let stacks = uses_stacks.then(|| {
+        defs.push(MapDef {
+            name: "stacks".to_string(),
+            kind: MapType::Hash,
+            key_size: 8,
+            value_size: 8 * MAX_STACK_DEPTH,
+            max_entries: map_entries,
+        });
+        MapId(defs.len() - 1)
+    });
+
     let scratch = MapId(defs.len());
     let largest_record = formats
         .iter()
@@ -320,7 +340,9 @@ pub fn compile(
         }
         compare_depth = compare_depth.max(depth);
     }
-    let scratch_size = strings_base + compare_depth * COMPARE_AREA;
+    // A stack's frames are read into scratch after everything else.
+    let stack_base = strings_base + compare_depth * COMPARE_AREA;
+    let scratch_size = stack_base + if uses_stacks { 8 * MAX_STACK_DEPTH } else { 0 };
     defs.push(MapDef {
         name: "scratch".to_string(),
         kind: MapType::PerCpuArray,
@@ -348,6 +370,8 @@ pub fn compile(
                 lost_events_index: maps.len() as i32,
                 formats: &formats,
                 ring,
+                stacks,
+                stack_base: stack_base as i16,
                 scratch,
                 exclude: &excluded_pids,
                 temps: 0,
@@ -373,6 +397,7 @@ pub fn compile(
         errors,
         formats,
         ring,
+        stacks,
         begin: userspace(BlockKind::Begin),
         end: userspace(BlockKind::End),
         intervals: script
@@ -389,6 +414,19 @@ pub fn compile(
         excluded: exclude.to_vec(),
     })
 }
+
+/// The most frames a stack keeps: the kernel's default for
+/// `kernel.perf_event_max_stack`.
+pub const MAX_STACK_DEPTH: u32 = 127;
+
+/// `bpf_get_stack` flag: the user stack rather than the kernel's.
+const BPF_F_USER_STACK: i32 = 1 << 8;
+
+/// `bpf_map_update_elem` flag: only add a new key.
+const BPF_NOEXIST: i32 = 1;
+
+/// The multiplier of the stack hash: 2^64 divided by the golden ratio.
+const STACK_HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// How deeply string comparisons can nest, through `str()` pointers.
 const MAX_COMPARE_DEPTH: u32 = 4;
@@ -492,6 +530,9 @@ struct Lower<'a> {
     lost_events_index: i32,
     formats: &'a [CompiledFormat],
     ring: Option<MapId>,
+    stacks: Option<MapId>,
+    // Where a stack's frames are read, in scratch.
+    stack_base: i16,
     scratch: MapId,
     // Processes to do nothing in.
     exclude: &'a [u32],
@@ -844,7 +885,7 @@ impl Lower<'_> {
         let previous = self.b.set_span(span);
         let off = self.vars[var];
         match value.ty {
-            Type::Int { .. } => {
+            Type::Int { .. } | Type::Stack { .. } => {
                 self.expr(value)?;
                 self.b.set_span(span);
                 self.store_u64(Reg::R7, off, Reg::R0);
@@ -878,6 +919,11 @@ impl Lower<'_> {
                     self.expr(value)?;
                     self.b.set_span(span);
                     self.store_u64(Reg::R7, off, Reg::R0);
+                }
+                Type::Stack { user } => {
+                    self.b.set_span(value.span);
+                    self.stack(user, off);
+                    self.b.set_span(span);
                 }
                 Type::Str { len } => {
                     self.string(value, off, len as i32)?;
@@ -1132,6 +1178,9 @@ impl Lower<'_> {
                 self.b
                     .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
                 self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            }
+            TypedExprKind::Builtin(Builtin::KStack | Builtin::UStack) => {
+                unreachable!("stacks are only map keys, which `write_values` writes")
             }
             TypedExprKind::Builtin(Builtin::Cpu) => {
                 self.b
@@ -1408,6 +1457,85 @@ impl Lower<'_> {
         self.b.emit(Insn::Alu64 { op, dst, src });
     }
 
+    // Writes a stack into a key at `off` in scratch: a hash of its frames,
+    // which are saved in the stacks map under that hash, then for a user
+    // stack the process ID. The hash has its top bit set; without it, the
+    // word is the error `bpf_get_stack` gave, for userspace to report.
+    //
+    // A hash map chains colliding hashes, unlike the kernel's stack trace
+    // map, which refuses a stack whose bucket holds another.
+    fn stack(&mut self, user: bool, off: i16) {
+        let stacks = self.stacks.expect("a stack map when stacks are used");
+        let failed = self.b.label();
+        let done = self.b.label();
+        // bpf_get_stack(ctx, frames, size, flags) zeroes what it doesn't
+        // fill, so the hash and the saved frames don't depend on what was
+        // there before.
+        self.mov(Reg::R1, Operand::Reg(Reg::R6));
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.alu(AluOp::Add, Reg::R2, Operand::Imm(self.stack_base.into()));
+        self.mov(Reg::R3, Operand::Imm(8 * MAX_STACK_DEPTH as i32));
+        self.mov(
+            Reg::R4,
+            Operand::Imm(if user { BPF_F_USER_STACK } else { 0 }),
+        );
+        self.b.emit(Insn::Call(BpfHelperFunction::GetStack));
+        self.b.jump_if(JmpOp::Slt, Reg::R0, Operand::Imm(0), failed);
+
+        // h = (h ^ word) * M; h ^= h >> 32, over every word.
+        self.mov(Reg::R1, Operand::Imm(0));
+        self.b.emit(Insn::LoadImm64 {
+            dst: Reg::R4,
+            imm: STACK_HASH_MULTIPLIER,
+        });
+        for word in 0..MAX_STACK_DEPTH as i16 {
+            self.b.emit(Insn::Load {
+                size: Size::U64,
+                dst: Reg::R2,
+                src: Reg::R7,
+                off: self.stack_base + 8 * word,
+            });
+            self.alu(AluOp::Xor, Reg::R1, Operand::Reg(Reg::R2));
+            self.alu(AluOp::Mul, Reg::R1, Operand::Reg(Reg::R4));
+            self.mov(Reg::R2, Operand::Reg(Reg::R1));
+            self.alu(AluOp::Rsh, Reg::R2, Operand::Imm(32));
+            self.alu(AluOp::Xor, Reg::R1, Operand::Reg(Reg::R2));
+        }
+        self.mov(Reg::R2, Operand::Imm(1));
+        self.alu(AluOp::Lsh, Reg::R2, Operand::Imm(63));
+        self.alu(AluOp::Or, Reg::R1, Operand::Reg(Reg::R2));
+        self.store_u64(Reg::R7, off, Reg::R1);
+
+        // Save the frames, unless a stack with this hash is there already.
+        // A full map leaves the key pointing at nothing, which userspace
+        // reports as a lost stack.
+        self.b.emit(Insn::LoadMap {
+            dst: Reg::R1,
+            map: stacks,
+        });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.alu(AluOp::Add, Reg::R2, Operand::Imm(off.into()));
+        self.mov(Reg::R3, Operand::Reg(Reg::R7));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(self.stack_base.into()));
+        self.mov(Reg::R4, Operand::Imm(BPF_NOEXIST));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
+        self.b.jump(done);
+
+        self.b.bind(failed);
+        self.mov(Reg::R1, Operand::Imm(0));
+        self.alu(AluOp::Sub, Reg::R1, Operand::Reg(Reg::R0));
+        self.store_u64(Reg::R7, off, Reg::R1);
+
+        self.b.bind(done);
+        if user {
+            // The process ID, since its memory map names the frames.
+            self.b
+                .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
+            self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            self.store_u64(Reg::R7, off + 8, Reg::R0);
+        }
+    }
+
     fn store_u64(&mut self, dst: Reg, off: i16, src: Reg) {
         self.b.emit(Insn::Store {
             size: Size::U64,
@@ -1433,6 +1561,25 @@ mod tests {
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
             .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[]));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
+    }
+
+    #[test]
+    fn keeps_stacks_in_a_stack_map() {
+        let compiled = compile_ok("tracepoint:sched:sched_switch { @[ustack] = count(); }");
+        let stacks = compiled.stacks.expect("a stack map");
+        let def = &compiled.object.maps[stacks.0];
+        assert_eq!(
+            (def.kind, def.key_size, def.value_size),
+            (MapType::Hash, 8, 8 * 127)
+        );
+        assert_eq!(def.max_entries, DEFAULT_MAP_ENTRIES);
+        let listing = listing(&compiled.object.programs[0]);
+        assert!(listing.contains("call bpf_get_stack"), "{listing}");
+        assert!(
+            compile_ok("tracepoint:sched:sched_switch { @[comm] = count(); }")
+                .stacks
+                .is_none()
+        );
     }
 
     // The program's disassembly, one numbered line per instruction, with

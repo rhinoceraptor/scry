@@ -144,7 +144,7 @@ impl Aggregate {
         match value {
             Value::Int(n) => i128::from(*n),
             Value::Uint(n) => i128::from(*n),
-            Value::Str(_) => 0,
+            Value::Str(_) | Value::Stack { .. } => 0,
         }
     }
 }
@@ -161,6 +161,14 @@ pub enum Value {
     Uint(u64),
     /// The bytes before the first NUL.
     Str(Vec<u8>),
+    /// A stack trace, innermost frame first, each named as well as the
+    /// traced host could, such as `vfs_read+0x12`. `lost` says why there
+    /// are no frames, if the kernel couldn't record the stack. Frame names
+    /// come from traced programs' files, so they are untrusted like strings.
+    Stack {
+        frames: Vec<String>,
+        lost: Option<String>,
+    },
 }
 
 /// The limits a run was held to.

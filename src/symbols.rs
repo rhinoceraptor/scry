@@ -116,6 +116,23 @@ impl SymbolTable {
         self.functions.iter().find(|f| f.name == name)
     }
 
+    /// The function that contains `address`. A function of unknown size
+    /// covers everything up to the next one.
+    pub fn function_at(&self, address: u64) -> Option<&Function> {
+        let at = self.functions.partition_point(|f| f.address <= address);
+        let function = &self.functions[at.checked_sub(1)?];
+        (function.size == 0 || address < function.address + function.size).then_some(function)
+    }
+
+    /// The address of the code at `offset` in the file: the reverse of
+    /// [`SymbolTable::file_offset`].
+    pub fn address_of_offset(&self, offset: u64) -> Option<u64> {
+        self.segments
+            .iter()
+            .find(|(_, start, size)| (*start..start + size).contains(&offset))
+            .map(|(address, start, _)| address + (offset - start))
+    }
+
     /// The offset in the file of the code at `address`, which is what the
     /// kernel attaches a uprobe to.
     pub fn file_offset(&self, address: u64) -> Option<u64> {
@@ -200,6 +217,13 @@ mod tests {
         assert!(function.size > 0);
         let offset = table.file_offset(function.address).unwrap();
         assert!(offset < std::fs::metadata(&exe).unwrap().len());
+        assert_eq!(table.address_of_offset(offset), Some(function.address));
+        assert_eq!(
+            table
+                .function_at(function.address + 1)
+                .map(|f| f.name.as_str()),
+            Some("creeprs_symbols_test_function")
+        );
         let addresses: Vec<u64> = table.functions().iter().map(|f| f.address).collect();
         assert!(addresses.is_sorted());
     }

@@ -112,7 +112,8 @@ impl Conversion {
                 };
                 return self.pad("", &escape(shown), false, out);
             }
-            Value::Str(_) => return out.push('?'),
+            // printf never gets a stack: the checker keeps them to map keys.
+            Value::Str(_) | Value::Stack { .. } => return out.push('?'),
         };
         let (sign, digits) = match self.kind {
             Kind::Signed => {
