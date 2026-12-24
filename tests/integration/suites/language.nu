@@ -121,6 +121,26 @@ export def tests []: nothing -> list<record> {
             expect equal ($run.maps | get --optional "@k" | default []) [] "@k after clearing"
         }}
 
+        {name: "zero and trunc", run: { |ctx|
+            # dd's syscalls, counted three times over: @all is left alone,
+            # END keeps @top's 2 largest and zeroes @zero, and dd's exit
+            # has a probe zero @exit.
+            let script = 'tracepoint:raw_syscalls:sys_enter { @all[args.id] = count(); @top[args.id] = count(); @zero[args.id] = count(); @exit[args.id] = count(); }
+            tracepoint:syscalls:sys_enter_exit_group { zero(@exit); }
+            END { trunc(@top, 2); zero(@zero); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            let all = entries $run "@all"
+            expect that (($all | length) > 2) "dd makes more than 2 kinds of syscall"
+            let largest = $all | get count | sort --reverse | first 2
+            expect equal (entries $run "@top" | get count | sort --reverse) $largest "the 2 largest"
+            for map in ["@zero" "@exit"] {
+                let zeroed = entries $run $map
+                expect equal ($zeroed | get key | sort) ($all | get key | sort) $"($map) keeps every key"
+                expect that ($zeroed | all { |e| $e.count == 0 }) $"($map) is all zeros"
+            }
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'

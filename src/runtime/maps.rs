@@ -200,8 +200,111 @@ fn clear_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
     // Collect the keys first: removing while iterating could skip some.
     let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
     for key in keys {
-        // A key can't vanish under us, since only we remove keys.
-        hash.remove(&key)?;
+        // A probe may have deleted it since.
+        let _ = hash.remove(&key);
+    }
+    Ok(())
+}
+
+/// Zeroes every value of a map, keeping its keys: `zero()`. A key a probe
+/// deletes meanwhile stays deleted.
+pub fn zero_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
+    if compiled.is_array() {
+        return clear_map(compiled, map, cpus);
+    }
+    if compiled.is_shared() {
+        return dispatch!(compiled, zero_shared_hash, map);
+    }
+    dispatch!(compiled, zero_hash, (map, cpus))
+}
+
+// Only replace values that are still there, so nothing deleted comes back.
+const BPF_EXIST: u64 = 2;
+
+fn zero_shared_hash<const N: usize, V: Slot + Default>(map: &mut Map) -> Result<()> {
+    let mut hash: HashMap<&mut MapData, [u8; N], V> = map.try_into()?;
+    let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
+    for key in keys {
+        let _ = hash.insert(&key, &V::default(), BPF_EXIST);
+    }
+    Ok(())
+}
+
+fn zero_hash<const N: usize, V: Slot + Default + Clone>(
+    (map, cpus): (&mut Map, usize),
+) -> Result<()> {
+    let mut hash: PerCpuHashMap<&mut MapData, [u8; N], V> = map.try_into()?;
+    let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
+    for key in keys {
+        let zeros = PerCpuValues::try_from(vec![V::default(); cpus])?;
+        let _ = hash.insert(&key, zeros, BPF_EXIST);
+    }
+    Ok(())
+}
+
+/// Keeps a map's `keep` largest entries, as `print(@m, keep)` would show
+/// them, and removes the rest: `trunc()`. A histogram's entry is all its
+/// buckets.
+pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<()> {
+    if compiled.is_array() {
+        return Ok(());
+    }
+    let raw = if compiled.is_shared() {
+        dispatch!(compiled, read_shared_hash, &*map)?
+    } else {
+        dispatch!(compiled, read_hash, &*map)?
+    };
+    // Each entry's raw keys (several for a histogram), in key order.
+    let key_size = compiled.key.size as usize;
+    let mut entries: BTreeMap<Vec<u8>, (i128, Vec<Vec<u8>>)> = BTreeMap::new();
+    for (key, cpus) in raw {
+        let size = if compiled.is_hist() {
+            cpus.iter().fold(0i128, |t, v| t + i128::from(v[0]))
+        } else {
+            // An entry with nothing in it isn't shown, so it ranks last.
+            merge(compiled.info.value, &cpus).map_or(i128::MIN, |a| a.magnitude())
+        };
+        let entry = entries
+            .entry(key[..key_size.min(key.len())].to_vec())
+            .or_insert((0, Vec::new()));
+        entry.0 = if compiled.is_hist() {
+            entry.0 + size
+        } else {
+            size
+        };
+        entry.1.push(key);
+    }
+    let mut ranked: Vec<(i128, Vec<Vec<u8>>)> = entries.into_values().collect();
+    // The largest first, ties in key order, as `print()` sorts them.
+    ranked.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+    let doomed: Vec<Vec<u8>> = ranked
+        .into_iter()
+        .skip(keep)
+        .flat_map(|(_, keys)| keys)
+        .collect();
+    if compiled.is_shared() {
+        dispatch!(compiled, remove_shared, (map, &doomed))
+    } else {
+        dispatch!(compiled, remove, (map, &doomed))
+    }
+}
+
+fn remove_shared<const N: usize, V: Slot>((map, keys): (&mut Map, &[Vec<u8>])) -> Result<()> {
+    let mut hash: HashMap<&mut MapData, [u8; N], V> = map.try_into()?;
+    for key in keys {
+        if let Ok(key) = <[u8; N]>::try_from(&key[..]) {
+            let _ = hash.remove(&key);
+        }
+    }
+    Ok(())
+}
+
+fn remove<const N: usize, V: Slot>((map, keys): (&mut Map, &[Vec<u8>])) -> Result<()> {
+    let mut hash: PerCpuHashMap<&mut MapData, [u8; N], V> = map.try_into()?;
+    for key in keys {
+        if let Ok(key) = <[u8; N]>::try_from(&key[..]) {
+            let _ = hash.remove(&key);
+        }
     }
     Ok(())
 }

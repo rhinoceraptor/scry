@@ -20,9 +20,9 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    BlockKind, Builtin, BytesFrom, JOIN_ARG_LEN, JOIN_ARGS, MAX_NESTING, MAX_STR_LEN, MapInfo,
-    MapValue, PairInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt,
-    operation_is_signed,
+    BlockKind, Builtin, BytesFrom, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_NESTING, MAX_STR_LEN,
+    MapInfo, MapValue, PairInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
+    TypedStmt, operation_is_signed,
 };
 use std::time::Duration;
 
@@ -66,8 +66,12 @@ pub const RECORD_EXIT: u32 = 2;
 /// A record asking userspace to print map number `format`, then a `u64`:
 /// how many entries to show, or 0 for all.
 pub const RECORD_PRINT: u32 = 3;
-/// A record asking userspace to clear map number `format`.
+/// A record asking userspace to clear map number `format`, then a `u64`:
+/// 0 to remove everything, [`CLEAR_ZERO`] to zero every value, or N to
+/// keep the N largest entries.
 pub const RECORD_CLEAR: u32 = 4;
+/// What a [`RECORD_CLEAR`] says for `zero()`.
+pub const CLEAR_ZERO: u64 = u64::MAX;
 /// A record asking userspace to print pair number `format`'s open starts.
 pub const RECORD_PRINT_OPEN: u32 = 5;
 
@@ -437,7 +441,7 @@ pub fn compile(
         });
     let prints = kernel_blocks()
         .flat_map(|b| all_stmts(&b.stmts))
-        .any(|stmt| matches!(stmt, TypedStmt::Print { .. }));
+        .any(|stmt| matches!(stmt, TypedStmt::Print { .. } | TypedStmt::Clear { .. }));
     let ring = sends_events.then(|| {
         defs.push(MapDef {
             name: "events".to_string(),
@@ -939,9 +943,16 @@ impl Lower<'_> {
                     self.send_record(RECORD_PRINT, map.0 as i32, RECORD_HEADER_SIZE + 8);
                     self.b.set_span(previous);
                 }
-                TypedStmt::Clear { map, span } => {
+                TypedStmt::Clear { map, keep, span } => {
                     let previous = self.b.set_span(*span);
-                    self.send_record(RECORD_CLEAR, map.0 as i32, RECORD_HEADER_SIZE);
+                    let how = match keep {
+                        Keep::Nothing => 0,
+                        Keep::Keys => CLEAR_ZERO,
+                        Keep::Largest(n) => *n,
+                    };
+                    self.load_const(Reg::R1, how);
+                    self.store_u64(Reg::R7, RECORD_HEADER_SIZE as i16, Reg::R1);
+                    self.send_record(RECORD_CLEAR, map.0 as i32, RECORD_HEADER_SIZE + 8);
                     self.b.set_span(previous);
                 }
                 TypedStmt::PrintOpen { pair, span } => {

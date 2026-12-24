@@ -26,13 +26,13 @@ use aya::util::nr_cpus;
 
 use crate::codegen::Program;
 use crate::codegen::lower::{
-    Compiled, CompiledFormat, RECORD_CLEAR, RECORD_EXIT, RECORD_HEADER_SIZE, RECORD_PRINT,
-    RECORD_PRINT_OPEN, RECORD_PRINTF,
+    CLEAR_ZERO, Compiled, CompiledFormat, RECORD_CLEAR, RECORD_EXIT, RECORD_HEADER_SIZE,
+    RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTF,
 };
 use crate::elf::build_object;
 use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::syntax::span::Span;
-use crate::types::{AttachPoint, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
+use crate::types::{AttachPoint, Keep, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
 use signals::StopSignals;
 
 /// The map memory a run may use unless the user raises it, in bytes.
@@ -268,14 +268,17 @@ pub fn run_command(
             snapshot.entries.clear();
         }
         // A map with no key always has its one entry, so a zero count or sum
-        // there means nothing was recorded.
+        // there means nothing was recorded. A keyed map's zeros are results,
+        // such as after `zero()`.
+        let keyless = compiled.maps[index].info.key.is_empty();
         let empty = snapshot.entries.iter().all(|e| {
-            matches!(
-                e.value,
-                Aggregate::Count(0)
-                    | Aggregate::Sum(Value::Int(0) | Value::Uint(0))
-                    | Aggregate::Value(Value::Int(0) | Value::Uint(0))
-            )
+            keyless
+                && matches!(
+                    e.value,
+                    Aggregate::Count(0)
+                        | Aggregate::Sum(Value::Int(0) | Value::Uint(0))
+                        | Aggregate::Value(Value::Int(0) | Value::Uint(0))
+                )
         });
         if !empty || snapshot.failed_updates > 0 {
             emit(Message::Map(snapshot));
@@ -453,7 +456,7 @@ impl Session<'_> {
                         return Ok(Some(StopReason::EventLimit));
                     }
                 }
-                TypedStmt::Clear { map, .. } => self.clear(map.0)?,
+                TypedStmt::Clear { map, keep, .. } => self.clear(map.0, *keep)?,
                 TypedStmt::Exit { .. } => return Ok(Some(StopReason::Exit)),
                 TypedStmt::Update { .. } | TypedStmt::Delete { .. } => {
                     unreachable!("the type checker keeps map updates out of userspace")
@@ -579,9 +582,19 @@ impl Session<'_> {
     }
 
     // Removes every entry of a map, and zeroes its count of failed updates.
-    fn clear(&mut self, index: usize) -> Result<()> {
-        maps::clear_map(&self.compiled.maps[index], &mut self.maps[index], self.cpus)?;
-        maps::zero_counter(&mut self.errors, index as u32, self.cpus)
+    // `clear()`, `zero()` or `trunc()`. Only a full clear resets the map's
+    // count of failed updates, since only it makes room for every key.
+    fn clear(&mut self, index: usize, keep: Keep) -> Result<()> {
+        let compiled = &self.compiled.maps[index];
+        let map = &mut self.maps[index];
+        match keep {
+            Keep::Nothing => {
+                maps::clear_map(compiled, map, self.cpus)?;
+                maps::zero_counter(&mut self.errors, index as u32, self.cpus)
+            }
+            Keep::Keys => maps::zero_map(compiled, map, self.cpus),
+            Keep::Largest(n) => maps::trunc_map(compiled, map, n as usize),
+        }
     }
 
     // Sums one slot of the errors map across CPUs.
@@ -662,10 +675,19 @@ fn decode_record(formats: &[CompiledFormat], bytes: &[u8], shown: &shown::Shown)
                 span: Span::new(0, 0),
             }))
         }
-        RECORD_CLEAR => Some(Record::Action(TypedStmt::Clear {
-            map: crate::types::MapId(word(4)? as usize),
-            span: Span::new(0, 0),
-        })),
+        RECORD_CLEAR => {
+            let how = u64::from_ne_bytes(bytes.get(header..header + 8)?.try_into().ok()?);
+            let keep = match how {
+                0 => Keep::Nothing,
+                CLEAR_ZERO => Keep::Keys,
+                n => Keep::Largest(n),
+            };
+            Some(Record::Action(TypedStmt::Clear {
+                map: crate::types::MapId(word(4)? as usize),
+                keep,
+                span: Span::new(0, 0),
+            }))
+        }
         RECORD_PRINT_OPEN => Some(Record::Action(TypedStmt::PrintOpen {
             pair: word(4)? as usize,
             span: Span::new(0, 0),
@@ -1220,10 +1242,18 @@ mod tests {
             }))
         );
         print[0..4].copy_from_slice(&RECORD_CLEAR.to_ne_bytes());
-        assert_eq!(
-            decode_record(events, &print[..8]),
-            Some(Record::Action(TypedStmt::Clear { map, span }))
-        );
+        assert_eq!(decode_record(events, &print[..8]), None);
+        for (how, keep) in [
+            (0, Keep::Nothing),
+            (CLEAR_ZERO, Keep::Keys),
+            (7, Keep::Largest(7)),
+        ] {
+            print[8..16].copy_from_slice(&how.to_ne_bytes());
+            assert_eq!(
+                decode_record(events, &print),
+                Some(Record::Action(TypedStmt::Clear { map, keep, span }))
+            );
+        }
         print[0..4].copy_from_slice(&RECORD_PRINT_OPEN.to_ne_bytes());
         assert_eq!(
             decode_record(events, &print[..8]),

@@ -636,9 +636,21 @@ pub enum TypedStmt {
     /// `print(open(NAME))`: print pair `pair`'s open starts, with their
     /// ages. Userspace only.
     PrintOpen { pair: usize, span: Span },
-    /// `clear(@map)`: remove every entry. A kernel probe sends it to
-    /// userspace, which does it, as for `print()`.
-    Clear { map: MapId, span: Span },
+    /// `clear(@map)`: remove every entry, or with `zero()` and `trunc()`
+    /// keep some. A kernel probe sends it to userspace, which does it, as
+    /// for `print()`.
+    Clear { map: MapId, keep: Keep, span: Span },
+}
+
+/// What [`TypedStmt::Clear`] keeps of a map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// Nothing: `clear(@m)` or `trunc(@m)`.
+    Nothing,
+    /// Every key, with its value zeroed: `zero(@m)`.
+    Keys,
+    /// The N largest entries, as `print(@m, N)` would show: `trunc(@m, N)`.
+    Largest(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1741,7 +1753,9 @@ impl Checker<'_> {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     match name.as_str() {
                         "printf" => return self.printf(args, stmt.span),
-                        "print" | "clear" => return self.map_action(name, args, stmt.span),
+                        "print" | "clear" | "zero" | "trunc" => {
+                            return self.map_action(name, args, stmt.span);
+                        }
                         "delete" => return self.delete(args, stmt.span),
                         "exit" => {
                             if let Some(arg) = args.first() {
@@ -2290,7 +2304,14 @@ impl Checker<'_> {
     ) -> Result<TypedStmt, Diagnostic> {
         let (arg, top) = match (action, args) {
             (_, [arg]) => (arg, None),
-            ("print", [arg, top]) => (arg, Some(top)),
+            ("print" | "trunc", [arg, top]) => (arg, Some(top)),
+            ("trunc", _) => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    span,
+                    "`trunc()` takes a map, and how many of its largest entries to keep, as in `trunc(@name, 10)`",
+                ));
+            }
             ("print", _) => {
                 return Err(Diagnostic::new(
                     Code::WrongArgCount,
@@ -2337,7 +2358,11 @@ impl Checker<'_> {
         let map = MapId(index);
         let top = match top {
             Some(top) => {
-                let what = "how many entries `print()` shows";
+                let what = if action == "print" {
+                    "how many entries `print()` shows"
+                } else {
+                    "how many entries `trunc()` keeps"
+                };
                 let typed = self.int_expr(top, what)?;
                 let count = is_constant(&typed).then(|| evaluate::evaluate(&typed, &[]) as i64);
                 let Some(count @ 1..) = count else {
@@ -2351,11 +2376,13 @@ impl Checker<'_> {
             }
             None => None,
         };
-        Ok(if action == "print" {
-            TypedStmt::Print { map, top, span }
-        } else {
-            TypedStmt::Clear { map, span }
-        })
+        let keep = match (action, top) {
+            ("print", _) => return Ok(TypedStmt::Print { map, top, span }),
+            ("zero", _) => Keep::Keys,
+            (_, Some(top)) => Keep::Largest(top),
+            (_, None) => Keep::Nothing,
+        };
+        Ok(TypedStmt::Clear { map, keep, span })
     }
 
     // `delete(@map[keys])`.

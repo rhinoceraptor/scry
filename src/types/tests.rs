@@ -1843,6 +1843,7 @@ fn checks_begin_and_end_blocks() {
             },
             TypedStmt::Clear {
                 map: MapId(0),
+                keep: Keep::Nothing,
                 span: Span::new(17, 26)
             },
         ]
@@ -2161,8 +2162,48 @@ fn prints_and_clears_from_probes() {
         matches!(stmts[1], TypedStmt::Print { top: Some(3), .. }),
         "{stmts:?}"
     );
-    assert!(matches!(stmts[2], TypedStmt::Clear { .. }));
+    assert!(matches!(
+        stmts[2],
+        TypedStmt::Clear {
+            keep: Keep::Nothing,
+            ..
+        }
+    ));
     assert!(matches!(stmts[3], TypedStmt::PrintOpen { pair: 0, .. }));
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @n[pid] = count(); zero(@n); trunc(@n, 5); trunc(@n); }}"
+    ));
+    let stmts = &script.blocks[0].stmts;
+    assert!(matches!(
+        stmts[1],
+        TypedStmt::Clear {
+            keep: Keep::Keys,
+            ..
+        }
+    ));
+    assert!(matches!(
+        stmts[2],
+        TypedStmt::Clear {
+            keep: Keep::Largest(5),
+            ..
+        }
+    ));
+    assert!(matches!(
+        stmts[3],
+        TypedStmt::Clear {
+            keep: Keep::Nothing,
+            ..
+        }
+    ));
+    for (text, message) in [
+        ("zero(@n, 2)", "takes one map"),
+        ("trunc(@n, 0)", "must be a constant above 0"),
+        ("trunc(@n, 1, 2)", "`trunc()` takes a map"),
+        ("zero(@n[1])", "whole map"),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ @n[pid] = count(); {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
 }
 
 #[test]
