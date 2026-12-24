@@ -640,6 +640,9 @@ pub enum TypedStmt {
     /// keep some. A kernel probe sends it to userspace, which does it, as
     /// for `print()`.
     Clear { map: MapId, keep: Keep, span: Span },
+    /// `normalize(@map, by)`: from now on, show the map's values divided by
+    /// `by`. Done in userspace, like `print()`.
+    Normalize { map: MapId, by: u64, span: Span },
 }
 
 /// What [`TypedStmt::Clear`] keeps of a map.
@@ -1435,7 +1438,8 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
             TypedStmt::Exit { .. }
             | TypedStmt::Print { .. }
             | TypedStmt::PrintOpen { .. }
-            | TypedStmt::Clear { .. } => {}
+            | TypedStmt::Clear { .. }
+            | TypedStmt::Normalize { .. } => {}
         }
     }
 }
@@ -1753,7 +1757,7 @@ impl Checker<'_> {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     match name.as_str() {
                         "printf" => return self.printf(args, stmt.span),
-                        "print" | "clear" | "zero" | "trunc" => {
+                        "print" | "clear" | "zero" | "trunc" | "normalize" => {
                             return self.map_action(name, args, stmt.span);
                         }
                         "delete" => return self.delete(args, stmt.span),
@@ -2303,8 +2307,15 @@ impl Checker<'_> {
         span: Span,
     ) -> Result<TypedStmt, Diagnostic> {
         let (arg, top) = match (action, args) {
+            ("print" | "trunc" | "normalize", [arg, top]) => (arg, Some(top)),
+            ("normalize", _) => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    span,
+                    "`normalize()` takes a map and what to divide its values by, as in `normalize(@bytes, 1024)`",
+                ));
+            }
             (_, [arg]) => (arg, None),
-            ("print" | "trunc", [arg, top]) => (arg, Some(top)),
             ("trunc", _) => {
                 return Err(Diagnostic::new(
                     Code::WrongArgCount,
@@ -2358,10 +2369,10 @@ impl Checker<'_> {
         let map = MapId(index);
         let top = match top {
             Some(top) => {
-                let what = if action == "print" {
-                    "how many entries `print()` shows"
-                } else {
-                    "how many entries `trunc()` keeps"
+                let what = match action {
+                    "print" => "how many entries `print()` shows",
+                    "normalize" => "what `normalize()` divides by",
+                    _ => "how many entries `trunc()` keeps",
                 };
                 let typed = self.int_expr(top, what)?;
                 let count = is_constant(&typed).then(|| evaluate::evaluate(&typed, &[]) as i64);
@@ -2378,7 +2389,21 @@ impl Checker<'_> {
         };
         let keep = match (action, top) {
             ("print", _) => return Ok(TypedStmt::Print { map, top, span }),
+            ("normalize", Some(by)) => {
+                if self.maps[map.0].value.is_hist() {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        args[0].span,
+                        format!(
+                            "`{}` is a histogram, whose counts can't be divided",
+                            self.maps[map.0].display_name()
+                        ),
+                    ));
+                }
+                return Ok(TypedStmt::Normalize { map, by, span });
+            }
             ("zero", _) => Keep::Keys,
+            ("normalize", None) => unreachable!("normalize() always has a divisor"),
             (_, Some(top)) => Keep::Largest(top),
             (_, None) => Keep::Nothing,
         };

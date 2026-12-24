@@ -458,6 +458,9 @@ impl<'a> Output<'a> {
         entries.sort_by(|a, b| {
             (a.value.magnitude().cmp(&b.value.magnitude())).then_with(|| a.key.cmp(&b.key))
         });
+        if let Some(by) = snapshot.divided_by {
+            writeln!(self.out, "{}: values divided by {by}", snapshot.name)?;
+        }
         let hidden = entries.len().saturating_sub(MAX_PRINTED_ENTRIES);
         if hidden > 0 {
             writeln!(
@@ -573,12 +576,18 @@ impl Output<'_> {
                 entries.sort_by(|a, b| {
                     (b.value.magnitude().cmp(&a.value.magnitude())).then_with(|| a.key.cmp(&b.key))
                 });
-                json!({
+                let mut map = json!({
                     "type": "map",
                     "name": snapshot.name,
                     "entries": entries.iter().map(|e| json_entry(e)).collect::<Vec<_>>(),
                     "failed_updates": snapshot.failed_updates,
-                })
+                });
+                // Only after normalize(), so other maps' objects stay as
+                // they were.
+                if let Some(by) = snapshot.divided_by {
+                    map["divided_by"] = json!(by);
+                }
+                map
             }
             Message::Finished {
                 reason,
@@ -1028,6 +1037,7 @@ mod tests {
                 })
                 .collect(),
             failed_updates,
+            divided_by: None,
         })
     }
 
@@ -1209,6 +1219,7 @@ mod tests {
                         value: Aggregate::Count(7),
                     }],
                     failed_updates: 0,
+                    divided_by: None,
                 }),
                 snapshot(
                     vec![(vec![Value::Int(42), Value::Str(b"bash".to_vec())], 3)],
@@ -1218,6 +1229,23 @@ mod tests {
             ],
         );
         assert_eq!(out, "@total: 7\n\n@[42, bash]: 3\n\n@: (empty)\n\n");
+    }
+
+    #[test]
+    fn says_what_normalize_divided_by() {
+        let divided = Message::Map(MapSnapshot {
+            name: "@kib".to_string(),
+            entries: vec![MapEntry {
+                key: Vec::new(),
+                value: Aggregate::Sum(Value::Uint(3)),
+            }],
+            failed_updates: 0,
+            divided_by: Some(1024),
+        });
+        let (out, _) = render(Format::Human, std::slice::from_ref(&divided));
+        assert_eq!(out, "@kib: values divided by 1024\n@kib: 3\n\n");
+        let (out, _) = render(Format::Json, &[divided]);
+        assert!(out.contains(r#""divided_by":1024"#), "{out}");
     }
 
     #[test]

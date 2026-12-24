@@ -2195,11 +2195,31 @@ fn prints_and_clears_from_probes() {
             ..
         }
     ));
+    let script = check_ok(
+        "END { normalize(@n, 1024); } kprobe:vfs_read { @n = sum(args.count); normalize(@n, 2); }",
+    );
+    assert!(matches!(
+        script.blocks[0].stmts[0],
+        TypedStmt::Normalize { by: 1024, .. }
+    ));
+    assert!(matches!(
+        script.blocks[1].stmts[1],
+        TypedStmt::Normalize { by: 2, .. }
+    ));
     for (text, message) in [
         ("zero(@n, 2)", "takes one map"),
         ("trunc(@n, 0)", "must be a constant above 0"),
         ("trunc(@n, 1, 2)", "`trunc()` takes a map"),
         ("zero(@n[1])", "whole map"),
+        (
+            "normalize(@n)",
+            "`normalize()` takes a map and what to divide",
+        ),
+        ("normalize(@n, 0)", "must be a constant above 0"),
+        (
+            "@h = hist(1); normalize(@h, 2)",
+            "histogram, whose counts can't be divided",
+        ),
     ] {
         let err = check_err(&format!("{SYS_ENTER} {{ @n[pid] = count(); {text}; }}"));
         assert!(err.message.contains(message), "{text}: {}", err.message);

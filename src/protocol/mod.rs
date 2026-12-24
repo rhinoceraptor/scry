@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -108,6 +108,8 @@ pub struct MapSnapshot {
     /// Events that couldn't be counted because an insert failed, usually
     /// because the map was full.
     pub failed_updates: u64,
+    /// What `normalize()` divided the values by, if it did.
+    pub divided_by: Option<u64>,
 }
 
 /// One key and its value, merged across CPUs.
@@ -205,6 +207,39 @@ impl Linear {
 
 impl Aggregate {
     /// The number to sort entries by.
+    /// The value with its numbers divided by `by`, rounding toward zero,
+    /// for `normalize()`. The number of values an `avg()` or `stats()` is
+    /// over stays as it is, and so do histograms, which can't be
+    /// normalized.
+    pub fn divided_by(self, by: u64) -> Aggregate {
+        let divide = |value: Value| match value {
+            Value::Int(n) => Value::Int(n / by as i64),
+            Value::Uint(n) => Value::Uint(n / by),
+            other => other,
+        };
+        match self {
+            Aggregate::Count(n) => Aggregate::Count(n / by),
+            Aggregate::Sum(v) => Aggregate::Sum(divide(v)),
+            Aggregate::Min(v) => Aggregate::Min(divide(v)),
+            Aggregate::Max(v) => Aggregate::Max(divide(v)),
+            Aggregate::Value(v) => Aggregate::Value(divide(v)),
+            Aggregate::Avg { average, count } => Aggregate::Avg {
+                average: divide(average),
+                count,
+            },
+            Aggregate::Stats {
+                count,
+                average,
+                total,
+            } => Aggregate::Stats {
+                count,
+                average: divide(average),
+                total: divide(total),
+            },
+            other @ (Aggregate::Hist(_) | Aggregate::Lhist { .. } | Aggregate::Age(_)) => other,
+        }
+    }
+
     pub fn magnitude(&self) -> i128 {
         let value = match self {
             Aggregate::Count(n) | Aggregate::Age(n) => return i128::from(*n),

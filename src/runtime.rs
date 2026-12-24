@@ -27,7 +27,7 @@ use aya::util::nr_cpus;
 use crate::codegen::Program;
 use crate::codegen::lower::{
     CLEAR_ZERO, Compiled, CompiledFormat, RECORD_CLEAR, RECORD_EXIT, RECORD_HEADER_SIZE,
-    RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTF,
+    RECORD_NORMALIZE, RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTF,
 };
 use crate::elf::build_object;
 use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
@@ -148,6 +148,7 @@ pub fn run_command(
         start_ns,
         pair_maps,
         shown: shown::Shown::new(compiled.time_formats.clone()),
+        divisors: vec![1; compiled.maps.len()],
     };
     let started = Instant::now();
     let deadline = limits.duration.map(|d| started + d);
@@ -322,6 +323,8 @@ struct Session<'a> {
     pair_maps: Vec<Map>,
     // Shows user names, addresses and times as text.
     shown: shown::Shown,
+    // What `normalize()` divides each map's values by, 1 if nothing.
+    divisors: Vec<u64>,
 }
 
 impl Session<'_> {
@@ -428,6 +431,7 @@ impl Session<'_> {
                         entries,
                         // The pair's own counts follow, drops among them.
                         failed_updates: 0,
+                        divided_by: None,
                     }));
                     // What it couldn't match so far, next to what is open.
                     let stats = self.pair_stats(*pair, false)?;
@@ -457,6 +461,7 @@ impl Session<'_> {
                     }
                 }
                 TypedStmt::Clear { map, keep, .. } => self.clear(map.0, *keep)?,
+                TypedStmt::Normalize { map, by, .. } => self.divisors[map.0] = *by,
                 TypedStmt::Exit { .. } => return Ok(Some(StopReason::Exit)),
                 TypedStmt::Update { .. } | TypedStmt::Delete { .. } => {
                     unreachable!("the type checker keeps map updates out of userspace")
@@ -503,9 +508,9 @@ impl Session<'_> {
             // print() and clear() from a probe, done as a userspace block
             // would. The index comes from the kernel, so it is checked.
             let known = match &action {
-                TypedStmt::Print { map, .. } | TypedStmt::Clear { map, .. } => {
-                    map.0 < self.compiled.maps.len()
-                }
+                TypedStmt::Print { map, .. }
+                | TypedStmt::Clear { map, .. }
+                | TypedStmt::Normalize { map, .. } => map.0 < self.compiled.maps.len(),
                 TypedStmt::PrintOpen { pair, .. } => *pair < self.compiled.pairs.len(),
                 _ => false,
             };
@@ -534,10 +539,23 @@ impl Session<'_> {
             &self.shown,
         )
         .with_context(|| format!("reading {name} failed"))?;
+        let by = self.divisors[index];
+        let entries = if by > 1 {
+            entries
+                .into_iter()
+                .map(|mut e| {
+                    e.value = e.value.divided_by(by);
+                    e
+                })
+                .collect()
+        } else {
+            entries
+        };
         Ok(MapSnapshot {
             entries,
             failed_updates: self.read_errors(index as u32)?,
             name,
+            divided_by: (by > 1).then_some(by),
         })
     }
 
@@ -685,6 +703,15 @@ fn decode_record(formats: &[CompiledFormat], bytes: &[u8], shown: &shown::Shown)
             Some(Record::Action(TypedStmt::Clear {
                 map: crate::types::MapId(word(4)? as usize),
                 keep,
+                span: Span::new(0, 0),
+            }))
+        }
+        RECORD_NORMALIZE => {
+            let map = crate::types::MapId(word(4)? as usize);
+            let by = u64::from_ne_bytes(bytes.get(header..header + 8)?.try_into().ok()?);
+            (by > 0).then_some(Record::Action(TypedStmt::Normalize {
+                map,
+                by,
                 span: Span::new(0, 0),
             }))
         }
@@ -1254,6 +1281,19 @@ mod tests {
                 Some(Record::Action(TypedStmt::Clear { map, keep, span }))
             );
         }
+        print[0..4].copy_from_slice(&RECORD_NORMALIZE.to_ne_bytes());
+        print[8..16].copy_from_slice(&1024u64.to_ne_bytes());
+        assert_eq!(
+            decode_record(events, &print),
+            Some(Record::Action(TypedStmt::Normalize {
+                map,
+                by: 1024,
+                span
+            }))
+        );
+        // Dividing by 0 is never sent, so it is malformed.
+        print[8..16].copy_from_slice(&0u64.to_ne_bytes());
+        assert_eq!(decode_record(events, &print), None);
         print[0..4].copy_from_slice(&RECORD_PRINT_OPEN.to_ne_bytes());
         assert_eq!(
             decode_record(events, &print[..8]),

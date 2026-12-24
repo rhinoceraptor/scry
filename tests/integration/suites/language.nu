@@ -141,6 +141,22 @@ export def tests []: nothing -> list<record> {
             }
         }}
 
+        {name: "normalize", run: { |ctx|
+            # Three reads of 777 bytes: 2331 in all, so 23 hundreds. dd's
+            # exit has a probe normalize @avg, whose average is 777.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { @bytes = sum(args.count); @avg[1] = avg(args.count); @raw = sum(args.count); }
+            tracepoint:syscalls:sys_enter_exit_group { normalize(@avg, 10); }
+            END { normalize(@bytes, 100); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            let map = { |name| $run.messages | where { |m| $m.type == map and $m.name == $name } | last }
+            expect equal ((do $map "@bytes").entries.0.sum) 23 "@bytes in hundreds"
+            expect equal ((do $map "@bytes").divided_by) 100 "@bytes says what it was divided by"
+            expect equal ((do $map "@avg").entries.0.avg) 77 "@avg in tens"
+            expect equal ((do $map "@raw").entries.0.sum) 2331 "@raw, left alone"
+            expect equal ((do $map "@raw") | get --optional divided_by) null "@raw has no divisor"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'

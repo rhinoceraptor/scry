@@ -609,6 +609,7 @@ again before their end, and the starts the full map couldn't keep:
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map |
 | `zero(@map)` | Sets every value to zero and keeps the keys, so a quiet key still shows. Entries of `avg()`, `stats()`, `min()`, `max()` and histograms then hold nothing, so they aren't shown until they are updated again |
+| `normalize(@map, N)` | From now on, shows the map's values divided by `N`, rounded toward zero, as in `normalize(@bytes, 1024)` for KiB, or a count per second in an `interval:s:5` block with `normalize(@calls, 5)`. The output says what it divided by. Not for histograms. An `avg()` or `stats()` keeps its count of values as it is |
 | `trunc(@map, N)` | Keeps the map's `N` largest entries, the ones `print(@map, N)` shows, and removes the rest. `trunc(@map)` empties it like `clear()` |
 | `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map with no key. For a histogram it removes every bucket of the entry: 66 deletes for `hist()`, and one per bucket for `lhist()`, so it costs more |
 | `exit()` | Stops the run, as Ctrl-C would |
@@ -618,7 +619,7 @@ by creeprs. If the buffer fills, events are lost and the count is printed. A
 run stops after `--max-events` (10,000) events, and each `print()` counts as
 one.
 
-In a kernel probe, `print()`, `clear()`, `zero()` and `trunc()` are sent through the same ring
+In a kernel probe, `print()`, `clear()`, `zero()`, `trunc()` and `normalize()` are sent through the same ring
 buffer, and creeprs does them when it reads it, about every 100ms. So a
 `print()` can show updates made just after it, and a `clear()` empties what
 the map holds by then. Each print reads the whole map, so printing from a
