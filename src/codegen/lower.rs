@@ -19,7 +19,7 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    self, Builtin, MapInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
+    Builtin, MapInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt,
     operation_is_signed,
 };
 
@@ -44,6 +44,21 @@ const MAX_TEMPS: usize = ((STACK_SIZE + TEMPS) / 8 + 1) as usize;
 
 /// `bpf_map_update_elem` flag: create the entry or replace it.
 const BPF_ANY: i32 = 0;
+/// `bpf_ringbuf_output` flag: don't wake up the reader. Userspace polls on a
+/// timer instead, which saves a wakeup per event on a busy host.
+const BPF_RB_NO_WAKEUP: i32 = 1;
+
+/// The ring buffer's size in bytes. Any power of two of at least 64 KiB is a
+/// power-of-two multiple of every page size Linux uses (4, 16 and 64 KiB).
+pub const RING_BUFFER_SIZE: u32 = 256 << 10;
+
+/// Every ring buffer record starts with a `u32` kind and a `u32` format
+/// index, and `printf` arguments follow, laid out as in [`KeyLayout`].
+pub const RECORD_HEADER_SIZE: u32 = 8;
+/// A `printf`, whose format index is in the header.
+pub const RECORD_PRINTF: u32 = 1;
+/// An `exit()`.
+pub const RECORD_EXIT: u32 = 2;
 
 /// The compiled script, plus what userspace needs to read its maps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,8 +66,34 @@ pub struct Compiled {
     pub object: Object,
     /// The script's maps, in the same order as [`TypedScript::maps`].
     pub maps: Vec<CompiledMap>,
-    /// A per-CPU array of failed updates, one `u64` per script map.
+    /// A per-CPU array of error counts: one `u64` per script map for failed
+    /// updates, then one for events lost because the ring buffer was full.
     pub errors: MapId,
+    /// The ring buffer and its formats, if the script sends any events.
+    pub events: Option<Events>,
+}
+
+impl Compiled {
+    /// The index in [`Compiled::errors`] that counts lost events.
+    pub fn lost_events_index(&self) -> u32 {
+        self.maps.len() as u32
+    }
+}
+
+/// The ring buffer that carries `printf` and `exit()` to userspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Events {
+    pub ring: MapId,
+    /// The same order as [`TypedScript::formats`].
+    pub formats: Vec<CompiledFormat>,
+}
+
+/// A `printf` format, and where its arguments sit in a record, after the
+/// header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledFormat {
+    pub text: String,
+    pub args: KeyLayout,
 }
 
 /// One of the script's maps, and how to decode its keys.
@@ -63,7 +104,8 @@ pub struct CompiledMap {
     pub key: KeyLayout,
 }
 
-/// Where each part of a map's key sits in the key bytes.
+/// Where each part of a map's key, or each `printf` argument, sits in its
+/// bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyLayout {
     /// Each key part's type and byte offset.
@@ -138,10 +180,48 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         kind: MapType::PerCpuArray,
         key_size: 4,
         value_size: 8,
-        max_entries: script.maps.len().max(1) as u32,
+        max_entries: script.maps.len() as u32 + 1,
     });
+
+    let sends_events = script
+        .blocks
+        .iter()
+        .flat_map(|b| &b.stmts)
+        .any(|stmt| matches!(stmt, TypedStmt::Printf { .. } | TypedStmt::Exit { .. }));
+    let events = sends_events.then(|| {
+        defs.push(MapDef {
+            name: "events".to_string(),
+            kind: MapType::RingBuf,
+            key_size: 0,
+            value_size: 0,
+            max_entries: RING_BUFFER_SIZE,
+        });
+        Events {
+            ring: MapId(defs.len() - 1),
+            formats: script
+                .formats
+                .iter()
+                .map(|f| CompiledFormat {
+                    text: f.text.clone(),
+                    args: KeyLayout::new(&f.args),
+                })
+                .collect(),
+        }
+    });
+
     let scratch = MapId(defs.len());
-    let scratch_size = maps.iter().map(|m| m.key.size).max().unwrap_or(0).max(8);
+    let largest_record = events
+        .iter()
+        .flat_map(|e| &e.formats)
+        .map(|f| RECORD_HEADER_SIZE + f.args.size)
+        .max()
+        .unwrap_or(RECORD_HEADER_SIZE);
+    let scratch_size = maps
+        .iter()
+        .map(|m| m.key.size)
+        .max()
+        .unwrap_or(0)
+        .max(largest_record);
     defs.push(MapDef {
         name: "scratch".to_string(),
         kind: MapType::PerCpuArray,
@@ -159,6 +239,8 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
                 b: Builder::new(block.span),
                 maps: &maps,
                 errors,
+                lost_events_index: maps.len() as i32,
+                events: events.as_ref(),
                 scratch,
                 temps: 0,
             }
@@ -173,6 +255,7 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         },
         maps,
         errors,
+        events,
     })
 }
 
@@ -180,6 +263,8 @@ struct Lower<'a> {
     b: Builder,
     maps: &'a [CompiledMap],
     errors: MapId,
+    lost_events_index: i32,
+    events: Option<&'a Events>,
     scratch: MapId,
     // Temporary stack slots in use.
     temps: usize,
@@ -190,10 +275,10 @@ impl Lower<'_> {
         let exit = self.b.label();
         self.mov(Reg::R6, Operand::Reg(Reg::R1));
 
-        let uses_scratch = block
-            .stmts
-            .iter()
-            .any(|types::TypedStmt::Count { keys, .. }| !keys.is_empty());
+        let uses_scratch = block.stmts.iter().any(|stmt| match stmt {
+            TypedStmt::Count { keys, .. } => !keys.is_empty(),
+            TypedStmt::Printf { .. } | TypedStmt::Exit { .. } => true,
+        });
         if uses_scratch {
             self.lookup_array(self.scratch, 0);
             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), exit);
@@ -207,8 +292,16 @@ impl Lower<'_> {
 
         let maps = self.maps;
         for stmt in &block.stmts {
-            let types::TypedStmt::Count { map, keys, span } = stmt;
-            self.count(&maps[map.0], keys, *span)?;
+            match stmt {
+                TypedStmt::Count { map, keys, span } => self.count(&maps[map.0], keys, *span)?,
+                TypedStmt::Printf { format, args, span } => self.printf(*format, args, *span)?,
+                TypedStmt::Exit { span } => {
+                    let previous = self.b.set_span(*span);
+                    self.send_record(RECORD_EXIT, 0, RECORD_HEADER_SIZE);
+                    self.b.jump(exit);
+                    self.b.set_span(previous);
+                }
+            }
         }
 
         self.b.set_span(block.span);
@@ -246,39 +339,8 @@ impl Lower<'_> {
             return Ok(());
         }
 
-        // Build the key in scratch, zeroed first so no stale bytes from the
-        // last event end up in it.
-        for off in (0..map.key.size).step_by(8) {
-            self.b.emit(Insn::StoreImm {
-                size: Size::U64,
-                dst: Reg::R7,
-                off: off as i16,
-                imm: 0,
-            });
-        }
-        for (key, &(ty, off)) in keys.iter().zip(&map.key.fields) {
-            let off = off as i16;
-            match ty {
-                Type::Int { .. } => {
-                    self.expr(key)?;
-                    self.b.set_span(span);
-                    self.store_u64(Reg::R7, off, Reg::R0);
-                }
-                Type::Str { len } => {
-                    assert_eq!(
-                        key.kind,
-                        TypedExprKind::Builtin(Builtin::Comm),
-                        "the only string key is comm"
-                    );
-                    self.b.set_span(key.span);
-                    self.mov(Reg::R1, Operand::Reg(Reg::R7));
-                    self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
-                    self.mov(Reg::R2, Operand::Imm(len as i32));
-                    self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentComm));
-                    self.b.set_span(span);
-                }
-            }
-        }
+        self.zero_scratch(map.key.size);
+        self.write_values(0, &map.key, keys, span)?;
 
         let insert = self.b.label();
         self.b.emit(Insn::LoadMap {
@@ -319,6 +381,98 @@ impl Lower<'_> {
 
         self.b.bind(done);
         self.b.set_span(previous);
+        Ok(())
+    }
+
+    // `printf(format, args)`: build a record in scratch and copy it into the
+    // ring buffer.
+    fn printf(&mut self, format: usize, args: &[TypedExpr], span: Span) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(span);
+        let events = self.events.expect("a script with printf has a ring buffer");
+        let layout = &events.formats[format].args;
+        let size = RECORD_HEADER_SIZE + layout.size;
+        self.zero_scratch(size);
+        self.write_values(RECORD_HEADER_SIZE as i16, layout, args, span)?;
+        self.send_record(RECORD_PRINTF, format as i32, size);
+        self.b.set_span(previous);
+        Ok(())
+    }
+
+    // Writes the record header into scratch and sends the first `size` bytes
+    // of scratch to the ring buffer. If the buffer is full, the event is
+    // counted as lost.
+    fn send_record(&mut self, kind: u32, format: i32, size: u32) {
+        let events = self
+            .events
+            .expect("a script that sends records has a ring buffer");
+        for (off, imm) in [(0, kind as i32), (4, format)] {
+            self.b.emit(Insn::StoreImm {
+                size: Size::U32,
+                dst: Reg::R7,
+                off,
+                imm,
+            });
+        }
+        let done = self.b.label();
+        self.b.emit(Insn::LoadMap {
+            dst: Reg::R1,
+            map: events.ring,
+        });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.mov(Reg::R3, Operand::Imm(size as i32));
+        self.mov(Reg::R4, Operand::Imm(BPF_RB_NO_WAKEUP));
+        self.b.emit(Insn::Call(BpfHelperFunction::RingbufOutput));
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+        self.lookup_array(self.errors, self.lost_events_index);
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+        self.increment_r0();
+        self.b.bind(done);
+    }
+
+    // Zeroes the first `size` bytes of scratch, a multiple of 8, so no stale
+    // bytes from the last event end up in a key or record.
+    fn zero_scratch(&mut self, size: u32) {
+        for off in (0..size).step_by(8) {
+            self.b.emit(Insn::StoreImm {
+                size: Size::U64,
+                dst: Reg::R7,
+                off: off as i16,
+                imm: 0,
+            });
+        }
+    }
+
+    // Evaluates `values` into scratch at `base` plus each field's offset.
+    fn write_values(
+        &mut self,
+        base: i16,
+        layout: &KeyLayout,
+        values: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        for (value, &(ty, off)) in values.iter().zip(&layout.fields) {
+            let off = base + off as i16;
+            match ty {
+                Type::Int { .. } => {
+                    self.expr(value)?;
+                    self.b.set_span(span);
+                    self.store_u64(Reg::R7, off, Reg::R0);
+                }
+                Type::Str { len } => {
+                    assert_eq!(
+                        value.kind,
+                        TypedExprKind::Builtin(Builtin::Comm),
+                        "the only string value is comm"
+                    );
+                    self.b.set_span(value.span);
+                    self.mov(Reg::R1, Operand::Reg(Reg::R7));
+                    self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
+                    self.mov(Reg::R2, Operand::Imm(len as i32));
+                    self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentComm));
+                    self.b.set_span(span);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -562,6 +716,7 @@ mod tests {
     use super::*;
     use crate::syntax::parser::parse;
     use crate::syntax::span::Source;
+    use crate::types;
     use crate::types::target::{Lookup, Target};
 
     struct EveryTracepoint;
@@ -678,7 +833,7 @@ mod tests {
                 ("m0", MapType::PerCpuHash, 16, 8, DEFAULT_MAP_ENTRIES),
                 ("m1", MapType::PerCpuHash, 32, 8, DEFAULT_MAP_ENTRIES),
                 ("m2", MapType::PerCpuArray, 4, 8, 1),
-                ("errors", MapType::PerCpuArray, 4, 8, 3),
+                ("errors", MapType::PerCpuArray, 4, 8, 4),
                 ("scratch", MapType::PerCpuArray, 4, 32, 1),
             ]
         );
@@ -796,6 +951,73 @@ mod tests {
         let text = listing(&compile_ok("tracepoint:a:b /pid % -2/ { }").object.programs[0]);
         assert_eq!(text.matches("r2 ^= 1").count(), 1, "{text}");
         assert!(text.contains("r1 %= r0"), "{text}");
+    }
+
+    #[test]
+    fn sends_printf_and_exit_through_the_ring_buffer() {
+        let compiled =
+            compile_ok(r#"tracepoint:a:b { printf("%d %s\n", pid, comm); exit(); @x = count(); }"#);
+        let events = compiled.events.as_ref().expect("a ring buffer");
+        assert_eq!(compiled.object.maps[events.ring.0].kind, MapType::RingBuf);
+        assert_eq!(
+            compiled.object.maps[events.ring.0].max_entries,
+            RING_BUFFER_SIZE
+        );
+        assert_eq!(events.formats[0].text, "%d %s\n");
+        assert_eq!(events.formats[0].args.size, 24);
+        let text = listing(&compiled.object.programs[0]);
+        let body: Vec<&str> = text
+            .lines()
+            .map(|line| line.split_once(": ").unwrap().1)
+            .collect();
+        // The record: zeroed, pid at 8, comm at 16, then the header.
+        let start = body
+            .iter()
+            .position(|l| *l == "*(u64 *)(r7 + 0) = 0")
+            .unwrap();
+        assert_eq!(
+            body[start..start + 20],
+            [
+                "*(u64 *)(r7 + 0) = 0",
+                "*(u64 *)(r7 + 8) = 0",
+                "*(u64 *)(r7 + 16) = 0",
+                "*(u64 *)(r7 + 24) = 0",
+                "call bpf_get_current_pid_tgid",
+                "r0 >>= 32",
+                "*(u64 *)(r7 + 8) = r0",
+                "r1 = r7",
+                "r1 += 16",
+                "r2 = 16",
+                "call bpf_get_current_comm",
+                "*(u32 *)(r7 + 0) = 1",
+                "*(u32 *)(r7 + 4) = 0",
+                "r1 = map#2 ll",
+                "r2 = r7",
+                "r3 = 32",
+                "r4 = 1",
+                "call bpf_ringbuf_output",
+                "if r0 == 0 goto +10",
+                "*(u32 *)(r10 - 8) = 1",
+            ],
+            "{text}"
+        );
+        // exit() sends a header-only record, then skips the rest of the block.
+        assert_eq!(text.matches("call bpf_ringbuf_output").count(), 2, "{text}");
+        assert!(text.contains("*(u32 *)(r7 + 0) = 2"), "{text}");
+        assert!(text.contains("r3 = 8"), "{text}");
+    }
+
+    #[test]
+    fn has_no_ring_buffer_without_events() {
+        let compiled = compile_ok("tracepoint:a:b { @x = count(); }");
+        assert!(compiled.events.is_none());
+        assert!(
+            compiled
+                .object
+                .maps
+                .iter()
+                .all(|m| m.kind != MapType::RingBuf)
+        );
     }
 
     #[test]

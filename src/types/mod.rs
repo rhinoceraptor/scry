@@ -7,6 +7,7 @@
 
 pub mod target;
 
+use crate::format;
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::{Source, Span};
@@ -18,7 +19,20 @@ pub struct TypedScript {
     pub blocks: Vec<TypedBlock>,
     /// Every map the script uses. [`MapId`] indexes into this.
     pub maps: Vec<MapInfo>,
+    /// Every `printf` format. [`TypedStmt::Printf`] indexes into this.
+    pub formats: Vec<FormatInfo>,
 }
+
+/// A `printf` format and the types of its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatInfo {
+    /// The format string as written, after escapes.
+    pub text: String,
+    pub args: Vec<Type>,
+}
+
+/// The most arguments one `printf` can take.
+pub const MAX_PRINTF_ARGS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedBlock {
@@ -127,6 +141,16 @@ pub enum TypedStmt {
         keys: Vec<TypedExpr>,
         span: Span,
     },
+    /// `printf("format", args...)`. `format` indexes
+    /// [`TypedScript::formats`].
+    Printf {
+        format: usize,
+        args: Vec<TypedExpr>,
+        span: Span,
+    },
+    /// `exit()`: stop the run once userspace sees this, and skip the rest of
+    /// the block.
+    Exit { span: Span },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,9 +200,7 @@ const BUILTINS: [(&str, Builtin, Type); 3] = [
 const LATER_BUILTINS: [&str; 10] = [
     "uid", "gid", "nsecs", "cpu", "args", "retval", "probe", "func", "kstack", "ustack",
 ];
-const LATER_FUNCTIONS: [&str; 8] = [
-    "printf", "sum", "min", "max", "avg", "hist", "str", "delete",
-];
+const LATER_FUNCTIONS: [&str; 7] = ["sum", "min", "max", "avg", "hist", "str", "delete"];
 const LATER_PROBES: [&str; 7] = [
     "BEGIN",
     "END",
@@ -208,6 +230,7 @@ pub fn check(
         source,
         target,
         maps: Vec::new(),
+        formats: Vec::new(),
         warnings: Vec::new(),
     };
     let blocks = script
@@ -219,6 +242,7 @@ pub fn check(
         script: TypedScript {
             blocks,
             maps: checker.maps,
+            formats: checker.formats,
         },
         warnings: checker.warnings,
     })
@@ -228,6 +252,7 @@ struct Checker<'a> {
     source: &'a Source,
     target: &'a dyn Target,
     maps: Vec<MapInfo>,
+    formats: Vec<FormatInfo>,
     warnings: Vec<Diagnostic>,
 }
 
@@ -326,7 +351,21 @@ impl Checker<'_> {
         let (target, op, value) = match &stmt.kind {
             StmtKind::Assign { target, op, value } => (target, op, value),
             StmtKind::Expr(expr) => {
-                if let ExprKind::Call { name, .. } = &expr.kind {
+                if let ExprKind::Call { name, args } = &expr.kind {
+                    match name.as_str() {
+                        "printf" => return self.printf(args, stmt.span),
+                        "exit" => {
+                            if let Some(arg) = args.first() {
+                                return Err(Diagnostic::new(
+                                    Code::WrongArgCount,
+                                    arg.span.to(args[args.len() - 1].span),
+                                    "`exit()` takes no arguments",
+                                ));
+                            }
+                            return Ok(TypedStmt::Exit { span: stmt.span });
+                        }
+                        _ => {}
+                    }
                     if name == "count" {
                         return Err(count_outside_assignment(expr.span));
                     }
@@ -340,7 +379,7 @@ impl Checker<'_> {
                 return Err(Diagnostic::new(
                     Code::Unsupported,
                     stmt.span,
-                    "only map assignments such as `@[comm] = count()` are supported so far",
+                    "this statement does nothing: use it in a map key, a predicate or `printf`",
                 ));
             }
         };
@@ -391,6 +430,81 @@ impl Checker<'_> {
             map,
             keys,
             span: stmt.span,
+        })
+    }
+
+    // `printf("format", args...)`: the format must be a string literal, and
+    // each argument must suit its conversion.
+    fn printf(&mut self, args: &[ast::Expr], span: Span) -> Result<TypedStmt, Diagnostic> {
+        let Some((first, rest)) = args.split_first() else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`printf()` needs a format string",
+            ));
+        };
+        let ExprKind::Str(text) = &first.kind else {
+            return Err(Diagnostic::new(
+                Code::InvalidFormat,
+                first.span,
+                "the format must be a string literal, such as \"%d\\n\"",
+            ));
+        };
+        let parsed = format::parse(text)
+            .map_err(|err| Diagnostic::new(Code::InvalidFormat, first.span, err.message))?;
+        let conversions: Vec<_> = parsed.conversions().collect();
+        if conversions.len() != rest.len() {
+            let range = rest
+                .first()
+                .map_or(first.span, |a| a.span.to(rest[rest.len() - 1].span));
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                range,
+                format!(
+                    "the format has {} conversion{}, but {} argument{} follow{}",
+                    conversions.len(),
+                    if conversions.len() == 1 { "" } else { "s" },
+                    rest.len(),
+                    if rest.len() == 1 { "" } else { "s" },
+                    if rest.len() == 1 { "s" } else { "" },
+                ),
+            ));
+        }
+        if rest.len() > MAX_PRINTF_ARGS {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                format!("`printf()` takes at most {MAX_PRINTF_ARGS} arguments after the format"),
+            ));
+        }
+        let mut typed = Vec::new();
+        for (arg, conversion) in rest.iter().zip(conversions) {
+            let arg = self.expr(arg)?;
+            if conversion.kind.takes_string() != matches!(arg.ty, Type::Str { .. }) {
+                let wanted = if conversion.kind.takes_string() {
+                    "a string"
+                } else {
+                    "an integer"
+                };
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    arg.span,
+                    format!(
+                        "this conversion needs {wanted}, but this is {}",
+                        arg.ty.describe()
+                    ),
+                ));
+            }
+            typed.push(arg);
+        }
+        self.formats.push(FormatInfo {
+            text: text.clone(),
+            args: typed.iter().map(|a| a.ty).collect(),
+        });
+        Ok(TypedStmt::Printf {
+            format: self.formats.len() - 1,
+            args: typed,
+            span,
         })
     }
 
@@ -718,7 +832,9 @@ mod tests {
         let names: Vec<_> = script.maps.iter().map(MapInfo::display_name).collect();
         assert_eq!(names, ["@a", "@b"]);
         assert_eq!(script.maps[1].key, []);
-        let TypedStmt::Count { map, .. } = &script.blocks[1].stmts[0];
+        let TypedStmt::Count { map, .. } = &script.blocks[1].stmts[0] else {
+            panic!()
+        };
         assert_eq!(*map, MapId(0));
     }
 
@@ -859,6 +975,70 @@ mod tests {
     }
 
     #[test]
+    fn checks_printf_formats_and_arguments() {
+        let script = check_ok(&format!(
+            "{SYS_ENTER} {{ printf(\"%s %d\\n\", comm, pid); printf(\"hi\"); exit(); }}"
+        ));
+        assert_eq!(
+            script.formats,
+            [
+                FormatInfo {
+                    text: "%s %d\n".to_string(),
+                    args: vec![Type::Str { len: COMM_LEN }, Type::U64],
+                },
+                FormatInfo {
+                    text: "hi".to_string(),
+                    args: vec![],
+                },
+            ]
+        );
+        assert!(matches!(script.blocks[0].stmts[2], TypedStmt::Exit { .. }));
+        for (body, code, message) in [
+            ("printf()", Code::WrongArgCount, "needs a format string"),
+            (
+                "printf(pid)",
+                Code::InvalidFormat,
+                "must be a string literal",
+            ),
+            (
+                "printf(\"%q\")",
+                Code::InvalidFormat,
+                "unknown conversion `%q`",
+            ),
+            (
+                "printf(\"%d %d\", pid)",
+                Code::WrongArgCount,
+                "the format has 2 conversions, but 1 argument follows",
+            ),
+            (
+                "printf(\"x\", pid, tid)",
+                Code::WrongArgCount,
+                "the format has 0 conversions, but 2 arguments follow",
+            ),
+            (
+                "printf(\"%d\", comm)",
+                Code::TypeMismatch,
+                "needs an integer",
+            ),
+            ("printf(\"%s\", pid)", Code::TypeMismatch, "needs a string"),
+            (
+                "exit(1)",
+                Code::WrongArgCount,
+                "`exit()` takes no arguments",
+            ),
+            ("pid", Code::Unsupported, "this statement does nothing"),
+        ] {
+            let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+            assert_eq!(err.code, code, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+        let many = vec!["pid"; MAX_PRINTF_ARGS + 1].join(", ");
+        let format = "%d".repeat(MAX_PRINTF_ARGS + 1);
+        let err = check_err(&format!("{SYS_ENTER} {{ printf(\"{format}\", {many}); }}"));
+        assert!(err.message.contains("at most 16"), "{}", err.message);
+    }
+
+    #[test]
     fn tells_unknown_names_from_later_features() {
         for (body, code, message) in [
             ("@[foo] = count()", Code::UnknownName, "unknown name `foo`"),
@@ -877,11 +1057,7 @@ mod tests {
                 Code::Unsupported,
                 "`hist()` isn't supported yet",
             ),
-            (
-                "printf(\"hi\")",
-                Code::Unsupported,
-                "`printf()` isn't supported yet",
-            ),
+            ("str(1)", Code::Unsupported, "`str()` isn't supported yet"),
             (
                 "$x = count()",
                 Code::Unsupported,

@@ -33,6 +33,7 @@ pub enum Code {
     ProgramTooLarge,
     ExpressionTooComplex,
     MapKeyTooLarge,
+    InvalidFormat,
     VerifierRejected,
 }
 
@@ -64,6 +65,7 @@ impl Code {
             Code::ProgramTooLarge => "program-too-large",
             Code::ExpressionTooComplex => "expression-too-complex",
             Code::MapKeyTooLarge => "map-key-too-large",
+            Code::InvalidFormat => "invalid-format",
             Code::VerifierRejected => "verifier-rejected",
         }
     }

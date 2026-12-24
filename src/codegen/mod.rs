@@ -46,6 +46,10 @@ impl Object {
                         entries * (64 + key + per_cpu) + entries.next_power_of_two() * 16
                     }
                     MapType::PerCpuArray => entries * per_cpu,
+                    // The data pages, plus a page each for the consumer and
+                    // producer positions (counted as 64 KiB, the largest
+                    // page size, to err high).
+                    MapType::RingBuf => entries + 2 * (64 << 10),
                 }
             })
             .sum()
@@ -69,6 +73,9 @@ pub struct MapDef {
 pub enum MapType {
     PerCpuHash,
     PerCpuArray,
+    /// A ring buffer shared by all CPUs. `max_entries` is its size in bytes,
+    /// and the key and value sizes are 0.
+    RingBuf,
 }
 
 impl MapType {
@@ -77,6 +84,7 @@ impl MapType {
         match self {
             MapType::PerCpuHash => 5,
             MapType::PerCpuArray => 6,
+            MapType::RingBuf => 27,
         }
     }
 }

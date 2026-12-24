@@ -53,6 +53,7 @@ pub enum BpfHelperFunction {
     MapDeleteElem = 3,
     GetCurrentPidTgid = 14,
     GetCurrentComm = 16,
+    RingbufOutput = 130,
 }
 
 impl BpfHelperFunction {
@@ -64,6 +65,7 @@ impl BpfHelperFunction {
             BpfHelperFunction::MapDeleteElem => "bpf_map_delete_elem",
             BpfHelperFunction::GetCurrentPidTgid => "bpf_get_current_pid_tgid",
             BpfHelperFunction::GetCurrentComm => "bpf_get_current_comm",
+            BpfHelperFunction::RingbufOutput => "bpf_ringbuf_output",
         }
     }
 }
@@ -703,6 +705,7 @@ mod tests {
         let call = |helper| encoded(Insn::Call(helper))[4];
         assert_eq!(call(BpfHelperFunction::GetCurrentPidTgid), 14);
         assert_eq!(call(BpfHelperFunction::GetCurrentComm), 16);
+        assert_eq!(call(BpfHelperFunction::RingbufOutput), 130);
     }
 
     #[test]

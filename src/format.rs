@@ -1,0 +1,366 @@
+//! `printf` format strings: parsing, and formatting values with them.
+//!
+//! The type checker parses a script's formats to check its arguments, and
+//! `output` parses them again to format the values the kernel sends. Both go
+//! through [`parse`], so they can't disagree about what a format means.
+//!
+//! The syntax is a subset of C's: `%[flags][width][.precision][length]conv`,
+//! with the flags `-`, `0`, `+`, space and `#`, and the conversions `d`, `i`,
+//! `u`, `x`, `X`, `o`, `s` and `c`, plus `%%`. Every integer is 64 bits, so the
+//! length modifiers `l`, `ll`, `z`, `h` and `hh` are accepted and ignored.
+
+use crate::output::escape;
+use crate::protocol::Value;
+
+/// The widest field and the longest precision allowed, which bounds how much
+/// text one conversion can produce.
+pub const MAX_WIDTH: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Format {
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Segment {
+    /// Text copied as is, with `%%` already turned into `%`.
+    Text(String),
+    Conversion(Conversion),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Conversion {
+    /// `-`: pad on the right instead of the left.
+    pub left: bool,
+    /// `0`: pad numbers with zeros.
+    pub zero: bool,
+    /// `+`: show a `+` on non-negative signed numbers.
+    pub plus: bool,
+    /// ` `: show a space on non-negative signed numbers.
+    pub space: bool,
+    /// `#`: prefix hex with `0x` and octal with `0`.
+    pub alternate: bool,
+    pub width: usize,
+    /// The most bytes of a string to print.
+    pub precision: Option<usize>,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    /// `%d` and `%i`
+    #[default]
+    Signed,
+    /// `%u`
+    Unsigned,
+    /// `%x`, or `%X` when `upper`
+    Hex { upper: bool },
+    /// `%o`
+    Octal,
+    /// `%s`
+    Str,
+    /// `%c`, an integer printed as one byte
+    Char,
+}
+
+impl Kind {
+    /// Whether the argument must be a string rather than an integer.
+    pub fn takes_string(self) -> bool {
+        self == Kind::Str
+    }
+}
+
+impl Format {
+    /// The conversions, in order: one per argument.
+    pub fn conversions(&self) -> impl Iterator<Item = &Conversion> {
+        self.segments.iter().filter_map(|segment| match segment {
+            Segment::Conversion(c) => Some(c),
+            Segment::Text(_) => None,
+        })
+    }
+
+    /// Formats `args` with this format. Strings are escaped, so traced
+    /// values can't put control characters in the output. An argument of the
+    /// wrong kind, or a missing one, prints as `?`: the type checker rules
+    /// both out, so that would only come from a confused peer.
+    pub fn render(&self, args: &[Value]) -> String {
+        let mut out = String::new();
+        let mut args = args.iter();
+        for segment in &self.segments {
+            match segment {
+                Segment::Text(text) => out.push_str(text),
+                Segment::Conversion(conversion) => match args.next() {
+                    Some(value) => conversion.render(value, &mut out),
+                    None => out.push('?'),
+                },
+            }
+        }
+        out
+    }
+}
+
+impl Conversion {
+    fn render(&self, value: &Value, out: &mut String) {
+        // C reinterprets the bits when the signedness differs, and so do we.
+        let bits = match value {
+            Value::Int(n) => *n as u64,
+            Value::Uint(n) => *n,
+            Value::Str(bytes) if self.kind == Kind::Str => {
+                let shown = match self.precision {
+                    Some(max) => &bytes[..bytes.len().min(max)],
+                    None => bytes,
+                };
+                return self.pad("", &escape(shown), false, out);
+            }
+            Value::Str(_) => return out.push('?'),
+        };
+        let (sign, digits) = match self.kind {
+            Kind::Signed => {
+                let n = bits as i64;
+                let sign = if n < 0 {
+                    "-"
+                } else if self.plus {
+                    "+"
+                } else if self.space {
+                    " "
+                } else {
+                    ""
+                };
+                (sign, n.unsigned_abs().to_string())
+            }
+            Kind::Unsigned => ("", bits.to_string()),
+            Kind::Hex { upper } => {
+                let prefix = if self.alternate && bits != 0 {
+                    if upper { "0X" } else { "0x" }
+                } else {
+                    ""
+                };
+                let digits = if upper {
+                    format!("{bits:X}")
+                } else {
+                    format!("{bits:x}")
+                };
+                (prefix, digits)
+            }
+            Kind::Octal => {
+                let prefix = if self.alternate && bits != 0 { "0" } else { "" };
+                (prefix, format!("{bits:o}"))
+            }
+            Kind::Char => return self.pad("", &escape(&[bits as u8]), false, out),
+            Kind::Str => return out.push('?'),
+        };
+        self.pad(sign, &digits, self.zero, out);
+    }
+
+    // Writes `prefix` and `body`, padded to the width. Zero padding goes
+    // between the two, so a sign stays in front.
+    fn pad(&self, prefix: &str, body: &str, zero: bool, out: &mut String) {
+        let len = prefix.chars().count() + body.chars().count();
+        let fill = self.width.saturating_sub(len);
+        if self.left {
+            out.push_str(prefix);
+            out.push_str(body);
+            out.extend(std::iter::repeat_n(' ', fill));
+        } else if zero {
+            out.push_str(prefix);
+            out.extend(std::iter::repeat_n('0', fill));
+            out.push_str(body);
+        } else {
+            out.extend(std::iter::repeat_n(' ', fill));
+            out.push_str(prefix);
+            out.push_str(body);
+        }
+    }
+}
+
+/// A problem with a format string. `offset` is the byte offset of the `%`
+/// that starts the bad conversion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatError {
+    pub offset: usize,
+    pub message: String,
+}
+
+pub fn parse(text: &str) -> Result<Format, FormatError> {
+    let mut segments = Vec::new();
+    let mut literal = String::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if c != '%' {
+            literal.push(c);
+            continue;
+        }
+        let error = |message: String| FormatError {
+            offset: start,
+            message,
+        };
+        let mut conversion = Conversion::default();
+        // Flags.
+        while let Some(&(_, c)) = chars.peek() {
+            match c {
+                '-' => conversion.left = true,
+                '0' => conversion.zero = true,
+                '+' => conversion.plus = true,
+                ' ' => conversion.space = true,
+                '#' => conversion.alternate = true,
+                _ => break,
+            }
+            chars.next();
+        }
+        let number = |chars: &mut std::iter::Peekable<std::str::CharIndices>| {
+            let mut value: Option<usize> = None;
+            while let Some(&(_, c @ '0'..='9')) = chars.peek() {
+                let digit = c as usize - '0' as usize;
+                value = Some(value.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+                chars.next();
+            }
+            value
+        };
+        conversion.width = number(&mut chars).unwrap_or(0);
+        if chars.peek().map(|&(_, c)| c) == Some('.') {
+            chars.next();
+            conversion.precision = Some(number(&mut chars).unwrap_or(0));
+        }
+        if conversion.width > MAX_WIDTH || conversion.precision.unwrap_or(0) > MAX_WIDTH {
+            return Err(error(format!(
+                "widths and precisions can be at most {MAX_WIDTH}"
+            )));
+        }
+        if chars.peek().map(|&(_, c)| c) == Some('*') {
+            return Err(error(
+                "`*` widths aren't supported: write the width in the format".to_string(),
+            ));
+        }
+        // Length modifiers mean nothing when every integer is 64 bits.
+        while let Some(&(_, 'l' | 'h' | 'z')) = chars.peek() {
+            chars.next();
+        }
+        let Some((_, c)) = chars.next() else {
+            return Err(error(
+                "the format ends in the middle of a conversion".to_string(),
+            ));
+        };
+        conversion.kind = match c {
+            '%' if conversion == Conversion::default() => {
+                literal.push('%');
+                continue;
+            }
+            'd' | 'i' => Kind::Signed,
+            'u' => Kind::Unsigned,
+            'x' => Kind::Hex { upper: false },
+            'X' => Kind::Hex { upper: true },
+            'o' => Kind::Octal,
+            's' => Kind::Str,
+            'c' => Kind::Char,
+            other => {
+                return Err(error(format!(
+                    "unknown conversion `%{}`: use %d, %u, %x, %o, %s, %c or %%",
+                    other.escape_debug()
+                )));
+            }
+        };
+        if !literal.is_empty() {
+            segments.push(Segment::Text(std::mem::take(&mut literal)));
+        }
+        segments.push(Segment::Conversion(conversion));
+    }
+    if !literal.is_empty() {
+        segments.push(Segment::Text(literal));
+    }
+    Ok(Format { segments })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(format: &str, args: &[Value]) -> String {
+        parse(format).unwrap().render(args)
+    }
+
+    #[test]
+    fn splits_text_and_conversions() {
+        let format = parse("pid %d: %s%%\n").unwrap();
+        assert_eq!(format.segments.len(), 5);
+        assert_eq!(format.segments[0], Segment::Text("pid ".to_string()));
+        assert_eq!(format.segments[4], Segment::Text("%\n".to_string()));
+        let kinds: Vec<Kind> = format.conversions().map(|c| c.kind).collect();
+        assert_eq!(kinds, [Kind::Signed, Kind::Str]);
+    }
+
+    #[test]
+    fn formats_integers_like_c() {
+        let int = |n| [Value::Int(n)];
+        assert_eq!(render("%d", &int(-42)), "-42");
+        assert_eq!(
+            render(
+                "%5d|%-5d|%05d",
+                &[Value::Int(-42), Value::Int(7), Value::Int(-42)]
+            ),
+            "  -42|7    |-0042"
+        );
+        assert_eq!(render("%+d % d", &[Value::Int(3), Value::Int(3)]), "+3  3");
+        assert_eq!(render("%u", &int(-1)), "18446744073709551615");
+        assert_eq!(render("%d", &[Value::Uint(u64::MAX)]), "-1");
+        assert_eq!(
+            render(
+                "%x %X %#x %#o %o",
+                &[
+                    Value::Int(255),
+                    Value::Int(255),
+                    Value::Int(255),
+                    Value::Int(8),
+                    Value::Int(0)
+                ]
+            ),
+            "ff FF 0xff 010 0"
+        );
+        assert_eq!(
+            render(
+                "%lu %lld %zu %hhd",
+                &[Value::Uint(1), Value::Int(2), Value::Uint(3), Value::Int(4)]
+            ),
+            "1 2 3 4"
+        );
+        assert_eq!(render("%d", &int(i64::MIN)), "-9223372036854775808");
+    }
+
+    #[test]
+    fn formats_strings_and_chars_safely() {
+        let bash = Value::Str(b"bash".to_vec());
+        assert_eq!(
+            render(
+                "[%s] [%6s] [%-6s] [%.2s]",
+                &[bash.clone(), bash.clone(), bash.clone(), bash]
+            ),
+            "[bash] [  bash] [bash  ] [ba]"
+        );
+        assert_eq!(render("%s", &[Value::Str(b"\x1b[2J".to_vec())]), "\\x1b[2J");
+        assert_eq!(render("%c%c", &[Value::Int(65), Value::Int(7)]), "A\\x07");
+    }
+
+    #[test]
+    fn marks_mismatched_or_missing_arguments() {
+        assert_eq!(
+            render("%s %d %d", &[Value::Int(1), Value::Str(b"x".to_vec())]),
+            "? ? ?"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_formats() {
+        for (format, offset, message) in [
+            ("abc %q", 4, "unknown conversion `%q`"),
+            ("%", 0, "ends in the middle"),
+            ("x %5", 2, "ends in the middle"),
+            ("%*d", 0, "`*` widths"),
+            ("%300d", 0, "at most 256"),
+            ("%.999s", 0, "at most 256"),
+            ("%-%", 0, "unknown conversion `%%`"),
+        ] {
+            let err = parse(format).unwrap_err();
+            assert_eq!(err.offset, offset, "{format}");
+            assert!(err.message.contains(message), "{format}: {}", err.message);
+        }
+    }
+}
