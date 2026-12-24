@@ -41,6 +41,9 @@ pub const DEFAULT_MAX_PROBES: u32 = 100;
 /// How often the ring buffer is read. The kernel side doesn't wake us for
 /// each event, so this bounds how late output appears.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often a run with user stacks reads the memory maps of processes it
+/// hasn't seen, so it can name their frames after they exit.
+const PROCESS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long to wait for a signal at a time when nothing else is due.
 const IDLE_WAIT: Duration = Duration::from_secs(3600);
@@ -127,6 +130,9 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         .iter()
         .map(|interval| started + interval.period)
         .collect();
+    // When to next look for processes with user stacks, to read their
+    // memory maps before they exit.
+    let mut next_process_scan = started + PROCESS_SCAN_INTERVAL;
     let begin = session.run_userspace(&compiled.begin, emit)?;
     let reason = match begin {
         Some(reason) => reason,
@@ -144,6 +150,9 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
             if ring.is_some() {
                 wait = wait.min(POLL_INTERVAL);
             }
+            if session.watches_processes() {
+                wait = wait.min(next_process_scan.saturating_duration_since(now));
+            }
             if let Some(next) = next_runs.iter().min() {
                 wait = wait.min(next.saturating_duration_since(now));
             }
@@ -156,6 +165,10 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
                 && let Some(reason) = session.drain(ring, emit)
             {
                 break reason;
+            }
+            if session.watches_processes() && Instant::now() >= next_process_scan {
+                session.remember_processes();
+                next_process_scan = Instant::now() + PROCESS_SCAN_INTERVAL;
             }
             // Run the intervals that are due, in script order. Runs missed
             // while we were busy are skipped rather than run back to back.
@@ -337,6 +350,46 @@ impl Session<'_> {
             failed_updates: self.read_errors(index as u32)?,
             name,
         })
+    }
+
+    // Whether some map's keys hold user stacks, whose processes are worth
+    // remembering while they run.
+    fn watches_processes(&self) -> bool {
+        self.stacks.is_some()
+            && self.compiled.maps.iter().any(|m| {
+                m.key
+                    .fields
+                    .iter()
+                    .any(|(t, _)| *t == Type::Stack { user: true })
+            })
+    }
+
+    // Reads the memory maps of processes with user stacks in the maps, so
+    // their frames can be named even if they exit before the run ends.
+    // Failures only mean a stack shows addresses, so they are ignored.
+    fn remember_processes(&self) {
+        let Some(stacks) = &self.stacks else { return };
+        for (compiled_map, map) in self.compiled.maps.iter().zip(&self.maps) {
+            let offsets: Vec<usize> = compiled_map
+                .key
+                .fields
+                .iter()
+                .filter(|(t, _)| *t == Type::Stack { user: true })
+                .map(|(_, off)| *off as usize + 8)
+                .collect();
+            if offsets.is_empty() {
+                continue;
+            }
+            let Ok(keys) = maps::read_keys(compiled_map, map) else {
+                continue;
+            };
+            for key in keys {
+                for &off in &offsets {
+                    let pid = u32::from_le_bytes(key[off..off + 4].try_into().unwrap());
+                    stacks.remember(pid);
+                }
+            }
+        }
     }
 
     // Removes every entry of a map, and zeroes its count of failed updates.
@@ -1678,6 +1731,65 @@ mod tests {
             );
             assert!(user[0].ends_with(&format!("({exe})")), "{user:?}");
         }
+    }
+
+    // Not a test by itself: `names_stacks_of_processes_that_exit` runs it
+    // in a child process, which calls the uprobe target and then lives a
+    // little longer than one scan for processes.
+    #[test]
+    #[ignore]
+    fn exiting_process_helper() {
+        if std::env::var_os("CREEPRS_EXITING_CHILD").is_none() {
+            return;
+        }
+        let target: extern "C" fn(u64, *const u8) -> u64 =
+            std::hint::black_box(creeprs_uprobe_target);
+        target(7, c"child".as_ptr().cast());
+        thread::sleep(PROCESS_SCAN_INTERVAL + Duration::from_millis(500));
+    }
+
+    // Needs root. A process whose user stack was recorded, and that exits
+    // before the run ends, still gets its frames named, from the memory map
+    // read while it ran.
+    #[test]
+    #[ignore]
+    fn names_stacks_of_processes_that_exit() {
+        let exe = std::env::current_exe().unwrap();
+        let path = exe.to_str().unwrap();
+        let compiled = compile_with(
+            &format!(
+                "uprobe:{path}:creeprs_uprobe_target /args.arg0 == 7/ {{ @[ustack] = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let child = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "runtime::tests::exiting_process_helper",
+                ])
+                .env("CREEPRS_EXITING_CHILD", "1")
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        });
+        let mut messages = Vec::new();
+        let run_for = PROCESS_SCAN_INTERVAL * 3;
+        run(&compiled, &limits(run_for), &mut |m| messages.push(m))
+            .unwrap_or_else(|err| panic!("{err:#}"));
+        child.join().unwrap();
+        let maps = snapshots(&messages);
+        let [Value::Stack { frames, lost: None }] = &maps[0].entries[0].key[..] else {
+            panic!("{messages:?}")
+        };
+        assert!(
+            frames[0].starts_with("creeprs_uprobe_target+0x0 ("),
+            "{frames:?}"
+        );
     }
 
     // What the uprobe test traces, in this test binary.

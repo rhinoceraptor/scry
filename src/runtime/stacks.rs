@@ -20,12 +20,17 @@ use crate::symbols::SymbolTable;
 /// bound memory.
 const MAX_CACHED: usize = 256;
 
+/// The most processes whose memory maps are read while the run goes on.
+const MAX_REMEMBERED: usize = 1024;
+
 /// Names stack frames, keeping what it reads for the next stack.
 pub struct Stacks {
     /// Each stack's frames, under the hash the program gave them.
     map: BpfHashMap<MapData, u64, [u64; MAX_STACK_DEPTH as usize]>,
     kernel: RefCell<Option<KernelSymbols>>,
     processes: RefCell<HashMap<u32, Option<Vec<Mapping>>>>,
+    // Memory maps read while processes were running, which outlive them.
+    remembered: RefCell<HashMap<u32, Vec<Mapping>>>,
     files: RefCell<HashMap<PathBuf, Option<SymbolTable>>>,
 }
 
@@ -35,6 +40,7 @@ impl Stacks {
             map,
             kernel: RefCell::new(None),
             processes: RefCell::new(HashMap::new()),
+            remembered: RefCell::new(HashMap::new()),
             files: RefCell::new(HashMap::new()),
         }
     }
@@ -64,12 +70,26 @@ impl Stacks {
         Value::Stack { frames, lost: None }
     }
 
+    /// Reads the memory map of process `pid` now, if it hasn't been, so
+    /// its stacks can be named after it exits.
+    pub fn remember(&self, pid: u32) {
+        let mut remembered = self.remembered.borrow_mut();
+        if remembered.len() < MAX_REMEMBERED
+            && !remembered.contains_key(&pid)
+            && let Some(mappings) = read_mappings(pid)
+        {
+            remembered.insert(pid, mappings);
+        }
+    }
+
     fn user_frame(&self, pid: u32, ip: u64) -> String {
         let mut processes = self.processes.borrow_mut();
         if processes.len() >= MAX_CACHED && !processes.contains_key(&pid) {
             processes.clear();
         }
-        let mappings = processes.entry(pid).or_insert_with(|| read_mappings(pid));
+        let mappings = processes.entry(pid).or_insert_with(|| {
+            read_mappings(pid).or_else(|| self.remembered.borrow_mut().remove(&pid))
+        });
         let Some(mappings) = mappings else {
             return format!("{ip:#x} (process {pid} has exited)");
         };

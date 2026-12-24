@@ -83,6 +83,22 @@ pub fn read_map(
         .collect())
 }
 
+/// The keys of a hash map, without their values.
+pub fn read_keys(compiled: &CompiledMap, map: &Map) -> Result<Vec<Vec<u8>>> {
+    if compiled.is_array() {
+        return Ok(Vec::new());
+    }
+    dispatch!(compiled, hash_keys, map)
+}
+
+fn hash_keys<const N: usize, V: Slot>(map: &Map) -> Result<Vec<Vec<u8>>> {
+    let hash: PerCpuHashMap<&MapData, [u8; N], V> = map.try_into()?;
+    Ok(hash
+        .keys()
+        .map(|k| k.map(|k| k.to_vec()))
+        .collect::<Result<_, _>>()?)
+}
+
 /// Removes every entry of a map. A map with no key is a one-entry array,
 /// which is zeroed instead.
 pub fn clear_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
