@@ -20,8 +20,8 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    BlockKind, Builtin, MAX_STR_LEN, MapInfo, MapValue, Type, TypedBlock, TypedExpr, TypedExprKind,
-    TypedScript, TypedStmt, operation_is_signed,
+    BlockKind, Builtin, MAX_STR_LEN, MapInfo, MapValue, PairInfo, Type, TypedBlock, TypedExpr,
+    TypedExprKind, TypedScript, TypedStmt, operation_is_signed,
 };
 use std::time::Duration;
 
@@ -93,8 +93,51 @@ pub struct Compiled {
     pub intervals: Vec<Interval>,
     /// The processes the probes leave out.
     pub excluded: Vec<Process>,
+    /// The script's pairs, in the order of [`TypedScript::pairs`].
+    pub pairs: Vec<CompiledPair>,
     /// The one process kernel probes trace, from `-p`.
     pub only: Option<u32>,
+}
+
+/// A pair, and the hash map of its open starts: the key, then the start
+/// time and each kept value as a `u64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledPair {
+    pub info: PairInfo,
+    pub map: MapId,
+    pub key: KeyLayout,
+}
+
+/// What a pair counts in [`Compiled::errors`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairCounter {
+    /// A start for a key that was already open, which replaced it.
+    Restarted = 0,
+    /// An end with no open start for its key.
+    Unmatched = 1,
+    /// A start that couldn't be recorded, because the map was full.
+    Dropped = 2,
+}
+
+impl Compiled {
+    /// The index in [`Compiled::errors`] of one of a pair's counters.
+    pub fn pair_counter_index(&self, pair: usize, counter: PairCounter) -> u32 {
+        self.maps.len() as u32 + 1 + 3 * pair as u32 + counter as u32
+    }
+}
+
+/// Every statement in `stmts`, with those in pair handlers, outer first.
+fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
+    let mut all = Vec::new();
+    for stmt in stmts {
+        all.push(stmt);
+        if let TypedStmt::PairEnd { handlers, .. } = stmt {
+            for handler in handlers {
+                all.extend(all_stmts(&handler.stmts));
+            }
+        }
+    }
+    all
 }
 
 /// An `interval` block to run every `period` while the probes are attached.
@@ -221,13 +264,6 @@ pub fn compile(
     only: Option<u32>,
 ) -> Result<Compiled, Diagnostic> {
     assert!(map_entries > 0, "maps need at least one entry");
-    if let Some(pair) = script.pairs.first() {
-        return Err(Diagnostic::new(
-            Code::Unsupported,
-            pair.span,
-            "pairs can't be compiled yet",
-        ));
-    }
     assert!(
         exclude.len() <= MAX_EXCLUDED,
         "too many processes to exclude"
@@ -290,8 +326,35 @@ pub fn compile(
         kind: MapType::PerCpuArray,
         key_size: 4,
         value_size: 8,
-        max_entries: script.maps.len() as u32 + 1,
+        max_entries: script.maps.len() as u32 + 1 + 3 * script.pairs.len() as u32,
     });
+
+    let mut pairs = Vec::new();
+    for (index, info) in script.pairs.iter().enumerate() {
+        let key = KeyLayout::new(&info.key);
+        if key.size > MAX_KEY_SIZE {
+            return Err(Diagnostic::new(
+                Code::MapKeyTooLarge,
+                info.span,
+                format!(
+                    "the key of pair `{}` takes {} bytes, over the limit of {MAX_KEY_SIZE}",
+                    info.name, key.size
+                ),
+            ));
+        }
+        defs.push(MapDef {
+            name: format!("pair{index}"),
+            kind: MapType::Hash,
+            key_size: key.size,
+            value_size: 8 * (1 + info.captures.len() as u32),
+            max_entries: map_entries,
+        });
+        pairs.push(CompiledPair {
+            info: info.clone(),
+            map: MapId(defs.len() - 1),
+            key,
+        });
+    }
 
     let formats: Vec<CompiledFormat> = script
         .formats
@@ -303,7 +366,7 @@ pub fn compile(
         .collect();
     let kernel_blocks = || script.blocks.iter().filter(|b| b.kind == BlockKind::Probe);
     let sends_events = kernel_blocks()
-        .flat_map(|b| &b.stmts)
+        .flat_map(|b| all_stmts(&b.stmts))
         .any(|stmt| matches!(stmt, TypedStmt::Printf { .. } | TypedStmt::Exit { .. }));
     let ring = sends_events.then(|| {
         defs.push(MapDef {
@@ -358,6 +421,7 @@ pub fn compile(
     let vars_base = maps
         .iter()
         .map(CompiledMap::kernel_key_size)
+        .chain(pairs.iter().map(|p| p.key.size))
         .max()
         .unwrap_or(0)
         .max(largest_record)
@@ -394,7 +458,14 @@ pub fn compile(
         .map(|m| m.key.size)
         .max()
         .unwrap_or(0);
-    let scratch_size = lookup_base + lookup_size;
+    // A pair's start time and kept values are built last.
+    let pair_base = lookup_base + lookup_size;
+    let pair_size = pairs
+        .iter()
+        .map(|p| 8 * (1 + p.info.captures.len() as u32))
+        .max()
+        .unwrap_or(0);
+    let scratch_size = pair_base + pair_size;
     defs.push(MapDef {
         name: "scratch".to_string(),
         kind: MapType::PerCpuArray,
@@ -426,6 +497,8 @@ pub fn compile(
                 start,
                 stack_base: stack_base as i16,
                 lookup_base: lookup_base as i16,
+                pair_base: pair_base as i16,
+                pairs: &pairs,
                 scratch,
                 exclude: &excluded_pids,
                 only,
@@ -469,6 +542,7 @@ pub fn compile(
             .collect(),
         excluded: exclude.to_vec(),
         only,
+        pairs,
     })
 }
 
@@ -547,8 +621,16 @@ fn literal_words(bytes: &[u8], len: u32) -> Vec<u64> {
 // comparisons whose operands have none, and so on.
 fn block_compare_depth(block: &TypedBlock) -> u32 {
     let mut exprs: Vec<&TypedExpr> = block.predicate.iter().collect();
-    for stmt in &block.stmts {
+    for stmt in all_stmts(&block.stmts) {
         match stmt {
+            TypedStmt::PairStart { keys, captures, .. } => {
+                exprs.extend(keys);
+                exprs.extend(captures);
+            }
+            TypedStmt::PairEnd { keys, handlers, .. } => {
+                exprs.extend(keys);
+                exprs.extend(handlers.iter().flat_map(|h| &h.predicate));
+            }
             TypedStmt::Update { keys, value, .. } => {
                 exprs.extend(keys);
                 exprs.extend(value);
@@ -556,9 +638,6 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
             TypedStmt::Printf { args, .. } => exprs.extend(args),
             TypedStmt::Let { value, .. } => exprs.push(value),
             TypedStmt::Delete { keys, .. } => exprs.extend(keys),
-            TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
-                unreachable!("compile() refuses pairs")
-            }
             TypedStmt::Exit { .. } | TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {}
         }
     }
@@ -597,6 +676,9 @@ struct Lower<'a> {
     stack_base: i16,
     // Where the key of a map read is built, in scratch.
     lookup_base: i16,
+    // Where a pair's start time and kept values are built, in scratch.
+    pair_base: i16,
+    pairs: &'a [CompiledPair],
     scratch: MapId,
     // Processes to do nothing in.
     exclude: &'a [u32],
@@ -642,10 +724,9 @@ impl Lower<'_> {
                 TypedStmt::Printf { .. }
                 | TypedStmt::Exit { .. }
                 | TypedStmt::Let { .. }
-                | TypedStmt::Delete { .. } => true,
-                TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
-                    unreachable!("compile() refuses pairs")
-                }
+                | TypedStmt::Delete { .. }
+                | TypedStmt::PairStart { .. }
+                | TypedStmt::PairEnd { .. } => true,
                 TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
                     unreachable!("print() and clear() only appear in userspace blocks")
                 }
@@ -661,9 +742,50 @@ impl Lower<'_> {
             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), exit);
         }
 
+        self.stmts(&block.stmts, exit)?;
+
+        self.b.set_span(block.span);
+        self.b.bind(exit);
+        self.mov(Reg::R0, Operand::Imm(0));
+        self.finish_block(index, block)
+    }
+
+    // Lowers statements, up to an `exit()`. Returns whether there was one,
+    // since nothing after it can be reached.
+    fn stmts(&mut self, stmts: &[TypedStmt], exit: Label) -> Result<bool, Diagnostic> {
         let maps = self.maps;
-        for stmt in &block.stmts {
+        for stmt in stmts {
             match stmt {
+                TypedStmt::PairStart {
+                    pair,
+                    keys,
+                    captures,
+                    span,
+                } => self.pair_start(*pair, keys, captures, *span)?,
+                TypedStmt::PairEnd {
+                    pair,
+                    keys,
+                    vars,
+                    handlers,
+                    span,
+                } => {
+                    self.pair_end(*pair, keys, vars, exit, *span)?;
+                    for handler in handlers {
+                        let next = self.b.label();
+                        if let Some(predicate) = &handler.predicate {
+                            self.b.set_span(handler.span);
+                            self.expr(predicate)?;
+                            self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), next);
+                        }
+                        let exited = self.stmts(&handler.stmts, exit)?;
+                        self.b.bind(next);
+                        // Code after an unconditional exit() can't be
+                        // reached, and the kernel refuses that.
+                        if exited && handler.predicate.is_none() {
+                            return Ok(true);
+                        }
+                    }
+                }
                 TypedStmt::Update {
                     map,
                     keys,
@@ -680,20 +802,127 @@ impl Lower<'_> {
                     self.b.set_span(previous);
                     // The kernel rejects programs with unreachable code, so
                     // don't generate the statements after this.
-                    break;
+                    return Ok(true);
                 }
                 TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
                     unreachable!("print() and clear() only appear in userspace blocks")
                 }
-                TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
-                    unreachable!("compile() refuses pairs")
-                }
             }
         }
+        Ok(false)
+    }
 
-        self.b.set_span(block.span);
-        self.b.bind(exit);
-        self.mov(Reg::R0, Operand::Imm(0));
+    // Adds 1 to a slot of the errors map.
+    fn count_error(&mut self, index: u32) {
+        let done = self.b.label();
+        self.lookup_array(self.errors, index as i32);
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+        self.increment_r0();
+        self.b.bind(done);
+    }
+
+    // The errors map index of one of a pair's counters.
+    fn pair_counter(&self, pair: usize, counter: PairCounter) -> u32 {
+        self.maps.len() as u32 + 1 + 3 * pair as u32 + counter as u32
+    }
+
+    // Records that pair `pair` started for `keys`: the time and each kept
+    // value, built in scratch at `pair_base`, under the key. A start for a
+    // key that is already open replaces it, and is counted.
+    fn pair_start(
+        &mut self,
+        pair: usize,
+        keys: &[TypedExpr],
+        captures: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(span);
+        let compiled = &self.pairs[pair];
+        let (map, key) = (compiled.map, compiled.key.clone());
+        let base = self.pair_base;
+        for (i, capture) in captures.iter().enumerate() {
+            self.expr(capture)?;
+            self.b.set_span(span);
+            self.store_u64(Reg::R7, base + 8 + 8 * i as i16, Reg::R0);
+        }
+        self.zero_scratch(key.size);
+        self.write_values(0, &key, keys, span)?;
+        let new = self.b.label();
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), new);
+        self.count_error(self.pair_counter(pair, PairCounter::Restarted));
+        self.b.bind(new);
+        self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
+        self.store_u64(Reg::R7, base, Reg::R0);
+        let done = self.b.label();
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.mov(Reg::R3, Operand::Reg(Reg::R7));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(base.into()));
+        self.mov(Reg::R4, Operand::Imm(BPF_ANY));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+        self.count_error(self.pair_counter(pair, PairCounter::Dropped));
+        self.b.bind(done);
+        self.b.set_span(previous);
+        Ok(())
+    }
+
+    // Ends pair `pair` for `keys`: copies the start time and kept values
+    // into `vars`, turns the start into the time since, and removes the
+    // entry. Without an open start, counts it and leaves the program.
+    fn pair_end(
+        &mut self,
+        pair: usize,
+        keys: &[TypedExpr],
+        vars: &[usize],
+        exit: Label,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(span);
+        let compiled = &self.pairs[pair];
+        let (map, key) = (compiled.map, compiled.key.clone());
+        self.zero_scratch(key.size);
+        self.write_values(0, &key, keys, span)?;
+        self.b.set_span(span);
+        let found = self.b.label();
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+        self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), found);
+        self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
+        self.b.jump(exit);
+        self.b.bind(found);
+        for (i, &var) in vars.iter().enumerate() {
+            self.b.emit(Insn::Load {
+                size: Size::U64,
+                dst: Reg::R1,
+                src: Reg::R0,
+                off: 8 * i as i16,
+            });
+            self.store_u64(Reg::R7, self.vars[var], Reg::R1);
+        }
+        let ns = self.vars[vars[0]];
+        self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst: Reg::R1,
+            src: Reg::R7,
+            off: ns,
+        });
+        self.alu(AluOp::Sub, Reg::R0, Operand::Reg(Reg::R1));
+        self.store_u64(Reg::R7, ns, Reg::R0);
+        // The key is still at the start of scratch.
+        self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
+        self.b.set_span(previous);
+        Ok(())
+    }
+
+    fn finish_block(mut self, index: usize, block: &TypedBlock) -> Result<Program, Diagnostic> {
         self.b.emit(Insn::Exit);
 
         let lowered = self.b.finish()?;

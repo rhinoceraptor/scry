@@ -1,0 +1,107 @@
+//! Reading the maps of open pair starts.
+//!
+//! A pair's value is a start time and up to [`MAX_CAPTURES`] kept values,
+//! so its size varies more than aya's typed maps can follow. These maps are
+//! read with `bpf(2)` directly: `BPF_MAP_GET_NEXT_KEY` and
+//! `BPF_MAP_LOOKUP_ELEM` only, which change nothing.
+//!
+//! [`MAX_CAPTURES`]: crate::types::MAX_CAPTURES
+
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+
+use anyhow::{Result, bail};
+use aya::maps::Map;
+
+const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
+
+/// The most entries read from one pair map, which holds at most
+/// `--map-entries` anyway.
+const MAX_ENTRIES: usize = 1 << 24;
+
+/// Every open start in a pair's map: its key bytes and its value as `u64`s,
+/// the start time first.
+pub fn entries(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
+    let Map::HashMap(data) = map else {
+        bail!("a pair's map should be a hash map");
+    };
+    let fd = data.fd().as_fd();
+    let mut found = Vec::new();
+    let mut key: Option<Vec<u8>> = None;
+    loop {
+        let mut next = vec![0u8; key_size];
+        if !next_key(fd, key.as_deref(), &mut next)? {
+            break;
+        }
+        let mut value = vec![0u64; value_words];
+        // An entry deleted since the last call is skipped.
+        if lookup(fd, &next, &mut value)? {
+            found.push((next.clone(), value));
+        }
+        if found.len() >= MAX_ENTRIES {
+            break;
+        }
+        key = Some(next);
+    }
+    Ok(found)
+}
+
+#[repr(C)]
+struct KeyAttr {
+    map_fd: u32,
+    pad: u32,
+    key: u64,
+    // The next key's buffer, or the value's.
+    out: u64,
+    flags: u64,
+}
+
+fn call(cmd: libc::c_long, attr: &KeyAttr) -> io::Result<bool> {
+    // SAFETY: the attribute points to buffers of the sizes the map was made
+    // with, which outlive the call.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            cmd,
+            attr as *const KeyAttr,
+            size_of::<KeyAttr>(),
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOENT) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+// The key after `key`, or the first with `None`. False at the end.
+fn next_key(fd: BorrowedFd, key: Option<&[u8]>, next: &mut [u8]) -> io::Result<bool> {
+    call(
+        BPF_MAP_GET_NEXT_KEY,
+        &KeyAttr {
+            map_fd: fd.as_raw_fd() as u32,
+            pad: 0,
+            key: key.map_or(0, |k| k.as_ptr() as u64),
+            out: next.as_mut_ptr() as u64,
+            flags: 0,
+        },
+    )
+}
+
+// The value for `key`. False if it isn't there.
+fn lookup(fd: BorrowedFd, key: &[u8], value: &mut [u64]) -> io::Result<bool> {
+    call(
+        BPF_MAP_LOOKUP_ELEM,
+        &KeyAttr {
+            map_fd: fd.as_raw_fd() as u32,
+            pad: 0,
+            key: key.as_ptr() as u64,
+            out: value.as_mut_ptr() as u64,
+            flags: 0,
+        },
+    )
+}

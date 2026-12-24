@@ -480,6 +480,7 @@ fn clean(reply: &mut Reply) {
             formats.iter_mut().for_each(text);
         }
         Reply::Message(Message::Map(snapshot)) => text(&mut snapshot.name),
+        Reply::Message(Message::Pair(stats)) => text(&mut stats.name),
         Reply::Message(Message::Finished {
             reason: StopReason::Signal { name },
             ..

@@ -4,8 +4,11 @@
 //! same code can serve a local terminal and, later, a remote agent.
 
 mod maps;
+mod pairs;
 pub mod signals;
 mod stacks;
+use crate::codegen::lower::PairCounter;
+use crate::protocol::PairStats;
 
 use crate::types::{Builtin, TypedExprKind};
 use std::fmt;
@@ -76,6 +79,10 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
     }
     let errors = take_map(&mut ebpf, compiled, compiled.errors.0)?;
+    let mut pair_maps = Vec::new();
+    for pair in &compiled.pairs {
+        pair_maps.push(take_map(&mut ebpf, compiled, pair.map.0)?);
+    }
     let stacks = match compiled.stacks {
         Some(map) => Some(stacks::Stacks::new(aya::maps::HashMap::try_from(
             take_map(&mut ebpf, compiled, map.0)?,
@@ -122,6 +129,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         printed: 0,
         malformed: 0,
         start_ns,
+        pair_maps,
     };
     let started = Instant::now();
     let deadline = limits.duration.map(|d| started + d);
@@ -237,6 +245,13 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         }
     }
 
+    for pair in 0..compiled.pairs.len() {
+        let stats = session.pair_stats(pair)?;
+        if stats.open + stats.restarted + stats.unmatched + stats.dropped > 0 {
+            emit(Message::Pair(stats));
+        }
+    }
+
     let lost_events = session.read_errors(compiled.lost_events_index())? + session.malformed;
     emit(Message::Finished {
         reason,
@@ -263,6 +278,8 @@ struct Session<'a> {
     malformed: u64,
     // When the run started, in `bpf_ktime_get_ns` time.
     start_ns: u64,
+    // The maps of open pair starts, in the order of `Compiled::pairs`.
+    pair_maps: Vec<Map>,
 }
 
 impl Session<'_> {
@@ -438,6 +455,30 @@ impl Session<'_> {
     // Sums one slot of the errors map across CPUs.
     fn read_errors(&self, index: u32) -> Result<u64> {
         maps::read_counter(&self.errors, index)
+    }
+
+    // The open starts of a pair: each key, and its start time.
+    fn open_pairs(&self, pair: usize) -> Result<Vec<(Vec<Value>, u64)>> {
+        let compiled = &self.compiled.pairs[pair];
+        let words = 1 + compiled.info.captures.len();
+        let entries = pairs::entries(&self.pair_maps[pair], compiled.key.size as usize, words)
+            .with_context(|| format!("reading pair {} failed", compiled.info.name))?;
+        Ok(entries
+            .into_iter()
+            .map(|(key, value)| (maps::decode_key(&compiled.key, &key, None), value[0]))
+            .collect())
+    }
+
+    // What a pair counted: starts still open, and what couldn't be matched.
+    fn pair_stats(&self, pair: usize) -> Result<PairStats> {
+        let counter = |c| self.read_errors(self.compiled.pair_counter_index(pair, c));
+        Ok(PairStats {
+            name: self.compiled.pairs[pair].info.name.clone(),
+            open: self.open_pairs(pair)?.len() as u64,
+            restarted: counter(PairCounter::Restarted)?,
+            unmatched: counter(PairCounter::Unmatched)?,
+            dropped: counter(PairCounter::Dropped)?,
+        })
     }
 }
 
@@ -1037,6 +1078,7 @@ mod tests {
                 Message::Detaching { .. } => "detaching".to_string(),
                 Message::Printf { format, .. } => format!("printf {format}"),
                 Message::Map(snapshot) => format!("map {}", snapshot.name),
+                Message::Pair(stats) => format!("pair {}", stats.name),
                 Message::Finished { .. } => "finished".to_string(),
             })
             .collect();
@@ -2310,6 +2352,86 @@ mod tests {
             name: b"tests".to_vec(),
         });
         assert_eq!(count_ours(&exclude), 0);
+    }
+
+    // Needs root. A pair times two probes matched by a key, keeps values
+    // from the start, runs every handler, and counts what it can't match.
+    #[test]
+    #[ignore]
+    fn matches_pairs_in_the_kernel() {
+        let script = "
+            pair gp[tid] = tracepoint:syscalls:sys_enter_getppid with { who = pid, twice = tid * 2 }
+                -> tracepoint:syscalls:sys_exit_getppid
+            gp:end { @ok[gp.ns > 0, gp.ns < 1000000000, gp.who == pid, gp.twice == tid * 2] = count(); }
+            gp:end /gp.ns > 0/ { @handlers = count(); }
+            pair lonely[tid] = tracepoint:syscalls:sys_enter_getpgid -> tracepoint:syscalls:sys_exit_getppid
+            pair hang[tid, comm] = tracepoint:syscalls:sys_enter_getppid -> tracepoint:syscalls:sys_enter_getpgid";
+        let source = Source::new("-e", script).unwrap();
+        let checked = parse(&source)
+            .and_then(|s| check(&source, &s, &LocalTarget))
+            .unwrap_or_else(|d| panic!("{}", d.render(&source)));
+        let ours = std::process::id();
+        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], Some(ours)).unwrap();
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..3 {
+                // SAFETY: getppid has no preconditions.
+                unsafe { libc::getppid() };
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let entries = |name: &str| -> Vec<(Vec<Value>, Aggregate)> {
+            maps.iter()
+                .find(|m| m.name == name)
+                .map(|m| {
+                    m.entries
+                        .iter()
+                        .map(|e| (e.key.clone(), e.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            entries("@ok"),
+            [(vec![Value::Int(1); 4], Aggregate::Count(3))]
+        );
+        assert_eq!(entries("@handlers"), [(vec![], Aggregate::Count(3))]);
+        let stats: Vec<&PairStats> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Pair(stats) => Some(stats),
+                _ => None,
+            })
+            .collect();
+        let stats_of = |name: &str| stats.iter().find(|s| s.name == name).copied().cloned();
+        // gp matched every start, so it reports nothing.
+        assert_eq!(stats_of("gp"), None, "{stats:?}");
+        assert_eq!(
+            stats_of("lonely"),
+            Some(PairStats {
+                name: "lonely".to_string(),
+                open: 0,
+                restarted: 0,
+                unmatched: 3,
+                dropped: 0
+            })
+        );
+        assert_eq!(
+            stats_of("hang"),
+            Some(PairStats {
+                name: "hang".to_string(),
+                open: 1,
+                restarted: 2,
+                unmatched: 0,
+                dropped: 0
+            })
+        );
     }
 
     // Needs root. `-p` traces only the process it names.

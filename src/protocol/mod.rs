@@ -47,6 +47,8 @@ pub enum Message {
     /// A map's contents after the probes were detached.
     Map(MapSnapshot),
     /// The run is over.
+    /// What a pair couldn't match, sent at the end with the maps.
+    Pair(PairStats),
     Finished {
         reason: StopReason,
         elapsed: Duration,
@@ -57,6 +59,20 @@ pub enum Message {
         /// local side couldn't keep up.
         dropped_events: u64,
     },
+}
+
+/// What a pair counted that didn't become a duration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairStats {
+    pub name: String,
+    /// Starts with no end yet when the run stopped.
+    pub open: u64,
+    /// Starts for a key that was already open, which replaced it.
+    pub restarted: u64,
+    /// Ends with no open start for their key.
+    pub unmatched: u64,
+    /// Starts that couldn't be kept because the map was full.
+    pub dropped: u64,
 }
 
 /// A process, by ID and name.

@@ -338,6 +338,31 @@ impl<'a> Output<'a> {
                 None => writeln!(self.out, "(an event with unknown format {format})"),
             },
             Message::Map(snapshot) => self.human_map(snapshot),
+            Message::Pair(stats) => {
+                let mut parts = Vec::new();
+                for (count, what) in [
+                    (stats.unmatched, "ended without a start"),
+                    (
+                        stats.restarted,
+                        "started again before ending, replacing the earlier start",
+                    ),
+                    (
+                        stats.dropped,
+                        "started but weren't kept, because the map was full (--map-entries)",
+                    ),
+                    (stats.open, "were still open when the run stopped"),
+                ] {
+                    if count > 0 {
+                        parts.push(format!("{count} {what}"));
+                    }
+                }
+                writeln!(
+                    self.out,
+                    "pair {}: {}",
+                    escape_text(&stats.name),
+                    parts.join("; ")
+                )
+            }
             Message::Detaching { probes } => writeln!(
                 self.status,
                 "Detaching {probes} probes; the kernel takes a moment for each."
@@ -478,6 +503,14 @@ impl Output<'_> {
             Message::Detaching { probes } => json!({
                 "type": "detaching",
                 "probes": probes,
+            }),
+            Message::Pair(stats) => json!({
+                "type": "pair",
+                "name": stats.name,
+                "open": stats.open,
+                "restarted": stats.restarted,
+                "unmatched": stats.unmatched,
+                "dropped": stats.dropped,
             }),
             Message::Map(snapshot) => {
                 let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
