@@ -50,7 +50,9 @@ object per line.
 - **Observe only.** creeprs can't change what the system does: no signals,
   no changed return values, no writes to memory, no running commands.
 - **Always bounded.** Every run has caps on probes, map memory and printed
-  events, shown by `check` and raised only on request.
+  events, shown by `check` and raised only on request. Probes that fire
+  very often, such as `raw_syscalls:sys_enter`, get a warning when nothing
+  filters them.
 - **Leaves nothing behind.** Nothing is installed or pinned. Probes detach
   when creeprs exits, is killed, or loses its connection.
 - **Trace output is untrusted.** Control characters in traced strings are

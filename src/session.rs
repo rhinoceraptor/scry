@@ -112,6 +112,11 @@ fn prepare(
     for warning in &checked.warnings {
         emit(Reply::Diagnostic(warning.clone()));
     }
+    if pid.is_none() {
+        for warning in types::busy_probe_warnings(&checked.script) {
+            emit(Reply::Diagnostic(warning));
+        }
+    }
     types::check_probe_limit(&checked.script, limits.max_probes)
         .map_err(|d| script_error(d, emit))?;
     let map_entries = limits.map_entries;

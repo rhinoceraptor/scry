@@ -1036,6 +1036,95 @@ fn btf_field(btf: &crate::btf::Btf, name: String, ty: crate::btf::TypeId, offset
     }
 }
 
+// Tracepoints that fire very often on a busy host, as globs over
+// `CATEGORY:NAME`.
+const BUSY_TRACEPOINTS: &[&str] = &[
+    "raw_syscalls:*",
+    "sched:sched_switch",
+    "sched:sched_wakeup*",
+    "sched:sched_waking",
+    "sched:sched_stat_*",
+    "sched:sched_migrate_task",
+    "irq:*",
+    "timer:*",
+    "kmem:*",
+    "skb:*",
+    "net:*",
+    "napi:*",
+    "workqueue:*",
+    "exceptions:page_fault_*",
+    "lock:*",
+    "rcu:*",
+    "power:cpu_idle",
+];
+
+// Kernel functions that run very often, as globs.
+const BUSY_FUNCTIONS: &[&str] = &[
+    "schedule",
+    "__schedule",
+    "finish_task_switch*",
+    "kmalloc",
+    "kmalloc_node*",
+    "kmalloc_trace*",
+    "__kmalloc",
+    "__kmalloc_node*",
+    "kfree",
+    "kmem_cache_alloc*",
+    "kmem_cache_free",
+    "__alloc_pages*",
+    "_raw_spin_*",
+    "ktime_get*",
+    "rcu_*",
+    "copy_user*",
+    "__fdget*",
+    "fput",
+    "find_vma",
+    "handle_mm_fault",
+];
+
+/// Warns about each kernel block with no predicate on a probe that fires
+/// very often, such as `raw_syscalls:sys_enter`, which slows the whole host
+/// down. Not needed with `-p`, which filters every probe.
+pub fn busy_probe_warnings(script: &TypedScript) -> Vec<Diagnostic> {
+    let busy = |point: &AttachPoint| match point {
+        AttachPoint::Tracepoint { category, name, .. } => {
+            let full = format!("{category}:{name}");
+            BUSY_TRACEPOINTS.iter().any(|g| pattern::glob(g, &full))
+        }
+        AttachPoint::Function { function, .. } => {
+            BUSY_FUNCTIONS.iter().any(|g| pattern::glob(g, function))
+        }
+        _ => false,
+    };
+    let mut warnings: Vec<Diagnostic> = Vec::new();
+    for block in &script.blocks {
+        // A pair's end can't have a predicate; its start is what to filter.
+        let is_pair_end = matches!(block.stmts.first(), Some(TypedStmt::PairEnd { .. }));
+        if block.kind != BlockKind::Probe || block.predicate.is_some() || is_pair_end {
+            continue;
+        }
+        let Some(point) = block.attach.iter().find(|p| busy(p)) else {
+            continue;
+        };
+        // Blocks split by probe share a span: warn once.
+        if warnings.iter().any(|w| w.span == point.span()) {
+            continue;
+        }
+        warnings.push(
+            Diagnostic::warning(
+                Code::BusyProbe,
+                point.span(),
+                format!(
+                    "`{}` can fire many thousands of times a second, and this block runs every time",
+                    point.name()
+                ),
+            )
+            .with_note("add a predicate such as `/pid == 1234/` or `/comm == \"nginx\"/`, use `-p PID`, or pick a narrower probe"),
+        );
+    }
+    warnings
+}
+
 /// Refuses a script that attaches to more than `max` probes, pointing at
 /// the probe in the script that matched the most.
 pub fn check_probe_limit(script: &TypedScript, max: u32) -> Result<(), Diagnostic> {
@@ -4783,6 +4872,34 @@ mod tests {
             first_key(&script).kind,
             TypedExprKind::ReadStr { user: true, .. }
         ));
+    }
+
+    #[test]
+    fn warns_about_busy_probes() {
+        let warned = |text: &str| {
+            let script = check_ok(text);
+            busy_probe_warnings(&script)
+                .into_iter()
+                .map(|w| w.message)
+                .collect::<Vec<_>>()
+        };
+        let found = warned("tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("`tracepoint:raw_syscalls:sys_enter` can fire"),
+            "{found:?}"
+        );
+        assert!(warned("tracepoint:raw_syscalls:sys_enter /pid == 1/ { @ = count(); }").is_empty());
+        assert!(warned("kprobe:vfs_read { @ = count(); }").is_empty());
+        // A pair's start is checked; its end can't have a predicate.
+        assert_eq!(
+            warned(
+                "pair x[tid] = tracepoint:raw_syscalls:sys_enter -> tracepoint:sched:sched_switch"
+            )
+            .len(),
+            1
+        );
+        assert!(warned("pair x[tid] = tracepoint:raw_syscalls:sys_enter /pid == 1/ -> tracepoint:sched:sched_switch").is_empty());
     }
 
     #[test]

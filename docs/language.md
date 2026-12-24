@@ -65,6 +65,11 @@ tracepoint:syscalls:sys_enter_openat /str(args.filename) == "/etc/passwd"/ {
 
 Predicates are the only conditional for now; there is no `if`.
 
+A block with no predicate on a probe that fires very often, such as
+`raw_syscalls:sys_enter`, `sched:sched_switch` or `kprobe:kfree`, gets a
+`busy-probe` warning: it runs on every event across the host. A predicate,
+`-p PID` or a narrower probe fixes it.
+
 ## Values
 
 There are two types: 64-bit integers, signed or unsigned, and strings.

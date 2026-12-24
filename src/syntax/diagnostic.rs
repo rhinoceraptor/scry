@@ -28,6 +28,8 @@ pub enum Code {
     /// key that doesn't say which: one function's start can end at
     /// another's return.
     AmbiguousPair,
+    /// A block with no predicate on a probe that fires very often.
+    BusyProbe,
     UnsupportedProbe,
     ProbeNotFound,
     ProbeUnverified,
@@ -68,6 +70,7 @@ impl Code {
             Code::InvalidProbe => "invalid-probe",
             Code::InvalidPair => "invalid-pair",
             Code::AmbiguousPair => "ambiguous-pair",
+            Code::BusyProbe => "busy-probe",
             Code::UnsupportedProbe => "unsupported-probe",
             Code::ProbeNotFound => "probe-not-found",
             Code::ProbeUnverified => "probe-unverified",
