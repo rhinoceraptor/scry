@@ -9,7 +9,7 @@ use aya::Ebpf;
 use aya::maps::PerCpuArray;
 use aya::programs::TracePoint;
 
-use crate::codegen::count_program;
+use crate::codegen::count_object;
 use crate::elf::build_object;
 
 /// The longest a single run may last. Every run is bounded, so this is a hard
@@ -17,7 +17,7 @@ use crate::elf::build_object;
 pub const MAX_DURATION: Duration = Duration::from_secs(60);
 
 /// Counts how many times the tracepoint `category:name` fires during
-/// `duration`, using the program from [`count_program`].
+/// `duration`, using the program from [`count_object`].
 ///
 /// The program detaches when this returns or the process exits, because the
 /// tracepoint link is tied to a file descriptor. Needs root, or `CAP_BPF` and
@@ -28,9 +28,10 @@ pub fn count_tracepoint(category: &str, name: &str, duration: Duration) -> Resul
         "duration {duration:?} is over the limit of {MAX_DURATION:?}",
     );
 
-    let program = count_program();
-    let object = build_object(&program).context("building the ELF object failed")?;
-    let mut ebpf = Ebpf::load(&object).context("loading the ELF object failed")?;
+    let object = count_object();
+    let program = &object.programs[0];
+    let elf = build_object(&object).context("building the ELF object failed")?;
+    let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
 
     let tracepoint: &mut TracePoint = ebpf
         .program_mut(&program.name)

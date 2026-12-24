@@ -30,6 +30,7 @@ pub enum Code {
     TypeMismatch,
     WrongArgCount,
     MapKeyMismatch,
+    ProgramTooLarge,
 }
 
 impl Code {
@@ -57,6 +58,7 @@ impl Code {
             Code::TypeMismatch => "type-mismatch",
             Code::WrongArgCount => "wrong-arg-count",
             Code::MapKeyMismatch => "map-key-mismatch",
+            Code::ProgramTooLarge => "program-too-large",
         }
     }
 }

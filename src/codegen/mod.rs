@@ -2,18 +2,33 @@ pub mod insn;
 
 use insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
 
-/// an eBPF program, name, and its maps for communicating back to userspace
+use crate::syntax::span::Span;
+use crate::types::AttachPoint;
+
+/// Everything to load for one script: its programs, and the maps they share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    pub programs: Vec<Program>,
+    /// `MapId(n)` in any program refers to `maps[n]`.
+    pub maps: Vec<MapDef>,
+}
+
+/// One eBPF program, and where to attach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
+    /// The program's symbol name. The kernel keeps only 15 bytes of it.
     pub name: String,
     pub insns: Vec<Insn>,
-    /// `MapId(n)` refers to `maps[n]`
-    pub maps: Vec<MapDef>,
+    /// The script span each instruction came from, one per instruction.
+    pub spans: Vec<Span>,
+    pub attach: Vec<AttachPoint>,
 }
 
 /// an eBPF map definition - legacy maps for now, not BTF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapDef {
+    /// The map's symbol name. The kernel keeps only 15 bytes of it, and
+    /// allows only letters, digits, `_` and `.`.
     pub name: String,
     pub kind: MapType,
     pub key_size: u32,
@@ -24,19 +39,22 @@ pub struct MapDef {
 /// an eBPF map's type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapType {
+    PerCpuHash,
     PerCpuArray,
 }
 
 impl MapType {
+    /// The map type's number in the kernel's `enum bpf_map_type`.
     pub fn kernel_map_type(self) -> u32 {
         match self {
+            MapType::PerCpuHash => 5,
             MapType::PerCpuArray => 6,
         }
     }
 }
 
 /// Demo program to prove out building an in-memory ELF for aya
-pub fn count_program() -> Program {
+pub fn count_object() -> Object {
     let counts = MapId(0);
     let maps = vec![MapDef {
         name: "counts".to_string(),
@@ -105,9 +123,18 @@ pub fn count_program() -> Program {
         Insn::Exit,
     ];
 
-    Program {
-        name: "count_events".to_string(),
-        insns,
+    let spans = vec![Span::new(0, 0); insns.len()];
+    Object {
+        programs: vec![Program {
+            name: "count_events".to_string(),
+            insns,
+            spans,
+            attach: vec![AttachPoint::Tracepoint {
+                category: "raw_syscalls".to_string(),
+                name: "sys_enter".to_string(),
+                span: Span::new(0, 0),
+            }],
+        }],
         maps,
     }
 }

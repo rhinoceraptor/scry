@@ -1,17 +1,17 @@
-//! Builds an in-memory ELF object from a [`Program`], laid out the way
+//! Builds an in-memory ELF object from a codegen [`Object`], laid out the way
 //! `aya::Ebpf::load` expects: a `license` section, a `maps` section of legacy
-//! map definitions, and the program's instructions in a `tracepoint` section.
+//! map definitions, and each program in its own `tracepoint/NAME` section.
 
 use std::ffi::CStr;
 
-use object::write::{Object, Relocation, Symbol, SymbolSection};
+use object::write::{Object as ElfObject, Relocation, Symbol, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind,
     SymbolScope,
 };
 
 use crate::codegen::insn::{INSN_SIZE, Insn};
-use crate::codegen::{MapDef, Program};
+use crate::codegen::{MapDef, Object, Program};
 
 /// The license string embedded in every generated program.
 ///
@@ -21,32 +21,35 @@ use crate::codegen::{MapDef, Program};
 /// list, but `"Dual MPL/GPL"` is, and it matches the tool's own license.
 pub const LICENSE: &CStr = c"Dual MPL/GPL";
 
-/// The section that holds the program. aya picks the program type from the
-/// section name, and a bare `tracepoint` means "attach it yourself", which
-/// is what the runtime does.
-const PROGRAM_SECTION: &str = "tracepoint";
+/// The section that holds `program`. aya picks the program type from the part
+/// before the `/`. We attach programs ourselves, so the rest only needs to be
+/// unique.
+fn section_name(program: &Program) -> String {
+    format!("tracepoint/{}", program.name)
+}
 
-/// Encodes `program` and its maps into ELF bytes that `aya::Ebpf::load` accepts.
+/// Encodes `object`'s programs and maps into ELF bytes that `aya::Ebpf::load`
+/// accepts.
 ///
 /// # Panics
 ///
-/// Panics if an instruction refers to a map that `program.maps` doesn't have.
+/// Panics if an instruction refers to a map that `object.maps` doesn't have.
 /// That's a codegen bug, not a user error.
-pub fn build_object(program: &Program) -> Result<Vec<u8>, object::write::Error> {
-    let mut obj = Object::new(BinaryFormat::Elf, Architecture::Bpf, Endianness::Little);
+pub fn build_object(object: &Object) -> Result<Vec<u8>, object::write::Error> {
+    let mut elf = ElfObject::new(BinaryFormat::Elf, Architecture::Bpf, Endianness::Little);
 
-    let license = obj.add_section(Vec::new(), b"license".to_vec(), SectionKind::Data);
-    obj.append_section_data(license, LICENSE.to_bytes_with_nul(), 1);
+    let license = elf.add_section(Vec::new(), b"license".to_vec(), SectionKind::Data);
+    elf.append_section_data(license, LICENSE.to_bytes_with_nul(), 1);
 
-    // One symbol per map, in the same order as `program.maps`, so that
+    // One symbol per map, in the same order as `object.maps`, so that
     // `MapId(n)` can find its symbol at `map_symbols[n]`.
     let mut map_symbols = Vec::new();
-    if !program.maps.is_empty() {
-        let maps = obj.add_section(Vec::new(), b"maps".to_vec(), SectionKind::Data);
-        for map in &program.maps {
+    if !object.maps.is_empty() {
+        let maps = elf.add_section(Vec::new(), b"maps".to_vec(), SectionKind::Data);
+        for map in &object.maps {
             let def = legacy_map_def(map);
-            let offset = obj.append_section_data(maps, &def, 4);
-            let symbol = obj.add_symbol(Symbol {
+            let offset = elf.append_section_data(maps, &def, 4);
+            let symbol = elf.add_symbol(Symbol {
                 name: map.name.clone().into_bytes(),
                 value: offset,
                 size: def.len() as u64,
@@ -60,58 +63,60 @@ pub fn build_object(program: &Program) -> Result<Vec<u8>, object::write::Error> 
         }
     }
 
-    let mut text = Vec::new();
-    for insn in &program.insns {
-        insn.encode(&mut text);
-    }
-    let text_section = obj.add_section(
-        Vec::new(),
-        PROGRAM_SECTION.as_bytes().to_vec(),
-        SectionKind::Text,
-    );
-    obj.append_section_data(text_section, &text, INSN_SIZE as u64);
-    obj.add_symbol(Symbol {
-        name: program.name.clone().into_bytes(),
-        value: 0,
-        size: text.len() as u64,
-        kind: SymbolKind::Text,
-        scope: SymbolScope::Dynamic,
-        weak: false,
-        section: SymbolSection::Section(text_section),
-        flags: SymbolFlags::None,
-    });
-
-    // Each `LoadMap` gets a relocation pointing at its map's symbol. aya
-    // replaces it with the map's fd at load time. Relocation offsets count
-    // 8-byte slots, and `LoadMap` takes up two of them, so track the slot
-    // rather than the instruction index. The addend must stay 0, because
-    // object stores REL addends in the instruction bytes.
-    let mut slot = 0;
-    for insn in &program.insns {
-        if let Insn::LoadMap { map, .. } = insn {
-            let Some(&symbol) = map_symbols.get(map.0) else {
-                panic!(
-                    "program {:?} refers to {map:?}, but it only has {} maps",
-                    program.name,
-                    program.maps.len(),
-                );
-            };
-            obj.add_relocation(
-                text_section,
-                Relocation {
-                    offset: (slot * INSN_SIZE) as u64,
-                    symbol,
-                    addend: 0,
-                    flags: RelocationFlags::Elf {
-                        r_type: object::elf::R_BPF_64_64,
-                    },
-                },
-            )?;
+    for program in &object.programs {
+        let mut text = Vec::new();
+        for insn in &program.insns {
+            insn.encode(&mut text);
         }
-        slot += insn.slots();
+        let text_section = elf.add_section(
+            Vec::new(),
+            section_name(program).into_bytes(),
+            SectionKind::Text,
+        );
+        elf.append_section_data(text_section, &text, INSN_SIZE as u64);
+        elf.add_symbol(Symbol {
+            name: program.name.clone().into_bytes(),
+            value: 0,
+            size: text.len() as u64,
+            kind: SymbolKind::Text,
+            scope: SymbolScope::Dynamic,
+            weak: false,
+            section: SymbolSection::Section(text_section),
+            flags: SymbolFlags::None,
+        });
+
+        // Each `LoadMap` gets a relocation pointing at its map's symbol. aya
+        // replaces it with the map's fd at load time. Relocation offsets count
+        // 8-byte slots, and `LoadMap` takes up two of them, so track the slot
+        // rather than the instruction index. The addend must stay 0, because
+        // object stores REL addends in the instruction bytes.
+        let mut slot = 0;
+        for insn in &program.insns {
+            if let Insn::LoadMap { map, .. } = insn {
+                let Some(&symbol) = map_symbols.get(map.0) else {
+                    panic!(
+                        "program {:?} refers to {map:?}, but there are only {} maps",
+                        program.name,
+                        object.maps.len(),
+                    );
+                };
+                elf.add_relocation(
+                    text_section,
+                    Relocation {
+                        offset: (slot * INSN_SIZE) as u64,
+                        symbol,
+                        addend: 0,
+                        flags: RelocationFlags::Elf {
+                            r_type: object::elf::R_BPF_64_64,
+                        },
+                    },
+                )?;
+            }
+            slot += insn.slots();
+        }
     }
 
-    obj.write()
+    elf.write()
 }
 
 /// Encodes `map` as a legacy `struct bpf_map_def`: seven little-endian `u32`
@@ -153,12 +158,16 @@ mod tests {
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
     use super::*;
-    use crate::codegen::count_program;
+    use crate::codegen::count_object;
 
     // Helpers shared by the tests below.
 
-    fn count_object() -> Vec<u8> {
-        build_object(&count_program()).expect("building the count program's ELF failed")
+    fn count_elf() -> Vec<u8> {
+        build_object(&count_object()).expect("building the count program's ELF failed")
+    }
+
+    fn count_program() -> Program {
+        count_object().programs.remove(0)
     }
 
     fn load_map_slot(program: &Program) -> usize {
@@ -175,7 +184,7 @@ mod tests {
     #[test]
     fn aya_finds_the_tracepoint_program() {
         let program = count_program();
-        let obj = aya_obj::Object::parse(&count_object()).unwrap();
+        let obj = aya_obj::Object::parse(&count_elf()).unwrap();
 
         let parsed = &obj.programs["count_events"];
         assert!(matches!(
@@ -190,7 +199,7 @@ mod tests {
 
     #[test]
     fn aya_reads_the_map_definition() {
-        let obj = aya_obj::Object::parse(&count_object()).unwrap();
+        let obj = aya_obj::Object::parse(&count_elf()).unwrap();
 
         let map = &obj.maps["counts"];
         assert!(matches!(map, Map::Legacy(_)));
@@ -203,14 +212,14 @@ mod tests {
 
     #[test]
     fn aya_reads_the_license() {
-        let obj = aya_obj::Object::parse(&count_object()).unwrap();
+        let obj = aya_obj::Object::parse(&count_elf()).unwrap();
         assert_eq!(obj.license.as_c_str(), LICENSE);
     }
 
     #[test]
     fn aya_patches_the_map_fd_into_load_map() {
         let program = count_program();
-        let mut obj = aya_obj::Object::parse(&count_object()).unwrap();
+        let mut obj = aya_obj::Object::parse(&count_elf()).unwrap();
         let fake_fd = 42;
 
         let map = obj.maps["counts"].clone();
@@ -230,9 +239,9 @@ mod tests {
     #[test]
     fn relocation_targets_the_map_symbol_and_leaves_bytes_alone() {
         let program = count_program();
-        let bytes = count_object();
+        let bytes = count_elf();
         let file = object::File::parse(&*bytes).unwrap();
-        let section = file.section_by_name(PROGRAM_SECTION).unwrap();
+        let section = file.section_by_name(&section_name(&program)).unwrap();
 
         let mut expected = Vec::new();
         for insn in &program.insns {
@@ -260,5 +269,24 @@ mod tests {
             file.symbol_by_index(index).unwrap().name().unwrap(),
             "counts"
         );
+    }
+
+    #[test]
+    fn writes_each_program_with_its_own_relocations() {
+        let mut object = count_object();
+        let mut second = object.programs[0].clone();
+        second.name = "second".to_string();
+        object.programs.push(second);
+        let mut obj = aya_obj::Object::parse(&build_object(&object).unwrap()).unwrap();
+        assert_eq!(obj.programs.len(), 2);
+
+        let map = obj.maps["counts"].clone();
+        obj.relocate_maps([("counts", 7, &map)].into_iter(), &HashSet::new())
+            .unwrap();
+        let slot = load_map_slot(&object.programs[0]);
+        for name in ["count_events", "second"] {
+            let function = &obj.functions[&obj.programs[name].function_key()];
+            assert_eq!(function.instructions[slot].imm, 7, "{name}");
+        }
     }
 }
