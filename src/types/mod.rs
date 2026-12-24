@@ -93,6 +93,45 @@ pub enum AttachPoint {
         name: String,
         span: Span,
     },
+    /// `kprobe:FUNCTION`, or `kretprobe:FUNCTION` if `ret`.
+    Kprobe {
+        function: String,
+        ret: bool,
+        span: Span,
+    },
+}
+
+impl AttachPoint {
+    /// The probe as a script would name it, such as
+    /// `tracepoint:sched:sched_switch` or `kprobe:vfs_read`.
+    pub fn name(&self) -> String {
+        match self {
+            AttachPoint::Tracepoint { category, name, .. } => {
+                format!("tracepoint:{category}:{name}")
+            }
+            AttachPoint::Kprobe { function, ret, .. } => {
+                format!("{}:{function}", if *ret { "kretprobe" } else { "kprobe" })
+            }
+        }
+    }
+
+    /// The probe in the script that this came from.
+    pub fn span(&self) -> Span {
+        match self {
+            AttachPoint::Tracepoint { span, .. } | AttachPoint::Kprobe { span, .. } => *span,
+        }
+    }
+
+    /// The kind of probe, such as `tracepoint`. A program's attach points
+    /// all have the same kind, since each kind gives a program a different
+    /// context.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            AttachPoint::Tracepoint { .. } => "tracepoint",
+            AttachPoint::Kprobe { ret: false, .. } => "kprobe",
+            AttachPoint::Kprobe { ret: true, .. } => "kretprobe",
+        }
+    }
 }
 
 /// An index into [`TypedScript::maps`].
@@ -344,9 +383,7 @@ const BUILTINS: [(&str, Builtin, Type); 4] = [
 
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
-const LATER_BUILTINS: [&str; 8] = [
-    "uid", "gid", "nsecs", "cpu", "retval", "func", "kstack", "ustack",
-];
+const LATER_BUILTINS: [&str; 7] = ["uid", "gid", "nsecs", "cpu", "func", "kstack", "ustack"];
 // Functions that are statements of their own, and give no value.
 const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 
@@ -354,7 +391,33 @@ const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 /// be told to read.
 pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
-const LATER_PROBES: [&str; 4] = ["kprobe", "kretprobe", "fentry", "fexit"];
+const LATER_PROBES: [&str; 2] = ["fentry", "fexit"];
+
+// A function argument or return value in a register at `offset` in the
+// context, typed from BTF.
+fn btf_field(btf: &crate::btf::Btf, name: String, ty: crate::btf::TypeId, offset: u32) -> Field {
+    use crate::btf::Kind;
+    let kind = match btf.kind(btf.resolve(ty)) {
+        Kind::Int { size, signed, .. } | Kind::Enum { size, signed, .. }
+            if matches!(size, 1 | 2 | 4 | 8) =>
+        {
+            FieldKind::Int {
+                size: *size,
+                signed: *signed,
+            }
+        }
+        Kind::Ptr { .. } => FieldKind::Pointer,
+        Kind::Struct(_) | Kind::Union(_) => FieldKind::Unsupported("structs passed by value"),
+        Kind::Float { .. } => FieldKind::Unsupported("floating-point values"),
+        _ => FieldKind::Unsupported("values of this type"),
+    };
+    Field {
+        name,
+        c_type: btf.describe(ty),
+        offset,
+        kind,
+    }
+}
 
 /// Refuses a script that attaches to more than `max` probes, pointing at
 /// the probe in the script that matched the most.
@@ -363,7 +426,7 @@ pub fn check_probe_limit(script: &TypedScript, max: u32) -> Result<(), Diagnosti
         .blocks
         .iter()
         .flat_map(|b| &b.attach)
-        .map(|AttachPoint::Tracepoint { span, .. }| *span)
+        .map(AttachPoint::span)
         .collect();
     if spans.len() <= max as usize {
         return Ok(());
@@ -470,8 +533,7 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
     attach
         .into_iter()
         .map(|point| {
-            let AttachPoint::Tracepoint { category, name, .. } = &point;
-            let full = format!("tracepoint:{category}:{name}");
+            let full = point.name();
             named(
                 full,
                 TypedBlock {
@@ -544,11 +606,16 @@ struct VarInfo {
     span: Span,
 }
 
-// A probe's arguments, or why we couldn't read them.
+// A probe's arguments and return value, or why we couldn't read them.
 struct ProbeArgs {
-    category: String,
-    name: String,
+    // For messages: "tracepoint `sched:sched_switch`".
+    what: String,
+    // For notes that compare probes: "sched:sched_switch".
+    label: String,
+    // A syscall tracepoint, whose pointers point to user memory.
+    syscalls: bool,
     fields: Result<Vec<Field>, String>,
+    retval: Result<Field, String>,
 }
 
 // `BEGIN`, `END` or an `interval` probe alone makes a userspace block.
@@ -640,6 +707,19 @@ impl Checker<'_> {
             for probe in &block.probes {
                 self.probe(probe, &mut attach)?;
             }
+            if let Some(other) = attach.iter().find(|a| a.kind() != attach[0].kind()) {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    other.span(),
+                    format!(
+                        "a block's probes must all be of one kind, but this is a {} and `{}` is a {}",
+                        other.kind(),
+                        attach[0].name(),
+                        attach[0].kind()
+                    ),
+                )
+                .with_note("put each kind of probe in a block of its own"));
+            }
             attach
         };
         let predicate = match &block.predicate {
@@ -694,6 +774,9 @@ impl Checker<'_> {
                 format!("`{kind}` must be the only probe in its block"),
             ));
         }
+        if kind == "kprobe" || kind == "kretprobe" {
+            return self.kprobe(probe, kind == "kretprobe", attach);
+        }
         if kind != "tracepoint" {
             let (code, message) = if LATER_PROBES.contains(&kind) {
                 (
@@ -704,7 +787,9 @@ impl Checker<'_> {
                 (Code::InvalidProbe, format!("unknown probe type `{kind}`"))
             };
             return Err(Diagnostic::new(code, probe.span, message)
-                .with_note("this version supports tracepoint, interval, BEGIN and END probes"));
+                .with_note(
+                    "this version supports tracepoint, kprobe, kretprobe, interval, BEGIN and END probes",
+                ));
         }
 
         let [_, category, name] = probe.parts.as_slice() else {
@@ -776,12 +861,8 @@ impl Checker<'_> {
         attach: &mut Vec<AttachPoint>,
     ) {
         let duplicate = attach.iter().any(|a| {
-            let AttachPoint::Tracepoint {
-                category: c,
-                name: n,
-                ..
-            } = a;
-            (c.as_str(), n.as_str()) == (category, name)
+            matches!(a, AttachPoint::Tracepoint { category: c, name: n, .. }
+                if (c.as_str(), n.as_str()) == (category, name))
         });
         if duplicate {
             return;
@@ -801,15 +882,238 @@ impl Checker<'_> {
             }
         };
         self.probes.push(ProbeArgs {
-            category: category.to_string(),
-            name: name.to_string(),
+            what: format!("tracepoint `{category}:{name}`"),
+            label: format!("{category}:{name}"),
+            syscalls: category == "syscalls",
             fields,
+            retval: Err("tracepoints have no return value".to_string()),
         });
         attach.push(AttachPoint::Tracepoint {
             category: category.to_string(),
             name: name.to_string(),
             span,
         });
+    }
+
+    // Adds the kernel functions `probe` names: one, or every match of a
+    // wildcard.
+    fn kprobe(
+        &mut self,
+        probe: &ast::Probe,
+        ret: bool,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let kind = &probe.parts[0];
+        let [_, function] = probe.parts.as_slice() else {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid {kind}"),
+            )
+            .with_note(format!("a {kind} looks like {kind}:FUNCTION")));
+        };
+        if function.contains(['*', '?']) {
+            let all = self.target.kernel_functions().map_err(|reason| {
+                Diagnostic::new(
+                    Code::ProbeUnverified,
+                    probe.span,
+                    format!("can't list the kernel functions to match `{spec}`: {reason}"),
+                )
+            })?;
+            let matches: Vec<String> = all
+                .into_iter()
+                .filter(|name| pattern::glob(function, name))
+                .collect();
+            if matches.is_empty() {
+                return Err(Diagnostic::new(
+                    Code::ProbeNotFound,
+                    probe.span,
+                    format!("no kernel function on this host matches `{spec}`"),
+                ));
+            }
+            for name in matches {
+                self.kernel_function(&name, ret, probe.span, attach);
+            }
+            return Ok(());
+        }
+        if !function
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid {kind}"),
+            )
+            .with_note("function names only use letters, digits, `_` and `.`"));
+        }
+        if let Ok(btf) = self.target.btf()
+            && btf.function(function).is_none()
+        {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("kernel function `{function}` doesn't exist on this host"),
+            )
+            .with_note(
+                "its BTF lists every function that can be traced; `creeprs probes` searches them",
+            ));
+        }
+        self.kernel_function(function, ret, probe.span, attach);
+        Ok(())
+    }
+
+    // Adds one kernel function, with its arguments (at entry) or return
+    // value (at return), from its BTF signature.
+    fn kernel_function(
+        &mut self,
+        function: &str,
+        ret: bool,
+        span: Span,
+        attach: &mut Vec<AttachPoint>,
+    ) {
+        let duplicate = attach.iter().any(|a| {
+            matches!(a, AttachPoint::Kprobe { function: f, ret: r, .. } if f == function && *r == ret)
+        });
+        if duplicate {
+            return;
+        }
+        let point = AttachPoint::Kprobe {
+            function: function.to_string(),
+            ret,
+            span,
+        };
+        let signature = match self.target.btf() {
+            Ok(btf) => btf
+                .function(function)
+                .map(|sig| (btf, sig))
+                .ok_or_else(|| format!("its BTF doesn't describe `{function}`")),
+            Err(reason) => {
+                self.warnings.push(Diagnostic::warning(
+                    Code::ProbeUnverified,
+                    span,
+                    format!("couldn't check that kernel function `{function}` exists: {reason}"),
+                ));
+                Err(reason)
+            }
+        };
+        let (fields, retval) = match &signature {
+            Err(reason) => (Err(reason.clone()), Err(reason.clone())),
+            Ok((btf, sig)) => {
+                let fields = if ret {
+                    Err("a kretprobe can't see the arguments, since the registers that held them are reused by then".to_string())
+                } else {
+                    Ok(sig
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (name, ty))| {
+                            let name = if name.is_empty() {
+                                format!("arg{index}")
+                            } else {
+                                name.clone()
+                            };
+                            match crate::arch::arg_offset(index) {
+                                Some(offset) => btf_field(btf, name, *ty, offset),
+                                None => Field {
+                                    name,
+                                    c_type: btf.describe(*ty),
+                                    offset: 0,
+                                    kind: FieldKind::Unsupported("arguments passed on the stack"),
+                                },
+                            }
+                        })
+                        .collect())
+                };
+                let retval = if !ret {
+                    Err("only kretprobe blocks have `retval`".to_string())
+                } else if sig.ret == 0 {
+                    Err(format!("`{function}` returns nothing"))
+                } else {
+                    Ok(btf_field(
+                        btf,
+                        "retval".to_string(),
+                        sig.ret,
+                        crate::arch::RETVAL_OFFSET,
+                    ))
+                };
+                (fields, retval)
+            }
+        };
+        self.probes.push(ProbeArgs {
+            what: point.name().replacen(':', " `", 1) + "`",
+            label: point.name(),
+            syscalls: false,
+            fields,
+            retval,
+        });
+        attach.push(point);
+    }
+
+    // `retval`: the same in every probe of the block.
+    fn retval(&self, span: Span) -> Result<(TypedExprKind, Type), Diagnostic> {
+        if self.context.in_userspace() {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                span,
+                "`retval` describes the traced event, so BEGIN, END and interval blocks don't have it",
+            ));
+        }
+        let mut found: Option<(&Field, &ProbeArgs)> = None;
+        for probe in &self.probes {
+            let field = probe.retval.as_ref().map_err(|reason| {
+                Diagnostic::new(
+                    Code::Unsupported,
+                    span,
+                    format!("{} has no `retval`: {reason}", probe.what),
+                )
+            })?;
+            if let FieldKind::Unsupported(what) = field.kind {
+                return Err(unsupported(
+                    span,
+                    format!(
+                        "`retval` is `{}`, and {what} aren't supported yet",
+                        field.c_type
+                    ),
+                ));
+            }
+            match found {
+                Some((first, first_probe)) if first.kind != field.kind => {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        span,
+                        "`retval` differs between the probes of this block",
+                    )
+                    .with_note(format!(
+                        "it is `{}` in `{}`, but `{}` in `{}`",
+                        first.c_type, first_probe.label, field.c_type, probe.label
+                    )));
+                }
+                Some(_) => {}
+                None => found = Some((field, probe)),
+            }
+        }
+        let (field, _) = found.expect("a kernel block has at least one probe");
+        Ok(match field.kind {
+            FieldKind::Int { size, signed } => (
+                TypedExprKind::Arg {
+                    offset: field.offset,
+                    size,
+                },
+                Type::Int { signed },
+            ),
+            FieldKind::Pointer => (
+                TypedExprKind::Arg {
+                    offset: field.offset,
+                    size: 8,
+                },
+                Type::U64,
+            ),
+            FieldKind::CharArray { .. } | FieldKind::Unsupported(_) => {
+                unreachable!("btf_field doesn't make these for registers")
+            }
+        })
     }
 
     fn stmt(&mut self, stmt: &ast::Stmt) -> Result<TypedStmt, Diagnostic> {
@@ -1134,14 +1438,12 @@ impl Checker<'_> {
         }
         let mut found: Option<(Field, &ProbeArgs)> = None;
         for probe in &self.probes {
-            let (category, tracepoint) = (&probe.category, &probe.name);
+            let what = &probe.what;
             let fields = probe.fields.as_ref().map_err(|reason| {
                 Diagnostic::new(
                     Code::ProbeUnverified,
                     span,
-                    format!(
-                        "can't read the arguments of tracepoint `{category}:{tracepoint}`: {reason}"
-                    ),
+                    format!("can't read the arguments of {what}: {reason}"),
                 )
             })?;
             let Some(field) = fields.iter().find(|f| f.name == name) else {
@@ -1149,7 +1451,7 @@ impl Checker<'_> {
                 return Err(Diagnostic::new(
                     Code::UnknownName,
                     span,
-                    format!("tracepoint `{category}:{tracepoint}` has no argument `{name}`"),
+                    format!("{what} has no argument `{name}`"),
                 )
                 .with_note(if names.is_empty() {
                     "it has no arguments".to_string()
@@ -1176,13 +1478,13 @@ impl Checker<'_> {
                         format!("`args.{name}` differs between the probes of this block"),
                     )
                     .with_note(format!(
-                        "it is `{}` at offset {} in `{}:{}`, but `{}` at offset {} in `{category}:{tracepoint}`",
+                        "it is `{}` at offset {} in `{}`, but `{}` at offset {} in `{}`",
                         first.c_type,
                         first.offset,
-                        first_probe.category,
-                        first_probe.name,
+                        first_probe.label,
                         field.c_type,
                         field.offset,
+                        probe.label,
                     )));
                 }
                 Some(_) => {}
@@ -1190,11 +1492,7 @@ impl Checker<'_> {
             }
         }
         let (field, _) = found.expect("a kernel block has at least one probe");
-        let syscalls = self
-            .probes
-            .iter()
-            .filter(|p| p.category == "syscalls")
-            .count();
+        let syscalls = self.probes.iter().filter(|p| p.syscalls).count();
         let user = if syscalls == self.probes.len() {
             Some(true)
         } else if syscalls == 0 {
@@ -1490,6 +1788,7 @@ impl Checker<'_> {
                 }
             }
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
+            ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
             ExprKind::Ident(name) => {
                 let Some(&(_, builtin, ty)) = BUILTINS.iter().find(|(n, ..)| n == name) else {
                     if LATER_BUILTINS.contains(&name.as_str()) {
@@ -1816,6 +2115,47 @@ mod tests {
         tracepoints: Vec<(&'static str, &'static str)>,
         unknown: bool,
         lookups: RefCell<Vec<String>>,
+        btf: crate::btf::Btf,
+    }
+
+    // A few kernel functions, with types as Linux has them, shortened.
+    fn fake_btf() -> crate::btf::Btf {
+        let mut b = crate::btf::builder::Builder::new();
+        let int = b.int("int", 4, true);
+        let long = b.int("long", 8, true);
+        let ulong = b.int("long unsigned int", 8, false);
+        let char = b.int("char", 1, true);
+        let bool = b.int("_Bool", 1, false);
+        let size_t = b.typedef("size_t", ulong);
+        let ssize_t = b.typedef("ssize_t", long);
+        let loff_t = b.typedef("loff_t", long);
+        let file = b.composite("file", 8, false, &[("f_flags", int, 0, 0)]);
+        let file_ptr = b.ptr(file);
+        let char_ptr = b.ptr(char);
+        let loff_ptr = b.ptr(loff_t);
+        let rw = [
+            ("file", file_ptr),
+            ("buf", char_ptr),
+            ("count", size_t),
+            ("pos", loff_ptr),
+        ];
+        b.function("vfs_read", &rw, ssize_t);
+        b.function("vfs_write", &rw, ssize_t);
+        b.function("do_exit", &[("code", long)], 0);
+        let many: Vec<(&str, u32)> = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+            .iter()
+            .map(|n| (*n, int))
+            .collect();
+        b.function("many_args", &many, int);
+        let ts = b.composite(
+            "timespec64",
+            16,
+            false,
+            &[("tv_sec", long, 0, 0), ("tv_nsec", long, 64, 0)],
+        );
+        b.function("by_value", &[("ts", ts)], bool);
+        b.function("unnamed", &[("", int)], int);
+        crate::btf::Btf::parse(&b.build()).unwrap()
     }
 
     impl FakeTarget {
@@ -1830,6 +2170,7 @@ mod tests {
                 ],
                 unknown: false,
                 lookups: RefCell::new(Vec::new()),
+                btf: fake_btf(),
             }
         }
     }
@@ -1887,6 +2228,13 @@ mod tests {
             list.sort();
             Ok(list)
         }
+
+        fn btf(&self) -> Result<&crate::btf::Btf, String> {
+            if self.unknown {
+                return Err("permission denied".to_string());
+            }
+            Ok(&self.btf)
+        }
     }
 
     fn check_with(text: &str, target: &FakeTarget) -> Result<Checked, Diagnostic> {
@@ -1911,6 +2259,169 @@ mod tests {
     }
 
     const SYS_ENTER: &str = "tracepoint:raw_syscalls:sys_enter";
+
+    // The first key of the first update in the first block.
+    fn first_key(script: &TypedScript) -> &TypedExpr {
+        match &script.blocks[0].stmts[0] {
+            TypedStmt::Update { keys, value, .. } => keys.first().or(value.as_ref()).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn types_kernel_function_arguments() {
+        let script = check_ok("kprobe:vfs_read { @[args.count] = count(); }");
+        assert_eq!(
+            script.blocks[0].attach,
+            [AttachPoint::Kprobe {
+                function: "vfs_read".to_string(),
+                ret: false,
+                span: Span::new(0, 15)
+            }]
+        );
+        let key = first_key(&script);
+        assert_eq!(
+            key.kind,
+            TypedExprKind::Arg {
+                offset: crate::arch::arg_offset(2).unwrap(),
+                size: 8
+            }
+        );
+        assert_eq!(key.ty, Type::U64);
+        // Pointers are addresses; `str()` reads kernel memory.
+        let script = check_ok("kprobe:vfs_read { @[args.file, str(args.buf)] = count(); }");
+        let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+            panic!()
+        };
+        assert_eq!(keys[0].ty, Type::U64);
+        assert!(matches!(
+            keys[1].kind,
+            TypedExprKind::ReadStr { user: false, .. }
+        ));
+        // Unnamed parameters are numbered.
+        check_ok("kprobe:unnamed { @[args.arg0] = count(); }");
+    }
+
+    #[test]
+    fn types_return_values() {
+        let script = check_ok("kretprobe:vfs_read { @ = sum(retval); }");
+        assert_eq!(script.blocks[0].attach[0].name(), "kretprobe:vfs_read");
+        let value = first_key(&script);
+        assert_eq!(
+            value.kind,
+            TypedExprKind::Arg {
+                offset: crate::arch::RETVAL_OFFSET,
+                size: 8
+            }
+        );
+        assert_eq!(value.ty, Type::I64);
+        let bool = check_ok("kretprobe:by_value { @[retval] = count(); }");
+        assert_eq!(
+            first_key(&bool).kind,
+            TypedExprKind::Arg {
+                offset: crate::arch::RETVAL_OFFSET,
+                size: 1
+            }
+        );
+    }
+
+    #[test]
+    fn explains_what_kernel_probes_cant_see() {
+        for (text, code, message) in [
+            (
+                "kretprobe:vfs_read { @[args.count] = count(); }",
+                Code::ProbeUnverified,
+                "can't read the arguments of kretprobe `vfs_read`: a kretprobe can't see the arguments",
+            ),
+            (
+                "kprobe:vfs_read { @[retval] = count(); }",
+                Code::Unsupported,
+                "kprobe `vfs_read` has no `retval`: only kretprobe blocks have `retval`",
+            ),
+            (
+                "kretprobe:do_exit { @[retval] = count(); }",
+                Code::Unsupported,
+                "kretprobe `do_exit` has no `retval`: `do_exit` returns nothing",
+            ),
+            (
+                "kprobe:vfs_read { @[args.nope] = count(); }",
+                Code::UnknownName,
+                "kprobe `vfs_read` has no argument `nope`",
+            ),
+            (
+                "kprobe:many_args { @[args.i] = count(); }",
+                Code::Unsupported,
+                "`args.i` is `int`, and arguments passed on the stack aren't supported yet",
+            ),
+            (
+                "kprobe:by_value { @[args.ts] = count(); }",
+                Code::Unsupported,
+                "`args.ts` is `struct timespec64`, and structs passed by value aren't supported yet",
+            ),
+            (
+                "kprobe:nope { }",
+                Code::ProbeNotFound,
+                "kernel function `nope` doesn't exist on this host",
+            ),
+            (
+                "kprobe:nope* { }",
+                Code::ProbeNotFound,
+                "no kernel function on this host matches `kprobe:nope*`",
+            ),
+            (
+                "kprobe:vfs_read, tracepoint:sched:sched_switch { }",
+                Code::InvalidProbe,
+                "a block's probes must all be of one kind, but this is a tracepoint and `kprobe:vfs_read` is a kprobe",
+            ),
+            (
+                "kprobe:vfs_read, kretprobe:vfs_read { }",
+                Code::InvalidProbe,
+                "a block's probes must all be of one kind",
+            ),
+            (
+                "kprobe:a:b { }",
+                Code::InvalidProbe,
+                "`kprobe:a:b` isn't a valid kprobe",
+            ),
+            (
+                "BEGIN { printf(\"%d\\n\", retval); }",
+                Code::Unsupported,
+                "`retval` describes the traced event",
+            ),
+        ] {
+            let err = check_err(text);
+            assert_eq!(err.code, code, "{text}: {}", err.message);
+            assert!(err.message.starts_with(message), "{text}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn expands_kernel_function_wildcards() {
+        let script = check_ok("kprobe:vfs_* { @[probe, args.count] = count(); }");
+        let names: Vec<String> = script
+            .blocks
+            .iter()
+            .flat_map(|b| &b.attach)
+            .map(AttachPoint::name)
+            .collect();
+        assert_eq!(names, ["kprobe:vfs_read", "kprobe:vfs_write"]);
+        // `probe` split the block in two.
+        assert_eq!(script.blocks.len(), 2);
+        assert_eq!(
+            first_key(&script).kind,
+            TypedExprKind::Str(b"kprobe:vfs_read".to_vec())
+        );
+    }
+
+    #[test]
+    fn warns_when_kernel_functions_cant_be_checked() {
+        let mut target = FakeTarget::new();
+        target.unknown = true;
+        let checked = check_with("kprobe:vfs_read { @ = count(); }", &target).unwrap();
+        assert_eq!(checked.warnings[0].code, Code::ProbeUnverified);
+        let err = check_with("kprobe:vfs_* { @ = count(); }", &target).unwrap_err();
+        assert_eq!(err.code, Code::ProbeUnverified);
+    }
 
     #[test]
     fn checks_the_milestone_one_script() {
@@ -2019,10 +2530,7 @@ mod tests {
         script.blocks[0]
             .attach
             .iter()
-            .map(|a| {
-                let AttachPoint::Tracepoint { category, name, .. } = a;
-                format!("{category}:{name}")
-            })
+            .map(|a| a.name().trim_start_matches("tracepoint:").to_string())
             .collect()
     }
 
@@ -2149,7 +2657,7 @@ mod tests {
             ("tracepoint:..:x { }", Code::InvalidProbe),
             ("tracepoint:a:b:c { }", Code::InvalidProbe),
             ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
-            ("kprobe:vfs_read { }", Code::UnsupportedProbe),
+            ("fentry:vfs_read { }", Code::UnsupportedProbe),
             ("interval:s:0 { }", Code::InvalidProbe),
             ("interval:h:1 { }", Code::InvalidProbe),
             ("interval:5ms { }", Code::InvalidProbe),

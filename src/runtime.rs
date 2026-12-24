@@ -9,10 +9,10 @@ pub mod signals;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use aya::Ebpf;
 use aya::maps::{Map, MapData, RingBuf};
-use aya::programs::{ProgramError, TracePoint};
+use aya::programs::{Program as AyaProgram, ProgramError};
 use aya::util::nr_cpus;
 
 use crate::codegen::Program;
@@ -385,11 +385,19 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
     let elf = build_object(&compiled.object).context("building the ELF object failed")?;
     let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
     for program in &compiled.object.programs {
-        let tracepoint: &mut TracePoint = ebpf
+        let loaded = ebpf
             .program_mut(&program.name)
-            .with_context(|| format!("program {:?} is missing from the object", program.name))?
-            .try_into()?;
-        match tracepoint.load() {
+            .with_context(|| format!("program {:?} is missing from the object", program.name))?;
+        let result = match loaded {
+            AyaProgram::TracePoint(p) => p.load(),
+            AyaProgram::KProbe(p) => p.load(),
+            other => bail!(
+                "program {:?} has an unexpected type {:?}",
+                program.name,
+                other.prog_type()
+            ),
+        };
+        match result {
             Ok(()) => {}
             Err(ProgramError::LoadError {
                 io_error,
@@ -410,10 +418,20 @@ pub fn load(compiled: &Compiled) -> Result<Ebpf> {
             }
         }
         for attach in &program.attach {
-            let AttachPoint::Tracepoint { category, name, .. } = attach;
-            tracepoint
-                .attach(category, name)
-                .with_context(|| format!("attaching to tracepoint {category}:{name} failed"))?;
+            let failed = || format!("attaching to {} failed", attach.name());
+            match (&mut *loaded, attach) {
+                (AyaProgram::TracePoint(p), AttachPoint::Tracepoint { category, name, .. }) => {
+                    p.attach(category, name).with_context(failed)?;
+                }
+                (AyaProgram::KProbe(p), AttachPoint::Kprobe { function, .. }) => {
+                    p.attach(function, 0).with_context(failed)?;
+                }
+                _ => bail!(
+                    "program {:?} can't attach to {}",
+                    program.name,
+                    attach.name()
+                ),
+            }
         }
     }
     Ok(ebpf)
@@ -505,8 +523,7 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value]) -> Value {
 }
 
 fn describe_probe(attach: &AttachPoint) -> String {
-    let AttachPoint::Tracepoint { category, name, .. } = attach;
-    format!("tracepoint:{category}:{name}")
+    attach.name()
 }
 
 /// Formats a byte count for people, such as `64 MiB` or `1.5 KiB`.
@@ -1397,6 +1414,62 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    // Needs root. A kprobe reads a kernel function's arguments, and a
+    // kretprobe its return value: a thread reads 777 bytes at a time from
+    // /dev/zero, so vfs_read sees count == 777 and returns 777.
+    #[test]
+    #[ignore]
+    fn reads_kernel_function_arguments() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "kprobe:vfs_read /pid == {pid} && args.count == 777/ {{ @calls[args.file != 0] = count(); }}
+                 kretprobe:vfs_read /pid == {pid} && retval == 777/ {{ @returns = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker = {
+            let reads = std::sync::Arc::clone(&reads);
+            thread::spawn(move || {
+                use std::io::Read;
+                let mut zero = std::fs::File::open("/dev/zero").unwrap();
+                let mut buf = [0u8; 777];
+                // Start once the probes are attached, and stop before the
+                // run does.
+                thread::sleep(Duration::from_millis(100));
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < deadline {
+                    zero.read_exact(&mut buf).unwrap();
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        };
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(reads > 100, "only {reads} reads");
+        let maps = snapshots(&messages);
+        let value = |name: &str| {
+            let map = maps
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{messages:?}"));
+            assert_eq!(map.entries.len(), 1, "{map:?}");
+            (&map.entries[0].key, map.entries[0].value.magnitude())
+        };
+        // Every read was counted, with a non-null file pointer.
+        let (key, calls) = value("@calls");
+        assert_eq!(key, &[Value::Int(1)]);
+        assert_eq!(calls, i128::from(reads));
+        assert_eq!(value("@returns").1, i128::from(reads));
     }
 
     // Needs root. Run it in a VM with `just vm-test`.

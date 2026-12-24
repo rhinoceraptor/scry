@@ -25,7 +25,8 @@ pub const LICENSE: &CStr = c"Dual MPL/GPL";
 /// before the `/`. We attach programs ourselves, so the rest only needs to be
 /// unique.
 fn section_name(program: &Program) -> String {
-    format!("tracepoint/{}", program.name)
+    let kind = program.attach.first().map_or("tracepoint", |a| a.kind());
+    format!("{kind}/{}", program.name)
 }
 
 /// Encodes `object`'s programs and maps into ELF bytes that `aya::Ebpf::load`

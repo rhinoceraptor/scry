@@ -195,10 +195,7 @@ fn probe_names(compiled: &Compiled) -> Vec<String> {
         .programs
         .iter()
         .flat_map(|p| &p.attach)
-        .map(|attach| {
-            let AttachPoint::Tracepoint { category, name, .. } = attach;
-            format!("tracepoint:{category}:{name}")
-        })
+        .map(AttachPoint::name)
         .collect()
 }
 

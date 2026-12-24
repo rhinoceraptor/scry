@@ -31,6 +31,12 @@ impl Pattern {
     }
 }
 
+/// Whether `text` matches `glob`, where `*` matches any run of characters
+/// and `?` any one byte.
+pub fn glob(glob: &str, text: &str) -> bool {
+    glob_match(glob.as_bytes(), text.as_bytes())
+}
+
 // Whether `text` matches `glob`, where `*` matches any run of bytes and `?`
 // any one byte. Backtracks to the last `*` only, so it takes linear space
 // and at worst quadratic time.

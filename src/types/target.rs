@@ -3,7 +3,11 @@
 //! Keeping this behind a trait lets the checker run in unit tests without
 //! root, and later lets `check` run against a remote host's answers.
 
+use std::collections::HashSet;
 use std::io;
+use std::sync::OnceLock;
+
+use crate::btf::Btf;
 use std::path::{Path, PathBuf};
 
 /// Whether a probe exists on the target.
@@ -26,6 +30,19 @@ pub trait Target {
     /// Every tracepoint, as `(category, name)` in name order, or why they
     /// can't be listed.
     fn tracepoints(&self) -> Result<Vec<(String, String)>, String>;
+
+    /// The kernel's types, from BTF, or why they can't be read.
+    fn btf(&self) -> Result<&Btf, String> {
+        Err("this target has no BTF".to_string())
+    }
+
+    /// The kernel functions that can be traced, in name order, or why they
+    /// can't be listed.
+    fn kernel_functions(&self) -> Result<Vec<String>, String> {
+        let mut names: Vec<String> = self.btf()?.function_names().map(str::to_string).collect();
+        names.sort();
+        Ok(names)
+    }
 }
 
 /// The machine we're running on, read through tracefs.
@@ -43,6 +60,39 @@ pub const TRACEFS_EVENTS: [&str; 2] = [
 impl Target for LocalTarget {
     fn tracepoint(&self, category: &str, name: &str) -> Lookup {
         tracepoint_in(TRACEFS_EVENTS.iter().map(PathBuf::from), category, name)
+    }
+
+    fn btf(&self) -> Result<&Btf, String> {
+        static VMLINUX: OnceLock<Result<Btf, String>> = OnceLock::new();
+        VMLINUX
+            .get_or_init(|| Btf::vmlinux().map_err(|err| err.to_string()))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    // The functions BTF describes. When tracefs can be read, only those
+    // that ftrace can trace too: the others are `notrace`, or inlined
+    // everywhere, and attaching to them fails.
+    fn kernel_functions(&self) -> Result<Vec<String>, String> {
+        let btf = self.btf()?;
+        let traceable = TRACEFS_EVENTS.iter().find_map(|events| {
+            let path = Path::new(events).with_file_name("available_filter_functions");
+            std::fs::read_to_string(path).ok()
+        });
+        let mut names: Vec<String> = match traceable {
+            Some(list) => {
+                // Module functions end in ` [module]`; only vmlinux's are
+                // in its BTF.
+                let traceable: HashSet<&str> = list.lines().filter(|l| !l.contains(' ')).collect();
+                btf.function_names()
+                    .filter(|n| traceable.contains(n))
+                    .map(str::to_string)
+                    .collect()
+            }
+            None => btf.function_names().map(str::to_string).collect(),
+        };
+        names.sort();
+        Ok(names)
     }
 
     fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {

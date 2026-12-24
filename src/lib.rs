@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod arch;
 pub mod btf;
 pub mod codegen;
 pub mod doctor;
