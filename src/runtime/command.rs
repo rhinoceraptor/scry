@@ -12,8 +12,13 @@ use anyhow::{Context, Result};
 /// before SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(1);
 
-/// A command run by `sh -c`, forked but waiting to `exec` until
-/// [`HeldCommand::release`].
+/// A command forked but waiting to `exec` until [`HeldCommand::release`].
+///
+/// A plain command, such as `dd if=/dev/zero count=5`, is run directly, so
+/// the traced process is the program itself. One that uses shell syntax,
+/// such as `make; make install`, is run by `sh -c`, and then the traced
+/// process is that shell: dash forks even a lone command, so the programs it
+/// starts are its children, which aren't traced.
 pub struct HeldCommand {
     text: String,
     child: Child,
@@ -27,15 +32,23 @@ impl HeldCommand {
     pub fn spawn(text: &str) -> Result<HeldCommand> {
         let (read, write) = pipe().context("making a pipe for the command failed")?;
         let (read_fd, write_fd) = (read.as_raw_fd(), write.as_raw_fd());
-        // The shell waits for a line on fd 3, then becomes `sh -c CMD` with
+        // The shell waits for a line on fd 3, then becomes the command with
         // exec, so the process ID we trace stays the same. It can't wait in
         // pre_exec: spawn() itself waits until the child has exec'd.
+        const WAIT: &str = "read go <&3 || exit 127; exec 3<&-;";
         let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(r#"read go <&3 || exit 127; exec 3<&-; exec /bin/sh -c "$1""#)
-            .arg("sh")
-            .arg(text);
+        match plain_words(text) {
+            Some(words) => command
+                .arg("-c")
+                .arg(format!(r#"{WAIT} exec "$@""#))
+                .arg("sh")
+                .args(words),
+            None => command
+                .arg("-c")
+                .arg(format!(r#"{WAIT} exec /bin/sh -c "$1""#))
+                .arg("sh")
+                .arg(text),
+        };
         // SAFETY: the closure only makes async-signal-safe system calls.
         unsafe {
             command.pre_exec(move || {
@@ -130,6 +143,21 @@ pub fn describe(status: ExitStatus) -> (Option<i32>, Option<String>) {
     }
 }
 
+/// The words of a command with no shell syntax: no quotes, variables,
+/// globs, redirections or separators, and no assignment such as `X=1 cmd`.
+/// `None` if it has any, or no words.
+fn plain_words(text: &str) -> Option<Vec<&str>> {
+    let special = |c: char| "\\'\"`$&|;<>()*?[]{}~#!".contains(c) || c.is_control() && c != '\t';
+    if text.chars().any(special) {
+        return None;
+    }
+    let words: Vec<&str> = text.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+    match words.first() {
+        Some(first) if !first.contains('=') => Some(words),
+        _ => None,
+    }
+}
+
 fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
     // SAFETY: pipe2 writes two descriptors into the array.
@@ -145,6 +173,33 @@ fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn runs_plain_commands_without_a_shell() {
+        assert_eq!(
+            plain_words("  dd if=/dev/zero\tcount=5 "),
+            Some(vec!["dd", "if=/dev/zero", "count=5"])
+        );
+        assert_eq!(plain_words("LANG=C sort"), None);
+        assert_eq!(
+            plain_words("cat /etc/hostname -n"),
+            Some(vec!["cat", "/etc/hostname", "-n"])
+        );
+        assert_eq!(plain_words("sleep 1; true"), None);
+        assert_eq!(plain_words("echo $HOME"), None);
+        assert_eq!(plain_words("ls *.rs"), None);
+        assert_eq!(plain_words("echo 'a b'"), None);
+        assert_eq!(plain_words("  "), None);
+    }
+
+    #[test]
+    fn the_traced_process_becomes_the_command() {
+        let mut command = HeldCommand::spawn("sleep 0.2").unwrap();
+        command.release().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let comm = std::fs::read_to_string(format!("/proc/{}/comm", command.pid())).unwrap();
+        assert_eq!(comm.trim(), "sleep");
+    }
 
     #[test]
     fn holds_the_command_until_released() {
