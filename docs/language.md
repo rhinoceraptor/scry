@@ -608,7 +608,7 @@ again before their end, and the starts the full map couldn't keep:
 | `print(@map)` | Prints a map now. In `BEGIN`, `END` and `interval` blocks |
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map. In `BEGIN`, `END` and `interval` blocks |
-| `delete(@map[key])` | Removes one entry. In kernel probes, not for histograms yet |
+| `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map with no key. For a histogram it removes every bucket of the entry: 66 deletes for `hist()`, and one per bucket for `lhist()`, so it costs more |
 | `exit()` | Stops the run, as Ctrl-C would |
 
 `printf` events are sent from the kernel through a ring buffer and formatted

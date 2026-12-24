@@ -115,7 +115,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 
 ### Maps and values
 
-- Keyed aggregates use a preallocated `PERCPU_HASH`, keyless ones a one-entry `PERCPU_ARRAY`. Keys are built in scratch, zeroed first. A failed insert increments `errors[map]`, shown next to the map.
+- Keyed aggregates use a preallocated `PERCPU_HASH`, keyless ones a one-entry `PERCPU_ARRAY`, unless something deletes from them (`MapInfo.deleted`): then a one-entry hash under 8 zero bytes, since only a hash delete reaches every CPU. Deleting a histogram entry deletes each bucket key, unrolled. Keys are built in scratch, zeroed first. A failed insert increments `errors[map]`, shown next to the map.
 - A map's value kind is fixed by its first use. Key types unify across uses: integer parts become signed if any use is, and string parts take the longest use's length.
 - `min`/`max` keep a value and a set flag per CPU; `avg` and `stats` keep sum and count. `hist` and `lhist` add a `u64` bucket to the key.
 - Plain values (`@m[k] = expr`) are `MapValue::Value` in a shared `HASH`. Reads are `MapRead` (0 if missing), built in their own scratch area (`lookup_base`). `@n[k] = @n[k] + 1` isn't atomic across CPUs (documented).
@@ -316,7 +316,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] More aggregates and printing: `zero(@m)`, `normalize()`/`trunc()`, DTrace's `llquantize` and `printa` formats.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
 - [ ] Map values: strings as values, reads in userspace blocks, reads nested in read keys, reading aggregates in expressions.
-- [ ] `delete` on keyless maps and histograms.
 - [ ] Lift "a map must be assigned above a `delete` of it" with a second checker pass, if it bites.
 - [ ] `self->x` holding strings.
 - [ ] Reading pair values outside handlers.

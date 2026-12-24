@@ -313,6 +313,10 @@ pub struct MapInfo {
     pub value: MapValue,
     /// Where the map is first used, for error notes.
     pub span: Span,
+    /// Whether a probe deletes from it. A map with no key that is deleted
+    /// from is kept as a one-entry hash rather than an array, since a
+    /// deleted hash entry is gone on every CPU.
+    pub deleted: bool,
 }
 
 impl MapInfo {
@@ -2392,29 +2396,13 @@ impl Checker<'_> {
             ));
         };
         let value = existing.value;
-        if existing.key.is_empty() && keys.is_empty() {
-            return Err(Diagnostic::new(
-                Code::TypeMismatch,
-                arg.span,
-                format!(
-                    "`{}` has no key, so it has no entry to delete",
-                    map_name(name)
-                ),
-            )
-            .with_note("`clear()` in an END block empties a whole map"));
-        }
-        if value.is_hist() {
-            return Err(unsupported(
-                arg.span,
-                "deleting from a histogram isn't supported yet",
-            ));
-        }
         let keys = keys
             .iter()
             .map(|key| self.expr(key))
             .collect::<Result<Vec<_>, _>>()?;
         // Check the key against the map's, as an update would.
         let map = self.map(name, &keys, value, arg.span, arg.span)?;
+        self.maps[map.0].deleted = true;
         Ok(TypedStmt::Delete { map, keys, span })
     }
 
@@ -2885,6 +2873,7 @@ impl Checker<'_> {
             key,
             value,
             span,
+            deleted: false,
         });
         Ok(MapId(self.maps.len() - 1))
     }

@@ -90,6 +90,21 @@ export def tests []: nothing -> list<record> {
             expect equal ($run.maps | get --optional "@open" | default []) [] "@open after deleting"
         }}
 
+        {name: "delete from keyless maps and histograms", run: { |ctx|
+            # dd reads, then writes, three times; each write deletes what
+            # the reads added, on every CPU.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @n = count(); @h[1] = hist(args.count); @l = lhist(args.count, 0, 1000, 100); @v = 5; @kept = count();
+            }
+            tracepoint:syscalls:sys_enter_write /args.count == 777/ { delete(@n); delete(@h[1]); delete(@l); delete(@v); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            for map in ["@n" "@h" "@l" "@v"] {
+                expect equal ($run.maps | get --optional $map | default []) [] $"($map) after deleting"
+            }
+            expect equal (value $run "@kept").count 3 "@kept"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'

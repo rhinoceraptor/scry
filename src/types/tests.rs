@@ -1400,6 +1400,7 @@ fn checks_the_milestone_one_script() {
             key: vec![Type::Str { len: COMM_LEN }],
             value: MapValue::Count,
             span: Span::new(47, 54),
+            deleted: false,
         }]
     );
     let block = &script.blocks[0];
@@ -2172,14 +2173,14 @@ fn checks_delete() {
     assert_eq!(keys.len(), 2);
     // `tid - 1` is signed, so signed wins for the key, as for an update.
     assert_eq!(script.maps[0].key[0], Type::I64);
+    // Maps without keys, and histograms, can be deleted from too.
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @x = count(); @h[pid] = hist(1); @l = lhist(1, 0, 10, 1); delete(@x); delete(@h[1]); delete(@l); }}"
+    ));
+    assert!(script.maps.iter().all(|m| m.deleted));
 
     for (body, code, message) in [
         ("delete(@x[1])", Code::UnknownName, "unknown map `@x`"),
-        (
-            "@x = count(); delete(@x)",
-            Code::TypeMismatch,
-            "`@x` has no key",
-        ),
         (
             "@x[1] = count(); delete(@x)",
             Code::MapKeyMismatch,
@@ -2189,11 +2190,6 @@ fn checks_delete() {
             "@x[1] = count(); delete(@x[comm])",
             Code::MapKeyMismatch,
             "a different key",
-        ),
-        (
-            "@x[1] = hist(1); delete(@x[1])",
-            Code::Unsupported,
-            "from a histogram",
         ),
         ("delete(1)", Code::TypeMismatch, "takes a map entry"),
         ("delete()", Code::WrongArgCount, "takes one map entry"),

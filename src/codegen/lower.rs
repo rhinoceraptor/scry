@@ -228,7 +228,7 @@ impl CompiledMap {
     /// Whether the map is a one-entry array: a map with no key, other than a
     /// histogram, which is keyed by bucket.
     pub fn is_array(&self) -> bool {
-        self.key.fields.is_empty() && !self.is_hist()
+        self.key.size == 0 && !self.is_hist()
     }
 
     /// The size of the key in the kernel: the script's key, plus a `u64`
@@ -321,10 +321,16 @@ pub fn compile(
     let mut maps = Vec::new();
     let mut defs = Vec::new();
     for (index, info) in script.maps.iter().enumerate() {
+        let mut key = KeyLayout::new(&info.key);
+        if info.key.is_empty() && info.deleted && !info.value.is_hist() {
+            // A one-entry hash under a key of 8 zero bytes, so a delete
+            // empties it on every CPU.
+            key.size = 8;
+        }
         let map = CompiledMap {
             info: info.clone(),
             map: MapId(index),
-            key: KeyLayout::new(&info.key),
+            key,
         };
         let key_size = map.kernel_key_size();
         if key_size > MAX_KEY_SIZE {
@@ -1553,14 +1559,28 @@ impl Lower<'_> {
         span: Span,
     ) -> Result<(), Diagnostic> {
         let previous = self.b.set_span(span);
-        self.zero_scratch(map.key.size);
+        self.zero_scratch(map.kernel_key_size());
         self.write_values(0, &map.key, keys, span)?;
-        self.b.emit(Insn::LoadMap {
-            dst: Reg::R1,
-            map: map.map,
-        });
-        self.mov(Reg::R2, Operand::Reg(Reg::R7));
-        self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
+        // A histogram's entry is a key per bucket, after the script's key.
+        let buckets = match map.info.value {
+            MapValue::Hist { .. } => Some(u64::from(hist_bucket(u64::MAX, false)) + 1),
+            MapValue::Lhist { min, max, step, .. } => {
+                Some(MapValue::lhist_buckets(min, max, step) + 2)
+            }
+            _ => None,
+        };
+        for bucket in 0..buckets.unwrap_or(1) {
+            if buckets.is_some() {
+                self.mov(Reg::R1, Operand::Imm(bucket as i32));
+                self.store_u64(Reg::R7, map.key.size as i16, Reg::R1);
+            }
+            self.b.emit(Insn::LoadMap {
+                dst: Reg::R1,
+                map: map.map,
+            });
+            self.mov(Reg::R2, Operand::Reg(Reg::R7));
+            self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
+        }
         self.b.set_span(previous);
         Ok(())
     }
@@ -2640,6 +2660,25 @@ mod tests {
         let text = listing(&compiled.object.programs[0]);
         assert!(!text.contains("r7"), "{text}");
         assert!(!text.contains("bpf_map_update_elem"), "{text}");
+    }
+
+    #[test]
+    fn deletes_keyless_maps_and_histograms() {
+        let compiled = compile_ok(
+            "tracepoint:a:b { @total = count(); @h[pid] = hist(pid); }\ntracepoint:c:d { delete(@total); delete(@h[1]); }",
+        );
+        // A deleted map with no key is a hash under 8 zero bytes.
+        let total = &compiled.object.maps[0];
+        assert_eq!((total.kind, total.key_size), (MapType::PerCpuHash, 8));
+        let deletes = |program: &Program| {
+            program
+                .insns
+                .iter()
+                .filter(|i| matches!(i, Insn::Call(BpfHelperFunction::MapDeleteElem)))
+                .count()
+        };
+        // One for @total, then one for each of the histogram's 66 buckets.
+        assert_eq!(deletes(&compiled.object.programs[1]), 1 + 66);
     }
 
     #[test]

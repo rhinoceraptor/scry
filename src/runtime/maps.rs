@@ -407,6 +407,7 @@ mod tests {
                 key: vec![Type::U64],
                 value: MapValue::Hist { signed: false },
                 span: Span::new(0, 0),
+                deleted: false,
             },
             map: crate::codegen::insn::MapId(0),
             key: KeyLayout::new(&[Type::U64]),
