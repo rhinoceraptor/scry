@@ -152,6 +152,20 @@ fentry:vfs_open {
   on that host.
 - Bitfields aren't supported yet.
 
+A cast gives a kernel address a type, so a `void *` or an integer can be
+followed too:
+
+```
+tracepoint:skb:kfree_skb {
+    @dropped_bytes = sum(((struct sk_buff *)args.skbaddr)->len);
+}
+```
+
+Only pointers to structs can be cast to, written `(struct NAME *)`, with the
+struct as the traced host's BTF has it. A cast reads kernel memory, so it is
+refused in probes whose pointers are to user memory: `uprobe`, `uretprobe`,
+`usdt`, and `syscalls` tracepoints.
+
 ### User programs
 
 `uprobe` and `uretprobe` name a file and a function. The file is an
@@ -163,7 +177,7 @@ symbol tables, so a stripped program offers only the functions it exports;
 User programs have no types for creeprs to read, so their arguments are
 the registers that carry them: `args.arg0` to `args.arg5` (`arg7` on
 aarch64), as unsigned 64-bit values. `retval` is a signed 64-bit value, so a
-function that returns a 32-bit `int` may need masking. `str(args.arg0)` and
+function that returns a 32-bit `int` needs a cast: `(int32)retval`. `str(args.arg0)` and
 `str(retval)` read user memory.
 
 `usdt` probes are declared in a program's `.note.stapsdt` notes, as
@@ -204,13 +218,20 @@ bytes; `str(ptr, n)` reads up to `n` bytes, at most 256. Pointers from
 memory, as are pointers from kernel functions. A string read when a system
 call starts can come back empty if its page hasn't been touched yet.
 
+### Integer casts
+
+`(u8)x`, `(u16)x`, `(u32)x` and `(u64)x` keep the low bits of `x` as an
+unsigned value; `(s8)x` to `(s64)x` keep them as a signed one, extending the
+sign. `uint8` to `uint64` and `int8` to `int64` are other names for the same.
+A cast binds like `-x`, so `(u32)x + 1` casts only `x`.
+
 ### Operators
 
 From tightest to loosest:
 
 | Operators | |
 |---|---|
-| `-x`, `!x`, `~x` | Negation, logical not, bitwise not |
+| `-x`, `!x`, `~x`, `(u32)x` | Negation, logical not, bitwise not, casts |
 | `*`, `/`, `%` | As in eBPF, `x / 0` is 0 and `x % 0` is `x` |
 | `+`, `-` | |
 | `<<`, `>>` | `>>` is arithmetic when the left side is signed |

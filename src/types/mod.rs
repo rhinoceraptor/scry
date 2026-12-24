@@ -696,6 +696,54 @@ pub fn usdt_field(index: usize, arg: &crate::usdt::Arg) -> Field {
     }
 }
 
+// `(u32)x` and the like: masks an unsigned value to its size, or shifts a
+// signed one up and back down to extend its sign.
+fn int_cast(operand: TypedExpr, size: u32, signed: bool) -> TypedExpr {
+    let span = operand.span;
+    let ty = Type::Int { signed };
+    if size == 8 {
+        return TypedExpr { ty, ..operand };
+    }
+    let int = |n: u64| {
+        Box::new(TypedExpr {
+            kind: TypedExprKind::Int(n),
+            ty: Type::U64,
+            span,
+        })
+    };
+    let bits = u64::from(size) * 8;
+    if !signed {
+        return TypedExpr {
+            kind: TypedExprKind::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: Box::new(TypedExpr { ty, ..operand }),
+                rhs: int((1 << bits) - 1),
+            },
+            ty,
+            span,
+        };
+    }
+    // The shift right is arithmetic because its left side is signed.
+    let up = TypedExpr {
+        kind: TypedExprKind::Binary {
+            op: BinaryOp::Shl,
+            lhs: Box::new(operand),
+            rhs: int(64 - bits),
+        },
+        ty,
+        span,
+    };
+    TypedExpr {
+        kind: TypedExprKind::Binary {
+            op: BinaryOp::Shr,
+            lhs: Box::new(up),
+            rhs: int(64 - bits),
+        },
+        ty,
+        span,
+    }
+}
+
 /// A user function's arguments and return value: registers, without types.
 pub fn user_fields(ret: bool) -> FunctionFields {
     let register = |name: String, offset: u32, kind: FieldKind| Field {
@@ -1963,6 +2011,31 @@ impl Checker<'_> {
                     .btf_type
                     .map(|ty| KernelPlace::value(&found, ty, expr.span)))
             }
+            ExprKind::Cast {
+                to: ast::CastType::Struct(name),
+                operand,
+            } => {
+                let pointer = self.int_expr(operand, "what is cast")?;
+                if self.probes.iter().any(|p| p.user_memory) {
+                    return Err(unsupported(
+                        expr.span,
+                        "this probe's pointers are to user memory, which has no kernel types",
+                    )
+                    .with_note("a cast reads kernel memory through BTF"));
+                }
+                let btf = self.btf(expr.span)?;
+                let Some(ty) = btf.pointer_to_struct(name) else {
+                    return Err(Diagnostic::new(
+                        Code::UnknownName,
+                        expr.span,
+                        format!("the kernel's types have no `struct {name} *`"),
+                    ));
+                };
+                Ok(Some(KernelPlace {
+                    place: Location::Value(pointer),
+                    ty,
+                }))
+            }
             ExprKind::Ident(name) if name == "curtask" || name == "ppid" => {
                 if self.context.in_userspace() {
                     return Err(Diagnostic::new(
@@ -2996,6 +3069,23 @@ impl Checker<'_> {
             }
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
+            ExprKind::Cast {
+                to: ast::CastType::Int { size, signed },
+                operand,
+            } => {
+                let operand = self.int_expr(operand, "what is cast")?;
+                let typed = int_cast(operand, *size, *signed);
+                (typed.kind, typed.ty)
+            }
+            ExprKind::Cast {
+                to: ast::CastType::Struct(_),
+                ..
+            } => {
+                let place = self
+                    .kernel_place(expr)?
+                    .expect("struct casts are kernel places");
+                self.finish_place(place, expr.span)?
+            }
             ExprKind::Ident(name) if name == "curtask" || name == "ppid" => {
                 let place = self
                     .kernel_place(expr)?
@@ -3897,6 +3987,50 @@ mod tests {
             first_key(&script).kind,
             TypedExprKind::ReadStr { user: true, .. }
         ));
+    }
+
+    #[test]
+    fn casts_integers_and_pointers() {
+        // Integer casts are masks and shifts, so the constant evaluator
+        // gives their results.
+        for (text, value) in [
+            ("(u8)0x1ff", 0xff),
+            ("(u32)-1", 0xffff_ffff),
+            ("(s8)0xff", u64::MAX),
+            ("(int16)0x8000", 0xffff_ffff_ffff_8000),
+            ("(s32)0x7fffffff", 0x7fff_ffff),
+            ("(u64)-1", u64::MAX),
+        ] {
+            let script = check_ok(&format!(
+                "tracepoint:raw_syscalls:sys_enter /{text} == 0/ {{ }}"
+            ));
+            let TypedExprKind::Binary { lhs, .. } =
+                &script.blocks[0].predicate.as_ref().unwrap().kind
+            else {
+                panic!()
+            };
+            assert_eq!(evaluate(lhs, &[]), value, "{text}");
+        }
+        let script =
+            check_ok("tracepoint:raw_syscalls:sys_enter { @[(s8)pid, (u16)pid] = count(); }");
+        assert_eq!(script.maps[0].key, [Type::I64, Type::U64]);
+        // A struct cast reads members through BTF.
+        let script =
+            check_ok("kprobe:vfs_read { @[((struct file *)args.buf)->f_flags] = count(); }");
+        assert!(matches!(
+            first_key(&script).kind,
+            TypedExprKind::Load {
+                size: 4,
+                user: false,
+                ..
+            }
+        ));
+        let err = check_err("kprobe:vfs_read { @[((struct nope *)args.buf)->x] = count(); }");
+        assert_eq!(err.code, Code::UnknownName);
+        let err =
+            check_err("uprobe:fake:main { @[((struct file *)args.arg0)->f_flags] = count(); }");
+        assert_eq!(err.code, Code::Unsupported);
+        assert!(err.message.contains("user memory"), "{}", err.message);
     }
 
     #[test]

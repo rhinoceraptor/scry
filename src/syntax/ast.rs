@@ -55,6 +55,39 @@ pub enum StmtKind {
     },
 }
 
+/// What a cast converts to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CastType {
+    /// A sized integer, such as `u8` or `int32`.
+    Int { size: u32, signed: bool },
+    /// A pointer to a kernel struct, `struct NAME *`.
+    Struct(String),
+}
+
+impl CastType {
+    /// The integer type a name such as `u32`, `s8`, `int16` or `uint64`
+    /// stands for.
+    pub fn int(name: &str) -> Option<CastType> {
+        let (signed, bits) = if let Some(bits) = name.strip_prefix("uint") {
+            (false, bits)
+        } else if let Some(bits) = name.strip_prefix("int") {
+            (true, bits)
+        } else if let Some(bits) = name.strip_prefix('u') {
+            (false, bits)
+        } else {
+            (true, name.strip_prefix('s')?)
+        };
+        let size = match bits {
+            "8" => 1,
+            "16" => 2,
+            "32" => 4,
+            "64" => 8,
+            _ => return None,
+        };
+        Some(CastType::Int { size, signed })
+    }
+}
+
 /// Something that can be assigned to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
@@ -126,6 +159,11 @@ pub enum ExprKind {
     },
     Unary {
         op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    /// `(u32)x` or `(struct file *)x`.
+    Cast {
+        to: CastType,
         operand: Box<Expr>,
     },
     Binary {

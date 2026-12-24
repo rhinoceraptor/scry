@@ -188,6 +188,19 @@ impl Parser<'_> {
             ));
         }
 
+        if let Some(to) = self.cast_type()? {
+            let operand = self.unary()?;
+            let span = start.to(operand.span);
+            self.depth -= 1;
+            return Ok(Expr {
+                kind: ExprKind::Cast {
+                    to,
+                    operand: Box::new(operand),
+                },
+                span,
+            });
+        }
+
         let op = match self.peek()?.kind {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Bang => Some(UnaryOp::Not),
@@ -212,6 +225,39 @@ impl Parser<'_> {
 
         self.depth -= 1;
         Ok(expr)
+    }
+
+    // Reads `(u32)` or `(struct NAME *)` if that is what comes next. A name
+    // in parentheses that isn't a type, such as `(pid)`, is left alone.
+    fn cast_type(&mut self) -> Result<Option<CastType>, Diagnostic> {
+        if self.peek()?.kind != TokenKind::LParen {
+            return Ok(None);
+        }
+        self.fill(3)?;
+        if let (TokenKind::Ident(name), TokenKind::RParen) =
+            (&self.peeked[1].kind, &self.peeked[2].kind)
+            && let Some(to) = CastType::int(name)
+        {
+            for _ in 0..3 {
+                self.bump()?;
+            }
+            return Ok(Some(to));
+        }
+        if !matches!(&self.peeked[1].kind, TokenKind::Ident(word) if word == "struct") {
+            return Ok(None);
+        }
+        self.bump()?;
+        self.bump()?;
+        let token = self.bump()?;
+        let TokenKind::Ident(name) = token.kind else {
+            return Err(self.unexpected(&token, "a struct name after `struct`"));
+        };
+        self.expect(
+            TokenKind::Star,
+            "`*`: only pointers to structs can be cast to",
+        )?;
+        self.expect(TokenKind::RParen, "`)` to end the cast")?;
+        Ok(Some(CastType::Struct(name)))
     }
 
     fn postfix(&mut self) -> Result<Expr, Diagnostic> {
@@ -493,6 +539,7 @@ mod tests {
                 )
             }
             ExprKind::Unary { op, operand } => format!("({op:?} {})", expr(operand)),
+            ExprKind::Cast { to, operand } => format!("(cast {to:?} {})", expr(operand)),
             ExprKind::Binary { op, lhs, rhs } => {
                 format!("({} {} {})", op.as_str(), expr(lhs), expr(rhs))
             }
@@ -578,6 +625,33 @@ mod tests {
         assert_eq!(parse_expr("(1 + 2) * 3"), "(* (+ 1 2) 3)");
         assert_eq!(parse_expr("-a * !b"), "(* (Neg a) (Not b))");
         assert_eq!(parse_expr("~~x"), "(BitNot (BitNot x))");
+    }
+
+    #[test]
+    fn parses_casts() {
+        assert_eq!(
+            parse_expr("(u32)x + 1"),
+            "(+ (cast Int { size: 4, signed: false } x) 1)"
+        );
+        assert_eq!(
+            parse_expr("-(int8)x"),
+            "(Neg (cast Int { size: 1, signed: true } x))"
+        );
+        assert_eq!(
+            parse_expr("(struct file *)args.arg0->f_flags"),
+            "(cast Struct(\"file\") (-> (. args arg0) f_flags))"
+        );
+        assert_eq!(
+            parse_expr("((struct file *)args.arg0)->f_flags"),
+            "(-> (cast Struct(\"file\") (. args arg0)) f_flags)"
+        );
+        // A name in parentheses that isn't a type is just a value.
+        assert_eq!(parse_expr("(pid) + 1"), "(+ pid 1)");
+        assert_eq!(parse_expr("(u7)"), "u7");
+        assert_eq!(
+            parse_err("BEGIN { (struct file)x }").message,
+            "expected `*`: only pointers to structs can be cast to, found `)`"
+        );
     }
 
     #[test]

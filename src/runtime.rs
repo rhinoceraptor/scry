@@ -1694,6 +1694,42 @@ mod tests {
         assert_eq!(value("@returns").1, i128::from(reads));
     }
 
+    // Needs root. A struct cast reads the same member as the typed path,
+    // and integer casts mask or extend.
+    #[test]
+    #[ignore]
+    fn casts_in_the_kernel() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "kprobe:vfs_read /pid == {pid}/ {{
+                    @[((struct file *)(u64)args.file)->f_inode->i_ino == args.file->f_inode->i_ino,
+                      (s8)(pid * 0 + 255), (u16)(pid * 0 + 0x12345)] = count();
+                }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            let _ = std::fs::read("/proc/self/stat");
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let keys: Vec<_> = maps[0].entries.iter().map(|e| e.key.clone()).collect();
+        assert!(!keys.is_empty(), "{messages:?}");
+        assert!(
+            keys.iter()
+                .all(|k| k == &[Value::Int(1), Value::Int(-1), Value::Uint(0x2345)]),
+            "{keys:?}"
+        );
+    }
+
     // Needs root. Values assigned to maps are shared, read back by a later
     // probe, and deleted: the manual latency pattern.
     #[test]
