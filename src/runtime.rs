@@ -27,7 +27,7 @@ use aya::util::nr_cpus;
 use crate::codegen::Program;
 use crate::codegen::lower::{
     CLEAR_ZERO, Compiled, CompiledFormat, RECORD_CLEAR, RECORD_EXIT, RECORD_HEADER_SIZE,
-    RECORD_NORMALIZE, RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTF,
+    RECORD_NORMALIZE, RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTA, RECORD_PRINTF,
 };
 use crate::elf::build_object;
 use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
@@ -462,6 +462,41 @@ impl Session<'_> {
                 }
                 TypedStmt::Clear { map, keep, .. } => self.clear(map.0, *keep)?,
                 TypedStmt::Normalize { map, by, .. } => self.divisors[map.0] = *by,
+                TypedStmt::Printa {
+                    map,
+                    format,
+                    value_at,
+                    ..
+                } => {
+                    let mut snapshot = self.snapshot(map.0)?;
+                    // The largest last, ties in key order, as print() shows.
+                    snapshot.entries.sort_by(|a, b| {
+                        (a.value.magnitude().cmp(&b.value.magnitude()))
+                            .then_with(|| a.key.cmp(&b.key))
+                    });
+                    for entry in snapshot.entries {
+                        let mut args = entry.key;
+                        let value = match entry.value {
+                            Aggregate::Count(n) => Value::Uint(n),
+                            Aggregate::Sum(v)
+                            | Aggregate::Min(v)
+                            | Aggregate::Max(v)
+                            | Aggregate::Value(v)
+                            | Aggregate::Avg { average: v, .. } => v,
+                            _ => continue,
+                        };
+                        args.insert((*value_at).min(args.len()), value);
+                        emit(Message::Printf {
+                            format: *format as u32,
+                            args,
+                        });
+                    }
+                    // Like print(), one event however many lines.
+                    self.printed += 1;
+                    if self.printed >= self.limits.max_events {
+                        return Ok(Some(StopReason::EventLimit));
+                    }
+                }
                 TypedStmt::Exit { .. } => return Ok(Some(StopReason::Exit)),
                 TypedStmt::Update { .. } | TypedStmt::Delete { .. } => {
                     unreachable!("the type checker keeps map updates out of userspace")
@@ -512,6 +547,19 @@ impl Session<'_> {
                 | TypedStmt::Clear { map, .. }
                 | TypedStmt::Normalize { map, .. } => map.0 < self.compiled.maps.len(),
                 TypedStmt::PrintOpen { pair, .. } => *pair < self.compiled.pairs.len(),
+                TypedStmt::Printa {
+                    map,
+                    format,
+                    value_at,
+                    ..
+                } => {
+                    // The format must be one made for this map.
+                    map.0 < self.compiled.maps.len()
+                        && self.compiled.formats.get(*format).is_some_and(|f| {
+                            let key = self.compiled.maps[map.0].key.fields.len();
+                            f.args.fields.len() == key + 1 && *value_at <= key
+                        })
+                }
                 _ => false,
             };
             if !known {
@@ -712,6 +760,16 @@ fn decode_record(formats: &[CompiledFormat], bytes: &[u8], shown: &shown::Shown)
             (by > 0).then_some(Record::Action(TypedStmt::Normalize {
                 map,
                 by,
+                span: Span::new(0, 0),
+            }))
+        }
+        RECORD_PRINTA => {
+            let map = crate::types::MapId(word(4)? as usize);
+            let which = u64::from_ne_bytes(bytes.get(header..header + 8)?.try_into().ok()?);
+            Some(Record::Action(TypedStmt::Printa {
+                map,
+                format: (which & 0xffff_ffff) as usize,
+                value_at: (which >> 32) as usize,
                 span: Span::new(0, 0),
             }))
         }
@@ -1294,6 +1352,17 @@ mod tests {
         // Dividing by 0 is never sent, so it is malformed.
         print[8..16].copy_from_slice(&0u64.to_ne_bytes());
         assert_eq!(decode_record(events, &print), None);
+        print[0..4].copy_from_slice(&RECORD_PRINTA.to_ne_bytes());
+        print[8..16].copy_from_slice(&((1u64 << 32) | 3).to_ne_bytes());
+        assert_eq!(
+            decode_record(events, &print),
+            Some(Record::Action(TypedStmt::Printa {
+                map,
+                format: 3,
+                value_at: 1,
+                span
+            }))
+        );
         print[0..4].copy_from_slice(&RECORD_PRINT_OPEN.to_ne_bytes());
         assert_eq!(
             decode_record(events, &print[..8]),

@@ -157,6 +157,15 @@ export def tests []: nothing -> list<record> {
             expect equal ((do $map "@raw") | get --optional divided_by) null "@raw has no divisor"
         }}
 
+        {name: "printa", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { @r[comm, args.fd] = count(); }
+            tracepoint:syscalls:sys_enter_exit_group { printa("from a probe: %@d %s %d\n", @r); }
+            END { printa("%-4s fd %d: %@d\n", @r); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal ($run.printed | str join "") "from a probe: 3 dd 0\ndd   fd 0: 3\n" "each entry through the format"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'

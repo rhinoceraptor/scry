@@ -40,6 +40,8 @@ pub struct Conversion {
     pub space: bool,
     /// `#`: prefix hex with `0x` and octal with `0`.
     pub alternate: bool,
+    /// `@`: in `printa()`, the conversion that shows each entry's value.
+    pub value: bool,
     pub width: usize,
     /// The most bytes of a string to print.
     pub precision: Option<usize>,
@@ -230,6 +232,7 @@ pub fn parse(text: &str) -> Result<Format, FormatError> {
                 '+' => conversion.plus = true,
                 ' ' => conversion.space = true,
                 '#' => conversion.alternate = true,
+                '@' => conversion.value = true,
                 _ => break,
             }
             chars.next();

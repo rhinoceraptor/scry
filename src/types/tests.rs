@@ -2227,6 +2227,60 @@ fn prints_and_clears_from_probes() {
 }
 
 #[test]
+fn checks_printa() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @n[comm, pid] = count(); @s[1] = sum(-1); }} END {{ printa(\"%-16s %@8d %d\\n\", @n); printa(\"%d %d\\n\", @s); }}"
+    ));
+    let stmts = &script.blocks[1].stmts;
+    let TypedStmt::Printa {
+        format,
+        value_at: 1,
+        ..
+    } = stmts[0]
+    else {
+        panic!("{stmts:?}")
+    };
+    assert_eq!(
+        script.formats[format].args,
+        [Type::Str { len: COMM_LEN }, Type::U64, Type::U64]
+    );
+    // Without `%@`, the value is last.
+    let TypedStmt::Printa {
+        format,
+        value_at: 1,
+        ..
+    } = stmts[1]
+    else {
+        panic!("{stmts:?}")
+    };
+    assert_eq!(script.formats[format].args, [Type::I64, Type::I64]);
+    for (text, message) in [
+        (
+            "printa(\"%d\", @n)",
+            "the format has 1 conversion, but `@n` has 2 key parts and a value",
+        ),
+        (
+            "printa(\"%d %s %d\", @n)",
+            "conversion 1 needs an integer, but key part 1 is a string",
+        ),
+        (
+            "printa(\"%s %d %@s\", @n)",
+            "conversion 3 needs a string, but the value is",
+        ),
+        ("printa(\"%@s %@d %d\", @n)", "only one conversion"),
+        ("printa(\"%d\", @h)", "holds hist(int)"),
+        ("printa(\"%d\", @x)", "unknown map"),
+        ("printa(@n)", "takes a format and a map"),
+        ("printf(\"%@d\", 1)", "`printf()` can't use it"),
+    ] {
+        let err = check_err(&format!(
+            "{SYS_ENTER} {{ @n[comm, pid] = count(); @h = hist(1); }} END {{ {text}; }}"
+        ));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
 fn checks_delete() {
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ @[tid, comm] = sum(1); delete(@[tid - 1, comm]); }}"

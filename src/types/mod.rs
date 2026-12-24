@@ -81,6 +81,23 @@ pub struct FormatInfo {
     pub args: Vec<Type>,
 }
 
+// What a format conversion needs, if a value of type `ty` doesn't fit it.
+fn unfit(kind: crate::format::Kind, ty: Type) -> Option<&'static str> {
+    let text = matches!(
+        ty,
+        Type::Str { .. } | Type::Formatted(_) | Type::Joined | Type::Bytes { address: true, .. }
+    );
+    let (fits, wanted) = match kind {
+        crate::format::Kind::Str => (text, "a string"),
+        crate::format::Kind::Raw => (
+            matches!(ty, Type::Str { .. } | Type::Bytes { address: false, .. }),
+            "a buffer from `buf()`",
+        ),
+        _ => (ty.is_int(), "an integer"),
+    };
+    (!fits).then_some(wanted)
+}
+
 /// The most arguments one `printf` can take.
 pub const MAX_PRINTF_ARGS: usize = 16;
 
@@ -643,6 +660,15 @@ pub enum TypedStmt {
     /// `normalize(@map, by)`: from now on, show the map's values divided by
     /// `by`. Done in userspace, like `print()`.
     Normalize { map: MapId, by: u64, span: Span },
+    /// `printa(format, @map)`: a `printf` of format number `format` for each
+    /// entry, its arguments the key's parts with the value inserted at
+    /// `value_at`. Done in userspace, like `print()`.
+    Printa {
+        map: MapId,
+        format: usize,
+        value_at: usize,
+        span: Span,
+    },
 }
 
 /// What [`TypedStmt::Clear`] keeps of a map.
@@ -1439,7 +1465,8 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
             | TypedStmt::Print { .. }
             | TypedStmt::PrintOpen { .. }
             | TypedStmt::Clear { .. }
-            | TypedStmt::Normalize { .. } => {}
+            | TypedStmt::Normalize { .. }
+            | TypedStmt::Printa { .. } => {}
         }
     }
 }
@@ -1757,6 +1784,7 @@ impl Checker<'_> {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     match name.as_str() {
                         "printf" => return self.printf(args, stmt.span),
+                        "printa" => return self.printa(args, stmt.span),
                         "print" | "clear" | "zero" | "trunc" | "normalize" => {
                             return self.map_action(name, args, stmt.span);
                         }
@@ -2244,6 +2272,13 @@ impl Checker<'_> {
                 format!("`printf()` takes at most {MAX_PRINTF_ARGS} arguments after the format"),
             ));
         }
+        if conversions.iter().any(|c| c.value) {
+            return Err(Diagnostic::new(
+                Code::InvalidFormat,
+                first.span,
+                "`%@` marks where `printa()` shows each value, so `printf()` can't use it",
+            ));
+        }
         let mut typed = Vec::new();
         for (arg, conversion) in rest.iter().zip(conversions) {
             let arg = self.expr(arg)?;
@@ -2253,29 +2288,7 @@ impl Checker<'_> {
             ) {
                 self.refuse_stack(&arg)?;
             }
-            let text = matches!(
-                arg.ty,
-                Type::Str { .. }
-                    | Type::Formatted(_)
-                    | Type::Joined
-                    | Type::Bytes { address: true, .. }
-            );
-            let fits = match conversion.kind {
-                crate::format::Kind::Str => text,
-                crate::format::Kind::Raw => {
-                    matches!(
-                        arg.ty,
-                        Type::Str { .. } | Type::Bytes { address: false, .. }
-                    )
-                }
-                _ => arg.ty.is_int(),
-            };
-            if !fits {
-                let wanted = match conversion.kind {
-                    crate::format::Kind::Str => "a string",
-                    crate::format::Kind::Raw => "a buffer from `buf()`",
-                    _ => "an integer",
-                };
+            if let Some(wanted) = unfit(conversion.kind, arg.ty) {
                 return Err(Diagnostic::new(
                     Code::TypeMismatch,
                     arg.span,
@@ -2294,6 +2307,125 @@ impl Checker<'_> {
         Ok(TypedStmt::Printf {
             format: self.formats.len() - 1,
             args: typed,
+            span,
+        })
+    }
+
+    // `printa(format, @map)`: a line per entry, with the key's parts and
+    // the value as the format's arguments. The value goes where `%@` is,
+    // or last.
+    fn printa(&mut self, args: &[ast::Expr], span: Span) -> Result<TypedStmt, Diagnostic> {
+        let usage = "`printa()` takes a format and a map, as in `printa(\"%-16s %@d\\n\", @calls)`";
+        let [first, map_arg] = args else {
+            return Err(Diagnostic::new(Code::WrongArgCount, span, usage));
+        };
+        let ExprKind::Str(text) = &first.kind else {
+            return Err(Diagnostic::new(
+                Code::InvalidFormat,
+                first.span,
+                "the format must be a string literal, such as \"%s %@d\\n\"",
+            ));
+        };
+        let ExprKind::Map { name, keys } = &map_arg.kind else {
+            return Err(Diagnostic::new(Code::TypeMismatch, map_arg.span, usage));
+        };
+        if !keys.is_empty() {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                map_arg.span,
+                "`printa()` takes a whole map, without a key",
+            ));
+        }
+        let Some(index) = self.maps.iter().position(|m| &m.name == name) else {
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                map_arg.span,
+                format!("unknown map `{}`", map_name(name)),
+            )
+            .with_note("a map exists once a probe assigns to it, as in `@name = count()`"));
+        };
+        let info = &self.maps[index];
+        let value = match info.value {
+            MapValue::Count => Type::U64,
+            MapValue::Sum { signed }
+            | MapValue::Min { signed }
+            | MapValue::Max { signed }
+            | MapValue::Avg { signed }
+            | MapValue::Value { signed } => Type::Int { signed },
+            other => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    map_arg.span,
+                    format!(
+                        "`printa()` shows one number per entry, but `{}` holds {}; `print()` shows it",
+                        info.display_name(),
+                        other.name()
+                    ),
+                ));
+            }
+        };
+        let parsed = format::parse(text)
+            .map_err(|err| Diagnostic::new(Code::InvalidFormat, first.span, err.message))?;
+        let conversions: Vec<_> = parsed.conversions().collect();
+        let marked: Vec<usize> = (0..conversions.len())
+            .filter(|&i| conversions[i].value)
+            .collect();
+        if marked.len() > 1 {
+            return Err(Diagnostic::new(
+                Code::InvalidFormat,
+                first.span,
+                "only one conversion can show the value with `%@`",
+            ));
+        }
+        let mut types = info.key.clone();
+        if conversions.len() != types.len() + 1 {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                first.span,
+                format!(
+                    "the format has {} conversion{}, but `{}` has {} key part{} and a value",
+                    conversions.len(),
+                    if conversions.len() == 1 { "" } else { "s" },
+                    info.display_name(),
+                    types.len(),
+                    if types.len() == 1 { "" } else { "s" },
+                ),
+            ));
+        }
+        let value_at = marked.first().copied().unwrap_or(types.len());
+        types.insert(value_at, value);
+        for (i, (ty, conversion)) in types.iter().zip(&conversions).enumerate() {
+            if let Type::Stack { .. } = ty {
+                return Err(unsupported(
+                    first.span,
+                    "a stack can't be shown by a format; `print()` shows it",
+                ));
+            }
+            if let Some(wanted) = unfit(conversion.kind, *ty) {
+                let what = if i == value_at {
+                    "the value".to_string()
+                } else {
+                    format!("key part {}", i + 1 - usize::from(i > value_at))
+                };
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    first.span,
+                    format!(
+                        "conversion {} needs {wanted}, but {what} is {}",
+                        i + 1,
+                        ty.describe()
+                    ),
+                ));
+            }
+        }
+        self.formats.push(FormatInfo {
+            text: text.clone(),
+            args: types,
+        });
+        Ok(TypedStmt::Printa {
+            map: MapId(index),
+            format: self.formats.len() - 1,
+            value_at,
             span,
         })
     }

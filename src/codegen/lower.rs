@@ -73,6 +73,10 @@ pub const RECORD_CLEAR: u32 = 4;
 /// A record asking userspace to divide map number `format`'s values by
 /// the `u64` after it, from now on.
 pub const RECORD_NORMALIZE: u32 = 6;
+/// A record asking userspace to `printa()` map number `format`, then a
+/// `u64`: the format's index in its low 32 bits and the value's position
+/// in its high 32.
+pub const RECORD_PRINTA: u32 = 7;
 /// What a [`RECORD_CLEAR`] says for `zero()`.
 pub const CLEAR_ZERO: u64 = u64::MAX;
 /// A record asking userspace to print pair number `format`'s open starts.
@@ -441,6 +445,7 @@ pub fn compile(
                     | TypedStmt::PrintOpen { .. }
                     | TypedStmt::Clear { .. }
                     | TypedStmt::Normalize { .. }
+                    | TypedStmt::Printa { .. }
             )
         });
     let prints = kernel_blocks()
@@ -448,7 +453,10 @@ pub fn compile(
         .any(|stmt| {
             matches!(
                 stmt,
-                TypedStmt::Print { .. } | TypedStmt::Clear { .. } | TypedStmt::Normalize { .. }
+                TypedStmt::Print { .. }
+                    | TypedStmt::Clear { .. }
+                    | TypedStmt::Normalize { .. }
+                    | TypedStmt::Printa { .. }
             )
         });
     let ring = sends_events.then(|| {
@@ -740,7 +748,8 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
             | TypedStmt::Print { .. }
             | TypedStmt::PrintOpen { .. }
             | TypedStmt::Clear { .. }
-            | TypedStmt::Normalize { .. } => {}
+            | TypedStmt::Normalize { .. }
+            | TypedStmt::Printa { .. } => {}
         }
     }
     exprs.into_iter().map(compare_depth).max().unwrap_or(0)
@@ -846,7 +855,8 @@ impl Lower<'_> {
                 | TypedStmt::Print { .. }
                 | TypedStmt::PrintOpen { .. }
                 | TypedStmt::Clear { .. }
-                | TypedStmt::Normalize { .. } => true,
+                | TypedStmt::Normalize { .. }
+                | TypedStmt::Printa { .. } => true,
             });
         if uses_scratch {
             self.lookup_array(self.scratch, 0);
@@ -971,6 +981,18 @@ impl Lower<'_> {
                     self.load_const(Reg::R1, *by);
                     self.store_u64(Reg::R7, RECORD_HEADER_SIZE as i16, Reg::R1);
                     self.send_record(RECORD_NORMALIZE, map.0 as i32, RECORD_HEADER_SIZE + 8);
+                    self.b.set_span(previous);
+                }
+                TypedStmt::Printa {
+                    map,
+                    format,
+                    value_at,
+                    span,
+                } => {
+                    let previous = self.b.set_span(*span);
+                    self.load_const(Reg::R1, ((*value_at as u64) << 32) | *format as u64);
+                    self.store_u64(Reg::R7, RECORD_HEADER_SIZE as i16, Reg::R1);
+                    self.send_record(RECORD_PRINTA, map.0 as i32, RECORD_HEADER_SIZE + 8);
                     self.b.set_span(previous);
                 }
                 TypedStmt::PrintOpen { pair, span } => {

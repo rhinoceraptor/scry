@@ -606,6 +606,7 @@ again before their end, and the starts the full map couldn't keep:
 |---|---|
 | `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r` for `buf()`, with flags, widths and precision. Up to 16 arguments |
 | `print(@map)` | Prints a map now |
+| `printa(format, @map)` | Prints a line per entry through a `printf` format: the key's parts fill its conversions in order, and the value goes where `%@` marks, as in `printa("%-16s %@8d\n", @calls)`, or last if no conversion has `@`. Entries come in the order `print()` shows them, largest last. For maps holding one number per entry: `count()`, `sum()`, `min()`, `max()`, `avg()` and assigned values. Counts as one event |
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map |
 | `zero(@map)` | Sets every value to zero and keeps the keys, so a quiet key still shows. Entries of `avg()`, `stats()`, `min()`, `max()` and histograms then hold nothing, so they aren't shown until they are updated again |
@@ -619,7 +620,7 @@ by creeprs. If the buffer fills, events are lost and the count is printed. A
 run stops after `--max-events` (10,000) events, and each `print()` counts as
 one.
 
-In a kernel probe, `print()`, `clear()`, `zero()`, `trunc()` and `normalize()` are sent through the same ring
+In a kernel probe, `print()`, `printa()`, `clear()`, `zero()`, `trunc()` and `normalize()` are sent through the same ring
 buffer, and creeprs does them when it reads it, about every 100ms. So a
 `print()` can show updates made just after it, and a `clear()` empties what
 the map holds by then. Each print reads the whole map, so printing from a
