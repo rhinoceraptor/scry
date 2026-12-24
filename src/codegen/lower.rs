@@ -607,7 +607,15 @@ impl Lower<'_> {
         }
 
         let maps = self.maps;
+        // A read of a map with a key builds the key in scratch.
+        let mut reads_keyed_map = false;
+        crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
+            if let TypedExprKind::MapRead { map, .. } = &e.kind {
+                reads_keyed_map |= !maps[map.0].is_array();
+            }
+        });
         let uses_scratch = block_compare_depth(block) > 0
+            || reads_keyed_map
             || block.stmts.iter().any(|stmt| match stmt {
                 TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
                 TypedStmt::Printf { .. }

@@ -1742,7 +1742,8 @@ mod tests {
                  tracepoint:syscalls:sys_exit_getppid /pid == {pid} && @start[tid] != 0/ {{
                      @ok[nsecs - @start[tid] < 1000000000] = count();
                      delete(@start[tid]);
-                 }}"
+                 }}
+                 tracepoint:syscalls:sys_exit_getppid /@calls[tid] != 0/ {{ @exits = count(); }}"
             ),
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
@@ -1775,6 +1776,8 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(entries("@ok"), [(vec![Value::Int(1)], Aggregate::Count(3))]);
+        // Read in a predicate, in a block that otherwise needs no scratch.
+        assert_eq!(entries("@exits"), [(vec![], Aggregate::Count(3))]);
         // Every start was deleted, so the map is empty and not printed.
         assert_eq!(entries("@start"), []);
         assert_eq!(
