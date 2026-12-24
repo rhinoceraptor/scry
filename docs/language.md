@@ -245,6 +245,14 @@ bytes; `str(ptr, n)` reads up to `n` bytes, at most 256. Pointers from
 memory, as are pointers from kernel functions. A string read when a system
 call starts can come back empty if its page hasn't been touched yet.
 
+`strncmp(a, b, n)` compares the first `n` bytes of two strings, as C's
+does, but only for equality: it is 0 if they match and 1 if not. `n` must be
+a constant. A string shorter than `n` doesn't match a longer one.
+
+```
+tracepoint:sched:sched_process_exec /strncmp(comm, "python", 6) == 0/ { ... }
+```
+
 ### Integer casts
 
 `(u8)x`, `(u16)x`, `(u32)x` and `(u64)x` keep the low bits of `x` as an
@@ -501,7 +509,7 @@ again before their end, and the starts the full map couldn't keep:
 
 | Action | Does |
 |---|---|
-| `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %s %c %%`, with flags, widths and precision. Up to 16 arguments |
+| `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, with flags, widths and precision. Up to 16 arguments |
 | `print(@map)` | Prints a map now. In `BEGIN`, `END` and `interval` blocks |
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map. In `BEGIN`, `END` and `interval` blocks |

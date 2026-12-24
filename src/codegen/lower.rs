@@ -706,6 +706,7 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
             let inner = compare_depth(lhs).max(compare_depth(rhs));
             inner + u32::from(!lhs.ty.is_int())
         }
+        TypedExprKind::StrNcmp { lhs, rhs, .. } => compare_depth(lhs).max(compare_depth(rhs)) + 1,
         TypedExprKind::Unary { operand, .. } => compare_depth(operand),
         TypedExprKind::Cond {
             cond,
@@ -1738,11 +1739,14 @@ impl Lower<'_> {
     // space, rounded up to 8 bytes, so two strings are equal when their words
     // are, taking missing words of the shorter space as zero. Under that
     // rule, only the first word past the shorter space needs checking.
+    // Compares two strings, or only their first `limit` bytes, into r0:
+    // `equal` if they match, the opposite if not.
     fn compare_strings(
         &mut self,
         equal: bool,
         lhs: &TypedExpr,
         rhs: &TypedExpr,
+        limit: Option<usize>,
         span: Span,
     ) -> Result<(), Diagnostic> {
         let area = self.strings_base + (self.compare_level * COMPARE_AREA) as i16;
@@ -1760,11 +1764,33 @@ impl Lower<'_> {
         } else if wb > wa {
             pairs.push((b.word(wa), Word::Const(0)));
         }
+        // Only the words with the first `limit` bytes, and only those bytes
+        // of the last one.
+        let mut mask: Option<u64> = None;
+        if let Some(limit) = limit {
+            pairs.truncate(limit.div_ceil(8));
+            if limit % 8 != 0 && pairs.len() == limit.div_ceil(8) {
+                let bits = (1u64 << (8 * (limit % 8))) - 1;
+                let last = pairs.last_mut().expect("a partial word");
+                for word in [&mut last.0, &mut last.1] {
+                    if let Word::Const(value) = word {
+                        *value &= bits;
+                    }
+                }
+                mask = Some(bits);
+            }
+        }
+        let last = pairs.len().saturating_sub(1);
+        let mut pairs: Vec<(Word, Word, Option<u64>)> = pairs
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y))| (x, y, mask.filter(|_| i == last)))
+            .collect();
         // Words known at compile time decide nothing, or decide everything.
         let differ = pairs
             .iter()
-            .any(|pair| matches!(pair, (Word::Const(x), Word::Const(y)) if x != y));
-        pairs.retain(|pair| !matches!(pair, (Word::Const(_), Word::Const(_))));
+            .any(|pair| matches!(pair, (Word::Const(x), Word::Const(y), _) if x != y));
+        pairs.retain(|pair| !matches!(pair, (Word::Const(_), Word::Const(_), _)));
         if differ || pairs.is_empty() {
             let result = !differ == equal;
             self.mov(Reg::R0, Operand::Imm(result.into()));
@@ -1772,16 +1798,22 @@ impl Lower<'_> {
         }
 
         let (different, done) = (self.b.label(), self.b.label());
-        for (x, y) in pairs {
+        for (x, y, mask) in pairs {
             for (reg, word) in [(Reg::R1, x), (Reg::R2, y)] {
                 match word {
                     Word::Const(value) => self.load_const(reg, value),
-                    Word::At(off) => self.b.emit(Insn::Load {
-                        size: Size::U64,
-                        dst: reg,
-                        src: Reg::R7,
-                        off,
-                    }),
+                    Word::At(off) => {
+                        self.b.emit(Insn::Load {
+                            size: Size::U64,
+                            dst: reg,
+                            src: Reg::R7,
+                            off,
+                        });
+                        if let Some(bits) = mask {
+                            self.load_const(Reg::R3, bits);
+                            self.alu(AluOp::And, reg, Operand::Reg(Reg::R3));
+                        }
+                    }
                 }
             }
             self.b
@@ -1914,6 +1946,9 @@ impl Lower<'_> {
             }
             TypedExprKind::MapRead { map, keys } => self.read_map(*map, keys, expr.span, false)?,
             TypedExprKind::HasKey { map, keys } => self.read_map(*map, keys, expr.span, true)?,
+            TypedExprKind::StrNcmp { lhs, rhs, len } => {
+                self.compare_strings(false, lhs, rhs, Some(*len), expr.span)?
+            }
             TypedExprKind::MapLen { .. } => unreachable!("len() is only in userspace blocks"),
             TypedExprKind::Builtin(Builtin::Nsecs) => {
                 self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
@@ -2069,7 +2104,7 @@ impl Lower<'_> {
         span: Span,
     ) -> Result<(), Diagnostic> {
         if !lhs.ty.is_int() {
-            return self.compare_strings(op == BinaryOp::Eq, lhs, rhs, span);
+            return self.compare_strings(op == BinaryOp::Eq, lhs, rhs, None, span);
         }
         // `&&` and `||` skip the right side when the left decides the result.
         if let BinaryOp::And | BinaryOp::Or = op {

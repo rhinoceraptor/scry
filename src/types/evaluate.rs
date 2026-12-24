@@ -55,6 +55,15 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
                 UnaryOp::Not => u64::from(value == 0),
             }
         }
+        TypedExprKind::StrNcmp { lhs, rhs, len } => {
+            let prefix = |bytes: &[u8]| {
+                let mut bytes = bytes[..bytes.len().min(*len)].to_vec();
+                // Shorter strings are padded with NULs, as in the kernel.
+                bytes.resize(*len, 0);
+                bytes
+            };
+            u64::from(prefix(evaluate_str(lhs, vars)) != prefix(evaluate_str(rhs, vars)))
+        }
         TypedExprKind::Binary { op, lhs, rhs } => {
             // `&&` and `||` skip the right side when the left decides.
             match op {

@@ -633,6 +633,13 @@ pub enum TypedExprKind {
         operand: Box<TypedExpr>,
     },
     /// Comparisons and `&&`/`||` give 0 or 1.
+    /// `strncmp(lhs, rhs, len)`: 0 if the strings' first `len` bytes
+    /// match, else 1.
+    StrNcmp {
+        lhs: Box<TypedExpr>,
+        rhs: Box<TypedExpr>,
+        len: usize,
+    },
     /// `has_key(@map[keys])`: 1 if the map has the key, else 0.
     HasKey {
         map: MapId,
@@ -1248,7 +1255,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                 keys.iter_mut().for_each(|k| walk(k, f))
             }
             TypedExprKind::Unary { operand, .. } => walk(operand, f),
-            TypedExprKind::Binary { lhs, rhs, .. } => {
+            TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
                 walk(lhs, f);
                 walk(rhs, f);
             }
@@ -1825,6 +1832,52 @@ impl Checker<'_> {
             Type::Int {
                 signed: value.is_signed(),
             },
+        ))
+    }
+
+    // `strncmp(a, b, n)`: compares the first `n` bytes of two strings.
+    fn strncmp(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [lhs, rhs, len] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`strncmp()` takes two strings and how many bytes to compare, as in `strncmp(comm, \"node\", 4)`",
+            ));
+        };
+        let mut string = |expr: &ast::Expr| -> Result<TypedExpr, Diagnostic> {
+            let typed = self.expr(expr)?;
+            if !matches!(typed.ty, Type::Str { .. }) {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    expr.span,
+                    format!("`strncmp()` compares strings, not {}", typed.ty.describe()),
+                ));
+            }
+            Ok(typed)
+        };
+        let (lhs, rhs) = (string(lhs)?, string(rhs)?);
+        let what = "how many bytes `strncmp()` compares";
+        let typed = self.int_expr(len, what)?;
+        let count = is_constant(&typed).then(|| evaluate::evaluate(&typed, &[]) as i64);
+        let Some(count @ 1..) = count else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                len.span,
+                format!("{what} must be a constant above 0"),
+            ));
+        };
+        Ok((
+            TypedExprKind::StrNcmp {
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                // Strings are no longer than this, and zero after their end.
+                len: (count as usize).min(MAX_STR_LEN),
+            },
+            Type::I64,
         ))
     }
 
@@ -2655,6 +2708,7 @@ impl Checker<'_> {
             }
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "strncmp" => self.strncmp(args, expr.span)?,
             ExprKind::Call { name, args } if name == "len" => self.map_len(args, expr.span)?,
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
             ExprKind::Cast {

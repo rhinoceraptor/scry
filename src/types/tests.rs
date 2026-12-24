@@ -2434,3 +2434,32 @@ fn checks_thread_variables() {
         "`self->n` holds a value per thread, so it can't keep `count()`"
     );
 }
+
+#[test]
+fn checks_strncmp() {
+    let script = check_ok("kprobe:vfs_read /strncmp(comm, \"node\", 4) == 0/ { @ = count(); }");
+    assert!(matches!(
+        &script.blocks[0].predicate,
+        Some(TypedExpr {
+            kind: TypedExprKind::Binary { .. },
+            ..
+        })
+    ));
+    for (text, message) in [
+        ("strncmp(comm, 1, 4)", "compares strings, not"),
+        ("strncmp(comm, \"a\")", "takes two strings"),
+        ("strncmp(comm, \"a\", pid)", "a constant above 0"),
+        ("strncmp(comm, \"a\", 0)", "a constant above 0"),
+    ] {
+        let err = check_err(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    let script = check_ok(
+        "BEGIN { printf(\"%d %d %d\", strncmp(\"abc\", \"abd\", 2), strncmp(\"abc\", \"abd\", 3), strncmp(\"ab\", \"abc\", 3)); }",
+    );
+    let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    let results: Vec<u64> = args.iter().map(|a| evaluate(a, &[])).collect();
+    assert_eq!(results, [0, 1, 1]);
+}

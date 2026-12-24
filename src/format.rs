@@ -6,7 +6,7 @@
 //!
 //! The syntax is a subset of C's: `%[flags][width][.precision][length]conv`,
 //! with the flags `-`, `0`, `+`, space and `#`, and the conversions `d`, `i`,
-//! `u`, `x`, `X`, `o`, `s` and `c`, plus `%%`. Every integer is 64 bits, so the
+//! `u`, `x`, `X`, `o`, `p`, `s` and `c`, plus `%%`. Every integer is 64 bits, so the
 //! length modifiers `l`, `ll`, `z`, `h` and `hh` are accepted and ignored.
 
 use crate::output::escape;
@@ -57,6 +57,8 @@ pub enum Kind {
     Hex { upper: bool },
     /// `%o`
     Octal,
+    /// `%p`, an address: `0x` and lowercase hex
+    Pointer,
     /// `%s`
     Str,
     /// `%c`, an integer printed as one byte
@@ -143,6 +145,7 @@ impl Conversion {
                 };
                 (prefix, digits)
             }
+            Kind::Pointer => ("0x", format!("{bits:x}")),
             Kind::Octal => {
                 let prefix = if self.alternate && bits != 0 { "0" } else { "" };
                 (prefix, format!("{bits:o}"))
@@ -251,11 +254,12 @@ pub fn parse(text: &str) -> Result<Format, FormatError> {
             'x' => Kind::Hex { upper: false },
             'X' => Kind::Hex { upper: true },
             'o' => Kind::Octal,
+            'p' => Kind::Pointer,
             's' => Kind::Str,
             'c' => Kind::Char,
             other => {
                 return Err(error(format!(
-                    "unknown conversion `%{}`: use %d, %u, %x, %o, %s, %c or %%",
+                    "unknown conversion `%{}`: use %d, %u, %x, %o, %p, %s, %c or %%",
                     other.escape_debug()
                 )));
             }
@@ -303,6 +307,10 @@ mod tests {
         assert_eq!(render("%+d % d", &[Value::Int(3), Value::Int(3)]), "+3  3");
         assert_eq!(render("%u", &int(-1)), "18446744073709551615");
         assert_eq!(render("%d", &[Value::Uint(u64::MAX)]), "-1");
+        assert_eq!(
+            render("%p|%20p", &[Value::Uint(0xffff_8880_1234), Value::Uint(0)]),
+            "0xffff88801234|                 0x0"
+        );
         assert_eq!(
             render(
                 "%x %X %#x %#o %o",

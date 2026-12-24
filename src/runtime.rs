@@ -2699,6 +2699,31 @@ mod tests {
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
     }
 
+    // Needs root. strncmp() compares only its first bytes: within a word,
+    // across words, and past the end of the shorter string.
+    #[test]
+    #[ignore]
+    fn compares_string_prefixes_in_the_kernel() {
+        let pid = std::process::id();
+        let script = format!(
+            r#"tracepoint:raw_syscalls:sys_enter /pid == {pid} && comm == "syscaller"/ {{
+                $a = comm; $b = "syscallers";
+                @[strncmp(comm, "sysc", 4), strncmp(comm, "sysx", 4), strncmp(comm, "syscallerXYZ", 9),
+                  strncmp(comm, "syscallerXYZ", 10), strncmp(comm, "syscaller", 16), strncmp($a, $b, 9),
+                  strncmp($a, $b, 10)] = count();
+            }}"#
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let messages = run_briefly(&compiled);
+        let map = snapshots(&messages)
+            .into_iter()
+            .find(|m| m.name == "@")
+            .expect("@");
+        let keys: Vec<_> = map.entries.iter().map(|e| e.key.clone()).collect();
+        let expected: Vec<Value> = [0, 1, 0, 1, 0, 0, 1].into_iter().map(Value::Int).collect();
+        assert_eq!(keys, [expected]);
+    }
+
     // Needs root. `self->x` keeps a value per thread from one probe to the
     // next, and isn't printed with the results.
     #[test]
