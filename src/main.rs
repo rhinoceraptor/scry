@@ -165,7 +165,7 @@ fn agent(remove: Option<&std::path::Path>) -> ExitCode {
         eprintln!("creeprs agent: {err:#}");
         return ExitCode::FAILURE;
     }
-    match remote::agent::serve(io::stdin(), io::stdout().lock()) {
+    match remote::agent::serve(io::stdin(), io::stdout()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("creeprs agent: {err:#}");

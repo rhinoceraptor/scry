@@ -15,7 +15,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ pub fn start(remove: Option<&Path>) -> Result<()> {
 
 /// Serves one request as the agent: reads it from `input`, runs it here, and
 /// writes the replies to `output`.
-pub fn serve(input: impl Read + Send + 'static, output: impl Write) -> Result<()> {
+pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send) -> Result<()> {
     // Keep the stop signals blocked throughout, so one that arrives outside
     // the runtime's wait is held for it rather than killing us halfway.
     let signals = StopSignals::block().context("blocking signals failed")?;
@@ -66,7 +66,7 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write) -> Result<()
 
 fn serve_blocked(
     input: impl Read + Send + 'static,
-    output: impl Write,
+    output: impl Write + Send,
     _signals: &StopSignals,
 ) -> Result<()> {
     let mut input = BufReader::new(input);
@@ -84,20 +84,57 @@ fn serve_blocked(
         read_frame(&mut input)?.ok_or_else(|| anyhow!("the input closed before the request"))?;
     let finished = watch(input, Thread::current());
 
-    // Keep running if a write fails, so the probes are detached and the run
-    // ends the normal way. (The watcher also notices the local side is gone.)
-    let mut write_error = None;
-    session::execute(&request, &mut |reply| {
-        if write_error.is_none()
-            && let Err(err) = write_frame(&mut output, &reply).and_then(|()| output.flush())
-        {
-            write_error = Some(err);
-        }
+    // Replies go through a bounded queue to a writer thread, so a slow
+    // connection can't hold up the run: when the queue is full, printf
+    // events are dropped and counted. Everything else waits for room.
+    let (queue, replies) = mpsc::sync_channel::<Reply>(REPLY_QUEUE);
+    let written = thread::scope(|scope| {
+        let writer = scope.spawn(move || write_replies(replies, output));
+        let mut dropped = 0;
+        session::execute(&request, &mut |mut reply| {
+            match &mut reply {
+                Reply::Message(Message::Printf { .. }) => {
+                    if let Err(mpsc::TrySendError::Full(_)) = queue.try_send(reply) {
+                        dropped += 1;
+                    }
+                    return;
+                }
+                Reply::Message(Message::Finished { dropped_events, .. }) => {
+                    *dropped_events = dropped;
+                }
+                _ => {}
+            }
+            // An error means the writer has stopped, and it reports why. The
+            // run goes on, so the probes are detached the normal way. (The
+            // watcher also notices that the local side is gone.)
+            let _ = queue.send(reply);
+        });
+        drop(queue);
+        writer.join().expect("the writer doesn't panic")
     });
     *finished.lock().unwrap_or_else(|e| e.into_inner()) = true;
-    match write_error {
-        Some(err) => Err(anyhow::Error::new(err).context("sending a reply failed")),
-        None => Ok(()),
+    written.context("sending a reply failed")
+}
+
+/// How many replies can wait for a slow connection before printf events are
+/// dropped.
+const REPLY_QUEUE: usize = 1024;
+
+// Writes replies until the queue closes, flushing whenever it runs empty.
+fn write_replies(replies: mpsc::Receiver<Reply>, mut output: impl Write) -> std::io::Result<()> {
+    loop {
+        let reply = match replies.try_recv() {
+            Ok(reply) => reply,
+            Err(mpsc::TryRecvError::Empty) => {
+                output.flush()?;
+                match replies.recv() {
+                    Ok(reply) => reply,
+                    Err(mpsc::RecvError) => return Ok(()),
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return output.flush(),
+        };
+        write_frame(&mut output, &reply)?;
     }
 }
 
