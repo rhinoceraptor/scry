@@ -485,12 +485,17 @@ impl Parser<'_> {
                     };
                 }
                 TokenKind::LBracket => {
-                    let bracket = self.bump()?;
-                    return Err(Diagnostic::new(
-                        Code::UnexpectedToken,
-                        bracket.span,
-                        "only maps can be indexed with `[...]`",
-                    ));
+                    self.bump()?;
+                    let index = self.expr()?;
+                    let close = self.expect(TokenKind::RBracket, "`]` to end the index")?;
+                    let span = expr.span.to(close.span);
+                    expr = Expr {
+                        kind: ExprKind::Index {
+                            base: Box::new(expr),
+                            index: Box::new(index),
+                        },
+                        span,
+                    };
                 }
                 _ => return Ok(expr),
             }
@@ -805,6 +810,7 @@ mod tests {
                     expr(base)
                 )
             }
+            ExprKind::Index { base, index } => format!("([] {} {})", expr(base), expr(index)),
             ExprKind::Unary { op, operand } => format!("({op:?} {})", expr(operand)),
             ExprKind::Cast { to, operand } => format!("(cast {to:?} {})", expr(operand)),
             ExprKind::Cond {
@@ -1065,14 +1071,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_indexes() {
+        let text = parse_ok("BEGIN { @ = args.a[1] + x->b[2].c; }");
+        assert!(
+            text.contains("(+ ([] (. args a) 1) (. ([] (-> x b) 2) c))"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn reports_bad_indexing_and_keys() {
         assert_eq!(
             parse_err("BEGIN { @x[] = 1 }").message,
             "expected a map key, found `]`"
         );
         assert_eq!(
-            parse_err("BEGIN { pid[0] }").message,
-            "only maps can be indexed with `[...]`"
+            parse_err("BEGIN { args.a[0 }").message,
+            "expected `]` to end the index, found `}`"
         );
         assert_eq!(
             parse_err("BEGIN { f(1 2) }").message,

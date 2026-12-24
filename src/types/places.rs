@@ -221,7 +221,9 @@ pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
                 len: super::DEFAULT_STR_LEN,
             },
         ),
-        FieldKind::Unsupported(_) => unreachable!("callers refuse these"),
+        FieldKind::Array { .. } | FieldKind::Unsupported(_) => {
+            unreachable!("callers refuse these, and index arrays")
+        }
     }
 }
 
@@ -368,6 +370,10 @@ impl Checker<'_> {
                 Some(place) => self.member(place, field, *arrow, expr.span).map(Some),
                 None => Ok(None),
             },
+            ExprKind::Index { base, index } => match self.kernel_place(base)? {
+                Some(place) => self.element(place, index, expr.span).map(Some),
+                None => Ok(None),
+            },
             _ => Ok(None),
         }
     }
@@ -486,6 +492,88 @@ impl Checker<'_> {
             },
             ty: found.ty,
         })
+    }
+
+    // Element `index` of the array at `place`, or of the memory it points
+    // to.
+    fn element(
+        &mut self,
+        place: KernelPlace,
+        index: &ast::Expr,
+        span: Span,
+    ) -> Result<KernelPlace, Diagnostic> {
+        use crate::btf::Kind;
+        let i = self.constant_index(index)?;
+        let btf = self.btf(span)?;
+        let ty = btf.resolve(place.ty);
+        let (elem, len) = match btf.kind(ty) {
+            Kind::Array { elem, len } => (*elem, Some(*len)),
+            Kind::Ptr { to } => (*to, None),
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "this is `{}`, which can't be indexed",
+                        btf.describe(place.ty)
+                    ),
+                ));
+            }
+        };
+        if let Some(len) = len
+            && i >= u64::from(len)
+        {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                index.span,
+                format!(
+                    "`{}` has {len} elements, so the index must be below {len}",
+                    btf.describe(place.ty)
+                ),
+            ));
+        }
+        let size = btf.size(elem).filter(|&s| s > 0).ok_or_else(|| {
+            Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                format!(
+                    "elements of `{}` have no size, so it can't be indexed",
+                    btf.describe(place.ty)
+                ),
+            )
+        })?;
+        let skip = u32::try_from(i)
+            .ok()
+            .and_then(|i| i.checked_mul(size))
+            .ok_or_else(|| {
+                Diagnostic::new(Code::TypeMismatch, index.span, "this index is too large")
+            })?;
+        let (ptr, offset) = match (len, place.place) {
+            (None, place) => (KernelPlace { place, ty }.load(8, span), 0),
+            (Some(_), Location::Memory { ptr, offset }) => (ptr, offset),
+            (Some(_), Location::Value(_) | Location::Bits { .. }) => {
+                unreachable!("arrays aren't passed in registers")
+            }
+        };
+        let offset = offset.checked_add(skip).ok_or_else(|| {
+            Diagnostic::new(Code::TypeMismatch, index.span, "this index is too large")
+        })?;
+        Ok(KernelPlace {
+            place: Location::Memory { ptr, offset },
+            ty: elem,
+        })
+    }
+
+    // An index, which must be a constant for now.
+    pub(super) fn constant_index(&mut self, index: &ast::Expr) -> Result<u64, Diagnostic> {
+        let typed = self.expr(index)?;
+        match typed.kind {
+            TypedExprKind::Int(i) if !(typed.ty.is_signed() && (i as i64) < 0) => Ok(i),
+            _ => Err(unsupported(
+                index.span,
+                "an index must be a constant number from 0, such as `[2]`",
+            )),
+        }
     }
 
     // Reads the value at `place`: an integer, a pointer (as an address) or

@@ -212,6 +212,11 @@ pub enum ExprKind {
         field: String,
         arrow: bool,
     },
+    /// `base[index]`: an element of an array, or through a pointer.
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
     Unary {
         op: UnaryOp,
         operand: Box<Expr>,

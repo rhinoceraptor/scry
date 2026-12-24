@@ -1948,8 +1948,8 @@ fn explains_bad_arguments() {
         ),
         (
             "tracepoint:raw_syscalls:sys_enter { @[args.args] = count(); }",
-            Code::Unsupported,
-            "arrays other than `char[N]` aren't supported yet",
+            Code::TypeMismatch,
+            "index it, as in `args.args[0]`",
         ),
         (
             "tracepoint:sched:sched_switch { @[args] = count(); }",
@@ -2605,6 +2605,106 @@ fn checks_formatted_values() {
         ("@[strftime(\"%T\", nsecs)] = count()", "can't be a map key"),
     ] {
         let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
+fn indexes_arrays_and_pointers() {
+    // A tracepoint's `unsigned long args[6]`, at offset 16.
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @[args.args[1]] = count(); printf(\"%r\\n\", buf(args.args)); }}"
+    ));
+    assert_eq!(
+        first_key(&script).kind,
+        TypedExprKind::Arg {
+            offset: 24,
+            size: 8
+        }
+    );
+    assert_eq!(first_key(&script).ty, Type::Int { signed: false });
+    let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[1] else {
+        panic!()
+    };
+    assert_eq!(
+        args[0].ty,
+        Type::Bytes {
+            len: 48,
+            address: false
+        }
+    );
+    // A BTF array, then through a BTF pointer.
+    let script = check_ok(
+        "kprobe:vfs_read { @[args.file->f_path.dentry->d_iname[3], args.file->f_path.dentry->d_name.name[2]] = count(); }",
+    );
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    // d_iname is at byte 56 of the dentry.
+    assert!(
+        matches!(
+            keys[0].kind,
+            TypedExprKind::Load {
+                offset: 59,
+                size: 1,
+                ..
+            }
+        ),
+        "{:?}",
+        keys[0]
+    );
+    let TypedExprKind::Load {
+        offset: 2,
+        size: 1,
+        ptr,
+        ..
+    } = &keys[1].kind
+    else {
+        panic!("{:?}", keys[1])
+    };
+    // The pointer itself: d_name.name, at byte 32 + 8 of the dentry.
+    assert!(
+        matches!(
+            ptr.kind,
+            TypedExprKind::Load {
+                offset: 40,
+                size: 8,
+                ..
+            }
+        ),
+        "{ptr:?}"
+    );
+    for (text, message) in [
+        (
+            format!("{SYS_ENTER} {{ @[args.args[6]] = count(); }}"),
+            "the index must be below 6",
+        ),
+        (
+            format!("{SYS_ENTER} {{ @[args.args] = count(); }}"),
+            "is an array of 6",
+        ),
+        (
+            format!("{SYS_ENTER} {{ @[args.args[pid]] = count(); }}"),
+            "must be a constant",
+        ),
+        (
+            format!("{SYS_ENTER} {{ @[args.id[0]] = count(); }}"),
+            "isn't an array",
+        ),
+        (
+            format!("{SYS_ENTER} {{ @[pid[0]] = count(); }}"),
+            "only arrays and kernel pointers",
+        ),
+        (
+            "kprobe:vfs_read { @[args.file->f_path.dentry->d_iname[32]] = count(); }".to_string(),
+            "has 32 elements",
+        ),
+        (
+            "kprobe:vfs_read { @[args.count[0]] = count(); }".to_string(),
+            "can't be indexed",
+        ),
+    ] {
+        let err = check_err(&text);
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
 }

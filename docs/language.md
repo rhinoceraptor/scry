@@ -144,7 +144,10 @@ traced task, so of the builtins they have only `probe`, `nsecs` and
 lists the fields and their types. Integer fields keep their size and
 signedness. `char` arrays, such as `args.comm`, are strings, and so are
 dynamic strings (`__data_loc char[]`), such as `sched_process_exec`'s
-`args.filename`: creeprs reads up to 64 bytes of them.
+`args.filename`: creeprs reads up to 64 bytes of them. Other arrays are
+indexed with a constant, as in `raw_syscalls:sys_enter`'s `args.args[1]`,
+or copied whole with `buf()`. A `char` array can be indexed too, giving the
+byte.
 
 When a block has several tracepoints, a field must be at the same place with
 the same type in all of them.
@@ -193,6 +196,9 @@ fentry:vfs_open {
 - Integer and enum members keep their size and signedness. Pointers are
   addresses, which can be compared with 0 or passed to `str()`.
 - `char` arrays are strings.
+- `x[i]` reads element `i` of an array, or through a pointer as C does,
+  as in `args.file->f_path.dentry->d_name.name[0]`. The index is a constant
+  for now, and checked against an array's length.
 - Each pointer is read with `bpf_probe_read_kernel`, so a NULL pointer along
   the way gives 0 rather than an error.
 - Member offsets come from the traced host's own BTF, since creeprs compiles

@@ -2326,6 +2326,54 @@ impl Checker<'_> {
         Ok(TypedStmt::Delete { map, keys, span })
     }
 
+    // `args.NAME[i]` of a tracepoint's array: one element, read from the
+    // record.
+    fn tracepoint_element(
+        &mut self,
+        base: &ast::Expr,
+        index: &ast::Expr,
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let ExprKind::Field {
+            base: args,
+            field,
+            arrow: false,
+        } = &base.kind
+        else {
+            return Err(unsupported(
+                span,
+                "only arrays and kernel pointers can be indexed, such as `args.args[1]` or `args.file->f_path`",
+            ));
+        };
+        let (found, _) = self.arg(args, field, base.span)?;
+        let (len, elem, signed) = match found.kind {
+            FieldKind::Array { len, elem, signed } => (len, elem, signed),
+            FieldKind::CharArray { len } => (len, 1, false),
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    base.span,
+                    format!("`args.{field}` is `{}`, which isn't an array", found.c_type),
+                ));
+            }
+        };
+        let i = self.constant_index(index)?;
+        if i >= u64::from(len) {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                index.span,
+                format!("`args.{field}` has {len} elements, so the index must be below {len}"),
+            ));
+        }
+        Ok((
+            TypedExprKind::Arg {
+                offset: found.offset + i as u32 * elem,
+                size: elem,
+            },
+            Type::Int { signed },
+        ))
+    }
+
     // Finds `args.name` in every probe of the block. They must all have it,
     // at the same place and of the same kind. Also returns whether the
     // probes' pointers are user pointers: true if every probe is a syscall
@@ -2569,6 +2617,23 @@ impl Checker<'_> {
                     len,
                 });
             }
+        }
+        if let ExprKind::Field {
+            base,
+            field,
+            arrow: false,
+        } = &expr.kind
+            && matches!(&base.kind, ExprKind::Ident(b) if b == "args")
+            && !self.context.in_userspace()
+            && let Ok((found, _)) = self.arg(base, field, expr.span)
+            && let FieldKind::Array { len, elem, .. } = found.kind
+        {
+            return Ok(ByteSource::Bytes {
+                from: BytesFrom::Context {
+                    offset: found.offset,
+                },
+                len: (len * elem) as usize,
+            });
         }
         let typed = self.expr(expr)?;
         Ok(match typed.kind {
@@ -2965,9 +3030,23 @@ impl Checker<'_> {
                         "`args` isn't a pointer; use `args.NAME`",
                     ));
                 }
-                let (field, _) = self.arg(base, field, expr.span)?;
-                field_value(&field)
+                let (found, _) = self.arg(base, field, expr.span)?;
+                if let FieldKind::Array { len, .. } = found.kind {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        expr.span,
+                        format!(
+                            "`args.{field}` is an array of {len}: index it, as in `args.{field}[0]`, or copy it with `buf()`"
+                        ),
+                    ));
+                }
+                field_value(&found)
             }
+            ExprKind::Index { .. } if self.kernel_place(expr)?.is_some() => {
+                let place = self.kernel_place(expr)?.expect("checked above");
+                self.finish_place(place, expr.span)?
+            }
+            ExprKind::Index { base, index } => self.tracepoint_element(base, index, expr.span)?,
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
             ExprKind::Call { name, args } if name == "strncmp" => self.strncmp(args, expr.span)?,

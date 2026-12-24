@@ -47,6 +47,9 @@ pub enum FieldKind {
     Pointer,
     /// A fixed-size `char` array, read as a string.
     CharArray { len: u32 },
+    /// A fixed-size array of `len` integers of `elem` bytes: indexed, or
+    /// copied whole by `buf()`.
+    Array { len: u32, elem: u32, signed: bool },
     /// A `__data_loc char[]`: a string stored later in the record.
     DataLoc,
     /// A field we can't read yet. The text says why.
@@ -108,7 +111,19 @@ fn parse_field(line: &str, syscall: bool) -> Option<Field> {
             ("char" | "unsigned char" | "signed char" | "u8" | "__u8", Ok(len)) if len == size => {
                 FieldKind::CharArray { len }
             }
-            _ => FieldKind::Unsupported("arrays other than `char[N]`"),
+            (_, Ok(len))
+                if len > 0
+                    && size % len == 0
+                    && matches!(size / len, 1 | 2 | 4 | 8)
+                    && !c_type.contains(['*', '[']) =>
+            {
+                FieldKind::Array {
+                    len,
+                    elem: size / len,
+                    signed: signed.unwrap_or(false),
+                }
+            }
+            _ => FieldKind::Unsupported("arrays of this kind"),
         }
     } else if c_type.contains('*') {
         FieldKind::Pointer
@@ -287,7 +302,11 @@ print fmt: \"prev_comm=%s prev_pid=%d\", REC->prev_comm, REC->prev_pid
                 ),
                 (
                     "ids".to_string(),
-                    FieldKind::Unsupported("arrays other than `char[N]`")
+                    FieldKind::Array {
+                        len: 4,
+                        elem: 4,
+                        signed: false
+                    }
                 ),
                 (
                     "bar".to_string(),

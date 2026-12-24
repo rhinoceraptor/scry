@@ -107,6 +107,22 @@ export def tests []: nothing -> list<record> {
             expect contains $check.stdout "is in kernel module `virtio_blk`"
         }}
 
+        {name: "array and pointer indexes", run: { |ctx|
+            # dd reads 777 bytes from fd 0 and writes them to fd 1, 3 times:
+            # read(fd, buf, count) has count in args[2]. A syscall with
+            # fewer arguments has a stale register there, so the syscall's
+            # number is checked too.
+            let read = if $ctx.vm.arch == "aarch64" { 63 } else { 0 }
+            let script = $"tracepoint:raw_syscalls:sys_enter /args.args[2] == 777 && \(args.id == ($read) || args.id == ($read + 1)\)/ { @fd[args.args[0]] = count\(\); }
+                kprobe:vfs_read /args.count == 777/ { @name[args.file->f_path.dentry->d_iname[0], args.file->f_path.dentry->d_name.name[1]] = count\(\); }"
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (entries $run "@fd" | each { |e| [$e.key.0 $e.count] }) [[0 3] [1 3]] "reads from fd 0 and writes to fd 1"
+            # /dev/zero: 'z' from the dentry's inline name, 'e' through its
+            # name pointer.
+            expect equal (keys $run "@name") [[122 101]] "the file's name, by index"
+        }}
+
         {name: "bitfields in kernel structs", run: { |ctx|
             # A TCP socket with SO_RCVBUF set connects to a closed port.
             # sk_kern_sock is a 1-bit field, 0 for a user's socket.
