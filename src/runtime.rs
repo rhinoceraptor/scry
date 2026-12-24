@@ -487,7 +487,7 @@ impl Session<'_> {
     // The open starts of a pair: each key, and its start time.
     fn open_pairs(&self, pair: usize) -> Result<Vec<(Vec<Value>, u64)>> {
         let compiled = &self.compiled.pairs[pair];
-        let words = 1 + compiled.info.captures.len();
+        let words = compiled.value.size as usize / 8;
         let entries = pairs::entries(&self.pair_maps[pair], compiled.key.size as usize, words)
             .with_context(|| format!("reading pair {} failed", compiled.info.name))?;
         Ok(entries
@@ -2393,9 +2393,10 @@ mod tests {
     #[ignore]
     fn matches_pairs_in_the_kernel() {
         let script = "
-            pair gp[tid] = tracepoint:syscalls:sys_enter_getppid with { who = pid, twice = tid * 2, task = curtask }
+            pair gp[tid] = tracepoint:syscalls:sys_enter_getppid with { who = pid, twice = tid * 2, task = curtask, name = comm }
                 -> tracepoint:syscalls:sys_exit_getppid
-            gp:end { @ok[gp.ns > 0, gp.ns < 1000000000, gp.who == pid, gp.twice == tid * 2, gp.task->pid == tid] = count(); }
+            gp:end { @ok[gp.ns > 0, gp.ns < 1000000000, gp.who == pid, gp.twice == tid * 2, gp.task->pid == tid, gp.name == comm] = count(); }
+            gp:end { @names[gp.name] = count(); }
             gp:end /gp.ns > 0/ { @handlers = count(); }
             pair lonely[tid] = tracepoint:syscalls:sys_enter_getpgid -> tracepoint:syscalls:sys_exit_getppid
             pair hang[tid, comm] = tracepoint:syscalls:sys_enter_getppid -> tracepoint:syscalls:sys_enter_getpgid
@@ -2434,9 +2435,17 @@ mod tests {
         };
         assert_eq!(
             entries("@ok"),
-            [(vec![Value::Int(1); 5], Aggregate::Count(3))]
+            [(vec![Value::Int(1); 6], Aggregate::Count(3))]
         );
         assert_eq!(entries("@handlers"), [(vec![], Aggregate::Count(3))]);
+        // One kept name for the three calls, from the worker thread.
+        let names = entries("@names");
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(
+            matches!(&names[0].0[..], [Value::Str(s)] if !s.is_empty()),
+            "{names:?}"
+        );
+        assert_eq!(names[0].1, Aggregate::Count(3));
         // print(open(hang)) also reports hang's restarts so far.
         assert!(
             messages.iter().any(|m| matches!(m, Message::Pair(s)

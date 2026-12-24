@@ -99,13 +99,27 @@ pub struct Compiled {
     pub only: Option<u32>,
 }
 
-/// A pair, and the hash map of its open starts: the key, then the start
-/// time and each kept value as a `u64`.
+/// A pair, and the hash map of its open starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledPair {
     pub info: PairInfo,
     pub map: MapId,
     pub key: KeyLayout,
+    /// The start time as a `u64`, then each kept value.
+    pub value: KeyLayout,
+}
+
+impl CompiledPair {
+    fn new(info: &PairInfo, map: MapId) -> CompiledPair {
+        let mut value = vec![Type::U64];
+        value.extend(&info.capture_types);
+        CompiledPair {
+            info: info.clone(),
+            map,
+            key: KeyLayout::new(&info.key),
+            value: KeyLayout::new(&value),
+        }
+    }
 }
 
 /// What a pair counts in [`Compiled::errors`].
@@ -346,14 +360,10 @@ pub fn compile(
             name: format!("pair{index}"),
             kind: MapType::Hash,
             key_size: key.size,
-            value_size: 8 * (1 + info.captures.len() as u32),
+            value_size: CompiledPair::new(info, MapId(0)).value.size,
             max_entries: map_entries,
         });
-        pairs.push(CompiledPair {
-            info: info.clone(),
-            map: MapId(defs.len() - 1),
-            key,
-        });
+        pairs.push(CompiledPair::new(info, MapId(defs.len() - 1)));
     }
 
     let formats: Vec<CompiledFormat> = script
@@ -460,11 +470,7 @@ pub fn compile(
         .unwrap_or(0);
     // A pair's start time and kept values are built last.
     let pair_base = lookup_base + lookup_size;
-    let pair_size = pairs
-        .iter()
-        .map(|p| 8 * (1 + p.info.captures.len() as u32))
-        .max()
-        .unwrap_or(0);
+    let pair_size = pairs.iter().map(|p| p.value.size).max().unwrap_or(0);
     let scratch_size = pair_base + pair_size;
     defs.push(MapDef {
         name: "scratch".to_string(),
@@ -841,13 +847,15 @@ impl Lower<'_> {
     ) -> Result<(), Diagnostic> {
         let previous = self.b.set_span(span);
         let compiled = &self.pairs[pair];
-        let (map, key) = (compiled.map, compiled.key.clone());
+        let (map, key, value) = (compiled.map, compiled.key.clone(), compiled.value.clone());
         let base = self.pair_base;
-        for (i, capture) in captures.iter().enumerate() {
-            self.expr(capture)?;
-            self.b.set_span(span);
-            self.store_u64(Reg::R7, base + 8 + 8 * i as i16, Reg::R0);
-        }
+        // Strings need the bytes past their end zeroed.
+        self.zero_range(base, value.size);
+        let kept = KeyLayout {
+            fields: value.fields[1..].to_vec(),
+            size: value.size,
+        };
+        self.write_values(base, &kept, captures, span)?;
         self.zero_scratch(key.size);
         self.write_values(0, &key, keys, span)?;
         let new = self.b.label();
@@ -890,7 +898,7 @@ impl Lower<'_> {
     ) -> Result<(), Diagnostic> {
         let previous = self.b.set_span(span);
         let compiled = &self.pairs[pair];
-        let (map, key) = (compiled.map, compiled.key.clone());
+        let (map, key, value) = (compiled.map, compiled.key.clone(), compiled.value.clone());
         self.zero_scratch(key.size);
         self.write_values(0, &key, keys, span)?;
         self.b.set_span(span);
@@ -902,14 +910,20 @@ impl Lower<'_> {
         self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
         self.b.jump(exit);
         self.b.bind(found);
-        for (i, &var) in vars.iter().enumerate() {
-            self.b.emit(Insn::Load {
-                size: Size::U64,
-                dst: Reg::R1,
-                src: Reg::R0,
-                off: 8 * i as i16,
-            });
-            self.store_u64(Reg::R7, self.vars[var], Reg::R1);
+        for (&var, &(ty, off)) in vars.iter().zip(&value.fields) {
+            let size = match ty {
+                Type::Str { len } => (len as u32).next_multiple_of(8),
+                _ => 8,
+            };
+            for word in (0..size).step_by(8) {
+                self.b.emit(Insn::Load {
+                    size: Size::U64,
+                    dst: Reg::R1,
+                    src: Reg::R0,
+                    off: (off + word) as i16,
+                });
+                self.store_u64(Reg::R7, self.vars[var] + word as i16, Reg::R1);
+            }
         }
         let ns = self.vars[vars[0]];
         self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));

@@ -383,8 +383,8 @@ read:end {
 }
 ```
 
-A pair can keep up to 8 values, all integers or pointers so far, and a
-script can have up to 16 pairs. A pair can't start and end at the same
+A pair can keep up to 8 values: integers, pointers and strings, such as
+`with { path = str(args.filename) }`. A script can have up to 16 pairs. A pair can't start and end at the same
 probe: the kernel doesn't order two programs on one probe.
 
 With wildcards on both sides, add `func` to the key, so each function's

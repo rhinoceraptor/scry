@@ -34,12 +34,14 @@ pub struct TypedScript {
 }
 
 /// A pair: its name, the types of its key, and the values it keeps at the
-/// start, which are integers.
+/// start, which are integers or strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairInfo {
     pub name: String,
     pub key: Vec<Type>,
     pub captures: Vec<String>,
+    /// The type of each kept value.
+    pub capture_types: Vec<Type>,
     /// How many `NAME:end` blocks it has.
     pub handlers: usize,
     /// The probes it starts and ends at, wildcards expanded.
@@ -1178,6 +1180,7 @@ pub fn check_with_params(
                         .iter()
                         .map(|(name, _)| name.clone())
                         .collect(),
+                    capture_types: p.captures,
                     name: p.decl.name,
                     span: p.decl.span,
                 })
@@ -2839,7 +2842,15 @@ impl Checker<'_> {
         let mut capture_btf = Vec::new();
         for (name, expr) in &decl.captures {
             capture_btf.push(self.pointer_type(expr)?);
-            captures.push(self.int_expr(expr, &format!("`{name}`"))?);
+            let value = self.expr(expr)?;
+            if matches!(value.ty, Type::Stack { .. }) {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    expr.span,
+                    format!("`{name}` can't keep a stack; pairs keep integers and strings"),
+                ));
+            }
+            captures.push(value);
         }
         self.pairs[pair].captures = captures.iter().map(|c| c.ty).collect();
         self.pairs[pair].capture_btf = capture_btf;
@@ -2865,10 +2876,14 @@ impl Checker<'_> {
         let types = std::iter::once(Type::U64).chain(self.pairs[pair].captures.clone());
         let names = std::iter::once("ns").chain(decl.captures.iter().map(|(n, _)| n.as_str()));
         for (name, ty) in names.zip(types) {
+            let size = match ty {
+                Type::Str { len } => (len as u32).next_multiple_of(8),
+                _ => 8,
+            };
             self.vars.push(VarInfo {
                 name: format!("{}.{name}", decl.name),
                 ty,
-                size: 8,
+                size,
                 span,
             });
             vars.push(self.vars.len() - 1);
@@ -4818,6 +4833,23 @@ mod tests {
     }
 
     #[test]
+    fn keeps_strings_in_pairs() {
+        let script = check_ok(
+            "pair x[tid] = kprobe:vfs_read with { name = comm } -> kretprobe:vfs_read
+             x:end { @[x.name] = count(); }",
+        );
+        assert_eq!(script.pairs[0].capture_types, [Type::Str { len: 16 }]);
+        assert_eq!(script.maps[0].key, [Type::Str { len: 16 }]);
+        let err =
+            check_err("pair x[tid] = kprobe:vfs_read with { s = kstack } -> kretprobe:vfs_read");
+        assert!(
+            err.message.contains("can't keep a stack"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
     fn follows_kept_pointers() {
         let script = check_ok(
             "pair x[tid] = kprobe:vfs_read with { f = args.file, n = args.count } -> kretprobe:vfs_read
@@ -4849,6 +4881,7 @@ mod tests {
                 name: "read".to_string(),
                 key: vec![Type::U64],
                 captures: vec!["bytes".to_string()],
+                capture_types: vec![Type::U64],
                 handlers: 2,
                 start: vec!["kprobe:vfs_read".to_string()],
                 end: vec!["kretprobe:vfs_read".to_string()],
