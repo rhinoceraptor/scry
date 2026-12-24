@@ -39,6 +39,8 @@ pub struct TypedScript {
     pub maps: Vec<MapInfo>,
     /// Every `printf` format. [`TypedStmt::Printf`] indexes into this.
     pub formats: Vec<FormatInfo>,
+    /// Every `strftime()` format. [`Formatted::Time`] indexes into this.
+    pub time_formats: Vec<String>,
     /// Every pair. [`TypedStmt::PairStart`] and [`TypedStmt::PairEnd`]
     /// index into this.
     pub pairs: Vec<PairInfo>,
@@ -449,6 +451,23 @@ pub enum Type {
     /// with the process ID above it for a user stack. Userspace names the
     /// frames when it reads the map.
     Stack { user: bool },
+    /// An integer in the kernel that userspace shows as text, such as a
+    /// user ID shown as the user's name. It can be a map key or a `printf`
+    /// `%s` argument.
+    Formatted(Formatted),
+}
+
+/// How a [`Type::Formatted`] integer is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Formatted {
+    /// A user ID, as the user's name: `username`.
+    User,
+    /// An IPv4 address as the kernel keeps it, in network byte order:
+    /// `ntop(x)`.
+    Ipv4,
+    /// A `nsecs` time, as `strftime()` formats it with the format at this
+    /// index in [`TypedScript::time_formats`].
+    Time { format: u32 },
 }
 
 impl Type {
@@ -463,6 +482,9 @@ impl Type {
             Type::Str { len } => format!("string[{len}]"),
             Type::Stack { user: false } => "kstack".to_string(),
             Type::Stack { user: true } => "ustack".to_string(),
+            Type::Formatted(Formatted::User) => "username".to_string(),
+            Type::Formatted(Formatted::Ipv4) => "ntop".to_string(),
+            Type::Formatted(Formatted::Time { .. }) => "strftime".to_string(),
         }
     }
 
@@ -473,6 +495,9 @@ impl Type {
             Type::Str { len } => format!("a string of up to {len} bytes"),
             Type::Stack { user: false } => "a kernel stack".to_string(),
             Type::Stack { user: true } => "a user stack".to_string(),
+            Type::Formatted(Formatted::User) => "a user name".to_string(),
+            Type::Formatted(Formatted::Ipv4) => "an IP address".to_string(),
+            Type::Formatted(Formatted::Time { .. }) => "a formatted time".to_string(),
         }
     }
 
@@ -705,8 +730,9 @@ pub const PROBE_LEN: usize = 64;
 /// The length of `comm`, the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
 
-const BUILTINS: [(&str, Builtin, Type); 13] = [
+const BUILTINS: [(&str, Builtin, Type); 14] = [
     ("pid", Builtin::Pid, Type::U64),
+    ("username", Builtin::Uid, Type::Formatted(Formatted::User)),
     ("nsecs", Builtin::Nsecs, Type::U64),
     ("elapsed", Builtin::Elapsed, Type::U64),
     ("uid", Builtin::Uid, Type::U64),
@@ -723,7 +749,7 @@ const BUILTINS: [(&str, Builtin, Type); 13] = [
 
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
-const LATER_BUILTINS: [&str; 1] = ["username"];
+const LATER_BUILTINS: [&str; 0] = [];
 // Functions that are statements of their own, and give no value.
 const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 
@@ -1029,6 +1055,7 @@ pub fn check_with_params(
         params,
         maps: Vec::new(),
         formats: Vec::new(),
+        time_formats: Vec::new(),
         reading_map: false,
         warnings: Vec::new(),
         context: BlockKind::Probe,
@@ -1099,6 +1126,7 @@ pub fn check_with_params(
             blocks,
             maps: checker.maps,
             formats: checker.formats,
+            time_formats: checker.time_formats,
             pairs: checker
                 .pairs
                 .into_iter()
@@ -1344,6 +1372,7 @@ struct Checker<'a> {
     target: &'a dyn Target,
     maps: Vec<MapInfo>,
     formats: Vec<FormatInfo>,
+    time_formats: Vec<String>,
     warnings: Vec<Diagnostic>,
     // The kind of block being checked.
     context: BlockKind,
@@ -2036,8 +2065,11 @@ impl Checker<'_> {
         let mut typed = Vec::new();
         for (arg, conversion) in rest.iter().zip(conversions) {
             let arg = self.expr(arg)?;
-            self.refuse_stack(&arg)?;
-            if conversion.kind.takes_string() != matches!(arg.ty, Type::Str { .. }) {
+            if !matches!(arg.ty, Type::Formatted(_)) {
+                self.refuse_stack(&arg)?;
+            }
+            let text = matches!(arg.ty, Type::Str { .. } | Type::Formatted(_));
+            if conversion.kind.takes_string() != text {
                 let wanted = if conversion.kind.takes_string() {
                     "a string"
                 } else {
@@ -2437,6 +2469,19 @@ impl Checker<'_> {
         span: Span,
         value_span: Span,
     ) -> Result<MapId, Diagnostic> {
+        // Each event's time differs, so a key of formatted times would make
+        // an entry per event, all printed alike.
+        if let Some(time) = keys
+            .iter()
+            .find(|k| matches!(k.ty, Type::Formatted(Formatted::Time { .. })))
+        {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                time.span,
+                "`strftime()` can't be a map key, since every event's time differs; it is for `printf`",
+            )
+            .with_note("to count by second, key by `nsecs / 1000000000`"));
+        }
         let key: Vec<Type> = keys.iter().map(|k| k.ty).collect();
         if let Some(index) = self.maps.iter().position(|m| &m.name == name) {
             let existing = &self.maps[index];
@@ -2566,7 +2611,7 @@ impl Checker<'_> {
         };
         self.refuse_stack(&value)?;
         let size = match value.ty {
-            Type::Int { .. } | Type::Stack { .. } => 8,
+            Type::Int { .. } | Type::Stack { .. } | Type::Formatted(_) => 8,
             Type::Str { len } => (len as u32).next_multiple_of(8),
         };
         let var = match self.vars.iter().position(|v| v.name == name) {
@@ -2628,6 +2673,14 @@ impl Checker<'_> {
     // frames.
     fn refuse_stack(&self, typed: &TypedExpr) -> Result<(), Diagnostic> {
         match typed.ty {
+            Type::Formatted(_) => Err(Diagnostic::new(
+                Code::TypeMismatch,
+                typed.span,
+                format!(
+                    "{} is shown as text, so it can only be a map key or a `printf` `%s` argument",
+                    typed.ty.describe(),
+                ),
+            )),
             Type::Stack { .. } => Err(Diagnostic::new(
                 Code::TypeMismatch,
                 typed.span,
@@ -2709,6 +2762,63 @@ impl Checker<'_> {
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
             ExprKind::Call { name, args } if name == "strncmp" => self.strncmp(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "ntop" => {
+                let [arg] = args.as_slice() else {
+                    return Err(Diagnostic::new(
+                        Code::WrongArgCount,
+                        expr.span,
+                        "`ntop()` takes an IPv4 address as the kernel keeps it, as in `ntop(sk->__sk_common.skc_daddr)`",
+                    ));
+                };
+                // The address's 32 bits, shown as text in userspace.
+                let address = self.int_expr(arg, "the argument of `ntop()`")?;
+                let span = address.span;
+                (
+                    TypedExprKind::Binary {
+                        op: BinaryOp::BitAnd,
+                        lhs: Box::new(address),
+                        rhs: Box::new(TypedExpr {
+                            kind: TypedExprKind::Int(0xffff_ffff),
+                            ty: Type::U64,
+                            span,
+                        }),
+                    },
+                    Type::Formatted(Formatted::Ipv4),
+                )
+            }
+            ExprKind::Call { name, args } if name == "strftime" => {
+                let [format, time] = args.as_slice() else {
+                    return Err(Diagnostic::new(
+                        Code::WrongArgCount,
+                        expr.span,
+                        "`strftime()` takes a format and a time from `nsecs`, as in `strftime(\"%H:%M:%S\", nsecs)`",
+                    ));
+                };
+                let ExprKind::Str(text) = &format.kind else {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        format.span,
+                        "`strftime()`'s format must be a string literal",
+                    ));
+                };
+                crate::timefmt::check(text).map_err(|message| {
+                    Diagnostic::new(Code::InvalidFormat, format.span, message)
+                })?;
+                let time = self.int_expr(time, "`strftime()`'s time")?;
+                let index = match self.time_formats.iter().position(|f| f == text) {
+                    Some(index) => index,
+                    None => {
+                        self.time_formats.push(text.clone());
+                        self.time_formats.len() - 1
+                    }
+                };
+                (
+                    time.kind,
+                    Type::Formatted(Formatted::Time {
+                        format: index as u32,
+                    }),
+                )
+            }
             ExprKind::Call { name, args } if name == "len" => self.map_len(args, expr.span)?,
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
             ExprKind::Cast {

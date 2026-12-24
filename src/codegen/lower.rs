@@ -74,6 +74,8 @@ pub struct Compiled {
     pub errors: MapId,
     /// Every `printf` format, in the order of [`TypedScript::formats`].
     pub formats: Vec<CompiledFormat>,
+    /// Every `strftime()` format, as [`TypedScript::time_formats`].
+    pub time_formats: Vec<String>,
     /// The ring buffer that carries `printf` and `exit()` from the kernel,
     /// if any kernel probe uses them.
     pub ring: Option<MapId>,
@@ -266,7 +268,7 @@ impl KeyLayout {
         for &ty in key {
             fields.push((ty, size));
             size += match ty {
-                Type::Int { .. } | Type::Stack { user: false } => 8,
+                Type::Int { .. } | Type::Stack { user: false } | Type::Formatted(_) => 8,
                 // The stack's hash, then the process ID.
                 Type::Stack { user: true } => 16,
                 Type::Str { len } => (len as u32).next_multiple_of(8),
@@ -576,6 +578,7 @@ pub fn compile(
         maps,
         errors,
         formats,
+        time_formats: script.time_formats.clone(),
         ring,
         stacks,
         start,
@@ -1563,7 +1566,7 @@ impl Lower<'_> {
         let previous = self.b.set_span(span);
         let off = self.vars[var];
         match value.ty {
-            Type::Int { .. } | Type::Stack { .. } => {
+            Type::Int { .. } | Type::Stack { .. } | Type::Formatted(_) => {
                 self.expr(value)?;
                 self.b.set_span(span);
                 self.store_u64(Reg::R7, off, Reg::R0);
@@ -1593,7 +1596,8 @@ impl Lower<'_> {
         for (value, &(ty, off)) in values.iter().zip(&layout.fields) {
             let off = base + off as i16;
             match ty {
-                Type::Int { .. } => {
+                // A formatted value is an integer until userspace shows it.
+                Type::Int { .. } | Type::Formatted(_) => {
                     self.expr(value)?;
                     self.b.set_span(span);
                     self.store_u64(Reg::R7, off, Reg::R0);

@@ -12,6 +12,7 @@ use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray, PerCpuHashMap, PerCpu
 use crate::codegen::lower::{CompiledMap, KeyLayout, MAX_KEY_SIZE, value_size};
 use std::collections::BTreeMap;
 
+use super::shown::Shown;
 use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Value};
 use crate::types::{MapValue, Type};
 
@@ -59,6 +60,7 @@ pub fn read_map(
     compiled: &CompiledMap,
     map: &Map,
     stacks: Option<StackNamer>,
+    shown: &Shown,
 ) -> Result<Vec<MapEntry>> {
     let raw = if compiled.is_shared() {
         if compiled.is_array() {
@@ -77,13 +79,13 @@ pub fn read_map(
         dispatch!(compiled, read_hash, map)?
     };
     if compiled.is_hist() {
-        return Ok(merge_hist(compiled, raw, stacks));
+        return Ok(merge_hist(compiled, raw, stacks, shown));
     }
     Ok(raw
         .into_iter()
         .filter_map(|(key, cpus)| {
             Some(MapEntry {
-                key: decode_key(&compiled.key, &key, stacks),
+                key: decode_key(&compiled.key, &key, stacks, shown),
                 value: merge(compiled.info.value, &cpus)?,
             })
         })
@@ -206,7 +208,12 @@ fn clear_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
 
 /// Gathers a histogram's entries, one per key and bucket, into one entry per
 /// key with its buckets in order.
-fn merge_hist(compiled: &CompiledMap, raw: Raw, stacks: Option<StackNamer>) -> Vec<MapEntry> {
+fn merge_hist(
+    compiled: &CompiledMap,
+    raw: Raw,
+    stacks: Option<StackNamer>,
+    shown: &Shown,
+) -> Vec<MapEntry> {
     let key_size = compiled.key.size as usize;
     let mut keys: BTreeMap<Vec<u8>, Vec<Bucket>> = BTreeMap::new();
     for (key, cpus) in raw {
@@ -235,7 +242,7 @@ fn merge_hist(compiled: &CompiledMap, raw: Raw, stacks: Option<StackNamer>) -> V
                 _ => Aggregate::Hist(buckets),
             };
             MapEntry {
-                key: decode_key(&compiled.key, &key, stacks),
+                key: decode_key(&compiled.key, &key, stacks, shown),
                 value,
             }
         })
@@ -306,8 +313,14 @@ pub fn sum(values: &[u64]) -> u64 {
 }
 
 /// Splits key or record bytes into values, as laid out by `layout`.
-/// `stacks` names stacks, which only keys have.
-pub fn decode_key(layout: &KeyLayout, bytes: &[u8], stacks: Option<StackNamer>) -> Vec<Value> {
+/// `stacks` names stacks, which only keys have, and `shown` shows formatted
+/// values as text.
+pub fn decode_key(
+    layout: &KeyLayout,
+    bytes: &[u8],
+    stacks: Option<StackNamer>,
+    shown: &Shown,
+) -> Vec<Value> {
     let word = |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
     layout
         .fields
@@ -324,6 +337,7 @@ pub fn decode_key(layout: &KeyLayout, bytes: &[u8], stacks: Option<StackNamer>) 
                         Value::Uint(u64::from_le_bytes(int))
                     }
                 }
+                Type::Formatted(how) => shown.show(how, word(offset)),
                 Type::Stack { user } => {
                     let name = stacks.expect("a way to name stacks for a key with stacks");
                     name(word(offset), user.then(|| word(offset + 8) as u32))
@@ -350,7 +364,7 @@ mod tests {
         bytes[8..12].copy_from_slice(b"bash");
         bytes[24..].copy_from_slice(&(-2i64).to_le_bytes());
         assert_eq!(
-            decode_key(&layout, &bytes, None),
+            decode_key(&layout, &bytes, None, &Shown::default()),
             [
                 Value::Uint(u64::MAX),
                 Value::Str(b"bash".to_vec()),
@@ -359,7 +373,7 @@ mod tests {
         );
         bytes[8..24].copy_from_slice(b"sixteen-byte-nam");
         assert_eq!(
-            decode_key(&layout, &bytes, None)[1],
+            decode_key(&layout, &bytes, None, &Shown::default())[1],
             Value::Str(b"sixteen-byte-nam".to_vec())
         );
     }
@@ -385,7 +399,7 @@ mod tests {
             (key(7, 2), vec![[5, 0], [0, 0]]),
         ];
         assert_eq!(
-            merge_hist(&compiled, raw, None),
+            merge_hist(&compiled, raw, None, &Shown::default()),
             [MapEntry {
                 key: vec![Value::Uint(7)],
                 value: Aggregate::Hist(vec![

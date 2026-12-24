@@ -2226,11 +2226,6 @@ fn tells_unknown_names_from_later_features() {
     for (body, code, message) in [
         ("@[foo] = count()", Code::UnknownName, "unknown name `foo`"),
         (
-            "@[username] = count()",
-            Code::Unsupported,
-            "`username` isn't supported yet",
-        ),
-        (
             "@[f()] = count()",
             Code::UnknownFunction,
             "unknown function `f()`",
@@ -2462,4 +2457,61 @@ fn checks_strncmp() {
     };
     let results: Vec<u64> = args.iter().map(|a| evaluate(a, &[])).collect();
     assert_eq!(results, [0, 1, 1]);
+}
+
+#[test]
+fn checks_formatted_values() {
+    let script = check_ok(
+        "kprobe:vfs_read {
+             @[username, ntop(1)] = count();
+             printf(\"%s %s %s %s\\n\", strftime(\"%H:%M\", nsecs), strftime(\"%F\", nsecs), strftime(\"%H:%M\", 0), strftime(\"%T\", nsecs));
+         }",
+    );
+    assert_eq!(
+        script.maps[0].key,
+        [
+            Type::Formatted(Formatted::User),
+            Type::Formatted(Formatted::Ipv4)
+        ]
+    );
+    assert_eq!(script.time_formats, ["%H:%M", "%F", "%T"]);
+    let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[1] else {
+        panic!()
+    };
+    let types: Vec<Type> = args.iter().map(|a| a.ty).collect();
+    assert_eq!(
+        types,
+        [0, 1, 0, 2].map(|format| Type::Formatted(Formatted::Time { format }))
+    );
+    for (text, message) in [
+        (
+            "@[username + 1] = count()",
+            "must be an integer, but this is a user name",
+        ),
+        (
+            "$u = username",
+            "can only be a map key or a `printf` `%s` argument",
+        ),
+        (
+            "printf(\"%d\", username)",
+            "needs an integer, but this is a user name",
+        ),
+        (
+            "@[ntop(comm)] = count()",
+            "the argument of `ntop()` must be an integer",
+        ),
+        (
+            "@[strftime(\"%Q\", nsecs)] = count()",
+            "unknown time conversion `%Q`",
+        ),
+        (
+            "@[strftime(comm, nsecs)] = count()",
+            "must be a string literal",
+        ),
+        ("@[username == comm] = count()", "can only be a map key"),
+        ("@[strftime(\"%T\", nsecs)] = count()", "can't be a map key"),
+    ] {
+        let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
 }

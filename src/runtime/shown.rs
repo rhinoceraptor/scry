@@ -1,0 +1,135 @@
+//! Shows [`Type::Formatted`] values as text: user IDs as names, IPv4
+//! addresses in dotted form, and times as `strftime()` formats them. This
+//! happens on the traced host, so names come from its `/etc/passwd`, times
+//! from its clock and time zone.
+//!
+//! [`Type::Formatted`]: crate::types::Type::Formatted
+
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::io::Read;
+
+use crate::protocol::Value;
+use crate::timefmt::{self, Moment};
+use crate::types::Formatted;
+
+/// The most of `/etc/passwd` read to find user names.
+const MAX_PASSWD_BYTES: u64 = 4 << 20;
+
+#[derive(Debug, Default)]
+pub struct Shown {
+    time_formats: Vec<String>,
+    /// Added to a `CLOCK_MONOTONIC` time, such as `nsecs`, gives nanoseconds
+    /// since the Unix epoch.
+    wall_offset: i128,
+    /// User names by ID, read the first time one is needed.
+    users: OnceCell<HashMap<u32, Vec<u8>>>,
+}
+
+impl Shown {
+    pub fn new(time_formats: Vec<String>) -> Shown {
+        Shown {
+            time_formats,
+            wall_offset: i128::from(clock_ns(libc::CLOCK_REALTIME))
+                - i128::from(clock_ns(libc::CLOCK_MONOTONIC)),
+            users: OnceCell::new(),
+        }
+    }
+
+    /// `value` as text. A user with no name, or a time libc can't break
+    /// down, shows as the number.
+    pub fn show(&self, how: Formatted, value: u64) -> Value {
+        let text = match how {
+            Formatted::User => {
+                let uid = value as u32;
+                match self.users.get_or_init(read_users).get(&uid) {
+                    Some(name) => return Value::Str(name.clone()),
+                    None => uid.to_string(),
+                }
+            }
+            Formatted::Ipv4 => {
+                // In network byte order, so the first byte in memory is the
+                // first part of the address.
+                let [a, b, c, d] = (value as u32).to_le_bytes();
+                format!("{a}.{b}.{c}.{d}")
+            }
+            Formatted::Time { format } => {
+                let wall = i128::from(value) + self.wall_offset;
+                let format = self.time_formats.get(format as usize);
+                match (format, Moment::local(wall)) {
+                    (Some(format), Some(moment)) => timefmt::format(format, &moment),
+                    _ => value.to_string(),
+                }
+            }
+        };
+        Value::Str(text.into_bytes())
+    }
+}
+
+fn read_users() -> HashMap<u32, Vec<u8>> {
+    let mut text = Vec::new();
+    if let Ok(file) = std::fs::File::open("/etc/passwd") {
+        let _ = file.take(MAX_PASSWD_BYTES).read_to_end(&mut text);
+    }
+    parse_passwd(&text)
+}
+
+// `name:password:uid:...` lines. The first name for an ID wins, as for
+// getpwuid.
+fn parse_passwd(text: &[u8]) -> HashMap<u32, Vec<u8>> {
+    let mut users = HashMap::new();
+    for line in text.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b':');
+        let (Some(name), Some(_), Some(uid)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let Some(uid) = std::str::from_utf8(uid).ok().and_then(|u| u.parse().ok()) else {
+            continue;
+        };
+        if !name.is_empty() {
+            users.entry(uid).or_insert_with(|| name.to_vec());
+        }
+    }
+    users
+}
+
+fn clock_ns(clock: libc::clockid_t) -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec we pass.
+    unsafe { libc::clock_gettime(clock, &mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_user_names() {
+        let users = parse_passwd(
+            b"root:x:0:0::/root:/bin/sh\nbad line\nweb:x:33:33\nalias:x:0:0\n:x:7:7\n",
+        );
+        assert_eq!(users.get(&0).map(Vec::as_slice), Some(&b"root"[..]));
+        assert_eq!(users.get(&33).map(Vec::as_slice), Some(&b"web"[..]));
+        assert_eq!(users.len(), 2);
+    }
+
+    #[test]
+    fn shows_addresses_and_unknown_users() {
+        let shown = Shown::default();
+        // 10.1.2.3 as a __be32 read on a little-endian machine.
+        let address = u32::from_le_bytes([10, 1, 2, 3]);
+        assert_eq!(
+            shown.show(Formatted::Ipv4, address.into()),
+            Value::Str(b"10.1.2.3".to_vec())
+        );
+        shown.users.set(HashMap::new()).unwrap();
+        assert_eq!(
+            shown.show(Formatted::User, 4242),
+            Value::Str(b"4242".to_vec())
+        );
+    }
+}

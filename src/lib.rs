@@ -16,5 +16,6 @@ pub mod runtime;
 pub mod session;
 pub mod symbols;
 pub mod syntax;
+pub mod timefmt;
 pub mod types;
 pub mod usdt;

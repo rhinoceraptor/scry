@@ -104,6 +104,7 @@ There are two types: 64-bit integers, signed or unsigned, and strings.
 | `tid` | Its thread ID |
 | `ppid` | Its parent's process ID |
 | `uid`, `gid` | Its user and group IDs |
+| `username` | Its user's name, from the traced host's `/etc/passwd`. See below |
 | `comm` | Its name, up to 15 characters |
 | `cgroup` | Its cgroup v2 ID, as in `/sys/fs/cgroup` inode numbers |
 | `curtask` | Its `struct task_struct *`, for reading members: `curtask->prio` |
@@ -252,6 +253,28 @@ a constant. A string shorter than `n` doesn't match a longer one.
 ```
 tracepoint:sched:sched_process_exec /strncmp(comm, "python", 6) == 0/ { ... }
 ```
+
+### Values shown as text
+
+Some values are integers in the kernel that creeprs shows as text: it turns
+them into text on the traced host, using that host's user names, clock and
+time zone. They can be map keys or `printf` `%s` arguments, but nothing
+else: no arithmetic, comparisons or variables.
+
+| Value | Shows |
+|---|---|
+| `username` | The user's name, or the ID if it has none |
+| `ntop(x)` | An IPv4 address kept in network byte order, such as `sk->__sk_common.skc_daddr`, as `10.1.2.3` |
+| `strftime(format, t)` | A time from `nsecs`, formatted with `%Y %y %m %d %e %H %M %S %j %a %A %b %B %p %z %Z %F %T %D %R %s %%`, and `%f` for microseconds. Only in `printf`: as a map key it would make an entry per event |
+
+```
+kprobe:tcp_connect {
+    printf("%s %s connects to %s\n", strftime("%T.%f", nsecs), username,
+           ntop(args.sk->__sk_common.skc_daddr));
+}
+```
+
+IPv6 addresses aren't supported yet.
 
 ### Integer casts
 

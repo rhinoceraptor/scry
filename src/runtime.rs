@@ -6,6 +6,7 @@
 mod maps;
 mod memlock;
 mod pairs;
+mod shown;
 pub mod signals;
 mod stacks;
 use crate::codegen::lower::PairCounter;
@@ -132,6 +133,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         malformed: 0,
         start_ns,
         pair_maps,
+        shown: shown::Shown::new(compiled.time_formats.clone()),
     };
     let started = Instant::now();
     let deadline = limits.duration.map(|d| started + d);
@@ -287,6 +289,8 @@ struct Session<'a> {
     start_ns: u64,
     // The maps of open pair starts, in the order of `Compiled::pairs`.
     pair_maps: Vec<Map>,
+    // Shows user names, addresses and times as text.
+    shown: shown::Shown,
 }
 
 impl Session<'_> {
@@ -359,14 +363,17 @@ impl Session<'_> {
                     }
                 }
                 TypedStmt::Let { var, value, .. } => {
-                    let value = evaluate_value(value, vars);
+                    let value = evaluate_value(value, vars, &self.shown);
                     if vars.len() <= *var {
                         vars.resize(var + 1, Value::Uint(0));
                     }
                     vars[*var] = value;
                 }
                 TypedStmt::Printf { format, args, .. } => {
-                    let args = args.iter().map(|arg| evaluate_value(arg, vars)).collect();
+                    let args = args
+                        .iter()
+                        .map(|arg| evaluate_value(arg, vars, &self.shown))
+                        .collect();
                     if let Some(reason) = self.printf(*format as u32, args, emit) {
                         return Ok(Some(reason));
                     }
@@ -448,7 +455,7 @@ impl Session<'_> {
         emit: &mut dyn FnMut(Message),
     ) -> Option<StopReason> {
         while let Some(record) = ring.next() {
-            match decode_record(&self.compiled.formats, &record) {
+            match decode_record(&self.compiled.formats, &record, &self.shown) {
                 Some(Record::Printf { format, args }) => {
                     if let Some(reason) = self.printf(format, args, emit) {
                         return Some(reason);
@@ -472,6 +479,7 @@ impl Session<'_> {
             compiled_map,
             &self.maps[index],
             namer.as_ref().map(|n| n as maps::StackNamer),
+            &self.shown,
         )
         .with_context(|| format!("reading {name} failed"))?;
         Ok(MapSnapshot {
@@ -541,7 +549,7 @@ impl Session<'_> {
         let record = compiled.value.size as usize / 8;
         let mut open = Vec::new();
         for (key, value) in entries {
-            let key = maps::decode_key(&compiled.key, &key, None);
+            let key = maps::decode_key(&compiled.key, &key, None, &self.shown);
             if compiled.info.nested {
                 // The depth, then a start per open level.
                 let depth = value[0].min(u64::from(crate::types::MAX_NESTING)) as usize;
@@ -578,7 +586,7 @@ enum Record {
 
 // Decodes a record written by the code in `codegen::lower`: a `u32` kind, a
 // `u32` format index, and then the arguments.
-fn decode_record(formats: &[CompiledFormat], bytes: &[u8]) -> Option<Record> {
+fn decode_record(formats: &[CompiledFormat], bytes: &[u8], shown: &shown::Shown) -> Option<Record> {
     let header = RECORD_HEADER_SIZE as usize;
     let word = |at: usize| Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     match word(0)? {
@@ -588,7 +596,7 @@ fn decode_record(formats: &[CompiledFormat], bytes: &[u8]) -> Option<Record> {
             let args = bytes.get(header..header + layout.size as usize)?;
             Some(Record::Printf {
                 format,
-                args: maps::decode_key(layout, args, None),
+                args: maps::decode_key(layout, args, None, shown),
             })
         }
         RECORD_EXIT => Some(Record::Exit),
@@ -841,8 +849,9 @@ fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
 
 // Evaluates an expression in userspace as the value it would have in an
 // event.
-fn evaluate_value(expr: &TypedExpr, vars: &[Value]) -> Value {
+fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Value {
     match expr.ty {
+        Type::Formatted(how) => shown.show(how, evaluate(expr, vars)),
         Type::Str { .. } => Value::Str(evaluate_str(expr, vars).to_vec()),
         Type::Int { signed: true } => Value::Int(evaluate(expr, vars) as i64),
         Type::Int { signed: false } => Value::Uint(evaluate(expr, vars)),
@@ -1056,6 +1065,8 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let events = &compiled.formats;
+        let decode_record =
+            |events, bytes: &[u8]| decode_record(events, bytes, &shown::Shown::default());
         let mut record = vec![0; 32];
         record[0..4].copy_from_slice(&RECORD_PRINTF.to_ne_bytes());
         record[8..16].copy_from_slice(&(-5i64).to_ne_bytes());
@@ -2697,6 +2708,66 @@ mod tests {
             [(vec![Value::Str(b"bb".to_vec())], Aggregate::Count(3))]
         );
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
+    }
+
+    // Needs root. username, ntop() and strftime() reach userspace as
+    // integers and are shown as text, in maps and printf alike.
+    #[test]
+    #[ignore]
+    fn shows_formatted_values() {
+        let pid = std::process::id();
+        let script = format!(
+            r#"BEGIN {{ printf("%s\n", strftime("%Y", nsecs)); }}
+               tracepoint:syscalls:sys_enter_getppid /pid == {pid}/ {{
+                   @[username, ntop(0x0100007f)] = count();
+                   printf("%s %s %s\n", username, ntop(0xff0302010a), strftime("%Y", nsecs));
+               }}"#
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            // SAFETY: getppid has no preconditions.
+            unsafe { libc::getppid() };
+        });
+        let messages = run_briefly(&compiled);
+        worker.join().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i128;
+        let year = crate::timefmt::format("%Y", &crate::timefmt::Moment::local(now).unwrap());
+        let year = Value::Str(year.into_bytes());
+        let printed: Vec<&Vec<Value>> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Printf { args, .. } => Some(args),
+                _ => None,
+            })
+            .collect();
+        let root = Value::Str(b"root".to_vec());
+        assert_eq!(
+            printed,
+            [
+                &vec![year.clone()],
+                &vec![root.clone(), Value::Str(b"10.1.2.3".to_vec()), year]
+            ]
+        );
+        let map = snapshots(&messages)
+            .into_iter()
+            .find(|m| m.name == "@")
+            .expect("@");
+        let entries: Vec<_> = map
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        assert_eq!(
+            entries,
+            [(
+                vec![root, Value::Str(b"127.0.0.1".to_vec())],
+                Aggregate::Count(1)
+            )]
+        );
     }
 
     // Needs root. strncmp() compares only its first bytes: within a word,
