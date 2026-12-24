@@ -193,13 +193,22 @@ impl Session<'_> {
         stmts: &[TypedStmt],
         emit: &mut dyn FnMut(Message),
     ) -> Result<Option<StopReason>> {
+        // Scratch variables, by id. Only integers can be set in userspace.
+        let mut vars: Vec<u64> = Vec::new();
         for stmt in stmts {
             match stmt {
+                TypedStmt::Let { var, value, .. } => {
+                    let value = evaluate(value, &vars);
+                    if vars.len() <= *var {
+                        vars.resize(var + 1, 0);
+                    }
+                    vars[*var] = value;
+                }
                 TypedStmt::Printf { format, args, .. } => {
                     let args = args
                         .iter()
                         .map(|arg| {
-                            let value = evaluate(arg);
+                            let value = evaluate(arg, &vars);
                             if arg.ty.is_signed() {
                                 Value::Int(value as i64)
                             } else {
@@ -826,6 +835,59 @@ mod tests {
             Value::Str(b"/creeprs-".to_vec()[..8].to_vec()),
         ];
         assert!(keys.contains(&&expected), "{keys:?}");
+    }
+
+    // Needs root. Computes with scratch variables, and copies string
+    // variables into keys and printf records.
+    #[test]
+    #[ignore]
+    fn uses_scratch_variables_in_the_kernel() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "tracepoint:syscalls:sys_enter_openat /pid == {pid}/ {{
+                     $dfd = args.dfd; $dfd *= 3; $dfd -= args.dfd;
+                     $path = str(args.filename); $copy = $path;
+                     $path = str(args.filename, 9);
+                     @[$dfd, $copy, $path] = count();
+                     printf(\"%d %s %s\\n\", $dfd, $path, $copy);
+                 }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let opener = thread::spawn(|| {
+            for _ in 0..50 {
+                let path = c"/creeprs-test/missing";
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_openat,
+                        libc::AT_FDCWD,
+                        path.as_ptr(),
+                        libc::O_RDONLY,
+                    )
+                };
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let messages = run_briefly(&compiled);
+        opener.join().unwrap();
+        let path = Value::Str(b"/creeprs-test/missing".to_vec());
+        let short = Value::Str(b"/creeprs".to_vec());
+        let keys: Vec<&Vec<Value>> = snapshots(&messages)[0]
+            .entries
+            .iter()
+            .map(|e| &e.key)
+            .collect();
+        // Only one key: the shorter string left no bytes of the longer one
+        // behind.
+        let expected = vec![Value::Int(-200), path.clone(), short.clone()];
+        let ours: Vec<_> = keys.iter().filter(|k| k[1] == path).collect();
+        assert_eq!(ours, [&&expected], "{keys:?}");
+        assert!(
+            printfs(&messages).contains(&&[Value::Int(-200), short, path][..]),
+            "{messages:?}"
+        );
     }
 
     // Needs root. Reads char[16] and int arguments: when a thread is switched

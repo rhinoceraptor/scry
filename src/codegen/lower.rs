@@ -263,12 +263,20 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         .map(|f| RECORD_HEADER_SIZE + f.args.size)
         .max()
         .unwrap_or(RECORD_HEADER_SIZE);
-    let scratch_size = maps
+    // Keys and records are built at the start of scratch, and scratch
+    // variables go after them.
+    let vars_base = maps
         .iter()
         .map(CompiledMap::kernel_key_size)
         .max()
         .unwrap_or(0)
-        .max(largest_record);
+        .max(largest_record)
+        .next_multiple_of(8);
+    let scratch_size = vars_base
+        + kernel_blocks()
+            .map(|b| b.vars.iter().sum::<u32>())
+            .max()
+            .unwrap_or(0);
     defs.push(MapDef {
         name: "scratch".to_string(),
         kind: MapType::PerCpuArray,
@@ -280,8 +288,15 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
     let programs = kernel_blocks()
         .enumerate()
         .map(|(index, block)| {
+            let mut vars = Vec::new();
+            let mut off = vars_base;
+            for size in &block.vars {
+                vars.push(off as i16);
+                off += size;
+            }
             Lower {
                 b: Builder::new(block.span),
+                vars,
                 maps: &maps,
                 errors,
                 lost_events_index: maps.len() as i32,
@@ -318,6 +333,8 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
 
 struct Lower<'a> {
     b: Builder,
+    // Where each scratch variable of the block is in scratch.
+    vars: Vec<i16>,
     maps: &'a [CompiledMap],
     errors: MapId,
     lost_events_index: i32,
@@ -336,7 +353,7 @@ impl Lower<'_> {
         let maps = self.maps;
         let uses_scratch = block.stmts.iter().any(|stmt| match stmt {
             TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
-            TypedStmt::Printf { .. } | TypedStmt::Exit { .. } => true,
+            TypedStmt::Printf { .. } | TypedStmt::Exit { .. } | TypedStmt::Let { .. } => true,
             TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
                 unreachable!("print() and clear() only appear in userspace blocks")
             }
@@ -362,6 +379,7 @@ impl Lower<'_> {
                     span,
                 } => self.update(&maps[map.0], keys, value.as_ref(), *span)?,
                 TypedStmt::Printf { format, args, span } => self.printf(*format, args, *span)?,
+                TypedStmt::Let { var, value, span } => self.set_var(*var, value, *span)?,
                 TypedStmt::Exit { span } => {
                     let previous = self.b.set_span(*span);
                     self.send_record(RECORD_EXIT, 0, RECORD_HEADER_SIZE);
@@ -615,14 +633,43 @@ impl Lower<'_> {
     // Zeroes the first `size` bytes of scratch, a multiple of 8, so no stale
     // bytes from the last event end up in a key or record.
     fn zero_scratch(&mut self, size: u32) {
+        self.zero_range(0, size);
+    }
+
+    // Zeroes `size` bytes of scratch at `start`, a multiple of 8.
+    fn zero_range(&mut self, start: i16, size: u32) {
         for off in (0..size).step_by(8) {
             self.b.emit(Insn::StoreImm {
                 size: Size::U64,
                 dst: Reg::R7,
-                off: off as i16,
+                off: start + off as i16,
                 imm: 0,
             });
         }
+    }
+
+    // `$var = value`.
+    fn set_var(&mut self, var: usize, value: &TypedExpr, span: Span) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(span);
+        let off = self.vars[var];
+        match value.ty {
+            Type::Int { .. } => {
+                self.expr(value)?;
+                self.b.set_span(span);
+                self.store_u64(Reg::R7, off, Reg::R0);
+            }
+            // Setting a variable to itself changes nothing, and zeroing it
+            // first would empty it.
+            Type::Str { .. } if value.kind == TypedExprKind::Var(var) => {}
+            Type::Str { len } => {
+                // Zero the whole slot, so an earlier, longer string leaves
+                // nothing behind to end up in a key.
+                self.zero_range(off, (len as u32).next_multiple_of(8));
+                self.string(value, off, len as i32)?;
+            }
+        }
+        self.b.set_span(previous);
+        Ok(())
     }
 
     // Evaluates `values` into scratch at `base` plus each field's offset.
@@ -707,6 +754,20 @@ impl Lower<'_> {
                     BpfHelperFunction::ProbeReadKernelStr
                 }));
             }
+            TypedExprKind::Var(var) => {
+                // Both sides are padded to 8 bytes with zeros, so copy whole
+                // words.
+                let from = self.vars[*var];
+                for done in (0..len as i16).step_by(8) {
+                    self.b.emit(Insn::Load {
+                        size: Size::U64,
+                        dst: Reg::R0,
+                        src: Reg::R7,
+                        off: from + done,
+                    });
+                    self.store_u64(Reg::R7, off + done, Reg::R0);
+                }
+            }
             other => unreachable!("{other:?} isn't a string"),
         }
         Ok(())
@@ -717,6 +778,12 @@ impl Lower<'_> {
         let previous = self.b.set_span(expr.span);
         match &expr.kind {
             TypedExprKind::Int(value) => self.load_const(Reg::R0, *value),
+            TypedExprKind::Var(var) => self.b.emit(Insn::Load {
+                size: Size::U64,
+                dst: Reg::R0,
+                src: Reg::R7,
+                off: self.vars[*var],
+            }),
             TypedExprKind::Builtin(Builtin::Pid) => {
                 // The tgid is in the upper 32 bits.
                 self.b
@@ -1168,6 +1235,30 @@ mod tests {
         );
         assert!(signed.contains("if r1 s< r2 goto"), "{signed}");
         assert!(signed.contains("r1 s>>= r0"), "{signed}");
+    }
+
+    #[test]
+    fn keeps_scratch_variables_after_keys_and_records() {
+        let compiled = compile_ok(
+            "tracepoint:a:b { $x = args.a; $s = comm; @[$s, $x] = count(); printf(\"%s\", $s); }",
+        );
+        let scratch = compiled
+            .object
+            .maps
+            .iter()
+            .find(|d| d.name == "scratch")
+            .unwrap();
+        // A 24-byte key, a 24-byte record, then 8 bytes for `$x` and 16 for
+        // `$s`.
+        assert_eq!(scratch.value_size, 24 + 8 + 16);
+        let listing = listing(&compiled.object.programs[0]);
+        assert!(listing.contains("*(u64 *)(r7 + 24) = r0"), "{listing}");
+        // `$s` is zeroed, filled by bpf_get_current_comm, then copied into
+        // the key a word at a time.
+        assert!(listing.contains("*(u64 *)(r7 + 32) = 0"), "{listing}");
+        assert!(listing.contains("*(u64 *)(r7 + 40) = 0"), "{listing}");
+        assert!(listing.contains("r0 = *(u64 *)(r7 + 40)"), "{listing}");
+        assert!(listing.contains("r0 = *(u64 *)(r7 + 24)"), "{listing}");
     }
 
     #[test]

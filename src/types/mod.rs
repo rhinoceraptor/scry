@@ -43,8 +43,14 @@ pub struct TypedBlock {
     pub attach: Vec<AttachPoint>,
     pub predicate: Option<TypedExpr>,
     pub stmts: Vec<TypedStmt>,
+    /// The bytes each scratch variable needs, by [`TypedExprKind::Var`] id:
+    /// 8 for integers, and the longest string rounded up to 8.
+    pub vars: Vec<u32>,
     pub span: Span,
 }
+
+/// The most bytes one block's scratch variables can take together.
+pub const MAX_VAR_BYTES: u32 = 4096;
 
 /// Where a block runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +215,12 @@ impl Type {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedStmt {
+    /// `$name = value`, with the variable's id in [`TypedBlock::vars`].
+    Let {
+        var: usize,
+        value: TypedExpr,
+        span: Span,
+    },
     /// `@map[keys] = count()`, or `sum(value)` and the like. The map's
     /// [`MapValue`] says which. `value` is `None` for `count()`.
     Update {
@@ -262,6 +274,9 @@ pub enum TypedExprKind {
         ptr: Box<TypedExpr>,
         user: bool,
     },
+    /// A scratch variable, by its id in [`TypedBlock::vars`]. Its type is
+    /// the one it was last set to.
+    Var(usize),
     Unary {
         op: UnaryOp,
         operand: Box<TypedExpr>,
@@ -329,6 +344,7 @@ pub fn check(
         warnings: Vec::new(),
         context: BlockKind::Probe,
         probes: Vec::new(),
+        vars: Vec::new(),
     };
     // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
     // a map that a later probe creates.
@@ -361,6 +377,18 @@ struct Checker<'a> {
     context: BlockKind,
     // The probes of the block being checked, for `args`.
     probes: Vec<ProbeArgs>,
+    // The scratch variables of the block being checked.
+    vars: Vec<VarInfo>,
+}
+
+struct VarInfo {
+    name: String,
+    // The type it was last set to.
+    ty: Type,
+    // The bytes it needs for the largest value it is set to.
+    size: u32,
+    // Where it was first set, for error notes.
+    span: Span,
 }
 
 // A probe's arguments, or why we couldn't read them.
@@ -385,6 +413,7 @@ impl Checker<'_> {
         let kind = block_kind(block);
         self.context = kind;
         self.probes.clear();
+        self.vars.clear();
         let attach = if kind.in_userspace() {
             let name = &block.probes[0].parts[0];
             if let Some(other) = block.probes.get(1) {
@@ -437,6 +466,7 @@ impl Checker<'_> {
             attach,
             predicate,
             stmts,
+            vars: self.vars.iter().map(|v| v.size).collect(),
             span: block.span,
         })
     }
@@ -560,11 +590,9 @@ impl Checker<'_> {
             }
         };
 
-        let Place::Map { name, keys, span } = target else {
-            return Err(unsupported(
-                target.span(),
-                "scratch variables like `$x` aren't supported yet",
-            ));
+        let (name, keys, span) = match target {
+            Place::Map { name, keys, span } => (name, keys, span),
+            Place::Var { name, span } => return self.set_var(name, *span, *op, value, stmt.span),
         };
         if *op != AssignOp::Assign {
             return Err(unsupported(
@@ -1000,6 +1028,85 @@ impl Checker<'_> {
         Ok(MapId(self.maps.len() - 1))
     }
 
+    // `$name = value`, or `$name += value` and the like, which mean
+    // `$name = $name + value`.
+    fn set_var(
+        &mut self,
+        name: &str,
+        span: Span,
+        op: AssignOp,
+        value: &ast::Expr,
+        stmt_span: Span,
+    ) -> Result<TypedStmt, Diagnostic> {
+        let value = match op.binary() {
+            None => self.expr(value)?,
+            Some(op) => {
+                let lhs = ast::Expr {
+                    kind: ExprKind::Var(name.to_string()),
+                    span,
+                };
+                self.expr(&ast::Expr {
+                    kind: ExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(value.clone()),
+                    },
+                    span: stmt_span,
+                })?
+            }
+        };
+        let size = match value.ty {
+            Type::Int { .. } => 8,
+            Type::Str { len } => (len as u32).next_multiple_of(8),
+        };
+        let var = match self.vars.iter().position(|v| v.name == name) {
+            Some(id) => {
+                let existing = &mut self.vars[id];
+                if existing.ty.is_int() != value.ty.is_int() {
+                    let (line, _) = self.source.line_col(existing.span.start);
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        value.span,
+                        format!(
+                            "`${name}` holds {}, so it can't be set to {}",
+                            existing.ty.describe(),
+                            value.ty.describe()
+                        ),
+                    )
+                    .with_note(format!("it was first set on line {line}")));
+                }
+                existing.ty = value.ty;
+                existing.size = existing.size.max(size);
+                id
+            }
+            None => {
+                self.vars.push(VarInfo {
+                    name: name.to_string(),
+                    ty: value.ty,
+                    size,
+                    span,
+                });
+                self.vars.len() - 1
+            }
+        };
+        let total: u32 = self.vars.iter().map(|v| v.size).sum();
+        if total > MAX_VAR_BYTES {
+            return Err(Diagnostic::new(
+                Code::TooManyVariables,
+                span,
+                format!(
+                    "this block's scratch variables take {total} bytes, over the limit of {MAX_VAR_BYTES}"
+                ),
+            )
+            .with_note("integers take 8 bytes, and strings their length"));
+        }
+        Ok(TypedStmt::Let {
+            var,
+            value,
+            span: stmt_span,
+        })
+    }
+
     fn int_expr(&mut self, expr: &ast::Expr, what: &str) -> Result<TypedExpr, Diagnostic> {
         let typed = self.expr(expr)?;
         if !typed.ty.is_int() {
@@ -1137,12 +1244,17 @@ impl Checker<'_> {
                     "string literals aren't supported yet",
                 ));
             }
-            ExprKind::Var(_) => {
-                return Err(unsupported(
-                    expr.span,
-                    "scratch variables like `$x` aren't supported yet",
-                ));
-            }
+            ExprKind::Var(name) => match self.vars.iter().position(|v| v.name == *name) {
+                Some(id) => (TypedExprKind::Var(id), self.vars[id].ty),
+                None => {
+                    return Err(Diagnostic::new(
+                        Code::UnsetVariable,
+                        expr.span,
+                        format!("`${name}` is used before it is set"),
+                    )
+                    .with_note("scratch variables start unset each time their block runs"));
+                }
+            },
             ExprKind::Map { .. } => {
                 return Err(unsupported(
                     expr.span,
@@ -1164,10 +1276,12 @@ impl Checker<'_> {
 /// modulo 64.
 ///
 /// It is for `BEGIN` and `END` blocks, where the type checker rules out
-/// builtins, so it panics on one.
-pub fn evaluate(expr: &TypedExpr) -> u64 {
+/// builtins, so it panics on one. `vars` holds the values of scratch
+/// variables, by id.
+pub fn evaluate(expr: &TypedExpr, vars: &[u64]) -> u64 {
     match &expr.kind {
         TypedExprKind::Int(value) => *value,
+        TypedExprKind::Var(var) => vars[*var],
         TypedExprKind::Builtin(_)
         | TypedExprKind::Arg { .. }
         | TypedExprKind::CharArrayArg { .. }
@@ -1178,7 +1292,7 @@ pub fn evaluate(expr: &TypedExpr) -> u64 {
             )
         }
         TypedExprKind::Unary { op, operand } => {
-            let value = evaluate(operand);
+            let value = evaluate(operand, vars);
             match op {
                 UnaryOp::Neg => value.wrapping_neg(),
                 UnaryOp::BitNot => !value,
@@ -1188,11 +1302,15 @@ pub fn evaluate(expr: &TypedExpr) -> u64 {
         TypedExprKind::Binary { op, lhs, rhs } => {
             // `&&` and `||` skip the right side when the left decides.
             match op {
-                BinaryOp::And => return u64::from(evaluate(lhs) != 0 && evaluate(rhs) != 0),
-                BinaryOp::Or => return u64::from(evaluate(lhs) != 0 || evaluate(rhs) != 0),
+                BinaryOp::And => {
+                    return u64::from(evaluate(lhs, vars) != 0 && evaluate(rhs, vars) != 0);
+                }
+                BinaryOp::Or => {
+                    return u64::from(evaluate(lhs, vars) != 0 || evaluate(rhs, vars) != 0);
+                }
                 _ => {}
             }
-            let (a, b) = (evaluate(lhs), evaluate(rhs));
+            let (a, b) = (evaluate(lhs, vars), evaluate(rhs, vars));
             let signed = operation_is_signed(*op, lhs.ty, rhs.ty);
             let (sa, sb) = (a as i64, b as i64);
             let compare = |unsigned: bool, signed_result: bool| {
@@ -1672,7 +1790,7 @@ mod tests {
             let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[0] else {
                 panic!()
             };
-            assert_eq!(evaluate(&args[0]) as i64, expected, "{expr}");
+            assert_eq!(evaluate(&args[0], &[]) as i64, expected, "{expr}");
         }
     }
 
@@ -1930,6 +2048,89 @@ mod tests {
     }
 
     #[test]
+    fn checks_scratch_variables() {
+        const OPENAT: &str = "tracepoint:syscalls:sys_enter_openat";
+        let script = check_ok(&format!(
+            "{OPENAT} {{ $x = pid; $x += 1; $s = str(args.filename); $s = comm; @[$x, $s] = count(); }}"
+        ));
+        let block = &script.blocks[0];
+        // `$s` keeps room for its longest string.
+        assert_eq!(block.vars, [8, 64]);
+        assert_eq!(script.maps[0].key, [Type::I64, Type::Str { len: 16 }]);
+        let [
+            TypedStmt::Let { var: 0, .. },
+            TypedStmt::Let { var: 0, value, .. },
+            ..,
+        ] = block.stmts.as_slice()
+        else {
+            panic!("{:?}", block.stmts);
+        };
+        // `$x += 1` reads `$x`.
+        let TypedExprKind::Binary {
+            op: BinaryOp::Add,
+            lhs,
+            ..
+        } = &value.kind
+        else {
+            panic!("{value:?}")
+        };
+        assert_eq!(lhs.kind, TypedExprKind::Var(0));
+
+        for (body, code, message) in [
+            (
+                "@[$y] = count()",
+                Code::UnsetVariable,
+                "`$y` is used before it is set",
+            ),
+            (
+                "@[$y] = count(); $y = 1",
+                Code::UnsetVariable,
+                "`$y` is used before it is set",
+            ),
+            (
+                "$x = 1; $x = comm",
+                Code::TypeMismatch,
+                "`$x` holds an integer, so it can't be set to",
+            ),
+            ("$s = comm; $s += 1", Code::TypeMismatch, ""),
+        ] {
+            let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+            assert_eq!(err.code, code, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+
+        // Each block has its own variables, and they are unset in the
+        // predicate, which runs first.
+        let err = check_err(&format!(
+            "{SYS_ENTER} {{ $x = 1; }} {SYS_ENTER} {{ @[$x] = count(); }}"
+        ));
+        assert_eq!(err.code, Code::UnsetVariable);
+        let err = check_err(&format!("{SYS_ENTER} /$x/ {{ $x = 1; }}"));
+        assert_eq!(err.code, Code::UnsetVariable);
+
+        let many: String = (0..17)
+            .map(|i| format!("$s{i} = str(args.filename, 256); "))
+            .collect();
+        let err = check_err(&format!("{OPENAT} {{ {many} }}"));
+        assert_eq!(err.code, Code::TooManyVariables);
+        assert!(err.message.contains("4352 bytes"), "{}", err.message);
+
+        // Userspace blocks can set integers.
+        let script = check_ok("BEGIN { $n = 6; $n *= 7; printf(\"%d\\n\", $n); }");
+        let [
+            TypedStmt::Let { .. },
+            TypedStmt::Let { value, .. },
+            TypedStmt::Printf { args, .. },
+        ] = script.blocks[0].stmts.as_slice()
+        else {
+            panic!()
+        };
+        let mut vars = vec![6];
+        vars[0] = evaluate(value, &vars);
+        assert_eq!(evaluate(&args[0], &vars), 42);
+    }
+
+    #[test]
     fn tells_unknown_names_from_later_features() {
         for (body, code, message) in [
             ("@[foo] = count()", Code::UnknownName, "unknown name `foo`"),
@@ -1951,7 +2152,7 @@ mod tests {
             (
                 "$x = count()",
                 Code::Unsupported,
-                "scratch variables like `$x` aren't supported yet",
+                "`count()` can only be assigned to a map, as in `@[comm] = count()`",
             ),
             (
                 "@[\"a\"] = count()",
