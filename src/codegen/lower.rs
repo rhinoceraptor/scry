@@ -285,7 +285,10 @@ pub fn value_size(value: MapValue) -> u32 {
         MapValue::Count | MapValue::Sum { .. } | MapValue::Hist { .. } | MapValue::Value { .. } => {
             8
         }
-        MapValue::Min { .. } | MapValue::Max { .. } | MapValue::Avg { .. } => 16,
+        MapValue::Min { .. }
+        | MapValue::Max { .. }
+        | MapValue::Avg { .. }
+        | MapValue::Stats { .. } => 16,
     }
 }
 
@@ -1218,7 +1221,10 @@ impl Lower<'_> {
         let (first, second) = match aggregate {
             MapValue::Count | MapValue::Hist { .. } => (Some(1), None),
             MapValue::Sum { .. } => (None, None),
-            MapValue::Min { .. } | MapValue::Max { .. } | MapValue::Avg { .. } => (None, Some(1)),
+            MapValue::Min { .. }
+            | MapValue::Max { .. }
+            | MapValue::Avg { .. }
+            | MapValue::Stats { .. } => (None, Some(1)),
             MapValue::Value { .. } => unreachable!("assign() stores values"),
         };
         for (off, imm) in [(UPDATE, first), (UPDATE + 8, second)] {
@@ -1389,7 +1395,7 @@ impl Lower<'_> {
                 self.alu(AluOp::Add, Reg::R1, Operand::Reg(Reg::R2));
                 self.store_u64(Reg::R0, 0, Reg::R1);
             }
-            MapValue::Avg { .. } => {
+            MapValue::Avg { .. } | MapValue::Stats { .. } => {
                 load(&mut self.b, Reg::R1, Reg::R0, 0);
                 load(&mut self.b, Reg::R2, Reg::R10, UPDATE);
                 self.alu(AluOp::Add, Reg::R1, Operand::Reg(Reg::R2));

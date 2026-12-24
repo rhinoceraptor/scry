@@ -330,6 +330,9 @@ pub enum MapValue {
     Max { signed: bool },
     /// The mean of the values, rounded toward zero, from `avg(x)`.
     Avg { signed: bool },
+    /// The count, mean and total of the values, from `stats(x)`. Kept
+    /// like `avg()`'s.
+    Stats { signed: bool },
     /// How many values fell in each power-of-two bucket, from `hist(x)`.
     Hist { signed: bool },
     /// The value last assigned, as in `@start[tid] = nsecs`. Unlike the
@@ -347,6 +350,7 @@ impl MapValue {
             MapValue::Min { signed } => ("min", signed),
             MapValue::Max { signed } => ("max", signed),
             MapValue::Avg { signed } => ("avg", signed),
+            MapValue::Stats { signed } => ("stats", signed),
             MapValue::Hist { signed } => ("hist", signed),
             MapValue::Value { signed } => return Type::Int { signed }.name().to_string(),
         };
@@ -361,6 +365,7 @@ impl MapValue {
             | MapValue::Min { signed }
             | MapValue::Max { signed }
             | MapValue::Avg { signed }
+            | MapValue::Stats { signed }
             | MapValue::Hist { signed }
             | MapValue::Value { signed } => signed,
         }
@@ -375,6 +380,7 @@ impl MapValue {
             (Min { signed: a }, Min { signed: b }) => Min { signed: a || b },
             (Max { signed: a }, Max { signed: b }) => Max { signed: a || b },
             (Avg { signed: a }, Avg { signed: b }) => Avg { signed: a || b },
+            (Stats { signed: a }, Stats { signed: b }) => Stats { signed: a || b },
             (Hist { signed: a }, Hist { signed: b }) => Hist { signed: a || b },
             (Value { signed: a }, Value { signed: b }) => Value { signed: a || b },
             _ => return None,
@@ -1563,6 +1569,7 @@ impl Checker<'_> {
             "min" => MapValue::Min { signed },
             "max" => MapValue::Max { signed },
             "avg" => MapValue::Avg { signed },
+            "stats" => MapValue::Stats { signed },
             "hist" => MapValue::Hist { signed },
             _ => MapValue::Count,
         };
@@ -2750,7 +2757,7 @@ fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
 }
 
 // The functions whose results only a map can hold.
-const AGGREGATES: [&str; 6] = ["count", "sum", "min", "max", "avg", "hist"];
+const AGGREGATES: [&str; 7] = ["count", "sum", "min", "max", "avg", "stats", "hist"];
 
 fn aggregate_outside_assignment(name: &str, span: Span) -> Diagnostic {
     let example = if name == "count" { "" } else { "x" };
@@ -2769,6 +2776,7 @@ fn aggregate_name(value: MapValue) -> &'static str {
         MapValue::Min { .. } => "`min()`",
         MapValue::Max { .. } => "`max()`",
         MapValue::Avg { .. } => "`avg()`",
+        MapValue::Stats { .. } => "`stats()`",
         MapValue::Hist { .. } => "`hist()`",
         MapValue::Value { .. } => "assigned",
     }

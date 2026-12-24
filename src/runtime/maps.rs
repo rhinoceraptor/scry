@@ -266,7 +266,7 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
                 Aggregate::Max(int(best, signed))
             }
         }
-        MapValue::Avg { signed } => {
+        MapValue::Avg { signed } | MapValue::Stats { signed } => {
             let (sum, count) = (total(0), total(1));
             if count == 0 {
                 return None;
@@ -276,9 +276,17 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
             } else {
                 sum / count
             };
-            Aggregate::Avg {
-                average: int(average, signed),
-                count,
+            if let MapValue::Stats { .. } = value {
+                Aggregate::Stats {
+                    count,
+                    average: int(average, signed),
+                    total: int(sum, signed),
+                }
+            } else {
+                Aggregate::Avg {
+                    average: int(average, signed),
+                    count,
+                }
             }
         }
     })
@@ -415,5 +423,13 @@ mod tests {
             })
         );
         assert_eq!(merge(MapValue::Avg { signed: false }, &[[0, 0]]), None);
+        assert_eq!(
+            merge(MapValue::Stats { signed: true }, &avg),
+            Some(Aggregate::Stats {
+                count: 3,
+                average: Value::Int(-2),
+                total: Value::Int(-7),
+            })
+        );
     }
 }

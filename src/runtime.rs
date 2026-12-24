@@ -1646,6 +1646,7 @@ mod tests {
                      @count = count(); @ones = sum(1); @sum = sum(args.id);
                      @min = min(args.id); @max = max(args.id); @neg = min(-args.id);
                      @avg = avg(args.id); @umax = max(tid - tid); @by_tid[tid] = max(args.id);
+                     @stats = stats(args.id);
                  }}"
             ),
             &LocalTarget,
@@ -1679,6 +1680,16 @@ mod tests {
             panic!()
         };
         assert!(min <= avg && avg <= max, "{min} {avg} {max}");
+        let Aggregate::Stats {
+            count: stats_count,
+            average: Value::Int(stats_avg),
+            total: Value::Int(total),
+        } = value("@stats")
+        else {
+            panic!()
+        };
+        assert!(stats_count > 100 && min <= stats_avg && stats_avg <= max);
+        assert_eq!(total / stats_count as i64, stats_avg);
         assert_eq!(avg_count, count);
         let Aggregate::Sum(Value::Int(sum)) = value("@sum") else {
             panic!()

@@ -315,6 +315,7 @@ read. Probes can't read them back.
 | `sum(x)` | The total of `x` |
 | `min(x)`, `max(x)` | The smallest or largest `x` |
 | `avg(x)` | The average of `x` |
+| `stats(x)` | How many values, their average and their total |
 | `hist(x)` | A power-of-two histogram of `x` |
 
 Each map keeps one aggregate, and the same key types, wherever it is used.

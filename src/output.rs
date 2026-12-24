@@ -464,6 +464,15 @@ impl<'a> Output<'a> {
                     value_text(v)
                 }
                 Aggregate::Avg { average, .. } => value_text(average),
+                Aggregate::Stats {
+                    count,
+                    average,
+                    total,
+                } => format!(
+                    "count {count}, average {}, total {}",
+                    value_text(average),
+                    value_text(total)
+                ),
                 Aggregate::Age(ns) => format!("open for {}", format_age(*ns)),
                 Aggregate::Hist(buckets) => {
                     writeln!(self.out, "{name}:")?;
@@ -618,6 +627,13 @@ fn json_entry(entry: &MapEntry) -> Json {
         Aggregate::Age(ns) => json!({ "key": key, "age_ns": ns }),
         Aggregate::Avg { average, count } => {
             json!({ "key": key, "avg": json_value(average), "count": count })
+        }
+        Aggregate::Stats {
+            count,
+            average,
+            total,
+        } => {
+            json!({ "key": key, "count": count, "avg": json_value(average), "total": json_value(total) })
         }
         Aggregate::Hist(buckets) => {
             let buckets = buckets
