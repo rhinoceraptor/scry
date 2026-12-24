@@ -680,6 +680,41 @@ fn checks_a_block_once_per_kind_of_probe() {
 }
 
 #[test]
+fn checks_probe_groups_and_filters_where_they_are_used() {
+    // A filter only some of a group's probes can evaluate is an error
+    // where it is used, naming the probe.
+    let err = check_err(
+        "probes opens = tracepoint:syscalls:sys_enter_openat, kprobe:vfs_read\nfilter cwd = args.dfd < 0\nopens /cwd/ { @ = count(); }",
+    );
+    assert_eq!(err.message, "kprobe `vfs_read` has no argument `dfd`");
+    // Used with probes that have the field, it is fine.
+    let script = check_ok(
+        "probes opens = tracepoint:syscalls:sys_enter_openat, kprobe:vfs_read\nfilter cwd = args.dfd < 0\ntracepoint:syscalls:sys_enter_openat /cwd/ { @a = count(); }\nopens /pid != 1/ { @b = count(); }",
+    );
+    assert_eq!(script.blocks.len(), 3);
+    // Groups on both sides of a pair.
+    let script = check_with(
+        "probes s = kprobe:vfs_read, tracepoint:syscalls:sys_enter_openat\nprobes e = kretprobe:vfs_read, tracepoint:sched:sched_switch\npair x[tid] = s -> e\nx:end { @ = hist(x.ns); }",
+        &FakeTarget::new(),
+    )
+    .unwrap()
+    .script;
+    assert_eq!(
+        (&script.pairs[0].start, &script.pairs[0].end),
+        (
+            &vec![
+                "kprobe:vfs_read".to_string(),
+                "tracepoint:syscalls:sys_enter_openat".to_string()
+            ],
+            &vec![
+                "kretprobe:vfs_read".to_string(),
+                "tracepoint:sched:sched_switch".to_string()
+            ]
+        )
+    );
+}
+
+#[test]
 fn expands_wildcards_in_user_files() {
     let names = |text: &str| -> Vec<String> {
         let script = check_ok(text);
@@ -956,11 +991,6 @@ fn checks_pairs() {
             "pair x = kprobe:vfs_read[tid] -> kretprobe:vfs_read",
             Code::InvalidPair,
             "both need one",
-        ),
-        (
-            "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read pair x[tid] = kprobe:vfs_write -> kretprobe:vfs_write",
-            Code::InvalidPair,
-            "already a pair",
         ),
         (
             "pair x[tid] = kprobe:vfs_read with { ns = 1 } -> kretprobe:vfs_read",

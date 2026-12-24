@@ -44,9 +44,9 @@ tracepoint:sched:sched_process_fork, tracepoint:sched:sched_process_exit {
 
 A tracepoint can use the wildcards `*` and `?` in its category or name:
 `tracepoint:syscalls:sys_enter_open*` attaches to every match, and so can a
-kernel function: `kprobe:vfs_*`. A script may attach to 100 probes unless
-`--max-probes` allows more. So can a user function or USDT probe:
-`uprobe:/usr/bin/bash:read*`.
+kernel function, user function or USDT probe: `kprobe:vfs_*`,
+`uprobe:/usr/bin/bash:read*`. A script may attach to 100 probes unless
+`--max-probes` allows more.
 
 A block can mix kinds of probes, as in `kprobe:vfs_read,
 tracepoint:syscalls:sys_enter_read`. Its predicate and actions are checked
@@ -105,6 +105,41 @@ A block with no predicate on a probe that fires very often, such as
 `raw_syscalls:sys_enter`, `sched:sched_switch` or `kprobe:kfree`, gets a
 `busy-probe` warning: it runs on every event across the host. A predicate,
 `-p PID` or a narrower probe fixes it.
+
+## Probe groups and filters
+
+`probes NAME = ...` names a list of probes, and `filter NAME = ...` names a
+condition. Use a group wherever a probe can go, and a filter in any
+predicate:
+
+```
+probes reads = tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_pread64
+probes read_ends = tracepoint:syscalls:sys_exit_read, tracepoint:syscalls:sys_exit_pread64
+filter pg = comm == "postgres" && pid != 1
+
+reads /pg/ { @calls[probe] = count(); }
+reads /pg && args.count > 65536/ { @big[comm] = count(); }
+
+pair read[tid] = reads /pg/ -> read_ends
+read:end /pg/ { @us = hist(read.ns / 1000); }
+```
+
+- A group can include other groups and wildcards, and mix kinds of
+  probes. Using it is the same as writing its probes out, so `reads,
+  kprobe:vfs_read { ... }` works too.
+- A filter is an expression, combined with others by `&&`, `||` and `!`,
+  and can use other filters. It is checked where it is used, against those
+  probes: `filter big = args.count > 65536` works on probes that have a
+  `count`, and is an error naming the probe on one that doesn't.
+- Filters go in predicates only, including a pair's start and `NAME:end`
+  blocks. A pair's end can't have a predicate, so it can't have a filter
+  either.
+- A group is only a list: it can't have a predicate of its own. Use a
+  filter in each block instead.
+- Groups, filters and pairs share one set of names, which can't be a
+  builtin's such as `comm`. Each must be declared above where it is used.
+
+`check` shows the probes each group stood for.
 
 ## Values
 

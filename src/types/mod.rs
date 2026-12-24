@@ -893,6 +893,16 @@ const BUILTINS: [(&str, Builtin, Type); 14] = [
     ("probe", Builtin::Probe, Type::Str { len: PROBE_LEN }),
 ];
 
+/// Whether a bare name means something to the checker: a builtin, or a
+/// name it resolves itself. A probe group or filter can't take one.
+pub fn is_builtin_name(name: &str) -> bool {
+    BUILTINS.iter().any(|(n, ..)| *n == name)
+        || matches!(
+            name,
+            "args" | "retval" | "curtask" | "ppid" | "BEGIN" | "END"
+        )
+}
+
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
 const LATER_BUILTINS: [&str; 0] = [];

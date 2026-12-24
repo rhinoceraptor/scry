@@ -4,7 +4,7 @@
 //! The parser drives the [`Lexer`]: it asks for a probe where one can start,
 //! and for an ordinary token everywhere else. It stops at the first error.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use super::ast::*;
 use super::diagnostic::{Code, Diagnostic};
@@ -22,6 +22,10 @@ pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
         lexer: Lexer::new(source),
         peeked: VecDeque::new(),
         depth: 0,
+        groups: HashMap::new(),
+        filters: HashMap::new(),
+        names: HashMap::new(),
+        in_predicate: false,
     }
     .script()
 }
@@ -32,6 +36,15 @@ struct Parser<'a> {
     // Tokens read ahead but not yet consumed. Never more than two.
     peeked: VecDeque<Token>,
     depth: usize,
+    // `probes NAME = ...`, as the probes each stands for.
+    groups: HashMap<String, Vec<Probe>>,
+    // `filter NAME = expr`, as the expression each stands for.
+    filters: HashMap<String, Expr>,
+    // Where each probe group, filter and pair is declared. They share one
+    // set of names.
+    names: HashMap<String, Span>,
+    // Whether a predicate is being read, where filters can be used.
+    in_predicate: bool,
 }
 
 impl Parser<'_> {
@@ -45,6 +58,14 @@ impl Parser<'_> {
             }
             if token.kind == TokenKind::Probe("pair".to_string()) {
                 pairs.push(self.pair(token.span)?);
+                continue;
+            }
+            if token.kind == TokenKind::Probe("probes".to_string()) {
+                self.group()?;
+                continue;
+            }
+            if token.kind == TokenKind::Probe("filter".to_string()) {
+                self.filter()?;
                 continue;
             }
             probes.push(self.probe_block(token)?);
@@ -77,6 +98,7 @@ impl Parser<'_> {
             };
             (name, nested) = (real, true);
         }
+        self.declare(&name, token.span, "pair")?;
         let keys = if self.peek()?.kind == TokenKind::LBracket {
             Some(self.bracketed_keys()?)
         } else {
@@ -86,7 +108,7 @@ impl Parser<'_> {
         let mut start = self.pair_side()?;
         if self.peek()?.kind == TokenKind::Slash {
             self.bump()?;
-            start.predicate = Some(self.expr()?);
+            start.predicate = Some(self.predicate()?);
             self.expect(TokenKind::Slash, "`/` to end the predicate")?;
         }
         let mut captures = Vec::new();
@@ -116,7 +138,7 @@ impl Parser<'_> {
         if arrow.kind != TokenKind::Arrow {
             return Err(self.unexpected(&arrow, "`->` and the probe that ends the pair"));
         }
-        let end = self.pair_side()?;
+        let (end, end_span) = self.pair_side_spanned()?;
         if self.lexer.next_is(b'/')? {
             let slash = self.bump()?;
             return Err(Diagnostic::new(
@@ -132,7 +154,7 @@ impl Parser<'_> {
             .keys
             .as_ref()
             .and_then(|k| k.last())
-            .map_or(end.probe.span, |k| k.span);
+            .map_or(end_span, |k| k.span);
         Ok(Pair {
             name,
             nested,
@@ -147,6 +169,11 @@ impl Parser<'_> {
     // A pair's probe, and its own key if `[` follows. Reads nothing past
     // the probe otherwise.
     fn pair_side(&mut self) -> Result<PairSide, Diagnostic> {
+        Ok(self.pair_side_spanned()?.0)
+    }
+
+    // A pair's side, and the span of its probe or group's name as written.
+    fn pair_side_spanned(&mut self) -> Result<(PairSide, Span), Diagnostic> {
         let token = self.probe_token()?;
         if token.kind == TokenKind::Eof {
             return Err(Diagnostic::new(
@@ -155,17 +182,135 @@ impl Parser<'_> {
                 "expected a probe for the pair",
             ));
         }
-        let probe = probe(token);
+        let span = token.span;
+        let probes = self.probes_of(token)?;
         let keys = if self.lexer.next_is(b'[')? {
             Some(self.bracketed_keys()?)
         } else {
             None
         };
-        Ok(PairSide {
-            probe,
-            keys,
-            predicate: None,
-        })
+        Ok((
+            PairSide {
+                probes,
+                keys,
+                predicate: None,
+            },
+            span,
+        ))
+    }
+
+    // `probes NAME = PROBE, ...`, after `probes`, where each probe may be
+    // a group declared above. Ends without reading ahead, since a probe
+    // comes next.
+    fn group(&mut self) -> Result<(), Diagnostic> {
+        let token = self.bump()?;
+        let TokenKind::Ident(name) = token.kind else {
+            return Err(self.unexpected(&token, "the group's name after `probes`"));
+        };
+        self.declare(&name, token.span, "probe group")?;
+        self.expect(TokenKind::Assign, "`=` and the group's probes")?;
+        let mut probes = Vec::new();
+        loop {
+            let token = self.probe_token()?;
+            if token.kind == TokenKind::Eof {
+                return Err(Diagnostic::new(
+                    Code::ExpectedProbe,
+                    token.span,
+                    format!("expected a probe for group `{name}`"),
+                ));
+            }
+            probes.extend(self.probes_of(token)?);
+            if !self.lexer.next_is(b',')? {
+                break;
+            }
+            self.bump()?;
+        }
+        if self.lexer.next_is(b'/')? || self.lexer.next_is(b'{')? {
+            let token = self.bump()?;
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                token.span,
+                format!("a probe group is only a list of probes, so `{name}` can't have a predicate or actions here"),
+            )
+            .with_note(format!("use the group in a block of its own: `{name} /PREDICATE/ {{ ... }}`")));
+        }
+        self.groups.insert(name, probes);
+        Ok(())
+    }
+
+    // `filter NAME = expr`, after `filter`, with an optional `;`. Ends
+    // without reading ahead, since a probe comes next.
+    fn filter(&mut self) -> Result<(), Diagnostic> {
+        let token = self.bump()?;
+        let TokenKind::Ident(name) = token.kind else {
+            return Err(self.unexpected(&token, "the filter's name after `filter`"));
+        };
+        self.declare(&name, token.span, "filter")?;
+        self.expect(TokenKind::Assign, "`=` and the filter's condition")?;
+        let expr = self.predicate()?;
+        if self.peek()?.kind == TokenKind::Semi {
+            self.bump()?;
+        }
+        // Reading the expression looked at the next token to see that the
+        // expression had ended. Read it again as a probe.
+        if let Some(next) = self.peeked.pop_front() {
+            debug_assert!(self.peeked.is_empty());
+            self.peeked.clear();
+            self.lexer.rewind(next.span.start as usize);
+        }
+        self.filters.insert(name, expr);
+        Ok(())
+    }
+
+    // Records a probe group, filter or pair's name, which must be new and
+    // not a builtin's.
+    fn declare(&mut self, name: &str, span: Span, what: &str) -> Result<(), Diagnostic> {
+        if let Some(earlier) = self.names.get(name) {
+            return Err(Diagnostic::new(
+                Code::DuplicateName,
+                span,
+                format!("`{name}` is already the name of a probe group, filter or pair"),
+            )
+            .with_note(format!("it is declared on line {}", self.line(*earlier))));
+        }
+        if what != "pair" && crate::types::is_builtin_name(name) {
+            return Err(Diagnostic::new(
+                Code::DuplicateName,
+                span,
+                format!("`{name}` is a builtin, so a {what} can't be called that"),
+            ));
+        }
+        self.names.insert(name.to_string(), span);
+        Ok(())
+    }
+
+    // The probes a probe token stands for: a group's, or itself.
+    fn probes_of(&self, token: Token) -> Result<Vec<Probe>, Diagnostic> {
+        let probe = probe(token);
+        if let [name] = probe.parts.as_slice() {
+            if let Some(probes) = self.groups.get(name) {
+                return Ok(probes.clone());
+            }
+            if self.filters.contains_key(name) {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    probe.span,
+                    format!("`{name}` is a filter, not a probe group"),
+                )
+                .with_note(format!(
+                    "use it in a predicate, as in `PROBE /{name}/ {{ ... }}`"
+                )));
+            }
+        }
+        Ok(vec![probe])
+    }
+
+    // A predicate's expression, where filters can be used.
+    fn predicate(&mut self) -> Result<Expr, Diagnostic> {
+        let outer = std::mem::replace(&mut self.in_predicate, true);
+        let expr = self.expr();
+        self.in_predicate = outer;
+        expr
     }
 
     // `[expr, ...]`, which must not be empty.
@@ -179,7 +324,8 @@ impl Parser<'_> {
     }
 
     fn probe_block(&mut self, first: Token) -> Result<ProbeBlock, Diagnostic> {
-        let mut probes = vec![probe(first)];
+        let first_span = first.span;
+        let mut probes = self.probes_of(first)?;
         while self.peek()?.kind == TokenKind::Comma {
             let comma = self.bump()?;
             let token = self.probe_token()?;
@@ -191,12 +337,12 @@ impl Parser<'_> {
                 )
                 .with_note(format!("the `,` is on line {}", self.line(comma.span))));
             }
-            probes.push(probe(token));
+            probes.extend(self.probes_of(token)?);
         }
 
         let predicate = if self.peek()?.kind == TokenKind::Slash {
             self.bump()?;
-            let predicate = self.expr()?;
+            let predicate = self.predicate()?;
             self.expect(TokenKind::Slash, "`/` to end the predicate")?;
             Some(predicate)
         } else {
@@ -204,7 +350,7 @@ impl Parser<'_> {
         };
 
         let body = self.block()?;
-        let span = probes[0].span.to(body.span);
+        let span = first_span.to(body.span);
         Ok(ProbeBlock {
             probes,
             predicate,
@@ -573,6 +719,26 @@ impl Parser<'_> {
                     span,
                 )
             }
+            TokenKind::Ident(name) if self.filters.contains_key(&name) => {
+                if !self.in_predicate {
+                    return Err(Diagnostic::new(
+                        Code::Unsupported,
+                        token.span,
+                        format!("filter `{name}` can only be used in a predicate"),
+                    )
+                    .with_note(format!("as in `PROBE /{name}/ {{ ... }}`")));
+                }
+                // The filter's own spans, so errors point at its text.
+                let filter = self.filters[&name].clone();
+                (filter.kind, filter.span)
+            }
+            TokenKind::Ident(name) if self.groups.contains_key(&name) => {
+                return Err(Diagnostic::new(
+                    Code::UnknownName,
+                    token.span,
+                    format!("`{name}` is a probe group, not a value"),
+                ));
+            }
             TokenKind::Ident(name) => (ExprKind::Ident(name), token.span),
             TokenKind::Map(name) if self.peek()?.kind == TokenKind::LBracket => {
                 self.bump()?;
@@ -773,7 +939,12 @@ mod tests {
                 if pair.nested { "nested " } else { "" },
                 pair.name,
                 keys(&pair.keys),
-                pair.start.probe.parts.join(":"),
+                pair.start
+                    .probes
+                    .iter()
+                    .map(|p| p.parts.join(":"))
+                    .collect::<Vec<_>>()
+                    .join(","),
                 keys(&pair.start.keys)
             )
             .unwrap();
@@ -786,7 +957,12 @@ mod tests {
             write!(
                 out,
                 " -> {}{})",
-                pair.end.probe.parts.join(":"),
+                pair.end
+                    .probes
+                    .iter()
+                    .map(|p| p.parts.join(":"))
+                    .collect::<Vec<_>>()
+                    .join(","),
                 keys(&pair.end.keys)
             )
             .unwrap();
@@ -998,6 +1174,79 @@ mod tests {
             parse_err("pair x[tid] kprobe:a -> kprobe:b").message,
             "expected `=` and the pair's two probes, found `kprobe`"
         );
+    }
+
+    #[test]
+    fn expands_probe_groups_and_filters() {
+        // Groups expand where they're used, in blocks, groups and pairs.
+        assert_eq!(
+            parse_ok(
+                "probes reads = kprobe:a, tracepoint:x:y\nprobes all = reads, kprobe:b\nall, kprobe:c { @ = count(); }"
+            ),
+            "(probe [kprobe:a tracepoint:x:y kprobe:b kprobe:c] (Assign @ (count)))"
+        );
+        // Filters expand in predicates, and in other filters.
+        assert_eq!(
+            parse_ok(
+                "filter pg = comm == \"pg\"\nfilter big = pg && arg1 > 10;\nkprobe:a /!big || pid == 1/ { }"
+            ),
+            "(probe [kprobe:a] /(|| (Not (&& (== comm \"pg\") (> arg1 10))) (== pid 1))/)"
+        );
+        assert_eq!(
+            parse_ok(
+                "probes s = kprobe:a, kprobe:b\nprobes e = kretprobe:a, kretprobe:b\nfilter one = pid == 1\npair x[tid] = s /one/ -> e\nx:end /one/ { }"
+            ),
+            "(pair x[tid] kprobe:a,kprobe:b /(== pid 1)/ -> kretprobe:a,kretprobe:b)(probe [x:end] /(== pid 1)/)"
+        );
+        // A filter's expression keeps its own spans.
+        let script =
+            parse(&Source::new("-e", "filter one = pid == 1\nkprobe:a /one/ { }").unwrap())
+                .unwrap();
+        assert_eq!(
+            script.probes[0].predicate.as_ref().unwrap().span,
+            Span::new(13, 21)
+        );
+        let err = |text: &str| {
+            let d = parse_err(text);
+            (d.code, d.message)
+        };
+        assert_eq!(
+            err("filter one = pid == 1\nkprobe:a { @[one] = count(); }"),
+            (
+                Code::Unsupported,
+                "filter `one` can only be used in a predicate".to_string()
+            )
+        );
+        assert_eq!(
+            err("filter one = pid == 1\none { }"),
+            (
+                Code::InvalidProbe,
+                "`one` is a filter, not a probe group".to_string()
+            )
+        );
+        assert_eq!(
+            err("probes g = kprobe:a\nkprobe:b { @[g] = count(); }"),
+            (
+                Code::UnknownName,
+                "`g` is a probe group, not a value".to_string()
+            )
+        );
+        assert_eq!(
+            err("probes g = kprobe:a /pid == 1/ { }").1,
+            "a probe group is only a list of probes, so `g` can't have a predicate or actions here"
+        );
+        assert_eq!(
+            err("probes x = kprobe:a\npair x[tid] = kprobe:a -> kprobe:b"),
+            (
+                Code::DuplicateName,
+                "`x` is already the name of a probe group, filter or pair".to_string()
+            )
+        );
+        assert_eq!(
+            err("filter comm = pid == 1\nkprobe:a { }").1,
+            "`comm` is a builtin, so a filter can't be called that"
+        );
+        assert_eq!(err("probes g = \n").1, "expected a probe for group `g`");
     }
 
     #[test]

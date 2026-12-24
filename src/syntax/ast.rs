@@ -33,7 +33,8 @@ pub struct Pair {
 /// One probe of a pair, and its own key if it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairSide {
-    pub probe: Probe,
+    /// One probe, or a probe group's probes.
+    pub probes: Vec<Probe>,
     pub keys: Option<Vec<Expr>>,
     /// `/expr/`: only the start can have one, and a start that fails it
     /// isn't recorded.

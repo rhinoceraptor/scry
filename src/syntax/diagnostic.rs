@@ -24,6 +24,8 @@ pub enum Code {
     InvalidAssignTarget,
     InvalidProbe,
     InvalidPair,
+    /// A probe group, filter or pair named like one declared above it.
+    DuplicateName,
     /// A pair whose start and end both have several probes, matched by a
     /// key that doesn't say which: one function's start can end at
     /// another's return.
@@ -72,6 +74,7 @@ impl Code {
             Code::InvalidAssignTarget => "invalid-assign-target",
             Code::InvalidProbe => "invalid-probe",
             Code::InvalidPair => "invalid-pair",
+            Code::DuplicateName => "duplicate-name",
             Code::AmbiguousPair => "ambiguous-pair",
             Code::BusyProbe => "busy-probe",
             Code::UnsupportedProbe => "unsupported-probe",

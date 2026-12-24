@@ -94,14 +94,8 @@ pub(super) fn pair_blocks(
             format!("a script can have at most {MAX_PAIRS} pairs"),
         ));
     }
-    for (index, pair) in script.pairs.iter().enumerate() {
+    for pair in &script.pairs {
         let invalid = |message: String| Diagnostic::new(Code::InvalidPair, pair.span, message);
-        if script.pairs[..index].iter().any(|p| p.name == pair.name) {
-            return Err(invalid(format!(
-                "there is already a pair called `{}`",
-                pair.name
-            )));
-        }
         match (&pair.keys, &pair.start.keys, &pair.end.keys) {
             (Some(_), None, None) | (None, Some(_), Some(_)) => {}
             (None, None, None) => {
@@ -198,7 +192,7 @@ pub(super) fn pair_blocks(
     }
     for (index, (pair, handlers)) in script.pairs.iter().zip(handlers).enumerate() {
         let make = |side: &ast::PairSide, kind: StmtKind| ast::ProbeBlock {
-            probes: vec![side.probe.clone()],
+            probes: side.probes.clone(),
             predicate: side.predicate.clone(),
             body: ast::Block {
                 stmts: vec![ast::Stmt {

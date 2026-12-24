@@ -292,6 +292,13 @@ impl<'a> Lexer<'a> {
 
     /// Whether the next character after whitespace and comments is `c`,
     /// without reading a token: for what may follow a probe.
+    /// Goes back to `pos`, the start of a token already read, so it can be
+    /// read again, perhaps as a probe.
+    pub fn rewind(&mut self, pos: usize) {
+        debug_assert!(pos <= self.pos);
+        self.pos = pos;
+    }
+
     pub fn next_is(&mut self, c: u8) -> Result<bool, Diagnostic> {
         self.skip_trivia()?;
         Ok(self.peek() == Some(c))
