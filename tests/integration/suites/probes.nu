@@ -1,0 +1,164 @@
+# Each kind of probe, run on the VM: tracepoints with wildcards, kernel
+# functions (kprobe, kretprobe, fentry, fexit), user functions, profiling,
+# stacks and pairs. Also checks every example script against the VM.
+
+use ../lib/creeprs.nu [trace entries on]
+use ../lib/expect.nu
+
+const EXAMPLES = path self ../../../examples
+
+def dd [n: int]: nothing -> string {
+    $"dd if=/dev/zero of=/dev/null bs=777 count=($n) status=none"
+}
+
+def ok [run: record] {
+    expect ok $run "the run"
+    expect equal $run.errors [] "errors"
+}
+
+# The keys of a map, as a list of lists.
+def keys [run: record, map: string]: nothing -> list<any> {
+    entries $run $map | get key
+}
+
+def count [run: record, map: string]: nothing -> int {
+    entries $run $map | get count | math sum
+}
+
+# Every frame of every stack in a map's keys.
+def frames [run: record, map: string]: nothing -> list<string> {
+    entries $run $map | each { |e| $e.key.0.frames } | flatten
+}
+
+# A shell loop that keeps a CPU busy for a while, in the traced process
+# itself: dash runs builtins without forking.
+const BUSY = 'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done'
+
+export def tests []: nothing -> list<record> {
+    [
+        {name: "tracepoint wildcards and probe", run: { |ctx|
+            let run = trace $ctx 'tracepoint:syscalls:sys_enter_open* { @[probe] = count(); }' -c "cat /etc/hostname"
+            ok $run
+            let probes = keys $run "@" | each { |k| $k.0 }
+            expect that ("tracepoint:syscalls:sys_enter_openat" in $probes) $"openat is among: ($probes)"
+            let started = $run.messages | where type == started | first
+            expect that (($started.probes | length) > 1) $"the wildcard matched several probes: ($started.probes)"
+        }}
+
+        {name: "kprobe and kretprobe", run: { |ctx|
+            let script = 'kprobe:vfs_read /args.count == 777/ { @calls = count(); @fd[args.file != 0] = count(); }
+            kretprobe:vfs_read /retval == 777/ { @returns = count(); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (count $run "@calls") 3 "calls"
+            expect equal (keys $run "@fd") [[1]] "a non-null file argument"
+            expect equal (count $run "@returns") 3 "returns"
+        }}
+
+        {name: "fentry and fexit, with struct members", run: { |ctx|
+            let script = 'fentry:vfs_read /args.count == 777/ { @name[str(args.file->f_path.dentry->d_name.name)] = count(); }
+            fexit:vfs_read /args.count == 777/ { @ret[retval] = count(); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (entries $run "@name") [{key: [zero], count: 3}] "the file's name"
+            expect equal (entries $run "@ret") [{key: [777], count: 3}] "retval"
+        }}
+
+        {name: "kprobe wildcards and func", run: { |ctx|
+            let run = trace $ctx 'kprobe:vfs_rea* { @[func] = count(); }' -c (dd 2)
+            ok $run
+            let funcs = keys $run "@" | each { |k| $k.0 }
+            expect that ("vfs_read" in $funcs) $"vfs_read is among: ($funcs)"
+        }}
+
+        {name: "kernel struct casts", run: { |ctx|
+            let run = trace $ctx 'kprobe:vfs_read /args.count == 777/ { @[((struct file *)args.file)->f_flags & 3] = count(); }' -c (dd 1)
+            ok $run
+            # /dev/zero is opened read-only: O_RDONLY is 0.
+            expect equal (keys $run "@") [[0]] "f_flags & O_ACCMODE"
+        }}
+
+        {name: "uprobe and uretprobe on libc", run: { |ctx|
+            let script = 'uprobe:libc:malloc { @calls = count(); @size = max(args.arg0); }
+            uretprobe:libc:malloc { @ok[retval != 0] = count(); }'
+            let run = trace $ctx $script -c "ls /"
+            ok $run
+            expect that ((count $run "@calls") > 0) "malloc was called"
+            expect that (((entries $run "@size") | first | get max) > 0) "malloc sizes"
+            expect equal (keys $run "@ok") [[1]] "malloc returned memory"
+        }}
+
+        {name: "profile", run: { |ctx|
+            let run = trace $ctx 'profile:hz:199 { @[comm] = count(); @cpus[cpu < 4096] = count(); }' -c $BUSY
+            ok $run
+            expect that ((count $run "@") > 0) "samples of the busy shell"
+            expect equal (keys $run "@cpus") [[1]] "cpu"
+        }}
+
+        {name: "kernel stacks", run: { |ctx|
+            let run = trace $ctx 'kprobe:vfs_read /args.count == 777/ { @[kstack] = count(); }' -c (dd 2)
+            ok $run
+            let frames = frames $run "@"
+            expect that ($frames | any { |f| $f =~ 'read' }) $"a frame names a read function: ($frames)"
+            let lost = entries $run "@" | where { |e| $e.key.0.lost != null }
+            expect equal $lost [] "lost stacks"
+        }}
+
+        {name: "user stacks", run: { |ctx|
+            # Frames are named from the process's memory map, read once a
+            # second, so the process has to live that long.
+            let run = trace $ctx 'uprobe:libc:malloc { @[ustack] = count(); }' -c "sleep 1.5"
+            ok $run
+            let frames = frames $run "@"
+            expect that ($frames | any { |f| $f =~ 'malloc' }) $"a frame names malloc: ($frames | first 10)"
+        }}
+
+        {name: "pairs, with kept values", run: { |ctx|
+            let script = 'pair r[tid] = kprobe:vfs_read with { n = args.count } -> kretprobe:vfs_read
+            r:end /r.n == 777/ { @n[r.n] = count(); @ns = hist(r.ns); @slow = max(r.ns); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (entries $run "@n") [{key: [777], count: 3}] "matched pairs"
+            expect equal ((entries $run "@ns") | first | get hist | get count | math sum) 3 "durations"
+            expect that (((entries $run "@slow") | first | get max) > 0) "a duration over 0ns"
+        }}
+
+        {name: "pairs across tracepoints, and open()", run: { |ctx|
+            # glibc's sleep calls clock_nanosleep.
+            let script = 'pair s[tid] = tracepoint:syscalls:sys_enter_clock_nanosleep -> tracepoint:syscalls:sys_exit_clock_nanosleep
+            s:end { @done = count(); }
+            interval:ms:500 { print(open(s)); exit(); }'
+            let run = trace $ctx $script -c "sleep 5"
+            ok $run
+            let open = entries $run "open(s)"
+            expect equal ($open | length) 1 "open pairs"
+            expect that ($open.0.age_ns > 100_000_000) $"the open pair's age: ($open.0.age_ns)ns"
+            expect equal $run.finished.reason exit
+        }}
+
+        {name: "nested pairs", run: { |ctx|
+            # The shell waits for each child in turn: wait4 doesn't nest, but
+            # a nested pair must still match each start with its end.
+            let script = 'pair nested w[tid] = tracepoint:syscalls:sys_enter_wait4 -> tracepoint:syscalls:sys_exit_wait4
+            w:end { @n = count(); }
+            tracepoint:syscalls:sys_exit_wait4 { @exits = count(); }'
+            let run = trace $ctx $script -c "/bin/true; /bin/true; /bin/true"
+            ok $run
+            expect that ((count $run "@exits") >= 3) "a wait for each child"
+            expect equal (count $run "@n") (count $run "@exits") "matched waits"
+            expect equal ($run.pairs | get --optional w) null "pair losses"
+        }}
+
+        {name: "every example checks", run: { |ctx|
+            let failures = ls ($EXAMPLES | path join "*.trace" | into glob) | get name | each { |file|
+                let result = on $ctx check --json -e (open --raw $file)
+                if $result.exit_code != 0 {
+                    $"($file | path basename):\n($result.stdout)($result.stderr)"
+                }
+            } | compact
+            if ($failures | is-not-empty) {
+                expect fail ($failures | str join "\n")
+            }
+        }}
+    ]
+}

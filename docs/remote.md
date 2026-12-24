@@ -141,8 +141,9 @@ The agent detaches its probes and exits in every one of these cases:
 Detaching takes the kernel a moment for each probe, so a run with hundreds of
 probes takes a while to finish. creeprs says so when this applies.
 
-`tests/remote/run.sh` checks each of these against test VMs, and that nothing
-is left on the host afterwards: no process, no BPF program, no file.
+The remote suite in `tests/integration` checks each of these against test VMs,
+and that nothing is left on the host afterwards: no process, no BPF program,
+no file.
 
 One small gap: if the agent is killed in the instant between starting from a
 temporary file and deleting it, a `creeprs.XXXXXX` directory is left in the

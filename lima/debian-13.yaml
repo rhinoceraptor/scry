@@ -10,3 +10,9 @@ mounts: []
 containerd:
   system: false
   user: false
+# bpftool lets the integration tests check that no program is left loaded.
+provision:
+- mode: system
+  script: |
+    #!/bin/sh
+    command -v bpftool >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q bpftool

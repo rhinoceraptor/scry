@@ -103,6 +103,8 @@
             rustfmt
             rust-analyzer
             just
+            # The VM integration tests in tests/integration are nushell.
+            nushell
             # llvm and bpftools are development dependencies only!!!
             llvm
             bpftools

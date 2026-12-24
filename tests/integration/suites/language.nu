@@ -1,0 +1,214 @@
+# The language, run on the VM. Workloads run with `-c`, so only they are
+# traced and the counts are exact.
+
+use ../lib/creeprs.nu [trace entries entry]
+use ../lib/expect.nu
+
+# Reads 777 bytes N times from /dev/zero: an unusual size, easy to pick out.
+def dd [n: int]: nothing -> string {
+    $"dd if=/dev/zero of=/dev/null bs=777 count=($n) status=none"
+}
+
+def ok [run: record] {
+    expect ok $run "the run"
+    expect equal $run.errors [] "errors"
+}
+
+# The value of a map without keys.
+def value [run: record, map: string]: nothing -> record {
+    let all = entries $run $map
+    expect equal ($all | length) 1 $"the number of entries in ($map)"
+    $all | first
+}
+
+export def tests []: nothing -> list<record> {
+    [
+        {name: "counts by key", run: { |ctx|
+            let run = trace $ctx 'tracepoint:syscalls:sys_enter_openat { @[comm] = count(); }' -c "cat /etc/hostname"
+            ok $run
+            expect equal $run.finished.reason command_exited
+            let keys = entries $run "@" | each { |e| $e.key.0 }
+            expect that ("cat" in $keys) $"cat is among the keys: ($keys)"
+            expect that ($keys | all { |k| $k in [sh cat] }) $"only the command is traced: ($keys)"
+        }}
+
+        {name: "predicates and printf", run: { |ctx|
+            let run = trace $ctx 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { printf("read %d from fd %d\n", args.count, args.fd); }' -c (dd 3)
+            ok $run
+            expect equal $run.printed ["read 777 from fd 0\n" "read 777 from fd 0\n" "read 777 from fd 0\n"]
+        }}
+
+        {name: "aggregates", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @c = count(); @s = sum(args.count); @mn = min(args.fd); @mx = max(args.count);
+                @a = avg(args.count); @st = stats(args.count); @k[comm] = sum(1);
+            }'
+            let run = trace $ctx $script -c (dd 4)
+            ok $run
+            expect equal (value $run "@c").count 4 "count()"
+            expect equal (value $run "@s").sum 3108 "sum()"
+            expect equal (value $run "@mn").min 0 "min()"
+            expect equal (value $run "@mx").max 777 "max()"
+            expect equal ((value $run "@a") | select avg count) {avg: 777, count: 4} "avg()"
+            expect equal ((value $run "@st") | reject key) {count: 4, avg: 777, total: 3108} "stats()"
+            expect equal (entries $run "@k") [{key: [dd], sum: 4}] "sum() by comm"
+        }}
+
+        {name: "histograms", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @h = hist(args.count); @l = lhist(args.count, 0, 1000, 100); @neg = lhist(0 - 5, -10, 10, 5);
+            }'
+            let run = trace $ctx $script -c (dd 2)
+            ok $run
+            expect equal (value $run "@h").hist [{min: 512, max: 1023, count: 2}] "hist()"
+            expect equal (value $run "@l").lhist [{min: 700, max: 799, count: 2}] "lhist()"
+            expect equal (value $run "@neg").lhist [{min: -5, max: -1, count: 2}] "lhist() of a negative value"
+        }}
+
+        {name: "map values, has_key and len", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @last = args.count; @n[comm] = @n[comm] + 1;
+                if (has_key(@n["dd"])) { @seen = 1; }
+                if (has_key(@n["nope"])) { @wrong = 1; }
+            }
+            END { printf("len %d\n", len(@n)); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (value $run "@last").value 777 "@last"
+            expect equal (entries $run "@n") [{key: [dd], value: 3}] "@n"
+            expect equal (value $run "@seen").value 1 "@seen"
+            expect equal ($run.maps | get --optional "@wrong") null "@wrong"
+            expect equal $run.printed ["len 1\n"]
+        }}
+
+        {name: "delete", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_openat { @open[tid] = nsecs; }
+            tracepoint:syscalls:sys_exit_openat /has_key(@open[tid])/ { @done = count(); delete(@open[tid]); }'
+            let run = trace $ctx $script -c "cat /etc/hostname"
+            ok $run
+            expect that ((value $run "@done").count >= 1) "@done counts the opens"
+            expect equal ($run.maps | get --optional "@open" | default []) [] "@open after deleting"
+        }}
+
+        {name: "thread variables", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
+            tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (value $run "@n").count 3 "matched reads"
+            expect equal ((value $run "@took").hist | get count | math sum) 3 "histogram total"
+        }}
+
+        {name: "if, else and ?:", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                if (args.fd == 0) { @a = count(); } else { @b = count(); }
+                @t[args.fd == 0 ? "stdin" : "other"] = count();
+            }'
+            let run = trace $ctx $script -c (dd 2)
+            ok $run
+            expect equal (value $run "@a").count 2 "the if side"
+            expect equal ($run.maps | get --optional "@b") null "the else side"
+            expect equal (entries $run "@t") [{key: [stdin], count: 2}] "?:"
+        }}
+
+        {name: "scratch variables", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { $x = args.count * 2; $x += 1; @v = max($x); }'
+            let run = trace $ctx $script -c (dd 1)
+            ok $run
+            expect equal (value $run "@v").max 1555
+        }}
+
+        {name: "integers and casts", run: { |ctx|
+            let script = 'BEGIN { printf("%d %d %d %d %d\n", -7 / 2, -7 % 2, (u8)300, (s8)200, 1 << 40); }
+            tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                printf("%d %d %d %d\n", (0 - args.count) / 2, (0 - args.count) % 10, (u8)args.count, (s8)args.count);
+            }'
+            let run = trace $ctx $script -c (dd 1)
+            ok $run
+            expect equal $run.printed ["-3 -1 44 -56 1099511627776\n" "-388 -7 9 9\n"]
+        }}
+
+        {name: "strings", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_openat {
+                $p = str(args.filename);
+                if (strncmp($p, "/etc/host", 9) == 0) { @f[$p] = count(); }
+                if ($p == "/etc/hostname") { @eq = count(); }
+            }'
+            let run = trace $ctx $script -c "cat /etc/hostname"
+            ok $run
+            expect equal (entries $run "@f") [{key: [/etc/hostname], count: 1}] "strncmp()"
+            expect equal (value $run "@eq").count 1 "=="
+        }}
+
+        {name: "__data_loc strings", run: { |ctx|
+            let run = trace $ctx 'tracepoint:sched:sched_process_exec { @[args.filename] = count(); }' -c "/bin/true"
+            ok $run
+            let names = entries $run "@" | each { |e| $e.key.0 }
+            expect that ("/bin/true" in $names) $"/bin/true is among: ($names)"
+        }}
+
+        {name: "join()", run: { |ctx|
+            let run = trace $ctx 'tracepoint:syscalls:sys_enter_execve { printf("%s\n", join(args.argv)); }' -c "/bin/echo one two three"
+            ok $run
+            expect that ("/bin/echo one two three\n" in $run.printed) $"printed: ($run.printed)"
+        }}
+
+        {name: "identity builtins", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_openat {
+                @ids[pid == tid, uid, gid, username] = count();
+                @misc[cgroup != 0, curtask != 0, nsecs > elapsed, cpu < 4096, ppid != 0] = count();
+                @p[pid] = count();
+            }'
+            let run = trace $ctx $script -c "cat /etc/hostname"
+            ok $run
+            expect equal (entries $run "@ids" | get key) [[1 0 0 root]] "pid, uid, gid, username"
+            expect equal (entries $run "@misc" | get key) [[1 1 1 1 1]] "cgroup, curtask, nsecs, elapsed, cpu, ppid"
+            let started = $run.messages | where type == started | first
+            expect equal (entries $run "@p" | get key) [[$started.only_pid]] "pid is the command's"
+        }}
+
+        {name: "script arguments", run: { |ctx|
+            let run = trace $ctx 'BEGIN { printf("%d %s %d\n", $1, str($2), $#); }' --params ["42" "hello there"]
+            ok $run
+            expect equal $run.printed ["42 hello there 2\n"]
+        }}
+
+        {name: "BEGIN, END and interval", run: { |ctx|
+            let script = 'BEGIN { printf("begin\n"); } interval:ms:200 { printf("tick\n"); } END { printf("end\n"); }'
+            let run = trace $ctx $script --flags [--duration "1100ms"]
+            ok $run
+            expect equal ($run.printed | first) "begin\n"
+            expect equal ($run.printed | last) "end\n"
+            let ticks = $run.printed | where { |p| $p == "tick\n" } | length
+            expect that ($ticks >= 4 and $ticks <= 6) $"about 5 ticks in 1.1s, not ($ticks)"
+            expect equal $run.finished.reason time_limit
+        }}
+
+        {name: "exit() from a probe", run: { |ctx|
+            let run = trace $ctx 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { printf("once\n"); exit(); }' -c (dd 5)
+            ok $run
+            expect equal $run.printed ["once\n"]
+            expect equal $run.finished.reason exit
+        }}
+
+        {name: "print() of the top N, and clear()", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read { @r[args.count] = count(); }
+            END { print(@r, 1); clear(@r); }'
+            let run = trace $ctx $script -c (dd 5)
+            ok $run
+            expect equal (entries $run "@r") [{key: [777], count: 5}] "the top entry"
+        }}
+
+        {name: "formatted values", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @ip[ntop(0x0100007f)] = count(); @who[username] = count();
+                printf("%s|%s\n", strftime("%Y-%m-%d", nsecs), ntop(0x0101a8c0));
+            }'
+            let run = trace $ctx $script -c (dd 1)
+            ok $run
+            expect equal (entries $run "@ip" | get key) [[127.0.0.1]] "ntop() as a key"
+            expect equal (entries $run "@who" | get key) [[root]] "username as a key"
+            expect matches ($run.printed | first) '^\d{4}-\d\d-\d\d\|192\.168\.1\.1\n$' "strftime() and ntop() in printf"
+        }}
+    ]
+}

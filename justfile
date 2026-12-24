@@ -29,6 +29,20 @@ static:
 static-tests:
     nix build .#static-tests -o result-tests
 
+# Cross-build for arm64 (from x86_64 only)
+static-aarch64:
+    nix build .#static-aarch64 -o result-aarch64
+
+static-tests-aarch64:
+    nix build .#static-tests-aarch64 -o result-tests-aarch64
+
+# The suffix of the nix outputs for the VM's architecture: empty when it
+# matches this machine, else -aarch64.
+_suffix vm:
+    #!/bin/sh
+    arch=$(limactl list --format '{{{{.Arch}}' creeprs-{{vm}})
+    if [ "$arch" != "$(uname -m)" ]; then echo "-$arch"; fi
+
 # Create a test VM from lima/<vm>.yaml (doesn't boot it)
 vm-create vm=default_vm:
     limactl create --tty=false --name=creeprs-{{vm}} lima/{{vm}}.yaml
@@ -68,13 +82,19 @@ vm-example vm=default_vm name="syscalls-by-process" duration="10s" *flags="": st
     limactl copy examples/{{name}}.trace creeprs-{{vm}}:/tmp/creeprs-example.trace
     limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs run --duration {{duration}} {{flags}} /tmp/creeprs-example.trace
 
-# Build the static test binary, copy it into the VM and run the #[ignore] root tests
-vm-test vm=default_vm: static-tests
+# Build the static test binary for the VM's architecture, copy it into the VM
+# and run the #[ignore] root tests
+vm-test vm=default_vm *filters="":
+    #!/bin/sh
+    set -e
+    suffix=$(just _suffix {{vm}})
+    nix build .#static-tests$suffix -o result-tests$suffix
     limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs-tests
-    limactl copy result-tests/bin/creeprs-tests creeprs-{{vm}}:/tmp/creeprs-tests
-    limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs-tests --ignored --test-threads=1
+    limactl copy result-tests$suffix/bin/creeprs-tests creeprs-{{vm}}:/tmp/creeprs-tests
+    limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs-tests --ignored --test-threads=1 {{filters}}
 
-# Build the static binary and run the remote failure tests from this machine
-# against the VM over SSH: delivery fallbacks, root, disconnects, kill -9
-remote-test vm=default_vm: static
-    tests/remote/run.sh {{vm}}
+# Integration tests against the VM (tests/integration): the language and
+# probes run on the VM, and remote mode from here over SSH. For example
+# `just itest debian-13 pair`, or `just itest debian-13 --list`
+itest vm=default_vm *args="":
+    nu tests/integration/run.nu {{vm}} {{args}}
