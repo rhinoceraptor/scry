@@ -36,6 +36,8 @@ pub struct SymbolTable {
     functions: Vec<Function>,
     /// Loadable segments: (address, file offset, size in the file).
     segments: Vec<(u64, u64, u64)>,
+    /// Its USDT probes.
+    usdt: Vec<crate::usdt::Probe>,
 }
 
 impl SymbolTable {
@@ -84,6 +86,7 @@ impl SymbolTable {
         Ok(SymbolTable {
             functions,
             segments,
+            usdt: crate::usdt::read(&file),
         })
     }
 
@@ -103,7 +106,13 @@ impl SymbolTable {
         SymbolTable {
             functions,
             segments: vec![(0x400000, 0, 0x100000)],
+            usdt: Vec::new(),
         }
+    }
+
+    /// The USDT probes, in the file's order.
+    pub fn usdt(&self) -> &[crate::usdt::Probe] {
+        &self.usdt
     }
 
     /// The functions, in address order.
