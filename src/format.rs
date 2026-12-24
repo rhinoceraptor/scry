@@ -61,8 +61,24 @@ pub enum Kind {
     Pointer,
     /// `%s`
     Str,
+    /// `%r`: bytes, with anything but printable ASCII as `\xNN`
+    Raw,
     /// `%c`, an integer printed as one byte
     Char,
+}
+
+/// Bytes as `%r` shows them: printable ASCII as it is (with `\\` for a
+/// backslash), anything else as `\xNN`.
+pub fn escape_raw(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for &byte in bytes {
+        match byte {
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(byte as char),
+            _ => out.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    out
 }
 
 impl Kind {
@@ -114,8 +130,15 @@ impl Conversion {
                 };
                 return self.pad("", &escape(shown), false, out);
             }
+            Value::Str(bytes) | Value::Bytes(bytes) if self.kind == Kind::Raw => {
+                let shown = match self.precision {
+                    Some(max) => &bytes[..bytes.len().min(max)],
+                    None => bytes,
+                };
+                return self.pad("", &escape_raw(shown), false, out);
+            }
             // printf never gets a stack: the checker keeps them to map keys.
-            Value::Str(_) | Value::Stack { .. } => return out.push('?'),
+            Value::Str(_) | Value::Stack { .. } | Value::Bytes(_) => return out.push('?'),
         };
         let (sign, digits) = match self.kind {
             Kind::Signed => {
@@ -151,7 +174,7 @@ impl Conversion {
                 (prefix, format!("{bits:o}"))
             }
             Kind::Char => return self.pad("", &escape(&[bits as u8]), false, out),
-            Kind::Str => return out.push('?'),
+            Kind::Str | Kind::Raw => return out.push('?'),
         };
         self.pad(sign, &digits, self.zero, out);
     }
@@ -256,6 +279,7 @@ pub fn parse(text: &str) -> Result<Format, FormatError> {
             'o' => Kind::Octal,
             'p' => Kind::Pointer,
             's' => Kind::Str,
+            'r' => Kind::Raw,
             'c' => Kind::Char,
             other => {
                 return Err(error(format!(

@@ -20,8 +20,8 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    BlockKind, Builtin, JOIN_ARG_LEN, JOIN_ARGS, MAX_NESTING, MAX_STR_LEN, MapInfo, MapValue,
-    PairInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt,
+    BlockKind, Builtin, BytesFrom, JOIN_ARG_LEN, JOIN_ARGS, MAX_NESTING, MAX_STR_LEN, MapInfo,
+    MapValue, PairInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt,
     operation_is_signed,
 };
 use std::time::Duration;
@@ -271,6 +271,7 @@ impl KeyLayout {
             size += match ty {
                 Type::Int { .. } | Type::Stack { user: false } | Type::Formatted(_) => 8,
                 Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
+                Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
                 // The stack's hash, then the process ID.
                 Type::Stack { user: true } => 16,
                 Type::Str { len } => (len as u32).next_multiple_of(8),
@@ -720,7 +721,8 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
         } => compare_depth(cond)
             .max(compare_depth(then))
             .max(compare_depth(otherwise)),
-        TypedExprKind::ReadStr { ptr, .. } => compare_depth(ptr),
+        TypedExprKind::ReadStr { ptr, .. }
+        | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. }) => compare_depth(ptr),
         TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
             keys.iter().map(compare_depth).max().unwrap_or(0)
         }
@@ -1573,7 +1575,11 @@ impl Lower<'_> {
                 self.b.set_span(span);
                 self.store_u64(Reg::R7, off, Reg::R0);
             }
-            Type::Joined => unreachable!("the type checker keeps join() out of variables"),
+            Type::Joined | Type::Bytes { .. } => {
+                unreachable!(
+                    "the type checker keeps join(), buf() and ntop() of arrays out of variables"
+                )
+            }
             // Setting a variable to itself changes nothing, and zeroing it
             // first would empty it.
             Type::Str { .. } if value.kind == TypedExprKind::Var(var) => {}
@@ -1621,9 +1627,71 @@ impl Lower<'_> {
                     self.string(value, off, len as i32)?;
                     self.b.set_span(span);
                 }
+                Type::Bytes { len, .. } => {
+                    let TypedExprKind::ReadBytes(from) = &value.kind else {
+                        unreachable!("only buf() and ntop() make bytes")
+                    };
+                    self.bytes(from, off, len as u32)?;
+                    self.b.set_span(span);
+                }
             }
         }
         Ok(())
+    }
+
+    // Copies `len` bytes into scratch at `off`, whole: unlike strings,
+    // nothing after a NUL is masked.
+    fn bytes(&mut self, from: &BytesFrom, off: i16, len: u32) -> Result<(), Diagnostic> {
+        match from {
+            BytesFrom::Context { offset } => self.copy_context(*offset, off, len),
+            BytesFrom::Memory { ptr, user } => {
+                self.expr(ptr)?;
+                self.mov(Reg::R3, Operand::Reg(Reg::R0));
+                self.mov(Reg::R1, Operand::Reg(Reg::R7));
+                self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
+                self.mov(Reg::R2, Operand::Imm(len as i32));
+                // A failed read zeroes the bytes.
+                self.b.emit(Insn::Call(if *user {
+                    BpfHelperFunction::ProbeReadUser
+                } else {
+                    BpfHelperFunction::ProbeReadKernel
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    // Copies `len` bytes at `offset` in the context to scratch at `off`, in
+    // the largest pieces that keep both sides aligned: the verifier
+    // requires aligned context loads.
+    fn copy_context(&mut self, offset: u32, off: i16, len: u32) {
+        let mut done = 0;
+        while done < len {
+            let at = offset + done;
+            let size = [8, 4, 2, 1]
+                .into_iter()
+                .find(|&s| at.is_multiple_of(s) && done.is_multiple_of(s) && done + s <= len)
+                .unwrap();
+            let size_kind = match size {
+                8 => Size::U64,
+                4 => Size::U32,
+                2 => Size::U16,
+                _ => Size::U8,
+            };
+            self.b.emit(Insn::Load {
+                size: size_kind,
+                dst: Reg::R0,
+                src: Reg::R6,
+                off: at as i16,
+            });
+            self.b.emit(Insn::Store {
+                size: size_kind,
+                dst: Reg::R7,
+                off: off + done as i16,
+                src: Reg::R0,
+            });
+            done += size;
+        }
     }
 
     // Writes a string expression into scratch at `off`. The bytes past its
@@ -1638,36 +1706,7 @@ impl Lower<'_> {
                 self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentComm));
             }
             TypedExprKind::CharArrayArg { offset, len } => {
-                // Copy straight from the context, in the largest pieces that
-                // keep both sides aligned: the verifier requires aligned
-                // context loads.
-                let mut done = 0;
-                while done < *len {
-                    let at = offset + done;
-                    let size = [8, 4, 2, 1]
-                        .into_iter()
-                        .find(|s| at % s == 0 && done % s == 0 && done + s <= *len)
-                        .unwrap();
-                    let size_kind = match size {
-                        8 => Size::U64,
-                        4 => Size::U32,
-                        2 => Size::U16,
-                        _ => Size::U8,
-                    };
-                    self.b.emit(Insn::Load {
-                        size: size_kind,
-                        dst: Reg::R0,
-                        src: Reg::R6,
-                        off: at as i16,
-                    });
-                    self.b.emit(Insn::Store {
-                        size: size_kind,
-                        dst: Reg::R7,
-                        off: off + done as i16,
-                        src: Reg::R0,
-                    });
-                    done += size;
-                }
+                self.copy_context(*offset, off, *len);
                 self.truncate_at_nul(off, *len);
             }
             TypedExprKind::DataLocArg { offset } => {
@@ -2094,6 +2133,7 @@ impl Lower<'_> {
             | TypedExprKind::CharArrayArg { .. }
             | TypedExprKind::DataLocArg { .. }
             | TypedExprKind::Join { .. }
+            | TypedExprKind::ReadBytes(_)
             | TypedExprKind::ReadStr { .. } => {
                 unreachable!("the type checker keeps strings out of integer expressions")
             }

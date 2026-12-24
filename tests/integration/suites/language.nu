@@ -199,6 +199,16 @@ export def tests []: nothing -> list<record> {
             expect equal (entries $run "@r") [{key: [777], count: 5}] "the top entry"
         }}
 
+        {name: "buf() and %r", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_openat /str(args.filename) == "/etc/hostname"/ {
+                printf("%r|%r\n", buf(args.filename, 9), buf(args.filename, 14)); @[buf(args.filename, 4)] = count();
+            }'
+            let run = trace $ctx $script -c "cat /etc/hostname"
+            ok $run
+            expect equal $run.printed [('/etc/host|/etc/hostname\x00' + "\n")]
+            expect equal (entries $run "@" | get key) [[{hex: "2f657463"}]] "a buffer key in JSON"
+        }}
+
         {name: "formatted values", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
                 @ip[ntop(0x0100007f)] = count(); @who[username] = count();

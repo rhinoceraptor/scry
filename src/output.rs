@@ -777,6 +777,7 @@ fn json_value(value: &Value) -> Json {
         Value::Uint(n) => json!(n),
         Value::Str(bytes) => json!(String::from_utf8_lossy(bytes)),
         Value::Stack { frames, lost } => json!({ "frames": frames, "lost": lost }),
+        Value::Bytes(bytes) => json!({ "hex": hex(bytes) }),
     }
 }
 
@@ -794,8 +795,12 @@ fn value_text(value: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Uint(n) => n.to_string(),
         Value::Str(bytes) => escape(bytes),
-        Value::Stack { .. } => key_text(value),
+        Value::Stack { .. } | Value::Bytes(_) => key_text(value),
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // One part of a key as text. A stack is a frame per line, indented.
@@ -804,6 +809,7 @@ fn key_text(value: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Uint(n) => n.to_string(),
         Value::Str(bytes) => escape(bytes),
+        Value::Bytes(bytes) => crate::format::escape_raw(bytes),
         Value::Stack {
             lost: Some(reason), ..
         } => format!("<stack lost: {}>", escape(reason.as_bytes())),

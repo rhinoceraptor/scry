@@ -289,7 +289,7 @@ else: no arithmetic, comparisons or variables.
 | Value | Shows |
 |---|---|
 | `username` | The user's name, or the ID if it has none |
-| `ntop(x)` | An IPv4 address kept in network byte order, such as `sk->__sk_common.skc_daddr`, as `10.1.2.3` |
+| `ntop(x)` | An address as the kernel keeps it, in network byte order: an IPv4 integer such as `sk->__sk_common.skc_daddr` as `10.1.2.3`, or a 4- or 16-byte array or struct, such as a tracepoint's `args.daddr_v6` or `sk->__sk_common.skc_v6_daddr`, as `10.1.2.3` or `2001:db8::1` |
 | `strftime(format, t)` | A time from `nsecs`, formatted with `%Y %y %m %d %e %H %M %S %j %a %A %b %B %p %z %Z %F %T %D %R %s %%`, and `%f` for microseconds. Only in `printf`: as a map key it would make an entry per event |
 
 ```
@@ -299,7 +299,21 @@ kprobe:tcp_connect {
 }
 ```
 
-IPv6 addresses aren't supported yet.
+### Raw bytes
+
+`buf(ptr, n)` reads `n` bytes (at most 64) through a pointer, from user or
+kernel memory by the same rule as `str()`. `buf(x)` copies an array or
+struct whole, such as a tracepoint's `u8` array or a kernel struct member,
+and `buf(x, n)` its first `n` bytes. Unlike a string, nothing is cut at a
+NUL. A buffer can be a map key or a `printf` `%r` argument, which shows
+printable ASCII as it is and other bytes as `\xNN`. In `--json` output a
+buffer is `{"hex": "..."}`.
+
+```
+tracepoint:syscalls:sys_enter_write /args.count >= 8/ {
+    printf("%s writes %r\n", comm, buf(args.buf, 8));
+}
+```
 
 ### Integer casts
 
@@ -557,7 +571,7 @@ again before their end, and the starts the full map couldn't keep:
 
 | Action | Does |
 |---|---|
-| `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, with flags, widths and precision. Up to 16 arguments |
+| `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r` for `buf()`, with flags, widths and precision. Up to 16 arguments |
 | `print(@map)` | Prints a map now. In `BEGIN`, `END` and `interval` blocks |
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map. In `BEGIN`, `END` and `interval` blocks |

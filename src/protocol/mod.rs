@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -218,7 +218,7 @@ impl Aggregate {
         match value {
             Value::Int(n) => i128::from(*n),
             Value::Uint(n) => i128::from(*n),
-            Value::Str(_) | Value::Stack { .. } => 0,
+            Value::Str(_) | Value::Stack { .. } | Value::Bytes(_) => 0,
         }
     }
 }
@@ -243,6 +243,8 @@ pub enum Value {
         frames: Vec<String>,
         lost: Option<String>,
     },
+    /// Bytes kept whole, NULs included, from `buf()`.
+    Bytes(Vec<u8>),
 }
 
 /// The limits a run was held to.

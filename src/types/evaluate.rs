@@ -31,9 +31,11 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
             Value::Uint(n) => *n,
             Value::Str(_) => panic!("variable {var} holds a string"),
             Value::Stack { .. } => panic!("variable {var} holds a stack"),
+            Value::Bytes(_) => panic!("variable {var} holds bytes"),
         },
         TypedExprKind::Str(_) => panic!("a string isn't an integer"),
         TypedExprKind::Builtin(_)
+        | TypedExprKind::ReadBytes(_)
         | TypedExprKind::MapRead { .. }
         | TypedExprKind::HasKey { .. }
         | TypedExprKind::Arg { .. }

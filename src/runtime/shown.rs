@@ -103,6 +103,18 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
+/// An IPv4 (4 bytes) or IPv6 (16 bytes) address, in network byte order as
+/// the kernel keeps it, as text: `ntop()` of an array.
+pub fn address(bytes: &[u8]) -> String {
+    match bytes {
+        &[a, b, c, d] => std::net::Ipv4Addr::new(a, b, c, d).to_string(),
+        _ => match <[u8; 16]>::try_from(bytes) {
+            Ok(v6) => std::net::Ipv6Addr::from(v6).to_string(),
+            Err(_) => crate::format::escape_raw(bytes),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +143,17 @@ mod tests {
             shown.show(Formatted::User, 4242),
             Value::Str(b"4242".to_vec())
         );
+    }
+
+    #[test]
+    fn shows_addresses_from_bytes() {
+        assert_eq!(address(&[10, 0, 0, 1]), "10.0.0.1");
+        let mut v6 = [0; 16];
+        v6[0] = 0x20;
+        v6[1] = 0x01;
+        v6[2] = 0x0d;
+        v6[3] = 0xb8;
+        v6[15] = 1;
+        assert_eq!(address(&v6), "2001:db8::1");
     }
 }

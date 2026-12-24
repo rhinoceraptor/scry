@@ -127,6 +127,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - Every string in scratch is zero from its first NUL to the end of its space. String comparison (`compare_strings`, also `strncmp`) relies on this; keep it true for any new string source.
 - `Type::Formatted(User | Ipv4 | Time)` is an integer in the kernel, shown as text by `runtime/shown.rs` on the traced host. Allowed as map keys and `printf %s` only, and `strftime()` not as a key.
 - `join()` is 16 fixed 64-byte slots joined in userspace; `printf` only.
+- `Type::Bytes { len, address }` is bytes copied whole, with nothing masked after a NUL (`TypedExprKind::ReadBytes`, from the tracepoint context or through a pointer). `buf()` makes raw ones (`Value::Bytes`, `%r`, `{"hex": ...}` in JSON); `ntop()` of a 4- or 16-byte array or struct makes addresses, shown as text on the traced host. Map keys and `printf` only.
 
 ### Stacks
 
@@ -309,8 +310,6 @@ Test environment:
 Pick from this list rather than doing it in order. Leave out anything that only exists for compatibility. Never, by design (observe only): `system()`, `signal()`, `override()`, `cat()` of arbitrary files, DTrace destructive actions (`-w`).
 
 ### Language
-- [ ] `buf(ptr, n)` with `%r`/hex printing.
-- [ ] IPv6 `ntop()`.
 - [ ] Bounded loops: `unroll(N)`, or a bounded `for`/`while` the verifier can prove.
 - [ ] More aggregates and printing: `zero(@m)`, `normalize()`/`trunc()`, DTrace's `llquantize` and `printa` formats.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.

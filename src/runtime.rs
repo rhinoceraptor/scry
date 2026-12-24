@@ -909,7 +909,11 @@ fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
 fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Value {
     match expr.ty {
         Type::Formatted(how) => shown.show(how, evaluate(expr, vars)),
-        Type::Joined => unreachable!("the type checker keeps join() out of userspace"),
+        Type::Joined | Type::Bytes { .. } => {
+            unreachable!(
+                "the type checker keeps join(), buf() and ntop() of arrays out of userspace"
+            )
+        }
         Type::Str { .. } => Value::Str(evaluate_str(expr, vars).to_vec()),
         Type::Int { signed: true } => Value::Int(evaluate(expr, vars) as i64),
         Type::Int { signed: false } => Value::Uint(evaluate(expr, vars)),
@@ -2501,6 +2505,64 @@ mod tests {
             )
         );
         assert_eq!(entry("@returns"), (vec![Value::Int(42)], 30));
+    }
+
+    // Needs root. buf() keeps bytes whole, NULs included, and ntop() shows
+    // addresses from 4- and 16-byte arrays: a tracepoint's fields, and a
+    // kernel struct reached through BTF. The connections go to closed
+    // ports on this machine, so nothing listens.
+    #[test]
+    #[ignore]
+    fn shows_bytes_and_addresses() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let script = format!(
+            "uprobe:{exe}:creeprs_uprobe_target {{ @buf[buf(args.arg1, 8)] = count(); }}
+             tracepoint:sock:inet_sock_set_state /args.newstate == 2/ {{
+                 @v4[ntop(args.daddr)] = count(); @v6[ntop(args.daddr_v6)] = count();
+             }}
+             kprobe:tcp_connect {{ @btf[ntop(args.sk->__sk_common.skc_v6_daddr)] = count(); }}"
+        );
+        let source = Source::new("-e", &script).unwrap();
+        let checked = parse(&source)
+            .and_then(|s| check(&source, &s, &LocalTarget))
+            .unwrap_or_else(|d| panic!("{}", d.render(&source)));
+        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], Some(pid)).unwrap();
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            let target: extern "C" fn(u64, *const u8) -> u64 =
+                std::hint::black_box(creeprs_uprobe_target);
+            target(1, b"ab\0cd\x01\xff!".as_ptr());
+            // Port 1: nothing listens there, so each attempt is refused.
+            for address in ["127.0.0.1:1", "[::1]:1"] {
+                let _ = std::net::TcpStream::connect(address);
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let keys = |name: &str| {
+            let map = maps
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("no {name} in {messages:?}"));
+            let mut keys: Vec<Value> = map.entries.iter().map(|e| e.key[0].clone()).collect();
+            keys.sort();
+            keys
+        };
+        let text = |s: &str| Value::Str(s.as_bytes().to_vec());
+        assert_eq!(keys("@buf"), [Value::Bytes(b"ab\0cd\x01\xff!".to_vec())]);
+        // An IPv6 socket's IPv4 field holds zeros.
+        assert_eq!(keys("@v4"), [text("0.0.0.0"), text("127.0.0.1")]);
+        // An IPv4 socket's IPv6 field holds its address mapped into IPv6.
+        assert_eq!(keys("@v6"), [text("::1"), text("::ffff:127.0.0.1")]);
+        assert_eq!(keys("@btf").len(), 2, "{:?}", keys("@btf"));
+        assert!(keys("@btf").contains(&text("::1")));
     }
 
     // Needs root. fentry sees the arguments, and fexit sees them and the

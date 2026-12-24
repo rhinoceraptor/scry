@@ -462,6 +462,30 @@ pub enum Type {
     /// from `join()`: [`JOIN_ARGS`] slots of [`JOIN_ARG_LEN`] bytes, which
     /// userspace joins with spaces. It can only be a `printf` `%s` argument.
     Joined,
+    /// `len` bytes kept whole, NULs included: `buf()`, printed with `%r`, or
+    /// an IP address from `ntop()` of a 4- or 16-byte array when `address`,
+    /// shown as text. It can be a map key or a `printf` argument.
+    Bytes { len: usize, address: bool },
+}
+
+/// The most bytes `buf()` reads.
+pub const MAX_BUF_LEN: usize = 64;
+
+/// Where [`TypedExprKind::ReadBytes`] copies from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BytesFrom {
+    /// The tracepoint record, at `offset` in the context.
+    Context { offset: u32 },
+    /// User memory if `user`, else kernel memory, at the address `ptr`
+    /// gives.
+    Memory { ptr: Box<TypedExpr>, user: bool },
+}
+
+// What `buf()` and `ntop()` were given: something to copy as bytes, or a
+// plain value.
+enum ByteSource {
+    Bytes { from: BytesFrom, len: usize },
+    Value(TypedExpr),
 }
 
 /// How many strings `join()` reads, and the most bytes it reads of each.
@@ -494,7 +518,10 @@ impl Type {
             Type::Stack { user: false } => "kstack".to_string(),
             Type::Stack { user: true } => "ustack".to_string(),
             Type::Formatted(Formatted::User) => "username".to_string(),
-            Type::Formatted(Formatted::Ipv4) => "ntop".to_string(),
+            Type::Formatted(Formatted::Ipv4) | Type::Bytes { address: true, .. } => {
+                "ntop".to_string()
+            }
+            Type::Bytes { address: false, .. } => "buf".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "strftime".to_string(),
             Type::Joined => "join".to_string(),
         }
@@ -511,6 +538,8 @@ impl Type {
             Type::Formatted(Formatted::Ipv4) => "an IP address".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "a formatted time".to_string(),
             Type::Joined => "joined strings".to_string(),
+            Type::Bytes { address: true, .. } => "an IP address".to_string(),
+            Type::Bytes { len, .. } => format!("a buffer of {len} bytes"),
         }
     }
 
@@ -663,6 +692,8 @@ pub enum TypedExprKind {
         ptr: Box<TypedExpr>,
         user: bool,
     },
+    /// Bytes copied whole, as many as the expression's [`Type::Bytes`] says.
+    ReadBytes(BytesFrom),
     /// A scratch variable, by its id in [`TypedBlock::vars`]. Its type is
     /// the one it was last set to.
     Var(usize),
@@ -1298,6 +1329,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
         f(expr);
         match &mut expr.kind {
             TypedExprKind::ReadStr { ptr, .. }
+            | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
             | TypedExprKind::Load { ptr, .. }
             | TypedExprKind::Join { ptr, .. } => walk(ptr, f),
             TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
@@ -1323,6 +1355,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
             | TypedExprKind::Builtin(_)
             | TypedExprKind::Arg { .. }
             | TypedExprKind::CharArrayArg { .. }
+            | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
             | TypedExprKind::DataLocArg { .. }
             | TypedExprKind::MapLen { .. }
             | TypedExprKind::Var(_) => {}
@@ -2086,15 +2119,34 @@ impl Checker<'_> {
         let mut typed = Vec::new();
         for (arg, conversion) in rest.iter().zip(conversions) {
             let arg = self.expr(arg)?;
-            if !matches!(arg.ty, Type::Formatted(_) | Type::Joined) {
+            if !matches!(
+                arg.ty,
+                Type::Formatted(_) | Type::Joined | Type::Bytes { .. }
+            ) {
                 self.refuse_stack(&arg)?;
             }
-            let text = matches!(arg.ty, Type::Str { .. } | Type::Formatted(_) | Type::Joined);
-            if conversion.kind.takes_string() != text {
-                let wanted = if conversion.kind.takes_string() {
-                    "a string"
-                } else {
-                    "an integer"
+            let text = matches!(
+                arg.ty,
+                Type::Str { .. }
+                    | Type::Formatted(_)
+                    | Type::Joined
+                    | Type::Bytes { address: true, .. }
+            );
+            let fits = match conversion.kind {
+                crate::format::Kind::Str => text,
+                crate::format::Kind::Raw => {
+                    matches!(
+                        arg.ty,
+                        Type::Str { .. } | Type::Bytes { address: false, .. }
+                    )
+                }
+                _ => arg.ty.is_int(),
+            };
+            if !fits {
+                let wanted = match conversion.kind {
+                    crate::format::Kind::Str => "a string",
+                    crate::format::Kind::Raw => "a buffer from `buf()`",
+                    _ => "an integer",
                 };
                 return Err(Diagnostic::new(
                     Code::TypeMismatch,
@@ -2408,6 +2460,113 @@ impl Checker<'_> {
         ))
     }
 
+    // `buf(x)` or `buf(x, n)` of an array or struct, or `buf(ptr, n)`:
+    // bytes kept whole, NULs included.
+    fn buf(&mut self, args: &[ast::Expr], span: Span) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let (arg, len) = match args {
+            [arg] => (arg, None),
+            [arg, len] => (arg, Some(len)),
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    span,
+                    "`buf()` takes a pointer and a length, as in `buf(args.buf, 16)`, or an array",
+                ));
+            }
+        };
+        let len = match len {
+            None => None,
+            Some(ast::Expr {
+                kind: ExprKind::Int(n),
+                ..
+            }) if (1..=MAX_BUF_LEN as u64).contains(n) => Some(*n as usize),
+            Some(other) => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    other.span,
+                    format!("the length must be a number from 1 to {MAX_BUF_LEN}"),
+                ));
+            }
+        };
+        let bytes = |from, len| {
+            Ok((
+                TypedExprKind::ReadBytes(from),
+                Type::Bytes {
+                    len,
+                    address: false,
+                },
+            ))
+        };
+        match (self.bytes_of(arg, "buf")?, len) {
+            (ByteSource::Bytes { from, len: whole }, len) => {
+                let len = len.unwrap_or(whole);
+                if len > whole || len > MAX_BUF_LEN {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        arg.span,
+                        format!(
+                            "`buf()` reads at most {} bytes of this, since it is {whole} bytes long",
+                            whole.min(MAX_BUF_LEN)
+                        ),
+                    ));
+                }
+                bytes(from, len)
+            }
+            (ByteSource::Value(_), None) => Err(Diagnostic::new(
+                Code::WrongArgCount,
+                arg.span,
+                "`buf()` of a pointer needs a length, as in `buf(args.buf, 16)`",
+            )),
+            (ByteSource::Value(_), Some(len)) => {
+                let (ptr, user) = self.pointer(arg, "buf")?;
+                bytes(
+                    BytesFrom::Memory {
+                        ptr: Box::new(ptr),
+                        user,
+                    },
+                    len,
+                )
+            }
+        }
+    }
+
+    // `expr` as bytes, if it is an array or struct: a tracepoint's array
+    // field, or a kernel-typed place in memory. Otherwise its value.
+    fn bytes_of(&mut self, expr: &ast::Expr, function: &str) -> Result<ByteSource, Diagnostic> {
+        use crate::btf::Kind;
+        if let Some(place) = self.kernel_place(expr)? {
+            let btf = self.btf(expr.span)?;
+            let ty = btf.resolve(place.ty);
+            if matches!(
+                btf.kind(ty),
+                Kind::Array { .. } | Kind::Struct(_) | Kind::Union(_)
+            ) {
+                let len = btf.size(ty).unwrap_or(0) as usize;
+                let places::Location::Memory { ptr, offset } = place.place else {
+                    return Err(unsupported(
+                        expr.span,
+                        format!("`{function}()` can't read a struct passed by value"),
+                    ));
+                };
+                return Ok(ByteSource::Bytes {
+                    from: BytesFrom::Memory {
+                        ptr: Box::new(places::offset_by(ptr, offset)),
+                        user: false,
+                    },
+                    len,
+                });
+            }
+        }
+        let typed = self.expr(expr)?;
+        Ok(match typed.kind {
+            TypedExprKind::CharArrayArg { offset, len } => ByteSource::Bytes {
+                from: BytesFrom::Context { offset },
+                len: len as usize,
+            },
+            _ => ByteSource::Value(typed),
+        })
+    }
+
     // The pointer `function()` reads through, and whether it points to user
     // memory: pointers from `syscalls:*` tracepoints and user probes do, and
     // pointers from kernel functions and other tracepoints don't.
@@ -2635,7 +2794,7 @@ impl Checker<'_> {
         let size = match value.ty {
             Type::Int { .. } | Type::Stack { .. } | Type::Formatted(_) => 8,
             Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
-            Type::Str { len } => (len as u32).next_multiple_of(8),
+            Type::Str { len } | Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
         };
         let var = match self.vars.iter().position(|v| v.name == name) {
             Some(id) => {
@@ -2708,6 +2867,15 @@ impl Checker<'_> {
                 Code::TypeMismatch,
                 typed.span,
                 "`join()` can only be a `printf` `%s` argument",
+            )),
+            Type::Bytes { address, .. } => Err(Diagnostic::new(
+                Code::TypeMismatch,
+                typed.span,
+                format!(
+                    "{} can only be a map key or a `printf` `{}` argument",
+                    typed.ty.describe(),
+                    if address { "%s" } else { "%r" }
+                ),
             )),
             Type::Stack { .. } => Err(Diagnostic::new(
                 Code::TypeMismatch,
@@ -2807,16 +2975,49 @@ impl Checker<'_> {
                     Type::Joined,
                 )
             }
+            ExprKind::Call { name, args } if name == "buf" => {
+                let (kind, ty) = self.buf(args, expr.span)?;
+                return Ok(TypedExpr {
+                    kind,
+                    ty,
+                    span: expr.span,
+                });
+            }
             ExprKind::Call { name, args } if name == "ntop" => {
                 let [arg] = args.as_slice() else {
                     return Err(Diagnostic::new(
                         Code::WrongArgCount,
                         expr.span,
-                        "`ntop()` takes an IPv4 address as the kernel keeps it, as in `ntop(sk->__sk_common.skc_daddr)`",
+                        "`ntop()` takes an address as the kernel keeps it, as in `ntop(sk->__sk_common.skc_daddr)` or `ntop(args.daddr_v6)`",
                     ));
                 };
+                let address = match self.bytes_of(arg, "ntop")? {
+                    // An array or struct, such as `u8 daddr_v6[16]` or a
+                    // `struct in6_addr`, shown as text in userspace.
+                    ByteSource::Bytes {
+                        from,
+                        len: len @ (4 | 16),
+                    } => {
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::ReadBytes(from),
+                            ty: Type::Bytes { len, address: true },
+                            span: expr.span,
+                        });
+                    }
+                    ByteSource::Bytes { len, .. } => {
+                        return Err(Diagnostic::new(
+                            Code::TypeMismatch,
+                            arg.span,
+                            format!(
+                                "`ntop()` takes a 4-byte IPv4 or 16-byte IPv6 address, but this is {len} bytes"
+                            ),
+                        ));
+                    }
+                    ByteSource::Value(typed) => {
+                        self.require_int(typed, "the argument of `ntop()`")?
+                    }
+                };
                 // The address's 32 bits, shown as text in userspace.
-                let address = self.int_expr(arg, "the argument of `ntop()`")?;
                 let span = address.span;
                 (
                     TypedExprKind::Binary {

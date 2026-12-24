@@ -138,6 +138,7 @@ impl FakeTarget {
                 ("sched", "sched_process_exec"),
                 ("sched", "sched_wakeup"),
                 ("syscalls", "sys_enter_execve"),
+                ("sock", "inet_sock_set_state"),
             ],
             unknown: false,
             lookups: RefCell::new(Vec::new()),
@@ -170,6 +171,15 @@ fn fake_format(name: &str) -> &'static str {
         "sched_process_exec" => {
             "\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;
 \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;"
+        }
+        "inet_sock_set_state" => {
+            "\tfield:const void * skaddr;\toffset:8;\tsize:8;\tsigned:0;
+\tfield:int oldstate;\toffset:16;\tsize:4;\tsigned:1;
+\tfield:__u16 sport;\toffset:24;\tsize:2;\tsigned:0;
+\tfield:__u8 saddr[4];\toffset:32;\tsize:4;\tsigned:0;
+\tfield:__u8 daddr[4];\toffset:36;\tsize:4;\tsigned:0;
+\tfield:__u8 saddr_v6[16];\toffset:40;\tsize:16;\tsigned:0;
+\tfield:__u8 daddr_v6[16];\toffset:56;\tsize:16;\tsigned:0;"
         }
         "sched_wakeup" => {
             "\tfield:char comm[16];\toffset:8;\tsize:16;\tsigned:0;
@@ -2542,6 +2552,82 @@ fn checks_formatted_values() {
         ("@[strftime(\"%T\", nsecs)] = count()", "can't be a map key"),
     ] {
         let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
+fn checks_buf_and_ntop_of_arrays() {
+    const SOCK: &str = "tracepoint:sock:inet_sock_set_state";
+    let script = check_ok(&format!(
+        "{SOCK} {{ @[ntop(args.daddr_v6), ntop(args.daddr), buf(args.saddr_v6, 8)] = count();
+           printf(\"%r %s\\n\", buf(args.skaddr, 16), ntop(args.saddr)); }}"
+    ));
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(
+        keys[0].ty,
+        Type::Bytes {
+            len: 16,
+            address: true
+        }
+    );
+    assert_eq!(
+        keys[0].kind,
+        TypedExprKind::ReadBytes(BytesFrom::Context { offset: 56 })
+    );
+    assert_eq!(
+        keys[1].ty,
+        Type::Bytes {
+            len: 4,
+            address: true
+        }
+    );
+    assert_eq!(
+        keys[2].ty,
+        Type::Bytes {
+            len: 8,
+            address: false
+        }
+    );
+    let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[1] else {
+        panic!()
+    };
+    assert!(matches!(
+        &args[0].kind,
+        TypedExprKind::ReadBytes(BytesFrom::Memory { user: false, .. })
+    ));
+    // Syscall pointers are to user memory.
+    let script = check_ok(
+        "tracepoint:syscalls:sys_enter_openat { printf(\"%r\\n\", buf(args.filename, 4)); }",
+    );
+    let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    assert!(matches!(
+        &args[0].kind,
+        TypedExprKind::ReadBytes(BytesFrom::Memory { user: true, .. })
+    ));
+    for (text, message) in [
+        ("@[buf(args.skaddr)] = count()", "needs a length"),
+        (
+            "@[buf(args.saddr_v6, 20)] = count()",
+            "reads at most 16 bytes",
+        ),
+        ("@[buf(args.skaddr, 65)] = count()", "from 1 to 64"),
+        (
+            "$a = buf(args.skaddr, 8)",
+            "can only be a map key or a `printf` `%r`",
+        ),
+        (
+            "printf(\"%s\", buf(args.skaddr, 8))",
+            "needs a string, but this is a buffer",
+        ),
+        ("printf(\"%r\", pid)", "needs a buffer from `buf()`"),
+        ("@[ntop(args.saddr_v6) + 1] = count()", "an IP address"),
+    ] {
+        let err = check_err(&format!("{SOCK} {{ {text}; }}"));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
 }

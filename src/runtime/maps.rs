@@ -338,6 +338,13 @@ pub fn decode_key(
                     }
                 }
                 Type::Formatted(how) => shown.show(how, word(offset)),
+                Type::Bytes { len, address: true } => {
+                    Value::Str(super::shown::address(&bytes[offset..offset + len]).into_bytes())
+                }
+                Type::Bytes {
+                    len,
+                    address: false,
+                } => Value::Bytes(bytes[offset..offset + len].to_vec()),
                 Type::Joined => {
                     // The strings up to the first empty slot, with spaces.
                     let slots =

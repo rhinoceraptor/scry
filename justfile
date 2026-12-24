@@ -96,5 +96,6 @@ vm-test vm=default_vm *filters="":
 # Integration tests against the VM (tests/integration): the language and
 # probes run on the VM, and remote mode from here over SSH. For example
 # `just itest debian-13 pair`, or `just itest debian-13 --list`
+[positional-arguments]
 itest vm=default_vm *args="":
-    nu tests/integration/run.nu {{vm}} {{args}}
+    nu tests/integration/run.nu "$@"
