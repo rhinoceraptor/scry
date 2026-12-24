@@ -10,10 +10,12 @@ publish = false
 anyhow = "1"
 aya = "0.16"
 clap = { version = "4.6.10", features = ["derive"] }
+cpp_demangle = "0.6.0"
 libc = "0.2.192"
 # aya 0.16 and aya-obj 0.6 both specifically depend on object 0.40
 object = { version = "0.40", default-features = false, features = ["std", "elf", "read_core", "write"] }
 postcard = { version = "2.0.0-rc.5", features = ["std"] }
+rustc-demangle = "0.1.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = { version = "0.11", default-features = false }

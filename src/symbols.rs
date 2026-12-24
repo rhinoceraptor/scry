@@ -143,6 +143,22 @@ impl SymbolTable {
     }
 }
 
+/// A symbol as a person would write it: Rust and C++ names are demangled,
+/// without Rust's hash suffix. Other names are returned as they are.
+pub fn demangle(name: &str) -> String {
+    if let Ok(rust) = rustc_demangle::try_demangle(name) {
+        return format!("{rust:#}");
+    }
+    if name.starts_with("_Z")
+        && let Ok(symbol) = cpp_demangle::Symbol::new(name)
+        && let Ok(text) =
+            symbol.demangle_with_options(&cpp_demangle::DemangleOptions::default().no_return_type())
+    {
+        return text;
+    }
+    name.to_string()
+}
+
 /// Finds the file a uprobe names: an absolute path, a program in `PATH`,
 /// or a library such as `libc` in the usual library directories.
 pub fn find_binary(name: &str) -> Result<PathBuf, String> {
@@ -226,6 +242,21 @@ mod tests {
         );
         let addresses: Vec<u64> = table.functions().iter().map(|f| f.address).collect();
         assert!(addresses.is_sorted());
+    }
+
+    #[test]
+    fn demangles_rust_and_cpp() {
+        assert_eq!(
+            demangle("_ZN3std2rt10lang_start17h0123456789abcdefE"),
+            "std::rt::lang_start"
+        );
+        assert_eq!(
+            demangle("_RNvNtCs1234_7creeprs7runtime3run"),
+            "creeprs::runtime::run"
+        );
+        assert_eq!(demangle("_ZN3foo3barEi"), "foo::bar(int)");
+        assert_eq!(demangle("readline"), "readline");
+        assert_eq!(demangle("_Znot valid"), "_Znot valid");
     }
 
     #[test]

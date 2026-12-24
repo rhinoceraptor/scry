@@ -119,7 +119,7 @@ impl Stacks {
             let function = t.function_at(address)?;
             Some(format!(
                 "{}+{:#x}",
-                function.name,
+                crate::symbols::demangle(&function.name),
                 address - function.address
             ))
         });
