@@ -231,7 +231,12 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     // Print every map that has something in it. A map that `END` cleared is
     // skipped, as is one no probe ever updated.
     for index in 0..compiled.maps.len() {
-        let snapshot = session.snapshot(index)?;
+        let mut snapshot = session.snapshot(index)?;
+        // `self->x` variables are threads' state, not results, but a full
+        // one still reports what it refused.
+        if crate::syntax::ast::is_thread_map(&compiled.maps[index].info.name) {
+            snapshot.entries.clear();
+        }
         // A map with no key always has its one entry, so a zero count or sum
         // there means nothing was recorded.
         let empty = snapshot.entries.iter().all(|e| {
@@ -2692,6 +2697,41 @@ mod tests {
             [(vec![Value::Str(b"bb".to_vec())], Aggregate::Count(3))]
         );
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
+    }
+
+    // Needs root. `self->x` keeps a value per thread from one probe to the
+    // next, and isn't printed with the results.
+    #[test]
+    #[ignore]
+    fn keeps_thread_variables() {
+        let pid = std::process::id();
+        let script = format!(
+            "tracepoint:syscalls:sys_enter_getppid /pid == {pid}/ {{ self->start = nsecs; self->left = 1; }}
+             tracepoint:syscalls:sys_exit_getppid /pid == {pid} && self->start/ {{
+                 @ok[nsecs >= self->start, has_key(self->start)] = count();
+                 delete(self->start);
+             }}
+             tracepoint:syscalls:sys_exit_getppid /pid == {pid} && self->start == 0/ {{ @missing = count(); }}"
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..3 {
+                // SAFETY: getppid has no preconditions.
+                unsafe { libc::getppid() };
+            }
+        });
+        let messages = run_briefly(&compiled);
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let names: Vec<&str> = maps.iter().map(|m| m.name.as_str()).collect();
+        // The two exit probes run in no set order, so @missing may count
+        // the calls whose start the other one deleted first.
+        assert!(names.iter().all(|n| !n.starts_with("self->")), "{names:?}");
+        let ok = maps.iter().find(|m| m.name == "@ok").expect("@ok");
+        assert_eq!(ok.entries.len(), 1, "{ok:?}");
+        assert_eq!(ok.entries[0].key, [Value::Int(1), Value::Uint(1)]);
+        assert_eq!(ok.entries[0].value, Aggregate::Count(3));
     }
 
     // Needs root. A `__data_loc` string, read from where the record says.

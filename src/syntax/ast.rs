@@ -177,6 +177,17 @@ pub struct Expr {
     pub span: Span,
 }
 
+/// How the names of maps that hold `self->name` variables start. See
+/// [`is_thread_map`].
+pub const THREAD_PREFIX: &str = "self->";
+
+/// Whether a map holds a `self->name` variable, one value per thread, rather
+/// than being a map the script names.
+pub fn is_thread_map(name: &Option<String>) -> bool {
+    name.as_deref()
+        .is_some_and(|n| n.starts_with(THREAD_PREFIX))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprKind {
     Int(u64),

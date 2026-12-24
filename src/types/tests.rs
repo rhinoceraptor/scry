@@ -2417,3 +2417,20 @@ fn reads_dynamic_strings() {
         FieldKind::DataLoc
     );
 }
+
+#[test]
+fn checks_thread_variables() {
+    let script = check_ok(
+        "kprobe:vfs_read { self->start = nsecs; }
+         kretprobe:vfs_read /self->start/ { @us = hist((nsecs - self->start) / 1000); delete(self->start); }",
+    );
+    let map = &script.maps[0];
+    assert_eq!(map.display_name(), "self->start");
+    assert_eq!(map.key, [Type::U64]);
+    assert!(matches!(map.value, MapValue::Value { .. }));
+    let err = check_err("kprobe:vfs_read { self->n = count(); }");
+    assert_eq!(
+        err.message,
+        "`self->n` holds a value per thread, so it can't keep `count()`"
+    );
+}

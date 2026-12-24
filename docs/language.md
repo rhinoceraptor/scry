@@ -350,6 +350,25 @@ update; `count()` never does. A map's key can't read another map, and
 `BEGIN`, `END` and `interval` blocks can't read or assign maps yet.
 
 
+### Thread variables
+
+`self->name` is a variable for each thread, kept from one probe to the next:
+the map `@name[tid]` by another name, without the `@`. It holds an integer,
+reads as 0 where the thread hasn't set it, and works with `delete()` and
+`has_key()`. Unlike maps, thread variables aren't printed with the results.
+
+```
+kprobe:vfs_read { self->start = nsecs; }
+kretprobe:vfs_read /self->start/ {
+    @us[comm] = hist((nsecs - self->start) / 1000);
+    delete(self->start);
+}
+```
+
+Delete a thread variable once it has been used: a thread that never comes
+back leaves its value in the map, and a full map refuses new ones, which
+creeprs counts and reports.
+
 ### Looking in maps
 
 `has_key(@map[key])` is 1 if the map has the key, else 0, in a probe:

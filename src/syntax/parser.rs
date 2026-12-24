@@ -508,6 +508,27 @@ impl Parser<'_> {
                 let (args, close) = self.list(TokenKind::RParen, "`)` to end the arguments")?;
                 (ExprKind::Call { name, args }, token.span.to(close))
             }
+            // `self->name`, a variable per thread, is the map
+            // `@self->name[tid]`. No map named in a script can hold `->`.
+            TokenKind::Ident(name) if name == "self" && self.peek()?.kind == TokenKind::Arrow => {
+                self.bump()?;
+                let field = self.bump()?;
+                let TokenKind::Ident(field_name) = field.kind else {
+                    return Err(self.unexpected(&field, "a variable name after `self->`"));
+                };
+                let span = token.span.to(field.span);
+                let tid = Expr {
+                    kind: ExprKind::Ident("tid".to_string()),
+                    span,
+                };
+                (
+                    ExprKind::Map {
+                        name: Some(format!("{THREAD_PREFIX}{field_name}")),
+                        keys: vec![tid],
+                    },
+                    span,
+                )
+            }
             TokenKind::Ident(name) => (ExprKind::Ident(name), token.span),
             TokenKind::Map(name) if self.peek()?.kind == TokenKind::LBracket => {
                 self.bump()?;
@@ -941,6 +962,17 @@ mod tests {
         assert_eq!(
             parse_err("BEGIN { @a = 1 ? 2; }").message,
             "expected `:` and the value if the condition is false, found `;`"
+        );
+    }
+
+    #[test]
+    fn parses_thread_variables() {
+        assert_eq!(parse_expr("self->start + 1"), "(+ @self->start[tid] 1)");
+        // `self` alone is an ordinary name, and `.` an ordinary field.
+        assert_eq!(parse_expr("self.x"), "(. self x)");
+        assert_eq!(
+            parse_err("BEGIN { self->(1); }").message,
+            "expected a variable name after `self->`, found `(`"
         );
     }
 

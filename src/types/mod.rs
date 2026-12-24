@@ -1591,6 +1591,17 @@ impl Checker<'_> {
             // Anything else is a value to keep, as in `@start[tid] = nsecs`.
             _ => return self.assign_map(name, keys, *span, value, stmt.span),
         };
+        if ast::is_thread_map(name) {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                value.span,
+                format!(
+                    "`{}` holds a value per thread, so it can't keep `{function}()`",
+                    map_name(name)
+                ),
+            )
+            .with_note("aggregate in a map such as `@name[tid]`"));
+        }
         let wants_value = function != "count";
         let (args, limits) = if function == "lhist" {
             match args.as_slice() {
@@ -2957,6 +2968,9 @@ fn aggregate_name(value: MapValue) -> &'static str {
 }
 
 fn map_name(name: &Option<String>) -> String {
+    if ast::is_thread_map(name) {
+        return name.clone().unwrap_or_default();
+    }
     format!("@{}", name.as_deref().unwrap_or(""))
 }
 
