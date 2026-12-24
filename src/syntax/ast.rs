@@ -118,10 +118,11 @@ pub enum ExprKind {
         name: String,
         args: Vec<Expr>,
     },
-    /// `base.field`, such as `args.fd`.
+    /// `base.field`, such as `args.fd`, or `base->field` if `arrow`.
     Field {
         base: Box<Expr>,
         field: String,
+        arrow: bool,
     },
     Unary {
         op: UnaryOp,

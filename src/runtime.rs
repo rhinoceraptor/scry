@@ -1472,6 +1472,60 @@ mod tests {
         assert_eq!(value("@returns").1, i128::from(reads));
     }
 
+    // Needs root. Members of kernel structs are read through pointers, with
+    // offsets from BTF: a thread reads a file, and vfs_read's struct file
+    // gives its name (through the dentry) and inode number.
+    #[test]
+    #[ignore]
+    fn reads_kernel_struct_members() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let pid = std::process::id();
+        let name = format!("creeprs-struct-test-{pid}");
+        let path = std::env::temp_dir().join(&name);
+        std::fs::write(&path, b"hello").unwrap();
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        let compiled = compile_with(
+            &format!(
+                "kprobe:vfs_read /pid == {pid}/ {{
+                    @[str(args.file->f_path.dentry->d_name.name), args.file->f_inode->i_ino,
+                      args.file.f_path.dentry.d_name.len] = count();
+                }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let reader = {
+            let path = path.clone();
+            thread::spawn(move || {
+                let file = std::fs::File::open(&path).unwrap();
+                let mut buf = [0u8; 5];
+                thread::sleep(Duration::from_millis(100));
+                for _ in 0..50 {
+                    file.read_exact_at(&mut buf, 0).unwrap();
+                }
+            })
+        };
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        reader.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let maps = snapshots(&messages);
+        let want = [
+            Value::Str(name.clone().into_bytes()),
+            Value::Uint(ino),
+            Value::Uint(name.len() as u64),
+        ];
+        let entry = maps[0]
+            .entries
+            .iter()
+            .find(|e| e.key == want)
+            .unwrap_or_else(|| panic!("no entry for {want:?} in {:?}", maps[0].entries));
+        assert!(entry.value.magnitude() >= 50, "{entry:?}");
+    }
+
     // Needs root. Run it in a VM with `just vm-test`.
     #[test]
     #[ignore]

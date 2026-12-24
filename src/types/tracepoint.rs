@@ -17,6 +17,9 @@ pub struct Field {
     pub c_type: String,
     pub offset: u32,
     pub kind: FieldKind,
+    /// The type in the kernel's BTF, for a kernel function's arguments, so
+    /// members of what it points to can be read.
+    pub btf_type: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +110,7 @@ fn parse_field(line: &str, syscall: bool) -> Option<Field> {
         c_type: c_type.to_string(),
         offset,
         kind,
+        btf_type: None,
     })
 }
 
@@ -182,6 +186,7 @@ print fmt: \"prev_comm=%s prev_pid=%d\", REC->prev_comm, REC->prev_pid
             c_type: c_type.to_string(),
             offset,
             kind,
+            btf_type: None,
         }
     }
 

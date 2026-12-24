@@ -325,6 +325,13 @@ pub enum TypedExprKind {
         offset: u32,
         size: u32,
     },
+    /// `size` bytes of kernel memory at `ptr + offset`, read with
+    /// `bpf_probe_read_kernel`, as an integer. A read that faults gives 0.
+    Load {
+        ptr: Box<TypedExpr>,
+        offset: u32,
+        size: u32,
+    },
     /// A `char[len]` tracepoint argument at `offset`, as a string.
     CharArrayArg {
         offset: u32,
@@ -393,6 +400,99 @@ pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
 const LATER_PROBES: [&str; 2] = ["fentry", "fexit"];
 
+// A value with a type from the kernel's BTF, and where it is.
+struct KernelPlace {
+    place: Location,
+    ty: crate::btf::TypeId,
+}
+
+enum Location {
+    // Already read, such as a register.
+    Value(TypedExpr),
+    // In kernel memory, `offset` bytes past the address `ptr` gives.
+    Memory { ptr: TypedExpr, offset: u32 },
+}
+
+impl KernelPlace {
+    fn value(field: &Field, ty: crate::btf::TypeId, span: Span) -> KernelPlace {
+        let (kind, ty_) = field_value(field);
+        KernelPlace {
+            place: Location::Value(TypedExpr {
+                kind,
+                ty: ty_,
+                span,
+            }),
+            ty,
+        }
+    }
+
+    // The integer of `size` bytes at this place. Its signedness is left to
+    // the caller.
+    fn load(self, size: u32, span: Span) -> TypedExpr {
+        match self.place {
+            Location::Value(value) => value,
+            Location::Memory { ptr, offset } => TypedExpr {
+                kind: TypedExprKind::Load {
+                    ptr: Box::new(ptr),
+                    offset,
+                    size,
+                },
+                ty: Type::U64,
+                span,
+            },
+        }
+    }
+}
+
+// `ptr + offset`, as an address.
+fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
+    if offset == 0 {
+        return ptr;
+    }
+    let span = ptr.span;
+    TypedExpr {
+        kind: TypedExprKind::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(ptr),
+            rhs: Box::new(TypedExpr {
+                kind: TypedExprKind::Int(offset.into()),
+                ty: Type::U64,
+                span,
+            }),
+        },
+        ty: Type::U64,
+        span,
+    }
+}
+
+// The value of an argument or return value, as an expression and its type.
+fn field_value(field: &Field) -> (TypedExprKind, Type) {
+    match field.kind {
+        FieldKind::Int { size, signed } => (
+            TypedExprKind::Arg {
+                offset: field.offset,
+                size,
+            },
+            Type::Int { signed },
+        ),
+        FieldKind::Pointer => (
+            TypedExprKind::Arg {
+                offset: field.offset,
+                size: 8,
+            },
+            Type::U64,
+        ),
+        FieldKind::CharArray { len } => (
+            TypedExprKind::CharArrayArg {
+                offset: field.offset,
+                len,
+            },
+            Type::Str { len: len as usize },
+        ),
+        FieldKind::Unsupported(_) => unreachable!("callers refuse these"),
+    }
+}
+
 // A function argument or return value in a register at `offset` in the
 // context, typed from BTF.
 fn btf_field(btf: &crate::btf::Btf, name: String, ty: crate::btf::TypeId, offset: u32) -> Field {
@@ -416,6 +516,7 @@ fn btf_field(btf: &crate::btf::Btf, name: String, ty: crate::btf::TypeId, offset
         c_type: btf.describe(ty),
         offset,
         kind,
+        btf_type: Some(ty),
     }
 }
 
@@ -550,7 +651,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
     fn walk(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
         f(expr);
         match &mut expr.kind {
-            TypedExprKind::ReadStr { ptr, .. } => walk(ptr, f),
+            TypedExprKind::ReadStr { ptr, .. } | TypedExprKind::Load { ptr, .. } => walk(ptr, f),
             TypedExprKind::Unary { operand, .. } => walk(operand, f),
             TypedExprKind::Binary { lhs, rhs, .. } => {
                 walk(lhs, f);
@@ -1021,6 +1122,7 @@ impl Checker<'_> {
                                     c_type: btf.describe(*ty),
                                     offset: 0,
                                     kind: FieldKind::Unsupported("arguments passed on the stack"),
+                                    btf_type: Some(*ty),
                                 },
                             }
                         })
@@ -1053,6 +1155,11 @@ impl Checker<'_> {
 
     // `retval`: the same in every probe of the block.
     fn retval(&self, span: Span) -> Result<(TypedExprKind, Type), Diagnostic> {
+        Ok(field_value(&self.retval_field(span)?))
+    }
+
+    // The field `retval` reads, the same in every probe of the block.
+    fn retval_field(&self, span: Span) -> Result<Field, Diagnostic> {
         if self.context.in_userspace() {
             return Err(Diagnostic::new(
                 Code::Unsupported,
@@ -1095,25 +1202,207 @@ impl Checker<'_> {
             }
         }
         let (field, _) = found.expect("a kernel block has at least one probe");
-        Ok(match field.kind {
-            FieldKind::Int { size, signed } => (
-                TypedExprKind::Arg {
-                    offset: field.offset,
-                    size,
-                },
-                Type::Int { signed },
-            ),
-            FieldKind::Pointer => (
-                TypedExprKind::Arg {
-                    offset: field.offset,
-                    size: 8,
-                },
-                Type::U64,
-            ),
-            FieldKind::CharArray { .. } | FieldKind::Unsupported(_) => {
-                unreachable!("btf_field doesn't make these for registers")
-            }
+        Ok(field.clone())
+    }
+
+    fn btf(&self, span: Span) -> Result<&crate::btf::Btf, Diagnostic> {
+        self.target.btf().map_err(|reason| {
+            Diagnostic::new(
+                Code::ProbeUnverified,
+                span,
+                format!("can't read the kernel's types: {reason}"),
+            )
         })
+    }
+
+    // Where `expr` is, if it has a kernel type: `args.NAME` of a kernel
+    // function, `retval`, or a member reached from one of them. `None` for
+    // anything else, such as a tracepoint's argument.
+    fn kernel_place(&mut self, expr: &ast::Expr) -> Result<Option<KernelPlace>, Diagnostic> {
+        match &expr.kind {
+            ExprKind::Field {
+                base,
+                field,
+                arrow: false,
+            } if matches!(&base.kind, ExprKind::Ident(b) if b == "args") => {
+                let (found, _) = self.arg(base, field, expr.span)?;
+                Ok(found
+                    .btf_type
+                    .map(|ty| KernelPlace::value(&found, ty, expr.span)))
+            }
+            ExprKind::Ident(name) if name == "retval" && !self.context.in_userspace() => {
+                let found = self.retval_field(expr.span)?;
+                Ok(found
+                    .btf_type
+                    .map(|ty| KernelPlace::value(&found, ty, expr.span)))
+            }
+            ExprKind::Field { base, field, arrow } => match self.kernel_place(base)? {
+                Some(place) => self.member(place, field, *arrow, expr.span).map(Some),
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    // The member `name` of the struct or union at `place`, or of the one it
+    // points to.
+    fn member(
+        &self,
+        place: KernelPlace,
+        name: &str,
+        arrow: bool,
+        span: Span,
+    ) -> Result<KernelPlace, Diagnostic> {
+        use crate::btf::Kind;
+        let btf = self.btf(span)?;
+        let ty = btf.resolve(place.ty);
+        let (ptr, offset, composite) = match btf.kind(ty) {
+            Kind::Ptr { to } => (place.load(8, span), 0, *to),
+            Kind::Struct(_) | Kind::Union(_) if arrow => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "`->` needs a pointer, but this is `{}`; use `.`",
+                        btf.describe(place.ty)
+                    ),
+                ));
+            }
+            Kind::Struct(_) | Kind::Union(_) => match place.place {
+                Location::Memory { ptr, offset } => (ptr, offset, ty),
+                Location::Value(_) => unreachable!("structs passed by value are refused"),
+            },
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!("this is `{}`, which has no members", btf.describe(place.ty)),
+                ));
+            }
+        };
+        let outer = btf.resolve(composite);
+        match btf.kind(outer) {
+            Kind::Struct(_) | Kind::Union(_) => {}
+            Kind::Fwd { .. } => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "`{}` isn't defined in this kernel's BTF, so its members are unknown",
+                        btf.describe(outer)
+                    ),
+                ));
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "this points to `{}`, which has no members",
+                        btf.describe(composite)
+                    ),
+                ));
+            }
+        }
+        let Some(found) = btf.member(outer, name) else {
+            let mut names: Vec<&str> = match btf.kind(outer) {
+                Kind::Struct(c) | Kind::Union(c) => btf
+                    .members(c)
+                    .iter()
+                    .map(|m| btf.name(m.name))
+                    .filter(|n| !n.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let more = names.len() > 12;
+            names.truncate(12);
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                span,
+                format!("`{}` has no member `{name}`", btf.describe(outer)),
+            )
+            .with_note(format!(
+                "its members are {}{}",
+                names.join(", "),
+                if more { ", ..." } else { "" }
+            )));
+        };
+        if found.bitfield_size != 0 || found.bit_offset % 8 != 0 {
+            return Err(unsupported(
+                span,
+                format!("`{name}` is a bitfield, and bitfields aren't supported yet"),
+            ));
+        }
+        Ok(KernelPlace {
+            place: Location::Memory {
+                ptr,
+                offset: offset + found.bit_offset / 8,
+            },
+            ty: found.ty,
+        })
+    }
+
+    // Reads the value at `place`: an integer, a pointer (as an address) or
+    // a `char` array (as a string).
+    fn finish_place(
+        &self,
+        place: KernelPlace,
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        use crate::btf::Kind;
+        let btf = self.btf(span)?;
+        let ty = btf.resolve(place.ty);
+        let (size, signed) = match btf.kind(ty) {
+            Kind::Int { size, signed, .. } | Kind::Enum { size, signed, .. }
+                if matches!(size, 1 | 2 | 4 | 8) =>
+            {
+                (*size, *signed)
+            }
+            Kind::Ptr { .. } => (8, false),
+            Kind::Array { elem, len }
+                if matches!(btf.kind(btf.resolve(*elem)), Kind::Int { size: 1, .. }) =>
+            {
+                let Location::Memory { ptr, offset } = place.place else {
+                    unreachable!("arrays aren't passed in registers")
+                };
+                let len = (*len as usize).clamp(1, MAX_STR_LEN);
+                let ptr = offset_by(ptr, offset);
+                return Ok((
+                    TypedExprKind::ReadStr {
+                        ptr: Box::new(ptr),
+                        user: false,
+                    },
+                    Type::Str { len },
+                ));
+            }
+            Kind::Struct(c) | Kind::Union(c) => {
+                let first = btf
+                    .members(c)
+                    .iter()
+                    .map(|m| btf.name(m.name))
+                    .find(|n| !n.is_empty())
+                    .unwrap_or("member");
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "this is `{}`; pick a member, as in `.{first}`",
+                        btf.describe(place.ty)
+                    ),
+                ));
+            }
+            _ => {
+                return Err(unsupported(
+                    span,
+                    format!(
+                        "values of type `{}` aren't supported yet",
+                        btf.describe(place.ty)
+                    ),
+                ));
+            }
+        };
+        let typed = place.load(size, span);
+        Ok((typed.kind, Type::Int { signed }))
     }
 
     fn stmt(&mut self, stmt: &ast::Stmt) -> Result<TypedStmt, Diagnostic> {
@@ -1468,9 +1757,12 @@ impl Checker<'_> {
                     ),
                 ));
             }
+            let btf = self.target.btf().ok();
+            let resolved = |ty: Option<u32>| ty.map(|t| btf.map_or(t, |b| b.resolve(t)));
             match &found {
                 Some((first, first_probe))
-                    if (first.offset, &first.kind) != (field.offset, &field.kind) =>
+                    if (first.offset, &first.kind, resolved(first.btf_type))
+                        != (field.offset, &field.kind, resolved(field.btf_type)) =>
                 {
                     return Err(Diagnostic::new(
                         Code::TypeMismatch,
@@ -1523,7 +1815,47 @@ impl Checker<'_> {
                 ));
             }
         };
-        let ExprKind::Field { base, field } = &ptr.kind else {
+        let len = match len {
+            None => DEFAULT_STR_LEN,
+            Some(ast::Expr {
+                kind: ExprKind::Int(n),
+                ..
+            }) if (1..=MAX_STR_LEN as u64).contains(n) => *n as usize,
+            Some(other) => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    other.span,
+                    format!("the length must be a number from 1 to {MAX_STR_LEN}"),
+                ));
+            }
+        };
+        // A value with a kernel type, such as a kernel function's argument
+        // or a member reached from one, is in kernel memory.
+        if let Some(place) = self.kernel_place(ptr)? {
+            let btf = self.btf(ptr.span)?;
+            if !matches!(
+                btf.kind(btf.resolve(place.ty)),
+                crate::btf::Kind::Ptr { .. }
+            ) {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    ptr.span,
+                    format!(
+                        "`str()` needs a pointer, but this is `{}`",
+                        btf.describe(place.ty)
+                    ),
+                ));
+            }
+            let ptr = place.load(8, ptr.span);
+            return Ok((
+                TypedExprKind::ReadStr {
+                    ptr: Box::new(ptr),
+                    user: false,
+                },
+                Type::Str { len },
+            ));
+        }
+        let ExprKind::Field { base, field, .. } = &ptr.kind else {
             return Err(unsupported(
                 ptr.span,
                 "`str()` only reads pointer arguments such as `args.filename` so far",
@@ -1547,20 +1879,6 @@ impl Checker<'_> {
                 "`str()` can't tell user pointers from kernel ones when a block mixes syscall and other tracepoints",
             )
             .with_note("split the probes into separate blocks"));
-        };
-        let len = match len {
-            None => DEFAULT_STR_LEN,
-            Some(ast::Expr {
-                kind: ExprKind::Int(n),
-                ..
-            }) if (1..=MAX_STR_LEN as u64).contains(n) => *n as usize,
-            Some(other) => {
-                return Err(Diagnostic::new(
-                    Code::TypeMismatch,
-                    other.span,
-                    format!("the length must be a number from 1 to {MAX_STR_LEN}"),
-                ));
-            }
         };
         let ptr = TypedExpr {
             kind: TypedExprKind::Arg {
@@ -1760,7 +2078,24 @@ impl Checker<'_> {
                     "`args` needs a field, as in `args.fd`",
                 ));
             }
-            ExprKind::Field { base, field } => {
+            ExprKind::Field { .. } if self.kernel_place(expr)?.is_some() => {
+                let place = self.kernel_place(expr)?.expect("checked above");
+                self.finish_place(place, expr.span)?
+            }
+            ExprKind::Field { base, field, arrow } => {
+                if !matches!(&base.kind, ExprKind::Ident(b) if b == "args") {
+                    return Err(unsupported(
+                        expr.span,
+                        "only the arguments of kernel functions have members to read so far",
+                    ));
+                }
+                if *arrow {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        expr.span,
+                        "`args` isn't a pointer; use `args.NAME`",
+                    ));
+                }
                 let (field, _) = self.arg(base, field, expr.span)?;
                 match field.kind {
                     FieldKind::Int { size, signed } => (
@@ -1960,6 +2295,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
         TypedExprKind::Str(_) => panic!("a string isn't an integer"),
         TypedExprKind::Builtin(_)
         | TypedExprKind::Arg { .. }
+        | TypedExprKind::Load { .. }
         | TypedExprKind::CharArrayArg { .. }
         | TypedExprKind::ReadStr { .. } => {
             panic!(
@@ -2129,8 +2465,71 @@ mod tests {
         let size_t = b.typedef("size_t", ulong);
         let ssize_t = b.typedef("ssize_t", long);
         let loff_t = b.typedef("loff_t", long);
-        let file = b.composite("file", 8, false, &[("f_flags", int, 0, 0)]);
+        let u32_ = b.int("unsigned int", 4, false);
+        let u16_ = b.int("unsigned short", 2, false);
+        let u64_ = b.int("long long unsigned int", 8, false);
+        let uchar = b.int("unsigned char", 1, false);
+        let uchar_ptr = b.ptr(uchar);
+        let cchar_ptr = b.ptr(uchar_ptr);
+        let _ = cchar_ptr;
+        // struct qstr { union { struct { u32 hash; u32 len; }; u64 hash_len; };
+        //               const unsigned char *name; }
+        let hash_len = b.composite("", 8, false, &[("hash", u32_, 0, 0), ("len", u32_, 32, 0)]);
+        let anon = b.composite(
+            "",
+            8,
+            true,
+            &[("", hash_len, 0, 0), ("hash_len", u64_, 0, 0)],
+        );
+        let qstr = b.composite(
+            "qstr",
+            16,
+            false,
+            &[("", anon, 0, 0), ("name", uchar_ptr, 64, 0)],
+        );
+        let iname = b.array(uchar, 32);
+        let dentry = b.composite(
+            "dentry",
+            96,
+            false,
+            &[
+                ("d_flags", u32_, 0, 0),
+                ("d_name", qstr, 256, 0),
+                ("d_iname", iname, 448, 0),
+            ],
+        );
+        let dentry_ptr = b.ptr(dentry);
+        let vfsmount = b.fwd("vfsmount");
+        let vfsmount_ptr = b.ptr(vfsmount);
+        let path = b.composite(
+            "path",
+            16,
+            false,
+            &[("mnt", vfsmount_ptr, 0, 0), ("dentry", dentry_ptr, 64, 0)],
+        );
+        let inode = b.composite(
+            "inode",
+            72,
+            false,
+            &[("i_mode", u16_, 0, 0), ("i_ino", ulong, 512, 0)],
+        );
+        let inode_ptr = b.ptr(inode);
+        let ops = b.fwd("file_operations");
+        let ops_ptr = b.ptr(ops);
+        let file = b.composite(
+            "file",
+            48,
+            false,
+            &[
+                ("f_flags", int, 0, 0),
+                ("f_path", path, 64, 0),
+                ("f_inode", inode_ptr, 192, 0),
+                ("f_op", ops_ptr, 256, 0),
+                ("f_mode", u32_, 320, 3),
+            ],
+        );
         let file_ptr = b.ptr(file);
+        b.function("get_file", &[("fd", int)], file_ptr);
         let char_ptr = b.ptr(char);
         let loff_ptr = b.ptr(loff_t);
         let rw = [
@@ -2393,6 +2792,153 @@ mod tests {
             assert_eq!(err.code, code, "{text}: {}", err.message);
             assert!(err.message.starts_with(message), "{text}: {}", err.message);
         }
+    }
+
+    // A load of `size` bytes at `ptr + offset`.
+    fn load(ptr: TypedExprKind, offset: u32, size: u32) -> TypedExprKind {
+        TypedExprKind::Load {
+            ptr: Box::new(TypedExpr {
+                kind: ptr,
+                ty: Type::U64,
+                span: Span::new(0, 0),
+            }),
+            offset,
+            size,
+        }
+    }
+
+    // Compares expressions without their spans.
+    fn shape(kind: &TypedExprKind) -> String {
+        let text = format!("{kind:?}");
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("span: Span") {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            rest = &rest[rest.find('}').unwrap() + 1..];
+        }
+        out + rest
+    }
+
+    #[test]
+    fn reads_members_of_kernel_structs() {
+        let file = TypedExprKind::Arg {
+            offset: crate::arch::arg_offset(0).unwrap(),
+            size: 8,
+        };
+        let key = |text: &str| {
+            let script = check_ok(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
+            let key = first_key(&script);
+            (shape(&key.kind), key.ty)
+        };
+        // Through two pointers: the inode, then its number.
+        let ino = (shape(&load(load(file.clone(), 24, 8), 64, 8)), Type::U64);
+        assert_eq!(key("args.file->f_inode->i_ino"), ino);
+        // `.` follows pointers too.
+        assert_eq!(key("args.file.f_inode.i_ino"), ino);
+        // An embedded struct adds its offset: f_path at 8, dentry at 8 in it;
+        // then d_name at 32, and len at 4 inside its anonymous union.
+        let dentry = load(file.clone(), 16, 8);
+        assert_eq!(
+            key("args.file->f_path.dentry->d_name.len"),
+            (shape(&load(dentry.clone(), 36, 4)), Type::U64)
+        );
+        assert_eq!(key("args.file->f_inode->i_mode").1, Type::U64);
+        assert_eq!(key("args.file->f_flags").1, Type::I64);
+        // A char array is a string, read from the kernel.
+        let script =
+            check_ok("kprobe:vfs_read { @[args.file->f_path.dentry->d_iname] = count(); }");
+        let iname = first_key(&script);
+        assert_eq!(iname.ty, Type::Str { len: 32 });
+        let TypedExprKind::ReadStr { ptr, user: false } = &iname.kind else {
+            panic!("{iname:?}")
+        };
+        assert!(matches!(
+            &ptr.kind,
+            TypedExprKind::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+        // str() of a pointer member.
+        let script = check_ok(
+            "kprobe:vfs_read { @[str(args.file->f_path.dentry->d_name.name)] = count(); }",
+        );
+        let name = first_key(&script);
+        assert_eq!(
+            name.ty,
+            Type::Str {
+                len: DEFAULT_STR_LEN
+            }
+        );
+        let TypedExprKind::ReadStr { ptr, user: false } = &name.kind else {
+            panic!("{name:?}")
+        };
+        assert_eq!(shape(&ptr.kind), shape(&load(dentry, 40, 8)));
+        // And of the return value.
+        check_ok(
+            "kretprobe:get_file { @[retval->f_flags, str(retval->f_path.dentry->d_name.name)] = count(); }",
+        );
+    }
+
+    #[test]
+    fn explains_struct_access_errors() {
+        for (text, code, message) in [
+            (
+                "args.file->f_path",
+                Code::TypeMismatch,
+                "this is `struct path`; pick a member, as in `.mnt`",
+            ),
+            (
+                "args.file->nope",
+                Code::UnknownName,
+                "`struct file` has no member `nope`",
+            ),
+            (
+                "args.file->f_path->dentry",
+                Code::TypeMismatch,
+                "`->` needs a pointer, but this is `struct path`; use `.`",
+            ),
+            (
+                "args.count.x",
+                Code::TypeMismatch,
+                "this is `size_t`, which has no members",
+            ),
+            (
+                "args.file->f_mode",
+                Code::Unsupported,
+                "`f_mode` is a bitfield",
+            ),
+            (
+                "args.file->f_op->read",
+                Code::TypeMismatch,
+                "`struct file_operations` isn't defined in this kernel's BTF",
+            ),
+            (
+                "str(args.file->f_flags)",
+                Code::TypeMismatch,
+                "`str()` needs a pointer, but this is `int`",
+            ),
+            ("args->file", Code::TypeMismatch, "`args` isn't a pointer"),
+        ] {
+            let err = check_err(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
+            assert_eq!(err.code, code, "{text}: {}", err.message);
+            assert!(err.message.starts_with(message), "{text}: {}", err.message);
+        }
+        let err = check_err("tracepoint:sched:sched_switch { @[args.prev_pid.x] = count(); }");
+        assert_eq!(err.code, Code::Unsupported);
+        assert!(
+            err.message
+                .contains("only the arguments of kernel functions"),
+            "{}",
+            err.message
+        );
+        let err = check_err("kprobe:vfs_read { @[args.file->nope] = count(); }");
+        assert!(
+            err.notes[0].starts_with("its members are f_flags, f_path, f_inode"),
+            "{:?}",
+            err.notes
+        );
     }
 
     #[test]
@@ -2982,7 +3528,7 @@ mod tests {
             (
                 "tracepoint:sched:sched_switch { @[comm.x] = count(); }",
                 Code::Unsupported,
-                "only `args` has fields",
+                "only the arguments of kernel functions have members",
             ),
             (
                 "BEGIN { printf(\"%d\", args.x); }",

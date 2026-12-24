@@ -429,6 +429,16 @@ impl StringOperand {
 
 // A literal's bytes as little-endian words covering `len` bytes, the NUL
 // and zero padding included.
+// The load size for an integer of `bytes` bytes: 1, 2, 4 or 8.
+fn size_of_bytes(bytes: u32) -> Size {
+    match bytes {
+        8 => Size::U64,
+        4 => Size::U32,
+        2 => Size::U16,
+        _ => Size::U8,
+    }
+}
+
 fn literal_words(bytes: &[u8], len: u32) -> Vec<u64> {
     let mut padded = bytes.to_vec();
     padded.resize(len.next_multiple_of(8) as usize, 0);
@@ -1147,6 +1157,33 @@ impl Lower<'_> {
                     src: Reg::R6,
                     off: *offset as i16,
                 });
+                if expr.ty.is_signed() && *size < 8 {
+                    let shift = 64 - 8 * *size as i32;
+                    self.alu(AluOp::Lsh, Reg::R0, Operand::Imm(shift));
+                    self.alu(AluOp::Arsh, Reg::R0, Operand::Imm(shift));
+                }
+            }
+            TypedExprKind::Load { ptr, offset, size } => {
+                // bpf_probe_read_kernel(slot, size, ptr + offset). A read
+                // that faults zeroes the slot, so it reads as 0.
+                self.expr(ptr)?;
+                self.b.set_span(expr.span);
+                let slot = self.push_temp(expr.span)?;
+                self.mov(Reg::R3, Operand::Reg(Reg::R0));
+                if *offset != 0 {
+                    self.alu(AluOp::Add, Reg::R3, Operand::Imm(*offset as i32));
+                }
+                self.mov(Reg::R1, Operand::Reg(Reg::R10));
+                self.alu(AluOp::Add, Reg::R1, Operand::Imm(slot.into()));
+                self.mov(Reg::R2, Operand::Imm(*size as i32));
+                self.b.emit(Insn::Call(BpfHelperFunction::ProbeReadKernel));
+                self.b.emit(Insn::Load {
+                    size: size_of_bytes(*size),
+                    dst: Reg::R0,
+                    src: Reg::R10,
+                    off: slot,
+                });
+                self.temps -= 1;
                 if expr.ty.is_signed() && *size < 8 {
                     let shift = 64 - 8 * *size as i32;
                     self.alu(AluOp::Lsh, Reg::R0, Operand::Imm(shift));

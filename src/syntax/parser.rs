@@ -218,17 +218,21 @@ impl Parser<'_> {
         let mut expr = self.primary()?;
         loop {
             match self.peek()?.kind {
-                TokenKind::Dot => {
-                    self.bump()?;
+                TokenKind::Dot | TokenKind::Arrow => {
+                    let arrow = self.bump()?.kind == TokenKind::Arrow;
                     let token = self.bump()?;
                     let TokenKind::Ident(field) = token.kind else {
-                        return Err(self.unexpected(&token, "a field name after `.`"));
+                        let after = if arrow { "->" } else { "." };
+                        return Err(
+                            self.unexpected(&token, &format!("a field name after `{after}`"))
+                        );
                     };
                     let span = expr.span.to(token.span);
                     expr = Expr {
                         kind: ExprKind::Field {
                             base: Box::new(expr),
                             field,
+                            arrow,
                         },
                         span,
                     };
@@ -481,7 +485,13 @@ mod tests {
                 let args: Vec<_> = args.iter().map(expr).collect();
                 format!("({name} {})", args.join(" ")).replace(" )", ")")
             }
-            ExprKind::Field { base, field } => format!("(. {} {field})", expr(base)),
+            ExprKind::Field { base, field, arrow } => {
+                format!(
+                    "({} {} {field})",
+                    if *arrow { "->" } else { "." },
+                    expr(base)
+                )
+            }
             ExprKind::Unary { op, operand } => format!("({op:?} {})", expr(operand)),
             ExprKind::Binary { op, lhs, rhs } => {
                 format!("({} {} {})", op.as_str(), expr(lhs), expr(rhs))
