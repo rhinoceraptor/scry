@@ -1,19 +1,24 @@
-//! Messages from `runtime` to `output`.
+//! Messages from `runtime` to `output`, and the request and replies between
+//! the local side and an agent.
 //!
 //! The runtime never prints. It reports what happened as [`Message`]s, and
 //! `output` turns them into text or JSON. Locally they are passed by function
-//! call. In remote mode the same messages will travel over SSH, which is why
+//! call. In remote mode an agent on the traced host runs the request, and
+//! the same messages travel back over SSH as [`wire`] frames, which is why
 //! they are plain data that serde can encode, and why they carry a version.
+
+pub mod wire;
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::syntax::diagnostic::Diagnostic;
+
 /// The protocol version. Bump it on any change a peer would misread.
 pub const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
     /// Every probe is attached and counting has begun.
     Started {
@@ -169,4 +174,62 @@ pub enum StopReason {
     Exit,
     /// The script printed `Limits::max_events` events.
     EventLimit,
+}
+
+/// The first frame an agent sends, before it reads anything, so the local
+/// side can stop early if the two binaries don't speak the same protocol.
+/// It must never change shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub version: u32,
+}
+
+/// What to do with a script, sent once to an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub action: Action,
+    /// The name to show for the script in errors: `-e`, `stdin` or a path.
+    pub source_name: String,
+    pub script: String,
+    pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    /// Compile, load, attach and report.
+    Run,
+    /// Compile only, and report what a run would do.
+    Check,
+}
+
+/// What came of a [`Request`], in order. A request ends with
+/// [`Reply::Done`] or [`Reply::Failed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    /// A warning or error about the script, to show against its text.
+    Diagnostic(Diagnostic),
+    /// What a run would do, for [`Action::Check`].
+    Plan(Plan),
+    /// A message from the run, for [`Action::Run`].
+    Message(Message),
+    /// The request failed. `diagnosed` is true when a [`Reply::Diagnostic`]
+    /// just before this already said everything, as for a script error.
+    Failed {
+        code: String,
+        message: String,
+        diagnosed: bool,
+    },
+    Done,
+}
+
+/// What `check` reports: what a run would attach and allocate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub probes: Vec<String>,
+    /// The period of each `interval` block.
+    pub intervals: Vec<Duration>,
+    pub maps: Vec<MapMeta>,
+    pub limits: Limits,
+    pub estimated_map_memory: u64,
+    pub cpus: u32,
 }

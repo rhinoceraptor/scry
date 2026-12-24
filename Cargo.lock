@@ -177,6 +177,7 @@ dependencies = [
  "clap",
  "libc",
  "object",
+ "postcard",
  "serde",
  "serde_json",
 ]
@@ -272,6 +273,22 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "postcard"
+version = "2.0.0-rc.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9f502923f4af8dedc27a6f4ace11765b933918a82b862935702ee68a98db77e"
+dependencies = [
+ "postcard-core",
+ "serde_core",
+]
+
+[[package]]
+name = "postcard-core"
+version = "1.0.0-rc.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6857ed51e1054ebfa16acbfdd161102cfeffe6512e805f9f7112c54103dbed9d"
 
 [[package]]
 name = "proc-macro2"

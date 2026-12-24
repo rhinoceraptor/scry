@@ -3,11 +3,13 @@
 
 use std::fmt::{self, Write as _};
 
+use serde::{Deserialize, Serialize};
+
 use super::span::{Source, Span};
 
 /// What kind of error a [`Diagnostic`] is. Each code has a stable name, so
 /// scripts and agents reading `--json` output can match on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Code {
     UnexpectedCharacter,
     UnterminatedString,
@@ -80,7 +82,7 @@ impl Code {
 }
 
 /// Whether a [`Diagnostic`] stops the script from running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
     Error,
     /// Something the user should know about, which doesn't stop the run.
@@ -98,7 +100,7 @@ impl Severity {
 
 /// One error or warning about a script: what went wrong, where, and optional notes
 /// on how to fix it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: Code,
@@ -128,6 +130,23 @@ impl Diagnostic {
 
     pub fn with_note(mut self, note: impl Into<String>) -> Diagnostic {
         self.notes.push(note.into());
+        self
+    }
+
+    /// Makes a diagnostic from another process safe to render against our
+    /// copy of the script: its span is moved inside the text and onto
+    /// character boundaries.
+    pub fn fit_to(mut self, source: &Source) -> Diagnostic {
+        let text = source.text();
+        let fit = |offset: u32| {
+            let mut offset = (offset as usize).min(text.len());
+            while !text.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            offset
+        };
+        let start = fit(self.span.start);
+        self.span = Span::new(start, fit(self.span.end).max(start));
         self
     }
 

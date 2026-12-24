@@ -11,7 +11,7 @@ pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 ///
 /// Spans are carried from the AST through the IR, so that errors from any
 /// stage, including the kernel verifier, can point back at the script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Span {
     pub start: u32,
     pub end: u32,
