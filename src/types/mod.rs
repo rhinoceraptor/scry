@@ -555,7 +555,13 @@ pub enum TypedStmt {
         span: Span,
     },
     /// `print(@map)`: print the map now. Userspace only, for now.
-    Print { map: MapId, span: Span },
+    /// `print(@map)`, or `print(@map, top)` for only the `top` largest
+    /// entries.
+    Print {
+        map: MapId,
+        top: Option<u64>,
+        span: Span,
+    },
     /// `print(open(NAME))`: print pair `pair`'s open starts, with their
     /// ages. Userspace only.
     PrintOpen { pair: usize, span: Span },
@@ -1997,12 +2003,23 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Result<TypedStmt, Diagnostic> {
-        let [arg] = args else {
-            return Err(Diagnostic::new(
-                Code::WrongArgCount,
-                span,
-                format!("`{action}()` takes one map, as in `{action}(@name)`"),
-            ));
+        let (arg, top) = match (action, args) {
+            (_, [arg]) => (arg, None),
+            ("print", [arg, top]) => (arg, Some(top)),
+            ("print", _) => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    span,
+                    "`print()` takes a map, and how many of its largest entries to show, as in `print(@name)` or `print(@name, 10)`",
+                ));
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    span,
+                    format!("`{action}()` takes one map, as in `{action}(@name)`"),
+                ));
+            }
         };
         if let ExprKind::Call { name, args } = &arg.kind
             && name == "open"
@@ -2039,8 +2056,24 @@ impl Checker<'_> {
             .with_note("a map exists once a probe assigns to it, as in `@name = count()`"));
         };
         let map = MapId(index);
+        let top = match top {
+            Some(top) => {
+                let what = "how many entries `print()` shows";
+                let typed = self.int_expr(top, what)?;
+                let count = is_constant(&typed).then(|| evaluate::evaluate(&typed, &[]) as i64);
+                let Some(count @ 1..) = count else {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        top.span,
+                        format!("{what} must be a constant above 0"),
+                    ));
+                };
+                Some(count as u64)
+            }
+            None => None,
+        };
         Ok(if action == "print" {
-            TypedStmt::Print { map, span }
+            TypedStmt::Print { map, top, span }
         } else {
             TypedStmt::Clear { map, span }
         })

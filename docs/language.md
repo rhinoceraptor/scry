@@ -482,6 +482,7 @@ again before their end, and the starts the full map couldn't keep:
 |---|---|
 | `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %s %c %%`, with flags, widths and precision. Up to 16 arguments |
 | `print(@map)` | Prints a map now. In `BEGIN`, `END` and `interval` blocks |
+| `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map. In `BEGIN`, `END` and `interval` blocks |
 | `delete(@map[key])` | Removes one entry. In kernel probes, not for histograms yet |
 | `exit()` | Stops the run, as Ctrl-C would |

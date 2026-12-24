@@ -1749,6 +1749,7 @@ fn checks_begin_and_end_blocks() {
         [
             TypedStmt::Print {
                 map: MapId(0),
+                top: None,
                 span: Span::new(6, 15)
             },
             TypedStmt::Clear {
@@ -2379,6 +2380,26 @@ fn checks_linear_histograms() {
         ),
     ] {
         let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
+fn checks_print_with_a_count() {
+    let script = check_ok("kprobe:vfs_read { @[comm] = count(); } END { print(@, 5 * 2); }");
+    assert!(matches!(
+        script.blocks[1].stmts[0],
+        TypedStmt::Print { top: Some(10), .. }
+    ));
+    for (text, message) in [
+        ("print(@, 0)", "a constant above 0"),
+        ("print(@, nsecs)", "a constant above 0"),
+        ("print(@, 1, 2)", "how many of its largest"),
+        ("clear(@, 1)", "takes one map"),
+    ] {
+        let err = check_err(&format!(
+            "kprobe:vfs_read {{ @[comm] = count(); }} END {{ {text}; }}"
+        ));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
 }

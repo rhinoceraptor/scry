@@ -396,8 +396,16 @@ impl Session<'_> {
                         return Ok(Some(StopReason::EventLimit));
                     }
                 }
-                TypedStmt::Print { map, .. } => {
-                    emit(Message::Map(self.snapshot(map.0)?));
+                TypedStmt::Print { map, top, .. } => {
+                    let mut snapshot = self.snapshot(map.0)?;
+                    if let Some(top) = top {
+                        // The largest first, ties in key order, as printed.
+                        snapshot
+                            .entries
+                            .sort_by_key(|e| std::cmp::Reverse(e.value.magnitude()));
+                        snapshot.entries.truncate(*top as usize);
+                    }
+                    emit(Message::Map(snapshot));
                     // A print counts toward the event limit like a printf,
                     // so an interval that prints a map stays bounded.
                     self.printed += 1;
@@ -2745,7 +2753,9 @@ mod tests {
         let script = r#"
             tracepoint:syscalls:sys_enter_getppid { @seen[tid] = count(); }
             tracepoint:syscalls:sys_exit_getppid { @has[has_key(@seen[tid]), has_key(@seen[0])] = count(); }
-            END { printf("%d %d\n", len(@seen), len(@has)); }"#;
+            tracepoint:syscalls:sys_enter_getppid { @top[1] = count(); @top[2] = count(); @top[2] = count(); }
+            tracepoint:syscalls:sys_exit_getppid { @top[3] = count(); @top[3] = count(); @top[3] = count(); }
+            END { printf("%d %d\n", len(@seen), len(@has)); print(@top, 2); clear(@top); }"#;
         let source = Source::new("-e", script).unwrap();
         let checked = parse(&source)
             .and_then(|s| check(&source, &s, &LocalTarget))
@@ -2783,6 +2793,20 @@ mod tests {
             })
             .collect();
         assert_eq!(printed, [&vec![Value::Uint(1), Value::Uint(1)]]);
+        // print(@top, 2) leaves out the smallest.
+        let top = maps.iter().find(|m| m.name == "@top").expect("@top");
+        let entries: Vec<_> = top
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (vec![Value::Int(3)], Aggregate::Count(9)),
+                (vec![Value::Int(2)], Aggregate::Count(6)),
+            ]
+        );
     }
 
     // Needs root. Nested pairs stack starts for one key, and each end
