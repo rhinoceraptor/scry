@@ -291,30 +291,38 @@ impl Session<'_> {
         stmts: &[TypedStmt],
         emit: &mut dyn FnMut(Message),
     ) -> Result<Option<StopReason>> {
-        // The time is the one builtin userspace blocks have, as of now.
-        let mut timed;
+        // The time and `len(@map)` are put in as constants: they are the
+        // values userspace blocks read from outside, as of now.
+        let mut filled;
         let mut stmts = stmts;
-        let uses_time = {
-            let mut found = false;
-            crate::types::visit_exprs(stmts, None, &mut |e| {
-                found |= matches!(
-                    e.kind,
-                    TypedExprKind::Builtin(Builtin::Nsecs | Builtin::Elapsed)
-                );
-            });
-            found
-        };
-        if uses_time {
+        let mut uses_time = false;
+        let mut lengths: Vec<(usize, u64)> = Vec::new();
+        crate::types::visit_exprs(stmts, None, &mut |e| match e.kind {
+            TypedExprKind::Builtin(Builtin::Nsecs | Builtin::Elapsed) => uses_time = true,
+            TypedExprKind::MapLen { map } => lengths.push((map.0, 0)),
+            _ => {}
+        });
+        if uses_time || !lengths.is_empty() {
+            for (map, len) in &mut lengths {
+                *len = self.snapshot(*map)?.entries.len() as u64;
+            }
             let now = monotonic_ns();
-            timed = stmts.to_vec();
-            crate::types::map_exprs(&mut timed, &mut |e| match e.kind {
+            filled = stmts.to_vec();
+            crate::types::map_exprs(&mut filled, &mut |e| match e.kind {
                 TypedExprKind::Builtin(Builtin::Nsecs) => e.kind = TypedExprKind::Int(now),
                 TypedExprKind::Builtin(Builtin::Elapsed) => {
                     e.kind = TypedExprKind::Int(now.saturating_sub(self.start_ns))
                 }
+                TypedExprKind::MapLen { map } => {
+                    let len = lengths
+                        .iter()
+                        .find(|(m, _)| *m == map.0)
+                        .map_or(0, |(_, l)| *l);
+                    e.kind = TypedExprKind::Int(len);
+                }
                 _ => {}
             });
-            stmts = &timed;
+            stmts = &filled;
         }
         // Scratch variables, by id.
         let mut vars: Vec<Value> = Vec::new();
@@ -2665,6 +2673,54 @@ mod tests {
             [(vec![Value::Str(b"bb".to_vec())], Aggregate::Count(3))]
         );
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
+    }
+
+    // Needs root. has_key() looks in a map in the kernel, and len() counts
+    // keys in userspace.
+    #[test]
+    #[ignore]
+    fn looks_up_map_keys() {
+        let script = r#"
+            tracepoint:syscalls:sys_enter_getppid { @seen[tid] = count(); }
+            tracepoint:syscalls:sys_exit_getppid { @has[has_key(@seen[tid]), has_key(@seen[0])] = count(); }
+            END { printf("%d %d\n", len(@seen), len(@has)); }"#;
+        let source = Source::new("-e", script).unwrap();
+        let checked = parse(&source)
+            .and_then(|s| check(&source, &s, &LocalTarget))
+            .unwrap_or_else(|d| panic!("{}", d.render(&source)));
+        let compiled = compile(
+            &checked.script,
+            DEFAULT_MAP_ENTRIES,
+            &[],
+            Some(std::process::id()),
+        )
+        .unwrap();
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..3 {
+                // SAFETY: getppid has no preconditions.
+                unsafe { libc::getppid() };
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let has = maps.iter().find(|m| m.name == "@has").expect("@has");
+        assert_eq!(has.entries.len(), 1, "{has:?}");
+        assert_eq!(has.entries[0].key, [Value::Uint(1), Value::Uint(0)]);
+        assert_eq!(has.entries[0].value, Aggregate::Count(3));
+        let printed: Vec<&Vec<Value>> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Printf { args, .. } => Some(args),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(printed, [&vec![Value::Uint(1), Value::Uint(1)]]);
     }
 
     // Needs root. Nested pairs stack starts for one key, and each end

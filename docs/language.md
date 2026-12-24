@@ -345,6 +345,22 @@ aren't one step, so `@n[k] = @n[k] + 1` on two CPUs at once can lose an
 update; `count()` never does. A map's key can't read another map, and
 `BEGIN`, `END` and `interval` blocks can't read or assign maps yet.
 
+
+### Looking in maps
+
+`has_key(@map[key])` is 1 if the map has the key, else 0, in a probe:
+
+```
+kretprobe:vfs_read /has_key(@start[tid])/ { ... }
+```
+
+`len(@map)` is how many keys a map has, in a `BEGIN`, `END` or `interval`
+block:
+
+```
+interval:s:5 { printf("%d threads seen\n", len(@seen)); }
+```
+
 ## Pairs
 
 A pair is the time between two probes, matched by a key. It replaces the

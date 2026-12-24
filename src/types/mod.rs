@@ -567,6 +567,16 @@ pub enum TypedExprKind {
         operand: Box<TypedExpr>,
     },
     /// Comparisons and `&&`/`||` give 0 or 1.
+    /// `has_key(@map[keys])`: 1 if the map has the key, else 0.
+    HasKey {
+        map: MapId,
+        keys: Vec<TypedExpr>,
+    },
+    /// `len(@map)`: how many keys the map has. Userspace only: the runtime
+    /// puts the count in before running the block.
+    MapLen {
+        map: MapId,
+    },
     /// `cond ? then : otherwise`, both integers or both strings.
     Cond {
         cond: Box<TypedExpr>,
@@ -1168,7 +1178,9 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
         f(expr);
         match &mut expr.kind {
             TypedExprKind::ReadStr { ptr, .. } | TypedExprKind::Load { ptr, .. } => walk(ptr, f),
-            TypedExprKind::MapRead { keys, .. } => keys.iter_mut().for_each(|k| walk(k, f)),
+            TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
+                keys.iter_mut().for_each(|k| walk(k, f))
+            }
             TypedExprKind::Unary { operand, .. } => walk(operand, f),
             TypedExprKind::Binary { lhs, rhs, .. } => {
                 walk(lhs, f);
@@ -1189,6 +1201,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
             | TypedExprKind::Builtin(_)
             | TypedExprKind::Arg { .. }
             | TypedExprKind::CharArrayArg { .. }
+            | TypedExprKind::MapLen { .. }
             | TypedExprKind::Var(_) => {}
         }
     }
@@ -1671,6 +1684,114 @@ impl Checker<'_> {
                 signed: value.is_signed(),
             },
         ))
+    }
+
+    // `has_key(@map[keys])`, in a probe.
+    fn has_key(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [
+            ast::Expr {
+                kind: ExprKind::Map { name, keys },
+                ..
+            },
+        ] = args
+        else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                "`has_key()` takes a map and a key, as in `has_key(@start[tid])`",
+            ));
+        };
+        if self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "`has_key()` can only be used in probes so far",
+            ));
+        }
+        let Some(existing) = self.maps.iter().find(|m| &m.name == name) else {
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                span,
+                format!("unknown map `{}`", map_name(name)),
+            )
+            .with_note(
+                "a map exists once a probe above assigns to it, as in `@start[tid] = nsecs`",
+            ));
+        };
+        let value = existing.value;
+        if existing.key.is_empty() || keys.is_empty() {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                "`has_key()` needs a map with keys, and a key",
+            ));
+        }
+        if matches!(value, MapValue::Hist { .. }) {
+            return Err(unsupported(
+                span,
+                "`has_key()` can't look in a histogram yet",
+            ));
+        }
+        if self.reading_map {
+            return Err(unsupported(
+                span,
+                "a map's key can't read another map yet; use a scratch variable",
+            ));
+        }
+        self.reading_map = true;
+        let keys = keys
+            .iter()
+            .map(|key| self.expr(key))
+            .collect::<Result<Vec<_>, _>>();
+        self.reading_map = false;
+        let keys = keys?;
+        let map = self.map(name, &keys, value, span, span)?;
+        Ok((TypedExprKind::HasKey { map, keys }, Type::U64))
+    }
+
+    // `len(@map)`, in a userspace block.
+    fn map_len(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [
+            ast::Expr {
+                kind: ExprKind::Map { name, keys },
+                ..
+            },
+        ] = args
+        else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                "`len()` takes a whole map, as in `len(@calls)`",
+            ));
+        };
+        if !keys.is_empty() {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                "`len()` takes a whole map, without a key",
+            ));
+        }
+        if !self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "`len()` can only be used in BEGIN, END and interval blocks",
+            ));
+        }
+        let Some(index) = self.maps.iter().position(|m| &m.name == name) else {
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                span,
+                format!("unknown map `{}`", map_name(name)),
+            ));
+        };
+        Ok((TypedExprKind::MapLen { map: MapId(index) }, Type::U64))
     }
 
     // `printf("format", args...)`: the format must be a string literal, and
@@ -2364,6 +2485,8 @@ impl Checker<'_> {
                 field_value(&field)
             }
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "len" => self.map_len(args, expr.span)?,
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
             ExprKind::Cast {
                 to: ast::CastType::Int { size, signed },

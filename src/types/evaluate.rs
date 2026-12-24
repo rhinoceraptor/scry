@@ -13,6 +13,7 @@ use super::*;
 /// variables, by id. Strings are compared with [`evaluate_str`].
 pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
     match &expr.kind {
+        TypedExprKind::MapLen { .. } => panic!("the runtime puts in len() before evaluating"),
         TypedExprKind::Cond {
             cond,
             then,
@@ -34,6 +35,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
         TypedExprKind::Str(_) => panic!("a string isn't an integer"),
         TypedExprKind::Builtin(_)
         | TypedExprKind::MapRead { .. }
+        | TypedExprKind::HasKey { .. }
         | TypedExprKind::Arg { .. }
         | TypedExprKind::Load { .. }
         | TypedExprKind::Context

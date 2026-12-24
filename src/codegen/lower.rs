@@ -487,10 +487,21 @@ pub fn compile(
     // The key of a map read goes last, since reads happen while keys and
     // records are being built.
     let lookup_base = stack_base + if uses_stacks { 8 * MAX_STACK_DEPTH } else { 0 };
+    // Room for the key of any map a probe reads (only shared maps can be)
+    // or looks in with has_key().
+    let mut looked_in = vec![false; maps.len()];
+    for block in &script.blocks {
+        crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
+            if let TypedExprKind::HasKey { map, .. } = &e.kind {
+                looked_in[map.0] = true;
+            }
+        });
+    }
     let lookup_size = maps
         .iter()
-        .filter(|m| m.is_shared())
-        .map(|m| m.key.size)
+        .zip(&looked_in)
+        .filter(|(m, looked)| m.is_shared() || **looked)
+        .map(|(m, _)| m.key.size)
         .max()
         .unwrap_or(0);
     // A pair's start time and kept values are built last.
@@ -699,7 +710,9 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
             .max(compare_depth(then))
             .max(compare_depth(otherwise)),
         TypedExprKind::ReadStr { ptr, .. } => compare_depth(ptr),
-        TypedExprKind::MapRead { keys, .. } => keys.iter().map(compare_depth).max().unwrap_or(0),
+        TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
+            keys.iter().map(compare_depth).max().unwrap_or(0)
+        }
         _ => 0,
     }
 }
@@ -760,7 +773,8 @@ impl Lower<'_> {
         // A read of a map with a key builds the key in scratch.
         let mut reads_keyed_map = false;
         crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
-            if let TypedExprKind::MapRead { map, .. } = &e.kind {
+            if let TypedExprKind::MapRead { map, .. } | TypedExprKind::HasKey { map, .. } = &e.kind
+            {
                 reads_keyed_map |= !maps[map.0].is_array();
             }
         });
@@ -1285,6 +1299,7 @@ impl Lower<'_> {
         map: crate::types::MapId,
         keys: &[TypedExpr],
         span: Span,
+        exists: bool,
     ) -> Result<(), Diagnostic> {
         let map = &self.maps[map.0];
         let missing = self.b.label();
@@ -1305,12 +1320,16 @@ impl Lower<'_> {
             self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
         }
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
-        self.b.emit(Insn::Load {
-            size: Size::U64,
-            dst: Reg::R0,
-            src: Reg::R0,
-            off: 0,
-        });
+        if exists {
+            self.mov(Reg::R0, Operand::Imm(1));
+        } else {
+            self.b.emit(Insn::Load {
+                size: Size::U64,
+                dst: Reg::R0,
+                src: Reg::R0,
+                off: 0,
+            });
+        }
         self.b.jump(done);
         self.b.bind(missing);
         self.mov(Reg::R0, Operand::Imm(0));
@@ -1825,7 +1844,9 @@ impl Lower<'_> {
                 self.b
                     .emit(Insn::Call(BpfHelperFunction::GetSmpProcessorId));
             }
-            TypedExprKind::MapRead { map, keys } => self.read_map(*map, keys, expr.span)?,
+            TypedExprKind::MapRead { map, keys } => self.read_map(*map, keys, expr.span, false)?,
+            TypedExprKind::HasKey { map, keys } => self.read_map(*map, keys, expr.span, true)?,
+            TypedExprKind::MapLen { .. } => unreachable!("len() is only in userspace blocks"),
             TypedExprKind::Builtin(Builtin::Nsecs) => {
                 self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
             }

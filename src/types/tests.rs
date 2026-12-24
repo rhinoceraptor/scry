@@ -2312,3 +2312,44 @@ fn checks_conditionals() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0].code, Code::UnreachableCode);
 }
+
+#[test]
+fn checks_map_helpers() {
+    let script = check_ok(
+        "kprobe:vfs_read { @seen[tid] = count(); }
+         kretprobe:vfs_read /has_key(@seen[tid])/ { @n = count(); }
+         END { printf(\"%d\\n\", len(@seen)); }",
+    );
+    assert!(matches!(
+        &script.blocks[1].predicate,
+        Some(TypedExpr {
+            kind: TypedExprKind::HasKey { .. },
+            ..
+        })
+    ));
+    for (text, message) in [
+        (
+            "kprobe:vfs_read { @a = count(); @b = has_key(@a); }",
+            "needs a map with keys",
+        ),
+        (
+            "kprobe:vfs_read { @b = has_key(@nope[1]); }",
+            "unknown map `@nope`",
+        ),
+        (
+            "kprobe:vfs_read { @h[1] = hist(2); @b = has_key(@h[1]); }",
+            "histogram",
+        ),
+        (
+            "kprobe:vfs_read { @a[1] = count(); @b = len(@a); }",
+            "BEGIN, END and interval",
+        ),
+        (
+            "kprobe:vfs_read { @a[1] = count(); } END { printf(\"%d\", len(@a[1])); }",
+            "without a key",
+        ),
+    ] {
+        let err = check_err(text);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
