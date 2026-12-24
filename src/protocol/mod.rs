@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -109,6 +109,8 @@ pub enum Aggregate {
     },
     /// The buckets that have counts, in order.
     Hist(Vec<Bucket>),
+    /// The value last assigned.
+    Value(Value),
 }
 
 /// One histogram bucket: how many values fell in it. Bucket 0 holds
@@ -138,7 +140,7 @@ impl Aggregate {
         let value = match self {
             Aggregate::Count(n) => return i128::from(*n),
             Aggregate::Hist(buckets) => return buckets.iter().map(|b| i128::from(b.count)).sum(),
-            Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) => v,
+            Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) | Aggregate::Value(v) => v,
             Aggregate::Avg { average, .. } => average,
         };
         match value {

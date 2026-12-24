@@ -132,6 +132,12 @@ impl CompiledMap {
         matches!(self.info.value, MapValue::Hist { .. })
     }
 
+    /// Whether the map holds assigned values, which all CPUs share, rather
+    /// than aggregates, which each CPU keeps apart.
+    pub fn is_shared(&self) -> bool {
+        matches!(self.info.value, MapValue::Value { .. })
+    }
+
     /// Whether the map is a one-entry array: a map with no key, other than a
     /// histogram, which is keyed by bucket.
     pub fn is_array(&self) -> bool {
@@ -192,7 +198,9 @@ impl KeyLayout {
 /// `avg()` keeps the sum and the count.
 pub fn value_size(value: MapValue) -> u32 {
     match value {
-        MapValue::Count | MapValue::Sum { .. } | MapValue::Hist { .. } => 8,
+        MapValue::Count | MapValue::Sum { .. } | MapValue::Hist { .. } | MapValue::Value { .. } => {
+            8
+        }
         MapValue::Min { .. } | MapValue::Max { .. } | MapValue::Avg { .. } => 16,
     }
 }
@@ -241,10 +249,15 @@ pub fn compile(
             .with_note(note));
         }
         let value_size = value_size(info.value);
+        let (array, hash) = if map.is_shared() {
+            (MapType::Array, MapType::Hash)
+        } else {
+            (MapType::PerCpuArray, MapType::PerCpuHash)
+        };
         defs.push(if map.is_array() {
             MapDef {
                 name: format!("m{index}"),
-                kind: MapType::PerCpuArray,
+                kind: array,
                 key_size: 4,
                 value_size,
                 max_entries: 1,
@@ -252,7 +265,7 @@ pub fn compile(
         } else {
             MapDef {
                 name: format!("m{index}"),
-                kind: MapType::PerCpuHash,
+                kind: hash,
                 key_size,
                 value_size,
                 max_entries: map_entries,
@@ -362,7 +375,16 @@ pub fn compile(
     }
     // A stack's frames are read into scratch after everything else.
     let stack_base = strings_base + compare_depth * COMPARE_AREA;
-    let scratch_size = stack_base + if uses_stacks { 8 * MAX_STACK_DEPTH } else { 0 };
+    // The key of a map read goes last, since reads happen while keys and
+    // records are being built.
+    let lookup_base = stack_base + if uses_stacks { 8 * MAX_STACK_DEPTH } else { 0 };
+    let lookup_size = maps
+        .iter()
+        .filter(|m| m.is_shared())
+        .map(|m| m.key.size)
+        .max()
+        .unwrap_or(0);
+    let scratch_size = lookup_base + lookup_size;
     defs.push(MapDef {
         name: "scratch".to_string(),
         kind: MapType::PerCpuArray,
@@ -393,6 +415,7 @@ pub fn compile(
                 stacks,
                 start,
                 stack_base: stack_base as i16,
+                lookup_base: lookup_base as i16,
                 scratch,
                 exclude: &excluded_pids,
                 temps: 0,
@@ -535,6 +558,7 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
         }
         TypedExprKind::Unary { operand, .. } => compare_depth(operand),
         TypedExprKind::ReadStr { ptr, .. } => compare_depth(ptr),
+        TypedExprKind::MapRead { keys, .. } => keys.iter().map(compare_depth).max().unwrap_or(0),
         _ => 0,
     }
 }
@@ -556,6 +580,8 @@ struct Lower<'a> {
     start: Option<MapId>,
     // Where a stack's frames are read, in scratch.
     stack_base: i16,
+    // Where the key of a map read is built, in scratch.
+    lookup_base: i16,
     scratch: MapId,
     // Processes to do nothing in.
     exclude: &'a [u32],
@@ -665,6 +691,11 @@ impl Lower<'_> {
             self.store_u64(Reg::R10, UPDATE, Reg::R0);
         }
 
+        if map.is_shared() {
+            self.assign(map, keys, span)?;
+            self.b.set_span(previous);
+            return Ok(());
+        }
         if map.is_array() {
             // A one-entry array: the entry always exists.
             self.lookup_array(map.map, 0);
@@ -702,6 +733,7 @@ impl Lower<'_> {
             MapValue::Count | MapValue::Hist { .. } => (Some(1), None),
             MapValue::Sum { .. } => (None, None),
             MapValue::Min { .. } | MapValue::Max { .. } | MapValue::Avg { .. } => (None, Some(1)),
+            MapValue::Value { .. } => unreachable!("assign() stores values"),
         };
         for (off, imm) in [(UPDATE, first), (UPDATE + 8, second)] {
             if let Some(imm) = imm {
@@ -731,6 +763,86 @@ impl Lower<'_> {
 
         self.b.bind(done);
         self.b.set_span(previous);
+        Ok(())
+    }
+
+    // `@map[keys] = value`, with the value already on the stack.
+    fn assign(
+        &mut self,
+        map: &CompiledMap,
+        keys: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let done = self.b.label();
+        if map.is_array() {
+            self.lookup_array(map.map, 0);
+            self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+            self.b.emit(Insn::Load {
+                size: Size::U64,
+                dst: Reg::R1,
+                src: Reg::R10,
+                off: UPDATE,
+            });
+            self.store_u64(Reg::R0, 0, Reg::R1);
+            self.b.bind(done);
+            return Ok(());
+        }
+        self.zero_scratch(map.key.size);
+        self.write_values(0, &map.key, keys, span)?;
+        self.b.emit(Insn::LoadMap {
+            dst: Reg::R1,
+            map: map.map,
+        });
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.mov(Reg::R3, Operand::Reg(Reg::R10));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(UPDATE.into()));
+        self.mov(Reg::R4, Operand::Imm(BPF_ANY));
+        self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+        // The map is full. Count it.
+        self.lookup_array(self.errors, map.map.0 as i32);
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+        self.increment_r0();
+        self.b.bind(done);
+        Ok(())
+    }
+
+    // `@map[keys]` as a value, into r0: 0 if the key isn't there.
+    fn read_map(
+        &mut self,
+        map: crate::types::MapId,
+        keys: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let map = &self.maps[map.0];
+        let missing = self.b.label();
+        let done = self.b.label();
+        if map.is_array() {
+            self.lookup_array(map.map, 0);
+        } else {
+            let base = self.lookup_base;
+            self.zero_range(base, map.key.size);
+            self.write_values(base, &map.key, keys, span)?;
+            self.b.set_span(span);
+            self.b.emit(Insn::LoadMap {
+                dst: Reg::R1,
+                map: map.map,
+            });
+            self.mov(Reg::R2, Operand::Reg(Reg::R7));
+            self.alu(AluOp::Add, Reg::R2, Operand::Imm(base.into()));
+            self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+        }
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst: Reg::R0,
+            src: Reg::R0,
+            off: 0,
+        });
+        self.b.jump(done);
+        self.b.bind(missing);
+        self.mov(Reg::R0, Operand::Imm(0));
+        self.b.bind(done);
         Ok(())
     }
 
@@ -779,6 +891,7 @@ impl Lower<'_> {
         };
         match aggregate {
             MapValue::Count | MapValue::Hist { .. } => self.increment_r0(),
+            MapValue::Value { .. } => unreachable!("assign() stores values"),
             MapValue::Sum { .. } => {
                 load(&mut self.b, Reg::R1, Reg::R0, 0);
                 load(&mut self.b, Reg::R2, Reg::R10, UPDATE);
@@ -1209,6 +1322,7 @@ impl Lower<'_> {
                 self.b
                     .emit(Insn::Call(BpfHelperFunction::GetSmpProcessorId));
             }
+            TypedExprKind::MapRead { map, keys } => self.read_map(*map, keys, expr.span)?,
             TypedExprKind::Builtin(Builtin::Nsecs) => {
                 self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
             }

@@ -1,0 +1,11 @@
+// How long read() takes, in microseconds, per program. The start time is
+// kept per thread and deleted once used.
+
+tracepoint:syscalls:sys_enter_read {
+    @start[tid] = nsecs;
+}
+
+tracepoint:syscalls:sys_exit_read /@start[tid] != 0/ {
+    @us[comm] = hist((nsecs - @start[tid]) / 1000);
+    delete(@start[tid]);
+}

@@ -389,7 +389,9 @@ impl<'a> Output<'a> {
             let name = entry_name(&snapshot.name, entry);
             let value = match &entry.value {
                 Aggregate::Count(n) => n.to_string(),
-                Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) => value_text(v),
+                Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) | Aggregate::Value(v) => {
+                    value_text(v)
+                }
                 Aggregate::Avg { average, .. } => value_text(average),
                 Aggregate::Hist(buckets) => {
                     writeln!(self.out, "{name}:")?;
@@ -501,6 +503,7 @@ fn json_entry(entry: &MapEntry) -> Json {
         Aggregate::Sum(v) => json!({ "key": key, "sum": json_value(v) }),
         Aggregate::Min(v) => json!({ "key": key, "min": json_value(v) }),
         Aggregate::Max(v) => json!({ "key": key, "max": json_value(v) }),
+        Aggregate::Value(v) => json!({ "key": key, "value": json_value(v) }),
         Aggregate::Avg { average, count } => {
             json!({ "key": key, "avg": json_value(average), "count": count })
         }

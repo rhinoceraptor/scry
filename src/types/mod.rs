@@ -291,6 +291,9 @@ pub enum MapValue {
     Avg { signed: bool },
     /// How many values fell in each power-of-two bucket, from `hist(x)`.
     Hist { signed: bool },
+    /// The value last assigned, as in `@start[tid] = nsecs`. Unlike the
+    /// aggregates, it is shared by all CPUs, so a probe can read it back.
+    Value { signed: bool },
 }
 
 impl MapValue {
@@ -304,6 +307,7 @@ impl MapValue {
             MapValue::Max { signed } => ("max", signed),
             MapValue::Avg { signed } => ("avg", signed),
             MapValue::Hist { signed } => ("hist", signed),
+            MapValue::Value { signed } => return Type::Int { signed }.name().to_string(),
         };
         format!("{function}({})", Type::Int { signed }.name())
     }
@@ -316,7 +320,8 @@ impl MapValue {
             | MapValue::Min { signed }
             | MapValue::Max { signed }
             | MapValue::Avg { signed }
-            | MapValue::Hist { signed } => signed,
+            | MapValue::Hist { signed }
+            | MapValue::Value { signed } => signed,
         }
     }
 
@@ -330,6 +335,7 @@ impl MapValue {
             (Max { signed: a }, Max { signed: b }) => Max { signed: a || b },
             (Avg { signed: a }, Avg { signed: b }) => Avg { signed: a || b },
             (Hist { signed: a }, Hist { signed: b }) => Hist { signed: a || b },
+            (Value { signed: a }, Value { signed: b }) => Value { signed: a || b },
             _ => return None,
         })
     }
@@ -452,6 +458,12 @@ pub enum TypedExprKind {
     Arg {
         offset: u32,
         size: u32,
+    },
+    /// The value of `@map[keys]`, a map of assigned values, or 0 if the
+    /// key isn't there.
+    MapRead {
+        map: MapId,
+        keys: Vec<TypedExpr>,
     },
     /// `size` bytes of memory at `ptr + offset`, read with
     /// `bpf_probe_read_user` if `user`, else the kernel version, as an
@@ -937,6 +949,7 @@ pub fn check(
         target,
         maps: Vec::new(),
         formats: Vec::new(),
+        reading_map: false,
         warnings: Vec::new(),
         context: BlockKind::Probe,
         probes: Vec::new(),
@@ -1080,6 +1093,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
         f(expr);
         match &mut expr.kind {
             TypedExprKind::ReadStr { ptr, .. } | TypedExprKind::Load { ptr, .. } => walk(ptr, f),
+            TypedExprKind::MapRead { keys, .. } => keys.iter_mut().for_each(|k| walk(k, f)),
             TypedExprKind::Unary { operand, .. } => walk(operand, f),
             TypedExprKind::Binary { lhs, rhs, .. } => {
                 walk(lhs, f);
@@ -1124,6 +1138,8 @@ struct Checker<'a> {
     probes: Vec<ProbeArgs>,
     // The scratch variables of the block being checked.
     vars: Vec<VarInfo>,
+    // Whether the keys of a map read are being checked.
+    reading_map: bool,
 }
 
 struct VarInfo {
@@ -2199,27 +2215,13 @@ impl Checker<'_> {
             ));
         }
         let (function, args) = match &value.kind {
-            ExprKind::Call { name, args } => (name.as_str(), args),
-            _ => {
-                return Err(Diagnostic::new(
-                    Code::Unsupported,
-                    value.span,
-                    "maps can only hold aggregates so far, such as `count()` or `sum(x)`",
-                ));
+            ExprKind::Call { name, args } if AGGREGATES.contains(&name.as_str()) => {
+                (name.as_str(), args)
             }
+            // Anything else is a value to keep, as in `@start[tid] = nsecs`.
+            _ => return self.assign_map(name, keys, *span, value, stmt.span),
         };
-        let wants_value = match function {
-            "count" => false,
-            "sum" | "min" | "max" | "avg" | "hist" => true,
-            _ => {
-                return Err(Diagnostic::new(
-                    Code::UnknownFunction,
-                    value.span,
-                    format!("`{function}()` isn't an aggregate"),
-                )
-                .with_note("maps hold count(), sum(x), min(x), max(x), avg(x) or hist(x)"));
-            }
-        };
+        let wants_value = function != "count";
         match (wants_value, args.as_slice()) {
             (false, []) | (true, [_]) => {}
             (false, [first, .., last]) | (false, [first @ last]) => {
@@ -2268,6 +2270,117 @@ impl Checker<'_> {
             value: argument,
             span: stmt.span,
         })
+    }
+
+    // `@map[keys] = value`: keeps an integer for the key, which probes can
+    // read back.
+    fn assign_map(
+        &mut self,
+        name: &Option<String>,
+        keys: &[ast::Expr],
+        place_span: Span,
+        value: &ast::Expr,
+        span: Span,
+    ) -> Result<TypedStmt, Diagnostic> {
+        if self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "maps can only be updated in kernel probes so far",
+            ));
+        }
+        let keys = keys
+            .iter()
+            .map(|key| self.expr(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The map exists before its value is checked, so the value can read
+        // it, as in `@calls[tid] = @calls[tid] + 1`.
+        if !self.maps.iter().any(|m| &m.name == name) {
+            self.map(
+                name,
+                &keys,
+                MapValue::Value { signed: false },
+                place_span,
+                value.span,
+            )?;
+        }
+        let typed = self.expr(value)?;
+        if !typed.ty.is_int() {
+            return Err(unsupported(
+                value.span,
+                format!(
+                    "maps can only hold integers so far, but this is {}",
+                    typed.ty.describe()
+                ),
+            ));
+        }
+        let map_value = MapValue::Value {
+            signed: typed.ty.is_signed(),
+        };
+        let map = self.map(name, &keys, map_value, place_span, value.span)?;
+        Ok(TypedStmt::Update {
+            map,
+            keys,
+            value: Some(typed),
+            span,
+        })
+    }
+
+    // `@map[keys]` in an expression: the value last assigned for the key, or
+    // 0 if there is none.
+    fn read_map(
+        &mut self,
+        name: &Option<String>,
+        keys: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        if self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "reading a map in BEGIN, END and interval blocks isn't supported yet; `print()` shows it",
+            ));
+        }
+        let Some(existing) = self.maps.iter().find(|m| &m.name == name) else {
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                span,
+                format!("unknown map `{}`", map_name(name)),
+            )
+            .with_note(
+                "a map exists once a probe above assigns to it, as in `@start[tid] = nsecs`",
+            ));
+        };
+        let value = existing.value;
+        if !matches!(value, MapValue::Value { .. }) {
+            return Err(unsupported(
+                span,
+                format!(
+                    "`{}` holds {} values, which each CPU keeps apart, so a probe can't read them yet",
+                    map_name(name),
+                    aggregate_name(value)
+                ),
+            )
+            .with_note("a map that is assigned to, as in `@start[tid] = nsecs`, can be read"));
+        }
+        if self.reading_map {
+            return Err(unsupported(
+                span,
+                "a map's key can't read another map yet; use a scratch variable",
+            ));
+        }
+        self.reading_map = true;
+        let keys = keys
+            .iter()
+            .map(|key| self.expr(key))
+            .collect::<Result<Vec<_>, _>>();
+        self.reading_map = false;
+        let keys = keys?;
+        let map = self.map(name, &keys, value, span, span)?;
+        Ok((
+            TypedExprKind::MapRead { map, keys },
+            Type::Int {
+                signed: value.is_signed(),
+            },
+        ))
     }
 
     // `printf("format", args...)`: the format must be a string literal, and
@@ -3031,12 +3144,7 @@ impl Checker<'_> {
                     .with_note("scratch variables start unset each time their block runs"));
                 }
             },
-            ExprKind::Map { .. } => {
-                return Err(unsupported(
-                    expr.span,
-                    "reading a map's value isn't supported yet",
-                ));
-            }
+            ExprKind::Map { name, keys } => self.read_map(name, keys, expr.span)?,
         };
         Ok(TypedExpr {
             kind,
@@ -3065,6 +3173,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
         },
         TypedExprKind::Str(_) => panic!("a string isn't an integer"),
         TypedExprKind::Builtin(_)
+        | TypedExprKind::MapRead { .. }
         | TypedExprKind::Arg { .. }
         | TypedExprKind::Load { .. }
         | TypedExprKind::Context
@@ -3193,6 +3302,7 @@ fn aggregate_name(value: MapValue) -> &'static str {
         MapValue::Max { .. } => "`max()`",
         MapValue::Avg { .. } => "`avg()`",
         MapValue::Hist { .. } => "`hist()`",
+        MapValue::Value { .. } => "assigned",
     }
 }
 
@@ -3787,6 +3897,72 @@ mod tests {
             first_key(&script).kind,
             TypedExprKind::ReadStr { user: true, .. }
         ));
+    }
+
+    #[test]
+    fn keeps_and_reads_map_values() {
+        let script = check_ok(
+            "tracepoint:raw_syscalls:sys_enter { @start[tid] = nsecs; @last = pid; }
+             tracepoint:sched:sched_switch /@start[tid] != 0/ {
+                 @us = hist((nsecs - @start[tid]) / 1000);
+                 delete(@start[tid]);
+             }",
+        );
+        assert_eq!(script.maps[0].value, MapValue::Value { signed: false });
+        assert_eq!(script.maps[0].value.name(), "uint");
+        assert_eq!(script.maps[1].value, MapValue::Value { signed: false });
+        let predicate = script.blocks[1].predicate.as_ref().unwrap();
+        let TypedExprKind::Binary { lhs, .. } = &predicate.kind else {
+            panic!("{predicate:?}")
+        };
+        assert!(
+            matches!(&lhs.kind, TypedExprKind::MapRead { map: MapId(0), keys } if keys.len() == 1)
+        );
+        // Assigning a signed value makes the map signed.
+        let script =
+            check_ok("tracepoint:raw_syscalls:sys_enter { @x[pid] = @x[pid] + 1; @x[pid] = pid; }");
+        assert_eq!(script.maps[0].value, MapValue::Value { signed: true });
+        for (text, code, message) in [
+            (
+                "tracepoint:raw_syscalls:sys_enter { @n = count(); @x = @n; }",
+                Code::Unsupported,
+                "each CPU keeps apart",
+            ),
+            (
+                "tracepoint:raw_syscalls:sys_enter { @x = @nope; }",
+                Code::UnknownName,
+                "unknown map `@nope`",
+            ),
+            (
+                "tracepoint:raw_syscalls:sys_enter { @x[pid] = 1; @y = @x[@x[pid]]; }",
+                Code::Unsupported,
+                "another map",
+            ),
+            (
+                "tracepoint:raw_syscalls:sys_enter { @x = comm; }",
+                Code::Unsupported,
+                "only hold integers",
+            ),
+            (
+                "tracepoint:raw_syscalls:sys_enter { @x = 1; @x = count(); }",
+                Code::MapValueMismatch,
+                "assigned values",
+            ),
+            (
+                "tracepoint:raw_syscalls:sys_enter { @x = 1; } END { printf(\"%d\\n\", @x); }",
+                Code::Unsupported,
+                "print()",
+            ),
+            ("BEGIN { @x = 1; }", Code::Unsupported, "kernel probes"),
+        ] {
+            let err = check_err(text);
+            assert_eq!(err.code, code, "{text}");
+            assert!(
+                err.message.contains(message) || err.notes.iter().any(|n| n.contains(message)),
+                "{text}: {}",
+                err.message
+            );
+        }
     }
 
     #[test]
@@ -4793,8 +4969,8 @@ mod tests {
             ),
             (
                 "@x = printf(\"x\")",
-                Code::UnknownFunction,
-                "`printf()` isn't an aggregate",
+                Code::TypeMismatch,
+                "`printf()` gives no value",
             ),
             (
                 "@[sum(1)] = count()",
@@ -5069,11 +5245,6 @@ mod tests {
                 "$x = count()",
                 Code::Unsupported,
                 "`count()` can only be assigned to a map, as in `@[comm] = count()`",
-            ),
-            (
-                "@ = 1",
-                Code::Unsupported,
-                "maps can only hold aggregates so far, such as `count()` or `sum(x)`",
             ),
             (
                 "@ += count()",

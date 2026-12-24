@@ -226,7 +226,9 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         let empty = snapshot.entries.iter().all(|e| {
             matches!(
                 e.value,
-                Aggregate::Count(0) | Aggregate::Sum(Value::Int(0) | Value::Uint(0))
+                Aggregate::Count(0)
+                    | Aggregate::Sum(Value::Int(0) | Value::Uint(0))
+                    | Aggregate::Value(Value::Int(0) | Value::Uint(0))
             )
         });
         if !empty || snapshot.failed_updates > 0 {
@@ -1284,7 +1286,7 @@ mod tests {
 
     // The scripts in examples/, built into the test binary so the root tests
     // can load them inside a VM that has no copy of the source.
-    const EXAMPLES: [(&str, &str); 22] = [
+    const EXAMPLES: [(&str, &str); 23] = [
         (
             "bash-commands",
             include_str!("../examples/bash-commands.trace"),
@@ -1315,6 +1317,10 @@ mod tests {
         (
             "process-lifecycle",
             include_str!("../examples/process-lifecycle.trace"),
+        ),
+        (
+            "read-latency",
+            include_str!("../examples/read-latency.trace"),
         ),
         ("read-sizes", include_str!("../examples/read-sizes.trace")),
         ("signals", include_str!("../examples/signals.trace")),
@@ -1686,6 +1692,63 @@ mod tests {
         assert_eq!(key, &[Value::Int(1)]);
         assert_eq!(calls, i128::from(reads));
         assert_eq!(value("@returns").1, i128::from(reads));
+    }
+
+    // Needs root. Values assigned to maps are shared, read back by a later
+    // probe, and deleted: the manual latency pattern.
+    #[test]
+    #[ignore]
+    fn keeps_values_in_maps() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "tracepoint:syscalls:sys_enter_getppid /pid == {pid}/ {{ @start[tid] = nsecs; @last = tid; @calls[tid] = @calls[tid] + 1; }}
+                 tracepoint:syscalls:sys_exit_getppid /pid == {pid} && @start[tid] != 0/ {{
+                     @ok[nsecs - @start[tid] < 1000000000] = count();
+                     delete(@start[tid]);
+                 }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let tid = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..3 {
+                // SAFETY: getppid has no preconditions.
+                unsafe { libc::getppid() };
+            }
+            // SAFETY: gettid has no preconditions.
+            unsafe { libc::gettid() }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        let tid = tid.join().unwrap() as u64;
+        let maps = snapshots(&messages);
+        let entries = |name: &str| -> Vec<(Vec<Value>, Aggregate)> {
+            maps.iter()
+                .find(|m| m.name == name)
+                .map(|m| {
+                    m.entries
+                        .iter()
+                        .map(|e| (e.key.clone(), e.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(entries("@ok"), [(vec![Value::Int(1)], Aggregate::Count(3))]);
+        // Every start was deleted, so the map is empty and not printed.
+        assert_eq!(entries("@start"), []);
+        assert_eq!(
+            entries("@last"),
+            [(vec![], Aggregate::Value(Value::Uint(tid)))]
+        );
+        assert_eq!(
+            entries("@calls"),
+            [(vec![Value::Uint(tid)], Aggregate::Value(Value::Int(3)))]
+        );
     }
 
     // Needs root. The identity builtins match what this process knows about

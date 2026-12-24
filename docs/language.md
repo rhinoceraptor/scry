@@ -239,10 +239,11 @@ tracepoint:sched:sched_switch {
 
 ## Maps
 
-Maps aggregate in the kernel, per CPU, and are merged when they are read.
 `@name[key, ...]` names an entry, `@name` a map with no key, and `@` the
-anonymous map. A map can only be assigned an aggregate so far, and its value
-can't be read back in an expression.
+anonymous map. A map holds either aggregates or assigned values.
+
+Aggregates are kept in the kernel, per CPU, and merged when the map is
+read. Probes can't read them back.
 
 | Aggregate | Keeps |
 |---|---|
@@ -257,6 +258,28 @@ Maps hold 4096 keys unless `--map-entries` says otherwise; a full map counts
 the updates it refused and prints the count with its results.
 
 Every map with entries is printed when the run ends, largest values last.
+
+### Assigned values
+
+Any other value assigned to a map is kept as it is, shared by all CPUs, so
+a later probe can read it back. `@name[key]` in an expression is the value
+last assigned for the key, or 0 if there is none. This is how a script
+measures the time between two probes:
+
+```
+tracepoint:syscalls:sys_enter_read { @start[tid] = nsecs; }
+
+tracepoint:syscalls:sys_exit_read /@start[tid] != 0/ {
+    @us[comm] = hist((nsecs - @start[tid]) / 1000);
+    delete(@start[tid]);
+}
+```
+
+Delete entries once they are used, or the map fills up with threads that
+never came back. Maps hold only integers so far. Reading and assigning
+aren't one step, so `@n[k] = @n[k] + 1` on two CPUs at once can lose an
+update; `count()` never does. A map's key can't read another map, and
+`BEGIN`, `END` and `interval` blocks can't read or assign maps yet.
 
 ## Actions
 

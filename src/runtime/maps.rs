@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use aya::Pod;
-use aya::maps::{Map, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues};
+use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues};
 
 use crate::codegen::lower::{CompiledMap, KeyLayout, MAX_KEY_SIZE, value_size};
 use std::collections::BTreeMap;
@@ -60,7 +60,14 @@ pub fn read_map(
     map: &Map,
     stacks: Option<StackNamer>,
 ) -> Result<Vec<MapEntry>> {
-    let raw = if compiled.is_array() {
+    let raw = if compiled.is_shared() {
+        if compiled.is_array() {
+            let array: Array<&MapData, u64> = map.try_into()?;
+            vec![(Vec::new(), vec![[array.get(&0, 0)?, 0]])]
+        } else {
+            dispatch!(compiled, read_shared_hash, map)?
+        }
+    } else if compiled.is_array() {
         if value_size(compiled.info.value) == 16 {
             read_array::<[u64; 2]>(map)?
         } else {
@@ -88,7 +95,38 @@ pub fn read_keys(compiled: &CompiledMap, map: &Map) -> Result<Vec<Vec<u8>>> {
     if compiled.is_array() {
         return Ok(Vec::new());
     }
+    if compiled.is_shared() {
+        return dispatch!(compiled, shared_hash_keys, map);
+    }
     dispatch!(compiled, hash_keys, map)
+}
+
+fn shared_hash_keys<const N: usize, V: Slot>(map: &Map) -> Result<Vec<Vec<u8>>> {
+    let hash: HashMap<&MapData, [u8; N], V> = map.try_into()?;
+    Ok(hash
+        .keys()
+        .map(|k| k.map(|k| k.to_vec()))
+        .collect::<Result<_, _>>()?)
+}
+
+fn read_shared_hash<const N: usize, V: Slot>(map: &Map) -> Result<Raw> {
+    let hash: HashMap<&MapData, [u8; N], V> = map.try_into()?;
+    hash.iter()
+        .map(|entry| {
+            let (key, value) = entry?;
+            Ok((key.to_vec(), vec![value.words()]))
+        })
+        .collect()
+}
+
+fn clear_shared_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
+    let mut hash: HashMap<&mut MapData, [u8; N], V> = map.try_into()?;
+    let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
+    for key in keys {
+        // A probe may have deleted it since.
+        let _ = hash.remove(&key);
+    }
+    Ok(())
 }
 
 fn hash_keys<const N: usize, V: Slot>(map: &Map) -> Result<Vec<Vec<u8>>> {
@@ -102,6 +140,14 @@ fn hash_keys<const N: usize, V: Slot>(map: &Map) -> Result<Vec<Vec<u8>>> {
 /// Removes every entry of a map. A map with no key is a one-entry array,
 /// which is zeroed instead.
 pub fn clear_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
+    if compiled.is_shared() {
+        if compiled.is_array() {
+            let mut array: Array<&mut MapData, u64> = map.try_into()?;
+            array.set(0, &0, 0)?;
+            return Ok(());
+        }
+        return dispatch!(compiled, clear_shared_hash, map);
+    }
     if compiled.is_array() {
         if value_size(compiled.info.value) == 16 {
             zero_array::<[u64; 2]>(map, 0, cpus)
@@ -203,6 +249,8 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
     Some(match value {
         MapValue::Hist { .. } => unreachable!("histograms are merged by merge_hist"),
         MapValue::Count => Aggregate::Count(cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]))),
+        // One shared value, read as if from one CPU.
+        MapValue::Value { signed } => Aggregate::Value(int(cpus[0][0], signed)),
         MapValue::Sum { signed } => Aggregate::Sum(int(total(0), signed)),
         MapValue::Min { signed } | MapValue::Max { signed } => {
             let set = cpus.iter().filter(|v| v[1] != 0).map(|v| v[0]);
