@@ -70,17 +70,22 @@ pub enum MapValue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
-    /// A 64-bit integer. Everything is unsigned for now.
-    Int,
+    /// A 64-bit integer. Its signedness decides how it compares, divides,
+    /// shifts right and prints.
+    Int { signed: bool },
     /// A NUL-padded string of exactly `len` bytes, such as `comm`.
     Str { len: usize },
 }
 
 impl Type {
-    /// A short name for listings, such as `int` or `string[16]`.
+    pub const I64: Type = Type::Int { signed: true };
+    pub const U64: Type = Type::Int { signed: false };
+
+    /// A short name for listings, such as `int`, `uint` or `string[16]`.
     pub fn name(self) -> String {
         match self {
-            Type::Int => "int".to_string(),
+            Type::Int { signed: true } => "int".to_string(),
+            Type::Int { signed: false } => "uint".to_string(),
             Type::Str { len } => format!("string[{len}]"),
         }
     }
@@ -88,8 +93,28 @@ impl Type {
     /// A description for error messages, such as "an integer".
     pub fn describe(self) -> String {
         match self {
-            Type::Int => "an integer".to_string(),
+            Type::Int { .. } => "an integer".to_string(),
             Type::Str { len } => format!("a string of up to {len} bytes"),
+        }
+    }
+
+    pub fn is_int(self) -> bool {
+        matches!(self, Type::Int { .. })
+    }
+
+    pub fn is_signed(self) -> bool {
+        self == Type::I64
+    }
+
+    // The type that can hold values of both `self` and `other`, if any.
+    // Integers of different signedness give a signed integer.
+    fn unify(self, other: Type) -> Option<Type> {
+        match (self, other) {
+            (Type::Int { signed: a }, Type::Int { signed: b }) => {
+                Some(Type::Int { signed: a || b })
+            }
+            (a, b) if a == b => Some(a),
+            _ => None,
         }
     }
 }
@@ -141,8 +166,8 @@ pub enum Builtin {
 pub const COMM_LEN: usize = 16;
 
 const BUILTINS: [(&str, Builtin, Type); 3] = [
-    ("pid", Builtin::Pid, Type::Int),
-    ("tid", Builtin::Tid, Type::Int),
+    ("pid", Builtin::Pid, Type::U64),
+    ("tid", Builtin::Tid, Type::U64),
     ("comm", Builtin::Comm, Type::Str { len: COMM_LEN }),
 ];
 
@@ -370,7 +395,8 @@ impl Checker<'_> {
     }
 
     // Finds the map called `name`, or adds it. A map's key types are fixed by
-    // its first use, and every later use must match.
+    // its first use, and every later use must match, except that an integer
+    // part becomes signed if any use of it is signed.
     fn map(
         &mut self,
         name: &Option<String>,
@@ -380,7 +406,17 @@ impl Checker<'_> {
         let key: Vec<Type> = keys.iter().map(|k| k.ty).collect();
         if let Some(index) = self.maps.iter().position(|m| &m.name == name) {
             let existing = &self.maps[index];
-            if existing.key != key {
+            let unified: Option<Vec<Type>> = (existing.key.len() == key.len())
+                .then(|| {
+                    existing
+                        .key
+                        .iter()
+                        .zip(&key)
+                        .map(|(a, b)| a.unify(*b))
+                        .collect()
+                })
+                .flatten();
+            let Some(unified) = unified else {
                 let (line, _) = self.source.line_col(existing.span.start);
                 return Err(Diagnostic::new(
                     Code::MapKeyMismatch,
@@ -395,7 +431,8 @@ impl Checker<'_> {
                     describe_key(&key),
                     describe_key(&existing.key),
                 )));
-            }
+            };
+            self.maps[index].key = unified;
             return Ok(MapId(index));
         }
         self.maps.push(MapInfo {
@@ -409,7 +446,7 @@ impl Checker<'_> {
 
     fn int_expr(&mut self, expr: &ast::Expr, what: &str) -> Result<TypedExpr, Diagnostic> {
         let typed = self.expr(expr)?;
-        if typed.ty != Type::Int {
+        if !typed.ty.is_int() {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
                 typed.span,
@@ -424,7 +461,13 @@ impl Checker<'_> {
 
     fn expr(&mut self, expr: &ast::Expr) -> Result<TypedExpr, Diagnostic> {
         let (kind, ty) = match &expr.kind {
-            ExprKind::Int(value) => (TypedExprKind::Int(*value), Type::Int),
+            // Literals are signed, unless they only fit unsigned.
+            ExprKind::Int(value) => (
+                TypedExprKind::Int(*value),
+                Type::Int {
+                    signed: *value <= i64::MAX as u64,
+                },
+            ),
             ExprKind::Ident(name) => {
                 let Some(&(_, builtin, ty)) = BUILTINS.iter().find(|(n, ..)| n == name) else {
                     if LATER_BUILTINS.contains(&name.as_str()) {
@@ -444,25 +487,32 @@ impl Checker<'_> {
             }
             ExprKind::Unary { op, operand } => {
                 let operand = self.int_expr(operand, "the operand")?;
+                // Negating makes a value signed, so `-pid` is negative. `!`
+                // gives 0 or 1, and `~` keeps the operand's signedness.
+                let ty = match op {
+                    UnaryOp::Neg | UnaryOp::Not => Type::I64,
+                    UnaryOp::BitNot => operand.ty,
+                };
                 (
                     TypedExprKind::Unary {
                         op: *op,
                         operand: Box::new(operand),
                     },
-                    Type::Int,
+                    ty,
                 )
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let what = format!("each side of `{}`", op.as_str());
                 let lhs = self.int_expr(lhs, &what)?;
                 let rhs = self.int_expr(rhs, &what)?;
+                let ty = binary_type(*op, lhs.ty, rhs.ty);
                 (
                     TypedExprKind::Binary {
                         op: *op,
                         lhs: Box::new(lhs),
                         rhs: Box::new(rhs),
                     },
-                    Type::Int,
+                    ty,
                 )
             }
             ExprKind::Call { name, .. } if name == "count" => {
@@ -511,6 +561,29 @@ impl Checker<'_> {
             ty,
             span: expr.span,
         })
+    }
+}
+
+/// Whether a binary operation on integers is signed: the operation compares,
+/// divides or shifts as signed if this is true for its operands.
+pub fn operation_is_signed(op: BinaryOp, lhs: Type, rhs: Type) -> bool {
+    match op {
+        // A shift's signedness comes from the value being shifted.
+        BinaryOp::Shl | BinaryOp::Shr => lhs.is_signed(),
+        _ => lhs.is_signed() || rhs.is_signed(),
+    }
+}
+
+// The type of a binary operation's result. Comparisons and `&&`/`||` give 0
+// or 1, typed as signed like any small literal. Everything else takes the
+// operation's signedness.
+fn binary_type(op: BinaryOp, lhs: Type, rhs: Type) -> Type {
+    use BinaryOp::*;
+    match op {
+        Eq | Ne | Lt | Le | Gt | Ge | And | Or => Type::I64,
+        _ => Type::Int {
+            signed: operation_is_signed(op, lhs, rhs),
+        },
     }
 }
 
@@ -736,6 +809,53 @@ mod tests {
             err.message,
             "each side of `==` must be an integer, but this is a string of up to 16 bytes"
         );
+    }
+
+    // The type of the predicate, which is a lone expression.
+    fn predicate_type(predicate: &str) -> Type {
+        let script = check_ok(&format!("{SYS_ENTER} /{predicate}/ {{ }}"));
+        script.blocks[0].predicate.as_ref().unwrap().ty
+    }
+
+    #[test]
+    fn tracks_signedness() {
+        for (expr, ty) in [
+            ("1", Type::I64),
+            ("9223372036854775807", Type::I64),
+            ("9223372036854775808", Type::U64),
+            ("pid", Type::U64),
+            ("pid + tid", Type::U64),
+            // Signed wins when the sides differ.
+            ("pid + 1", Type::I64),
+            ("pid / -2", Type::I64),
+            ("-pid", Type::I64),
+            ("~pid", Type::U64),
+            ("~1", Type::I64),
+            // Shifts follow the left side.
+            ("pid >> 1", Type::U64),
+            ("1 << pid", Type::I64),
+            // Comparisons and logic give 0 or 1.
+            ("pid < tid", Type::I64),
+            ("!pid", Type::I64),
+            ("pid && tid", Type::I64),
+        ] {
+            assert_eq!(predicate_type(expr), ty, "{expr}");
+        }
+        assert!(operation_is_signed(BinaryOp::Lt, Type::U64, Type::I64));
+        assert!(!operation_is_signed(BinaryOp::Lt, Type::U64, Type::U64));
+        assert!(!operation_is_signed(BinaryOp::Shr, Type::U64, Type::I64));
+    }
+
+    #[test]
+    fn map_keys_become_signed_if_any_use_is() {
+        let script = check_ok(&format!(
+            "{SYS_ENTER} {{ @[pid, comm] = count(); @[-1, comm] = count(); }}"
+        ));
+        assert_eq!(script.maps[0].key, [Type::I64, Type::Str { len: COMM_LEN }]);
+        let err = check_err(&format!(
+            "{SYS_ENTER} {{ @[pid] = count(); @[comm] = count(); }}"
+        ));
+        assert_eq!(err.code, Code::MapKeyMismatch);
     }
 
     #[test]

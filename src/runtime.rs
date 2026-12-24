@@ -296,10 +296,14 @@ fn decode_key(layout: &KeyLayout, bytes: &[u8]) -> Vec<Value> {
         .map(|&(ty, offset)| {
             let offset = offset as usize;
             match ty {
-                Type::Int => {
+                Type::Int { signed } => {
                     let mut int = [0; 8];
                     int.copy_from_slice(&bytes[offset..offset + 8]);
-                    Value::Int(u64::from_le_bytes(int))
+                    if signed {
+                        Value::Int(i64::from_le_bytes(int))
+                    } else {
+                        Value::Uint(u64::from_le_bytes(int))
+                    }
                 }
                 Type::Str { len } => {
                     let field = &bytes[offset..offset + len];
@@ -347,13 +351,18 @@ mod tests {
 
     #[test]
     fn decodes_keys() {
-        let layout = KeyLayout::new(&[Type::Int, Type::Str { len: 16 }]);
-        let mut bytes = vec![0; 24];
-        bytes[..8].copy_from_slice(&42u64.to_le_bytes());
+        let layout = KeyLayout::new(&[Type::U64, Type::Str { len: 16 }, Type::I64]);
+        let mut bytes = vec![0; 32];
+        bytes[..8].copy_from_slice(&u64::MAX.to_le_bytes());
         bytes[8..12].copy_from_slice(b"bash");
+        bytes[24..].copy_from_slice(&(-2i64).to_le_bytes());
         assert_eq!(
             decode_key(&layout, &bytes),
-            [Value::Int(42), Value::Str(b"bash".to_vec())]
+            [
+                Value::Uint(u64::MAX),
+                Value::Str(b"bash".to_vec()),
+                Value::Int(-2)
+            ]
         );
         bytes[8..24].copy_from_slice(b"sixteen-byte-nam");
         assert_eq!(
@@ -568,6 +577,73 @@ mod tests {
             assert!(total > 0, "{} counted nothing", snapshot.name);
             assert_eq!(snapshot.failed_updates, 0, "{}", snapshot.name);
         }
+    }
+
+    // Needs root. Computes integer expressions in the kernel, as map keys, and
+    // compares them with the same arithmetic in Rust. This covers signed
+    // comparisons, shifts and the emulated signed division.
+    #[test]
+    #[ignore]
+    fn computes_integers_in_the_kernel() {
+        let pid = std::process::id();
+        let all_ones = "~(pid ^ pid)"; // u64::MAX, typed unsigned
+        let cases: Vec<(String, Value)> = [
+            ("-7 / 2", Value::Int(-3)),
+            ("-7 % 2", Value::Int(-1)),
+            ("7 / -2", Value::Int(-3)),
+            ("7 % -2", Value::Int(1)),
+            ("-7 / -2", Value::Int(3)),
+            ("-7 % -2", Value::Int(-1)),
+            ("-7 / 0", Value::Int(0)),
+            ("-7 % 0", Value::Int(-7)),
+            ("(-9223372036854775807 - 1) / -1", Value::Int(i64::MIN)),
+            ("-8 >> 1", Value::Int(-4)),
+            ("-1 < 1", Value::Int(1)),
+            ("-1 >= 0", Value::Int(0)),
+            ("pid > -1", Value::Int(1)),
+            ("-pid", Value::Int(-i64::from(pid))),
+            (&format!("{all_ones} > pid"), Value::Int(1)),
+            (&format!("{all_ones} >> 63"), Value::Uint(1)),
+            (
+                &format!("{all_ones} / pid"),
+                Value::Uint(u64::MAX / u64::from(pid)),
+            ),
+            (
+                &format!("{all_ones} % pid"),
+                Value::Uint(u64::MAX % u64::from(pid)),
+            ),
+            (&format!("{all_ones} / 2"), Value::Int(0)), // signed wins: -1 / 2
+            ("18446744073709551615", Value::Uint(u64::MAX)),
+        ]
+        .into_iter()
+        .map(|(expr, value)| (expr.to_string(), value))
+        .collect();
+        // Keys hold at most 16 integers, so spread the cases over maps.
+        let statements: Vec<String> = cases
+            .chunks(16)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let keys: Vec<&str> = chunk.iter().map(|(e, _)| e.as_str()).collect();
+                format!("@m{i}[{}] = count();", keys.join(", "))
+            })
+            .collect();
+        let script = format!(
+            "tracepoint:raw_syscalls:sys_enter /pid == {pid}/ {{ {} }}",
+            statements.join(" ")
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let messages = run_briefly(&compiled);
+        let mut got = Vec::new();
+        for snapshot in snapshots(&messages) {
+            let [entry] = &snapshot.entries[..] else {
+                panic!("{} should have one entry: {snapshot:?}", snapshot.name);
+            };
+            got.extend(entry.key.iter().cloned());
+        }
+        for ((expr, expected), got) in cases.iter().zip(&got) {
+            assert_eq!(got, expected, "{expr}");
+        }
+        assert_eq!(got.len(), cases.len());
     }
 
     // Needs root. A one-entry map fills at once, and the rest of the events

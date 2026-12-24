@@ -95,9 +95,12 @@ pub enum AluOp {
     Mod,
     Xor,
     Mov,
+    /// Arithmetic (sign-extending) right shift
+    Arsh,
 }
 
-/// Conditional jump comparisons. The ordered ones compare unsigned.
+/// Conditional jump comparisons. `Gt` to `Le` compare unsigned, and `Sgt` to
+/// `Sle` signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JmpOp {
     Eq,
@@ -106,6 +109,10 @@ pub enum JmpOp {
     Ge,
     Lt,
     Le,
+    Sgt,
+    Sge,
+    Slt,
+    Sle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +199,7 @@ const BPF_NEG: u8 = 0x80;
 const BPF_MOD: u8 = 0x90;
 const BPF_XOR: u8 = 0xa0;
 const BPF_MOV: u8 = 0xb0;
+const BPF_ARSH: u8 = 0xc0;
 
 // BPF control flow instruction codes
 const BPF_JA: u8 = 0x00;
@@ -203,6 +211,10 @@ const BPF_CALL: u8 = 0x80;
 const BPF_EXIT: u8 = 0x90;
 const BPF_JLT: u8 = 0xa0;
 const BPF_JLE: u8 = 0xb0;
+const BPF_JSGT: u8 = 0x60;
+const BPF_JSGE: u8 = 0x70;
+const BPF_JSLT: u8 = 0xc0;
+const BPF_JSLE: u8 = 0xd0;
 
 // BPF instruction mode modifiers:
 /// 64 bit immediate
@@ -256,6 +268,7 @@ impl AluOp {
             AluOp::Mod => BPF_MOD,
             AluOp::Xor => BPF_XOR,
             AluOp::Mov => BPF_MOV,
+            AluOp::Arsh => BPF_ARSH,
         }
     }
 
@@ -272,6 +285,7 @@ impl AluOp {
             AluOp::Mod => "%=",
             AluOp::Xor => "^=",
             AluOp::Mov => "=",
+            AluOp::Arsh => "s>>=",
         }
     }
 }
@@ -285,6 +299,10 @@ impl JmpOp {
             JmpOp::Ge => BPF_JGE,
             JmpOp::Lt => BPF_JLT,
             JmpOp::Le => BPF_JLE,
+            JmpOp::Sgt => BPF_JSGT,
+            JmpOp::Sge => BPF_JSGE,
+            JmpOp::Slt => BPF_JSLT,
+            JmpOp::Sle => BPF_JSLE,
         }
     }
 
@@ -296,6 +314,10 @@ impl JmpOp {
             JmpOp::Ge => ">=",
             JmpOp::Lt => "<",
             JmpOp::Le => "<=",
+            JmpOp::Sgt => "s>",
+            JmpOp::Sge => "s>=",
+            JmpOp::Slt => "s<",
+            JmpOp::Sle => "s<=",
         }
     }
 }
@@ -604,6 +626,7 @@ mod tests {
             (AluOp::Mod, 0x97),
             (AluOp::Xor, 0xa7),
             (AluOp::Mov, 0xb7),
+            (AluOp::Arsh, 0xc7),
         ] {
             assert_eq!(encoded(alu(op, Operand::Imm(7)))[0], imm_code, "{op:?}");
             assert_eq!(
@@ -656,6 +679,10 @@ mod tests {
             (JmpOp::Ne, 0x55),
             (JmpOp::Lt, 0xa5),
             (JmpOp::Le, 0xb5),
+            (JmpOp::Sgt, 0x65),
+            (JmpOp::Sge, 0x75),
+            (JmpOp::Slt, 0xc5),
+            (JmpOp::Sle, 0xd5),
         ] {
             assert_eq!(encoded(jmp(op, Operand::Imm(0)))[0], imm_code, "{op:?}");
             assert_eq!(

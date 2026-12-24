@@ -68,7 +68,8 @@ pub struct MapEntry {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Value {
-    Int(u64),
+    Int(i64),
+    Uint(u64),
     /// The bytes before the first NUL.
     Str(Vec<u8>),
 }

@@ -274,6 +274,7 @@ fn json_limits(limits: &Limits) -> Json {
 fn json_value(value: &Value) -> Json {
     match value {
         Value::Int(n) => json!(n),
+        Value::Uint(n) => json!(n),
         Value::Str(bytes) => json!(String::from_utf8_lossy(bytes)),
     }
 }
@@ -296,6 +297,7 @@ fn entry_name(map: &str, entry: &MapEntry) -> String {
         .iter()
         .map(|value| match value {
             Value::Int(n) => n.to_string(),
+            Value::Uint(n) => n.to_string(),
             Value::Str(bytes) => escape(bytes),
         })
         .collect();
@@ -474,7 +476,7 @@ mod tests {
     #[test]
     fn caps_printed_entries_at_the_largest() {
         let entries = (0..MAX_PRINTED_ENTRIES as u64 + 5)
-            .map(|n| (vec![Value::Int(n)], n))
+            .map(|n| (vec![Value::Uint(n)], n))
             .collect();
         let (out, _) = render(Format::Human, &[snapshot(entries, 0)]);
         let lines: Vec<_> = out.lines().collect();

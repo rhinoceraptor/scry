@@ -20,6 +20,7 @@ use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
     self, Builtin, MapInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
+    operation_is_signed,
 };
 
 /// How many entries each keyed map holds unless the user says otherwise. Hash
@@ -79,7 +80,7 @@ impl KeyLayout {
         for &ty in key {
             fields.push((ty, size));
             size += match ty {
-                Type::Int => 8,
+                Type::Int { .. } => 8,
                 Type::Str { len } => (len as u32).next_multiple_of(8),
             };
         }
@@ -258,7 +259,7 @@ impl Lower<'_> {
         for (key, &(ty, off)) in keys.iter().zip(&map.key.fields) {
             let off = off as i16;
             match ty {
-                Type::Int => {
+                Type::Int { .. } => {
                     self.expr(key)?;
                     self.b.set_span(span);
                     self.store_u64(Reg::R7, off, Reg::R0);
@@ -402,25 +403,35 @@ impl Lower<'_> {
         });
         self.temps -= 1;
 
+        let signed = operation_is_signed(op, lhs.ty, rhs.ty);
         let alu = match op {
             BinaryOp::Add => AluOp::Add,
             BinaryOp::Sub => AluOp::Sub,
             BinaryOp::Mul => AluOp::Mul,
+            BinaryOp::Div | BinaryOp::Mod if signed => {
+                self.signed_divide(op);
+                return Ok(());
+            }
             BinaryOp::Div => AluOp::Div,
             BinaryOp::Mod => AluOp::Mod,
             BinaryOp::Shl => AluOp::Lsh,
+            BinaryOp::Shr if signed => AluOp::Arsh,
             BinaryOp::Shr => AluOp::Rsh,
             BinaryOp::BitAnd => AluOp::And,
             BinaryOp::BitOr => AluOp::Or,
             BinaryOp::BitXor => AluOp::Xor,
             comparison => {
-                let jmp = match comparison {
-                    BinaryOp::Eq => JmpOp::Eq,
-                    BinaryOp::Ne => JmpOp::Ne,
-                    BinaryOp::Lt => JmpOp::Lt,
-                    BinaryOp::Le => JmpOp::Le,
-                    BinaryOp::Gt => JmpOp::Gt,
-                    BinaryOp::Ge => JmpOp::Ge,
+                let jmp = match (comparison, signed) {
+                    (BinaryOp::Eq, _) => JmpOp::Eq,
+                    (BinaryOp::Ne, _) => JmpOp::Ne,
+                    (BinaryOp::Lt, false) => JmpOp::Lt,
+                    (BinaryOp::Le, false) => JmpOp::Le,
+                    (BinaryOp::Gt, false) => JmpOp::Gt,
+                    (BinaryOp::Ge, false) => JmpOp::Ge,
+                    (BinaryOp::Lt, true) => JmpOp::Slt,
+                    (BinaryOp::Le, true) => JmpOp::Sle,
+                    (BinaryOp::Gt, true) => JmpOp::Sgt,
+                    (BinaryOp::Ge, true) => JmpOp::Sge,
                     _ => unreachable!("{comparison:?} handled above"),
                 };
                 self.mov(Reg::R2, Operand::Reg(Reg::R0));
@@ -431,6 +442,38 @@ impl Lower<'_> {
         self.alu(alu, Reg::R1, Operand::Reg(Reg::R0));
         self.mov(Reg::R0, Operand::Reg(Reg::R1));
         Ok(())
+    }
+
+    // Sets r0 to r1 / r0 or r1 % r0, signed, rounding toward zero as in C.
+    // eBPF only gained signed division in kernel 6.6, so this divides the
+    // magnitudes and fixes the sign. Dividing by zero gives 0, and `%` by zero
+    // gives the dividend, matching eBPF's unsigned rules. `i64::MIN / -1`
+    // wraps to `i64::MIN`.
+    fn signed_divide(&mut self, op: BinaryOp) {
+        // r2 records whether to negate the result. The quotient's sign
+        // depends on both sides, the remainder's on the dividend only.
+        let is_div = op == BinaryOp::Div;
+        self.mov(Reg::R2, Operand::Imm(0));
+        self.make_positive(Reg::R1, true);
+        self.make_positive(Reg::R0, is_div);
+        let alu = if is_div { AluOp::Div } else { AluOp::Mod };
+        self.alu(alu, Reg::R1, Operand::Reg(Reg::R0));
+        let done = self.b.label();
+        self.b.jump_if(JmpOp::Eq, Reg::R2, Operand::Imm(0), done);
+        self.b.emit(Insn::Neg64 { dst: Reg::R1 });
+        self.b.bind(done);
+        self.mov(Reg::R0, Operand::Reg(Reg::R1));
+    }
+
+    // Negates `reg` if it is negative, and then flips r2 if `flip` is set.
+    fn make_positive(&mut self, reg: Reg, flip: bool) {
+        let positive = self.b.label();
+        self.b.jump_if(JmpOp::Sge, reg, Operand::Imm(0), positive);
+        self.b.emit(Insn::Neg64 { dst: reg });
+        if flip {
+            self.alu(AluOp::Xor, Reg::R2, Operand::Imm(1));
+        }
+        self.b.bind(positive);
     }
 
     // Sets r0 to 1 if `dst op src`, otherwise 0.
@@ -641,7 +684,7 @@ mod tests {
         );
         assert_eq!(
             compiled.maps[1].key.fields,
-            [(Type::Int, 0), (Type::Str { len: 16 }, 8), (Type::Int, 24)]
+            [(Type::U64, 0), (Type::Str { len: 16 }, 8), (Type::U64, 24)]
         );
         assert_eq!(compiled.errors, MapId(3));
     }
@@ -700,6 +743,59 @@ mod tests {
         let text = listing(&compiled.object.programs[0]);
         assert_eq!(text.matches("call bpf_get_current_pid_tgid").count(), 2);
         assert!(text.contains("if r0 == 0 goto"), "{text}");
+    }
+
+    #[test]
+    fn compares_and_shifts_by_signedness() {
+        let unsigned = listing(
+            &compile_ok("tracepoint:a:b /pid < tid && pid >> 1/ { }")
+                .object
+                .programs[0],
+        );
+        assert!(unsigned.contains("if r1 < r2 goto"), "{unsigned}");
+        assert!(unsigned.contains("r1 >>= r0"), "{unsigned}");
+        let signed = listing(
+            &compile_ok("tracepoint:a:b /pid < -1 && -pid >> 1/ { }")
+                .object
+                .programs[0],
+        );
+        assert!(signed.contains("if r1 s< r2 goto"), "{signed}");
+        assert!(signed.contains("r1 s>>= r0"), "{signed}");
+    }
+
+    #[test]
+    fn emulates_signed_division() {
+        let program = &compile_ok("tracepoint:a:b /pid / -2/ { }").object.programs[0];
+        let text = listing(program);
+        // r1 = pid, r0 = -2 at this point.
+        let division = text
+            .lines()
+            .skip_while(|line| !line.contains("r1 = *(u64 *)(r10 - 24)"))
+            .skip(1)
+            .take(11)
+            .map(|line| line.split_once(": ").unwrap().1)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            division,
+            [
+                "r2 = 0",
+                "if r1 s>= 0 goto +2",
+                "r1 = -r1",
+                "r2 ^= 1",
+                "if r0 s>= 0 goto +2",
+                "r0 = -r0",
+                "r2 ^= 1",
+                "r1 /= r0",
+                "if r2 == 0 goto +1",
+                "r1 = -r1",
+                "r0 = r1",
+            ],
+            "{text}"
+        );
+        // The remainder's sign follows the dividend only.
+        let text = listing(&compile_ok("tracepoint:a:b /pid % -2/ { }").object.programs[0]);
+        assert_eq!(text.matches("r2 ^= 1").count(), 1, "{text}");
+        assert!(text.contains("r1 %= r0"), "{text}");
     }
 
     #[test]
