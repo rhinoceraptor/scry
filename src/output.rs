@@ -238,7 +238,8 @@ impl<'a> Output<'a> {
         };
         writeln!(
             self.out,
-            "limits: {time}, {} printf and print events, {} entries per map, {} of map memory",
+            "limits: {time}, {} probes, {} printf and print events, {} entries per map, {} of map memory",
+            limits.max_probes,
             limits.max_events,
             limits.map_entries,
             format_bytes(limits.max_map_memory),
@@ -546,6 +547,7 @@ fn json_limits(limits: &Limits) -> Json {
         "map_entries": limits.map_entries,
         "max_map_memory": limits.max_map_memory,
         "max_events": limits.max_events,
+        "max_probes": limits.max_probes,
     })
 }
 
@@ -678,6 +680,7 @@ mod tests {
             map_entries: 4096,
             max_map_memory: 64 << 20,
             max_events: 10_000,
+            max_probes: 100,
         }
     }
 
@@ -977,7 +980,7 @@ mod tests {
                 "probes": ["tracepoint:raw_syscalls:sys_enter"],
                 "maps": [{"name": "@", "key_types": ["string[16]"], "value": "count()"}],
                 "formats": ["%s: %d\n"],
-                "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864, "max_events": 10000},
+                "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864, "max_events": 10000, "max_probes": 100},
                 "estimated_map_memory": 2048,
                 "excluded": [{ "pid": 42, "name": "creeprs" }],
             })

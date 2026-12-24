@@ -5,6 +5,7 @@
 //! for later get an "isn't supported yet" error rather than "unknown", so a
 //! user can tell a typo from a missing feature.
 
+pub mod pattern;
 pub mod target;
 pub mod tracepoint;
 
@@ -15,6 +16,7 @@ use crate::protocol::Value;
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::{Source, Span};
+use pattern::Pattern;
 use target::{Lookup, Target, is_tracefs_name};
 use tracepoint::{Field, FieldKind, parse_format};
 
@@ -344,6 +346,35 @@ pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
 const LATER_PROBES: [&str; 4] = ["kprobe", "kretprobe", "fentry", "fexit"];
 
+/// Refuses a script that attaches to more than `max` probes, pointing at
+/// the probe in the script that matched the most.
+pub fn check_probe_limit(script: &TypedScript, max: u32) -> Result<(), Diagnostic> {
+    let spans: Vec<Span> = script
+        .blocks
+        .iter()
+        .flat_map(|b| &b.attach)
+        .map(|AttachPoint::Tracepoint { span, .. }| *span)
+        .collect();
+    if spans.len() <= max as usize {
+        return Ok(());
+    }
+    let count = |span: &Span| spans.iter().filter(|s| *s == span).count();
+    let widest = spans
+        .iter()
+        .max_by_key(|s| count(s))
+        .expect("over the limit");
+    Err(Diagnostic::new(
+        Code::TooManyProbes,
+        *widest,
+        format!(
+            "the script attaches to {} probes, over the limit of {max}; this matches {}",
+            spans.len(),
+            count(widest)
+        ),
+    )
+    .with_note("narrow the wildcard, or raise the limit with --max-probes"))
+}
+
 /// The result of a successful check: the typed script, plus any warnings to
 /// show the user.
 #[derive(Debug)]
@@ -506,11 +537,11 @@ impl Checker<'_> {
             }
             Vec::new()
         } else {
-            block
-                .probes
-                .iter()
-                .map(|probe| self.probe(probe))
-                .collect::<Result<_, _>>()?
+            let mut attach = Vec::new();
+            for probe in &block.probes {
+                self.probe(probe, &mut attach)?;
+            }
+            attach
         };
         let predicate = match &block.predicate {
             Some(expr) => Some(self.int_expr(expr, "a predicate")?),
@@ -545,7 +576,14 @@ impl Checker<'_> {
         })
     }
 
-    fn probe(&mut self, probe: &ast::Probe) -> Result<AttachPoint, Diagnostic> {
+    // Adds the tracepoints `probe` names to `attach`: one, or every match of
+    // a wildcard. A tracepoint already there isn't added again, since it
+    // would count every event twice.
+    fn probe(
+        &mut self,
+        probe: &ast::Probe,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
         // Probe text is limited to ASCII letters, digits and a few symbols by
         // the lexer, so it's safe to quote in messages.
         let spec = probe.parts.join(":");
@@ -578,14 +616,34 @@ impl Checker<'_> {
             )
             .with_note("a tracepoint looks like tracepoint:CATEGORY:NAME"));
         };
-        for part in [category, name] {
-            if part.contains(['*', '?']) {
-                return Err(Diagnostic::new(
-                    Code::UnsupportedProbe,
+        if category.contains(['*', '?']) || name.contains(['*', '?']) {
+            let all = self.target.tracepoints().map_err(|reason| {
+                Diagnostic::new(
+                    Code::ProbeUnverified,
                     probe.span,
-                    "wildcards in probes aren't supported yet",
-                ));
+                    format!("can't list the tracepoints to match `{spec}`: {reason}"),
+                )
+            })?;
+            let pattern = Pattern::new(&format!("{category}:{name}"));
+            let matches: Vec<_> = all
+                .into_iter()
+                .filter(|(c, n)| pattern.matches(c, n))
+                .collect();
+            if matches.is_empty() {
+                return Err(Diagnostic::new(
+                    Code::ProbeNotFound,
+                    probe.span,
+                    format!("no tracepoint on this host matches `{spec}`"),
+                )
+                .with_note("`creeprs probes` lists them"));
             }
+            for (category, name) in matches {
+                let lookup = self.target.tracepoint(&category, &name);
+                self.tracepoint(&category, &name, lookup, probe.span, attach);
+            }
+            return Ok(());
+        }
+        for part in [category, name] {
             if !is_tracefs_name(part) {
                 return Err(Diagnostic::new(
                     Code::InvalidProbe,
@@ -596,34 +654,63 @@ impl Checker<'_> {
             }
         }
 
-        let fields = match self.target.tracepoint(category, name) {
+        let lookup = self.target.tracepoint(category, name);
+        if lookup == Lookup::Missing {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("tracepoint `{category}:{name}` doesn't exist on this host"),
+            ));
+        }
+        self.tracepoint(category, name, lookup, probe.span, attach);
+        Ok(())
+    }
+
+    // Adds one tracepoint, with what looking it up found, and its arguments
+    // for `args`.
+    fn tracepoint(
+        &mut self,
+        category: &str,
+        name: &str,
+        lookup: Lookup,
+        span: Span,
+        attach: &mut Vec<AttachPoint>,
+    ) {
+        let duplicate = attach.iter().any(|a| {
+            let AttachPoint::Tracepoint {
+                category: c,
+                name: n,
+                ..
+            } = a;
+            (c.as_str(), n.as_str()) == (category, name)
+        });
+        if duplicate {
+            return;
+        }
+        let fields = match lookup {
             Lookup::Found(format) => Ok(parse_format(&format, category)),
-            Lookup::Missing => {
-                return Err(Diagnostic::new(
-                    Code::ProbeNotFound,
-                    probe.span,
-                    format!("tracepoint `{category}:{name}` doesn't exist on this host"),
-                ));
-            }
+            // A wildcard only matches listed tracepoints, so this is a race
+            // with the tracepoint going away.
+            Lookup::Missing => Err("it doesn't exist".to_string()),
             Lookup::Unknown(reason) => {
                 self.warnings.push(Diagnostic::warning(
                     Code::ProbeUnverified,
-                    probe.span,
+                    span,
                     format!("couldn't check that tracepoint `{category}:{name}` exists: {reason}"),
                 ));
                 Err(reason)
             }
         };
         self.probes.push(ProbeArgs {
-            category: category.clone(),
-            name: name.clone(),
+            category: category.to_string(),
+            name: name.to_string(),
             fields,
         });
-        Ok(AttachPoint::Tracepoint {
-            category: category.clone(),
-            name: name.clone(),
-            span: probe.span,
-        })
+        attach.push(AttachPoint::Tracepoint {
+            category: category.to_string(),
+            name: name.to_string(),
+            span,
+        });
     }
 
     fn stmt(&mut self, stmt: &ast::Stmt) -> Result<TypedStmt, Diagnostic> {
@@ -946,7 +1033,7 @@ impl Checker<'_> {
                 "`args` describes the traced event, so BEGIN, END and interval blocks don't have it",
             ));
         }
-        let mut found: Option<Field> = None;
+        let mut found: Option<(Field, &ProbeArgs)> = None;
         for probe in &self.probes {
             let (category, tracepoint) = (&probe.category, &probe.name);
             let fields = probe.fields.as_ref().map_err(|reason| {
@@ -981,17 +1068,29 @@ impl Checker<'_> {
                 ));
             }
             match &found {
-                Some(first) if (first.offset, &first.kind) != (field.offset, &field.kind) => {
+                Some((first, first_probe))
+                    if (first.offset, &first.kind) != (field.offset, &field.kind) =>
+                {
                     return Err(Diagnostic::new(
                         Code::TypeMismatch,
                         span,
                         format!("`args.{name}` differs between the probes of this block"),
-                    ));
+                    )
+                    .with_note(format!(
+                        "it is `{}` at offset {} in `{}:{}`, but `{}` at offset {} in `{category}:{tracepoint}`",
+                        first.c_type,
+                        first.offset,
+                        first_probe.category,
+                        first_probe.name,
+                        field.c_type,
+                        field.offset,
+                    )));
                 }
-                _ => found = Some(field.clone()),
+                Some(_) => {}
+                None => found = Some((field.clone(), probe)),
             }
         }
-        let field = found.expect("a kernel block has at least one probe");
+        let (field, _) = found.expect("a kernel block has at least one probe");
         let syscalls = self
             .probes
             .iter()
@@ -1628,6 +1727,7 @@ mod tests {
                     ("sched", "sched_switch"),
                     ("syscalls", "sys_enter_openat"),
                     ("sched", "sched_process_exec"),
+                    ("sched", "sched_wakeup"),
                 ],
                 unknown: false,
                 lookups: RefCell::new(Vec::new()),
@@ -1656,6 +1756,10 @@ mod tests {
                 "\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;
 \tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;"
             }
+            "sched_wakeup" => {
+                "\tfield:char comm[16];\toffset:8;\tsize:16;\tsigned:0;
+\tfield:pid_t pid;\toffset:24;\tsize:4;\tsigned:1;"
+            }
             _ => "",
         }
     }
@@ -1670,6 +1774,19 @@ mod tests {
             } else {
                 Lookup::Missing
             }
+        }
+
+        fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
+            if self.unknown {
+                return Err("permission denied".to_string());
+            }
+            let mut list: Vec<_> = self
+                .tracepoints
+                .iter()
+                .map(|(c, n)| (c.to_string(), n.to_string()))
+                .collect();
+            list.sort();
+            Ok(list)
         }
     }
 
@@ -1799,6 +1916,82 @@ mod tests {
         );
     }
 
+    fn attached(script: &TypedScript) -> Vec<String> {
+        script.blocks[0]
+            .attach
+            .iter()
+            .map(|a| {
+                let AttachPoint::Tracepoint { category, name, .. } = a;
+                format!("{category}:{name}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn expands_wildcard_probes() {
+        let script = check_ok("tracepoint:sched:* { @[comm] = count(); }");
+        assert_eq!(
+            attached(&script),
+            [
+                "sched:sched_process_exec",
+                "sched:sched_switch",
+                "sched:sched_wakeup"
+            ]
+        );
+        // A tracepoint named twice is attached once.
+        let script = check_ok(
+            "tracepoint:sched:sched_switch, tracepoint:sched:sched_s* { @[comm] = count(); }",
+        );
+        assert_eq!(attached(&script), ["sched:sched_switch"]);
+        // An argument every match has, at the same place.
+        let script = check_ok("tracepoint:s*:sys_enter_open* { @[args.dfd] = count(); }");
+        assert_eq!(attached(&script), ["syscalls:sys_enter_openat"]);
+    }
+
+    #[test]
+    fn limits_the_probes_a_script_attaches() {
+        let text = "tracepoint:raw_syscalls:sys_enter { @a = count(); } tracepoint:sched:* { @b = count(); }";
+        let script = check_ok(text);
+        assert!(check_probe_limit(&script, 4).is_ok());
+        let err = check_probe_limit(&script, 3).unwrap_err();
+        assert_eq!(err.code, Code::TooManyProbes);
+        assert_eq!(
+            err.message,
+            "the script attaches to 4 probes, over the limit of 3; this matches 3"
+        );
+        // It points at the wildcard.
+        assert_eq!(
+            err.span.start as usize,
+            text.find("tracepoint:sched").unwrap()
+        );
+    }
+
+    #[test]
+    fn reports_wildcards_that_cant_be_expanded() {
+        let err = check_err("tracepoint:nope:* { }");
+        assert_eq!(err.code, Code::ProbeNotFound);
+        let target = FakeTarget {
+            unknown: true,
+            ..FakeTarget::new()
+        };
+        let err = check_with("tracepoint:sched:* { }", &target).unwrap_err();
+        assert_eq!(err.code, Code::ProbeUnverified);
+        // An argument some matches lack, or have elsewhere.
+        let err = check_err("tracepoint:sched:* { @[args.pid] = count(); }");
+        assert_eq!(err.code, Code::UnknownName);
+        assert!(err.message.contains("sched_switch"), "{}", err.message);
+        let err = check_err(
+            "tracepoint:sched:sched_process_exec, tracepoint:sched:sched_wakeup { @[args.pid] = count(); }",
+        );
+        assert_eq!(err.code, Code::TypeMismatch);
+        assert_eq!(
+            err.notes,
+            [
+                "it is `pid_t` at offset 12 in `sched:sched_process_exec`, but `pid_t` at offset 24 in `sched:sched_wakeup`"
+            ]
+        );
+    }
+
     #[test]
     fn rejects_bad_probes_before_touching_the_target() {
         let target = FakeTarget::new();
@@ -1806,7 +1999,6 @@ mod tests {
             ("tracepoint:..:x { }", Code::InvalidProbe),
             ("tracepoint:a:b:c { }", Code::InvalidProbe),
             ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
-            ("tracepoint:raw_syscalls:sys_* { }", Code::UnsupportedProbe),
             ("kprobe:vfs_read { }", Code::UnsupportedProbe),
             ("interval:s:0 { }", Code::InvalidProbe),
             ("interval:h:1 { }", Code::InvalidProbe),

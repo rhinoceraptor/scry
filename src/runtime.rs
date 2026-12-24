@@ -31,6 +31,8 @@ pub const DEFAULT_MAX_MAP_MEMORY: u64 = 64 << 20;
 /// How many `printf` events a run prints, unless the user says otherwise,
 /// before it stops.
 pub const DEFAULT_MAX_EVENTS: u64 = 10_000;
+/// The most probes a script may attach to unless `--max-probes` says more.
+pub const DEFAULT_MAX_PROBES: u32 = 100;
 
 /// How often the ring buffer is read. The kernel side doesn't wake us for
 /// each event, so this bounds how late output appears.
@@ -584,6 +586,7 @@ mod tests {
             map_entries: DEFAULT_MAP_ENTRIES,
             max_map_memory: DEFAULT_MAX_MAP_MEMORY,
             max_events: DEFAULT_MAX_EVENTS,
+            max_probes: DEFAULT_MAX_PROBES,
         }
     }
 

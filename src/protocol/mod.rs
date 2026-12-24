@@ -173,6 +173,9 @@ pub struct Limits {
     pub max_map_memory: u64,
     /// The run stops after printing this many `printf` events.
     pub max_events: u64,
+    /// The script is refused if it attaches to more probes than this, as a
+    /// wildcard easily can.
+    pub max_probes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

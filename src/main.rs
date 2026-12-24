@@ -10,7 +10,7 @@ use creeprs::codegen::lower::DEFAULT_MAP_ENTRIES;
 use creeprs::input::{ScriptInput, read_script};
 use creeprs::output::{Format, Output, escape_text};
 use creeprs::protocol::{Action, Limits, Reply, Request};
-use creeprs::runtime::DEFAULT_MAX_EVENTS;
+use creeprs::runtime::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_PROBES};
 use creeprs::syntax::span::Source;
 use creeprs::{remote, session};
 
@@ -138,6 +138,11 @@ struct LimitArgs {
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_EVENTS,
           value_parser = clap::value_parser!(u64).range(1..))]
     max_events: u64,
+    /// Refuse a script that attaches to more probes than this, as a
+    /// wildcard easily can
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_PROBES,
+          value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    max_probes: u32,
 }
 
 impl LimitArgs {
@@ -148,6 +153,7 @@ impl LimitArgs {
             map_entries: DEFAULT_MAP_ENTRIES,
             max_map_memory: 64 << 20,
             max_events: DEFAULT_MAX_EVENTS,
+            max_probes: DEFAULT_MAX_PROBES,
         }
     }
 
@@ -157,6 +163,7 @@ impl LimitArgs {
             map_entries: self.map_entries,
             max_map_memory: self.max_map_memory,
             max_events: self.max_events,
+            max_probes: self.max_probes,
         }
     }
 }

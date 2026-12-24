@@ -7,7 +7,7 @@
 //! back over SSH.
 
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, compile};
-use crate::protocol::{Action, CheckStatus, MapMeta, Plan, Process, Reply, Request};
+use crate::protocol::{Action, CheckStatus, Limits, MapMeta, Plan, Process, Reply, Request};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::parser::parse;
@@ -75,12 +75,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
     }
     let source = Source::new(request.source_name.clone(), request.script.clone())
         .map_err(|err| Failure::new("script-too-large", err.to_string()))?;
-    let compiled = prepare(
-        &source,
-        request.limits.map_entries,
-        request.include_self,
-        emit,
-    )?;
+    let compiled = prepare(&source, &request.limits, request.include_self, emit)?;
     match request.action {
         Action::Probes { .. } | Action::Doctor => unreachable!("handled above"),
         Action::Check => {
@@ -95,7 +90,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
 // reported as a diagnostic, then as the failure.
 fn prepare(
     source: &Source,
-    map_entries: u32,
+    limits: &Limits,
     include_self: bool,
     emit: &mut dyn FnMut(Reply),
 ) -> Result<Compiled, Failure> {
@@ -104,6 +99,9 @@ fn prepare(
     for warning in &checked.warnings {
         emit(Reply::Diagnostic(warning.clone()));
     }
+    types::check_probe_limit(&checked.script, limits.max_probes)
+        .map_err(|d| script_error(d, emit))?;
+    let map_entries = limits.map_entries;
     let exclude = if include_self {
         Vec::new()
     } else {

@@ -22,6 +22,10 @@ pub trait Target {
     /// Looks up `tracepoint:category:name`. Callers must only pass names made
     /// of ASCII letters, digits and `_`, because they become path components.
     fn tracepoint(&self, category: &str, name: &str) -> Lookup;
+
+    /// Every tracepoint, as `(category, name)` in name order, or why they
+    /// can't be listed.
+    fn tracepoints(&self) -> Result<Vec<(String, String)>, String>;
 }
 
 /// The machine we're running on, read through tracefs.
@@ -40,6 +44,45 @@ impl Target for LocalTarget {
     fn tracepoint(&self, category: &str, name: &str) -> Lookup {
         tracepoint_in(TRACEFS_EVENTS.iter().map(PathBuf::from), category, name)
     }
+
+    fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
+        let events = events_dir()?;
+        let mut found = Vec::new();
+        for category in sorted_dirs(&events).map_err(|err| describe(&events, &err))? {
+            let Ok(names) = sorted_dirs(&events.join(&category)) else {
+                continue;
+            };
+            found.extend(names.into_iter().map(|name| (category.clone(), name)));
+        }
+        Ok(found)
+    }
+}
+
+// The first tracefs events directory we can read.
+fn events_dir() -> Result<PathBuf, String> {
+    let mut first_error = None;
+    for dir in TRACEFS_EVENTS.iter().map(PathBuf::from) {
+        match std::fs::read_dir(&dir) {
+            Ok(_) => return Ok(dir),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                first_error.get_or_insert_with(|| describe(&dir, &err));
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| "tracefs isn't mounted".to_string()))
+}
+
+// The subdirectories of `dir` with plain names, sorted.
+fn sorted_dirs(dir: &Path) -> io::Result<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_tracefs_name(name))
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 // Reads `<events>/<category>/<name>/format` from the first tracefs events
@@ -122,6 +165,12 @@ impl Target for EveryTracepoint {
 "
             .to_string(),
         )
+    }
+
+    fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
+        Ok([("a", "b"), ("a", "c"), ("other", "b")]
+            .map(|(c, n)| (c.to_string(), n.to_string()))
+            .to_vec())
     }
 }
 

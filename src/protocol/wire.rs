@@ -108,6 +108,7 @@ mod tests {
                 map_entries: 4096,
                 max_map_memory: 64 << 20,
                 max_events: 10,
+                max_probes: 100,
             },
             include_self: false,
         };
