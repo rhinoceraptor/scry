@@ -33,20 +33,27 @@ def copy(src, dst, left):
             view = view[os.write(dst, view):]
         if left is not None:
             left -= len(chunk)
-fd = os.memfd_create("creeprs", flags)
-copy(0, fd, size)
 try:
-    os.execve(fd, ["creeprs", "agent"], os.environ)
+    fd = os.memfd_create("creeprs", flags)
 except OSError as err:
-    reason = str(err)
+    fd, reason = None, str(err)
+if fd is not None:
+    copy(0, fd, size)
+    try:
+        os.execve(fd, ["creeprs", "agent"], os.environ)
+    except OSError as err:
+        reason = str(err)
 if fallback == "-":
     sys.exit("creeprs bootstrap: running from memory failed (" + reason + "), and no temporary directory allows running files")
 path = tempfile.mkdtemp(prefix="creeprs.", dir=fallback) + "/creeprs"
 out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
-os.lseek(fd, 0, 0)
-copy(fd, out, None)
+if fd is None:
+    copy(0, out, size)
+else:
+    os.lseek(fd, 0, 0)
+    copy(fd, out, None)
+    os.close(fd)
 os.close(out)
-os.close(fd)
 sys.stderr.write("notice: running from memory failed (" + reason + "), so the agent runs from a file in " + fallback + ", deleted once it starts" + chr(10))
 os.execv(path, ["creeprs", "agent", "--remove", path])
 "#;
