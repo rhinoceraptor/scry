@@ -109,9 +109,10 @@ struct RemoteArgs {
     /// 'gcloud compute ssh web1 --'. The remote command is added at the end
     #[arg(long, value_name = "COMMAND")]
     ssh_command: Option<String>,
-    /// Start the remote agent from a temp file instead of from memory. For
-    /// testing the fallback
-    #[arg(long, hide = true)]
+    /// Start the remote agent from a file in a private temp directory,
+    /// deleted once it starts, instead of from memory. For hosts whose
+    /// security tools flag programs run from memory
+    #[arg(long)]
     temp_file: bool,
     /// Run the script through an agent started by this shell command, such
     /// as `sudo creeprs agent`. For testing the agent protocol

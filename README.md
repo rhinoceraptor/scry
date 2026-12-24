@@ -1,4 +1,79 @@
 creeprs
 -------
 
-A dtrace/bpftrace-like tool implemented in Rust with aya
+A bpftrace- and DTrace-like tracer for Linux, in one static binary.
+
+creeprs compiles a short awk-like script to eBPF itself, without LLVM,
+libbpf, kernel headers or anything else installed on the host. It is meant
+for an engineer in the middle of an incident: point it at a host over SSH,
+ask a question, get an answer, and leave nothing behind.
+
+```sh
+# Which processes make the most system calls? (Ctrl-C to stop)
+sudo creeprs run -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
+
+# The same on another host, over SSH, for ten seconds
+creeprs run --host web1 --duration 10s \
+  -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
+
+# Who opens /etc/passwd?
+creeprs run --host web1 -e 'tracepoint:syscalls:sys_enter_openat
+  /str(args.filename) == "/etc/passwd"/ { printf("%d %s\n", pid, comm); }'
+```
+
+The project is young, and its name is a placeholder.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `run` | Runs a script until Ctrl-C, `exit()`, `--duration` or another limit, then prints its maps |
+| `check` | Compiles a script against the host's kernel and shows what a run would do: probes, maps, limits, memory and a plan hash. Loads nothing |
+| `probes [PATTERN] [-v]` | Lists the host's tracepoints, such as `creeprs probes 'syscalls:*open*' -v`, with their arguments |
+| `doctor` | Checks whether a host can be traced: kernel, privileges, tracefs, BTF, lockdown |
+
+A script comes from `-e 'SCRIPT'`, a file, or stdin. Every command takes
+`--host HOST` to work on another machine over SSH, and `--json` for one JSON
+object per line.
+
+## Requirements
+
+- Linux 5.8 or later on x86_64 or aarch64, with BTF
+  (`/sys/kernel/btf/vmlinux`) for the kernel function probes to come.
+- Root, or `CAP_BPF` and `CAP_PERFMON`, on the traced host. Over SSH: a root
+  login, or `sudo` that works without a password.
+- For remote runs, the same architecture on both ends.
+
+## Safety
+
+- **Observe only.** creeprs can't change what the system does: no signals,
+  no changed return values, no writes to memory, no running commands.
+- **Always bounded.** Every run has caps on probes, map memory and printed
+  events, shown by `check` and raised only on request.
+- **Leaves nothing behind.** Nothing is installed or pinned. Probes detach
+  when creeprs exits, is killed, or loses its connection.
+- **Trace output is untrusted.** Control characters in traced strings are
+  escaped, so they can't reach your terminal.
+- **Recorded.** Each run is logged on your machine: time, user, host, script,
+  limits and outcome, but no trace output.
+
+Loading eBPF as root is still a production action. Get creeprs approved for
+use ahead of time, and follow your normal change process.
+
+## Documentation
+
+- [The language](docs/language.md): probes, predicates, maps and actions
+- [Remote mode](docs/remote.md): exactly what happens on a host you trace
+  over SSH, and what it records
+- [Examples](examples/): scripts to start from
+
+## Building
+
+Development uses Nix. `nix develop` gives a shell with the tools, and
+`nix build .#static` builds the static release binary in `result/bin/creeprs`.
+`cargo test` runs without root. See `justfile` for the test VMs.
+
+## License
+
+MPL-2.0. Generated eBPF programs declare the license `Dual MPL/GPL`, which
+the kernel requires for the tracing helpers they use.
