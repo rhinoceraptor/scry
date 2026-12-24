@@ -22,7 +22,7 @@ use crate::codegen::lower::{
 use crate::elf::build_object;
 use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::syntax::span::Span;
-use crate::types::{AttachPoint, TypedStmt, evaluate};
+use crate::types::{AttachPoint, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
 use signals::StopSignals;
 
 /// How long a run lasts unless the user says otherwise.
@@ -216,29 +216,19 @@ impl Session<'_> {
         stmts: &[TypedStmt],
         emit: &mut dyn FnMut(Message),
     ) -> Result<Option<StopReason>> {
-        // Scratch variables, by id. Only integers can be set in userspace.
-        let mut vars: Vec<u64> = Vec::new();
+        // Scratch variables, by id.
+        let mut vars: Vec<Value> = Vec::new();
         for stmt in stmts {
             match stmt {
                 TypedStmt::Let { var, value, .. } => {
-                    let value = evaluate(value, &vars);
+                    let value = evaluate_value(value, &vars);
                     if vars.len() <= *var {
-                        vars.resize(var + 1, 0);
+                        vars.resize(var + 1, Value::Uint(0));
                     }
                     vars[*var] = value;
                 }
                 TypedStmt::Printf { format, args, .. } => {
-                    let args = args
-                        .iter()
-                        .map(|arg| {
-                            let value = evaluate(arg, &vars);
-                            if arg.ty.is_signed() {
-                                Value::Int(value as i64)
-                            } else {
-                                Value::Uint(value)
-                            }
-                        })
-                        .collect();
+                    let args = args.iter().map(|arg| evaluate_value(arg, &vars)).collect();
                     if let Some(reason) = self.printf(*format as u32, args, emit) {
                         return Ok(Some(reason));
                     }
@@ -478,6 +468,16 @@ fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
     let name = &compiled.object.maps[index].name;
     ebpf.take_map(name)
         .with_context(|| format!("map {name:?} is missing from the object"))
+}
+
+// Evaluates an expression in userspace as the value it would have in an
+// event.
+fn evaluate_value(expr: &TypedExpr, vars: &[Value]) -> Value {
+    match expr.ty {
+        Type::Str { .. } => Value::Str(evaluate_str(expr, vars).to_vec()),
+        Type::Int { signed: true } => Value::Int(evaluate(expr, vars) as i64),
+        Type::Int { signed: false } => Value::Uint(evaluate(expr, vars)),
+    }
 }
 
 fn describe_probe(attach: &AttachPoint) -> String {
@@ -1037,7 +1037,7 @@ mod tests {
 
     // The scripts in examples/, built into the test binary so the root tests
     // can load them inside a VM that has no copy of the source.
-    const EXAMPLES: [(&str, &str); 14] = [
+    const EXAMPLES: [(&str, &str); 15] = [
         ("block-io", include_str!("../examples/block-io.trace")),
         (
             "context-switches",
@@ -1053,6 +1053,7 @@ mod tests {
             include_str!("../examples/open-processes.trace"),
         ),
         ("opens", include_str!("../examples/opens.trace")),
+        ("path-opened", include_str!("../examples/path-opened.trace")),
         (
             "process-lifecycle",
             include_str!("../examples/process-lifecycle.trace"),
@@ -1105,6 +1106,69 @@ mod tests {
             let (reason, _, _) = finished(&messages);
             assert_eq!(*reason, StopReason::TimeLimit, "{name}");
         }
+    }
+
+    // Needs root. Compares every kind of string in the kernel: literals,
+    // variables, `str()` reads, `comm` and `char[16]` arguments.
+    #[test]
+    #[ignore]
+    fn compares_strings_in_the_kernel() {
+        let path = "/creeprs-test/missing";
+        let compiled = compile_with(
+            &format!(
+                r#"tracepoint:syscalls:sys_enter_openat /comm == "creeprs-opener"/ {{
+                     $p = str(args.filename);
+                     @[$p == "{path}", str(args.filename) == "{path}",
+                       str(args.filename, 8) == "{path}", $p == "/creeprs-test/missin",
+                       $p != "{path}2", $p == str(args.filename), comm == $p,
+                       "ab" == "ab", "ab" == "abc"] = count();
+                     printf("%s %s\n", "literal", $p);
+                 }}
+                 tracepoint:sched:sched_switch /args.prev_comm == "creeprs-opener"/ {{
+                     @switched = count();
+                 }}"#
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let opener = thread::Builder::new()
+            .name("creeprs-opener".to_string())
+            .spawn(move || {
+                for _ in 0..50 {
+                    let path = c"/creeprs-test/missing";
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_openat,
+                            libc::AT_FDCWD,
+                            path.as_ptr(),
+                            libc::O_RDONLY,
+                        )
+                    };
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .unwrap();
+        let messages = run_briefly(&compiled);
+        opener.join().unwrap();
+        let snapshot = |name: &str| {
+            *snapshots(&messages)
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap()
+        };
+        let keys: Vec<&Vec<Value>> = snapshot("@").entries.iter().map(|e| &e.key).collect();
+        let expected: Vec<Value> = [1, 1, 0, 0, 1, 1, 0, 1, 0].map(Value::Int).to_vec();
+        // A page not faulted in yet reads as "", so allow that key too.
+        assert!(keys.contains(&&expected), "{keys:?}");
+        assert!(
+            printfs(&messages)
+                .contains(&&[Value::Str(b"literal".to_vec()), Value::Str(path.into())][..]),
+            "{messages:?}"
+        );
+        let Aggregate::Count(switched) = snapshot("@switched").entries[0].value else {
+            panic!()
+        };
+        assert!(switched > 10, "{switched}");
     }
 
     // Needs root. Reads char[16] and int arguments: when a thread is switched

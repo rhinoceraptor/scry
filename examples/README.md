@@ -21,6 +21,7 @@ are printed when it stops. Scripts that print each event stop after
 | `syscalls-by-process` | System calls by process name |
 | `syscalls-per-second` | The same, printed and cleared every second, for ten seconds (`interval`, `print`, `clear`, `exit`) |
 | `opens` | Every file opened with `openat`, with the process (`printf`, `str`) |
+| `path-opened` | Who opens `/etc/passwd` (string comparison in a predicate) |
 | `failed-opens` | Failed opens by process and errno |
 | `execs` | Programs as they start |
 | `read-sizes` | Histograms of bytes returned by `read`, by process (`hist`) |

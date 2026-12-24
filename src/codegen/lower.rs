@@ -19,8 +19,8 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    BlockKind, Builtin, MapInfo, MapValue, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript,
-    TypedStmt, operation_is_signed,
+    BlockKind, Builtin, MAX_STR_LEN, MapInfo, MapValue, Type, TypedBlock, TypedExpr, TypedExprKind,
+    TypedScript, TypedStmt, operation_is_signed,
 };
 use std::time::Duration;
 
@@ -282,11 +282,28 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
         .unwrap_or(0)
         .max(largest_record)
         .next_multiple_of(8);
-    let scratch_size = vars_base
+    // String comparisons copy their operands after the variables: two
+    // areas for each level of comparisons nested inside others.
+    let strings_base = vars_base
         + kernel_blocks()
             .map(|b| b.vars.iter().sum::<u32>())
             .max()
             .unwrap_or(0);
+    let mut compare_depth = 0;
+    for block in kernel_blocks() {
+        let depth = block_compare_depth(block);
+        if depth > MAX_COMPARE_DEPTH {
+            return Err(Diagnostic::new(
+                Code::ExpressionTooComplex,
+                block.span,
+                format!(
+                    "string comparisons are nested {depth} deep, over the limit of {MAX_COMPARE_DEPTH}"
+                ),
+            ));
+        }
+        compare_depth = compare_depth.max(depth);
+    }
+    let scratch_size = strings_base + compare_depth * COMPARE_AREA;
     defs.push(MapDef {
         name: "scratch".to_string(),
         kind: MapType::PerCpuArray,
@@ -307,6 +324,8 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
             Lower {
                 b: Builder::new(block.span),
                 vars,
+                strings_base: strings_base as i16,
+                compare_level: 0,
                 maps: &maps,
                 errors,
                 lost_events_index: maps.len() as i32,
@@ -352,10 +371,93 @@ pub fn compile(script: &TypedScript, map_entries: u32) -> Result<Compiled, Diagn
     })
 }
 
+/// How deeply string comparisons can nest, through `str()` pointers.
+const MAX_COMPARE_DEPTH: u32 = 4;
+/// The scratch space for one level of string comparisons: room for two
+/// operands of the longest string.
+const COMPARE_AREA: u32 = 2 * MAX_STR_LEN as u32;
+
+// One side of a string comparison.
+enum StringOperand {
+    // A literal's bytes as words, NUL and padding included.
+    Literal(Vec<u64>),
+    // A string of space `len` at `off` in scratch.
+    Scratch { off: i16, len: u32 },
+}
+
+// One word of a string comparison's operand.
+#[derive(Clone, Copy)]
+enum Word {
+    Const(u64),
+    At(i16),
+}
+
+impl StringOperand {
+    fn words(&self) -> usize {
+        match self {
+            StringOperand::Literal(words) => words.len(),
+            StringOperand::Scratch { len, .. } => len.div_ceil(8) as usize,
+        }
+    }
+
+    fn word(&self, index: usize) -> Word {
+        match self {
+            StringOperand::Literal(words) => Word::Const(words[index]),
+            StringOperand::Scratch { off, .. } => Word::At(off + 8 * index as i16),
+        }
+    }
+}
+
+// A literal's bytes as little-endian words covering `len` bytes, the NUL
+// and zero padding included.
+fn literal_words(bytes: &[u8], len: u32) -> Vec<u64> {
+    let mut padded = bytes.to_vec();
+    padded.resize(len.next_multiple_of(8) as usize, 0);
+    padded
+        .chunks(8)
+        .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+        .collect()
+}
+
+// How deeply string comparisons nest in a block: 0 without any, 1 with
+// comparisons whose operands have none, and so on.
+fn block_compare_depth(block: &TypedBlock) -> u32 {
+    let mut exprs: Vec<&TypedExpr> = block.predicate.iter().collect();
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Update { keys, value, .. } => {
+                exprs.extend(keys);
+                exprs.extend(value);
+            }
+            TypedStmt::Printf { args, .. } => exprs.extend(args),
+            TypedStmt::Let { value, .. } => exprs.push(value),
+            TypedStmt::Delete { keys, .. } => exprs.extend(keys),
+            TypedStmt::Exit { .. } | TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {}
+        }
+    }
+    exprs.into_iter().map(compare_depth).max().unwrap_or(0)
+}
+
+fn compare_depth(expr: &TypedExpr) -> u32 {
+    match &expr.kind {
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            let inner = compare_depth(lhs).max(compare_depth(rhs));
+            inner + u32::from(!lhs.ty.is_int())
+        }
+        TypedExprKind::Unary { operand, .. } => compare_depth(operand),
+        TypedExprKind::ReadStr { ptr, .. } => compare_depth(ptr),
+        _ => 0,
+    }
+}
+
 struct Lower<'a> {
     b: Builder,
     // Where each scratch variable of the block is in scratch.
     vars: Vec<i16>,
+    // Where string comparisons copy their operands, and how many
+    // comparisons are under way, one inside another.
+    strings_base: i16,
+    compare_level: u32,
     maps: &'a [CompiledMap],
     errors: MapId,
     lost_events_index: i32,
@@ -372,16 +474,17 @@ impl Lower<'_> {
         self.mov(Reg::R6, Operand::Reg(Reg::R1));
 
         let maps = self.maps;
-        let uses_scratch = block.stmts.iter().any(|stmt| match stmt {
-            TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
-            TypedStmt::Printf { .. }
-            | TypedStmt::Exit { .. }
-            | TypedStmt::Let { .. }
-            | TypedStmt::Delete { .. } => true,
-            TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
-                unreachable!("print() and clear() only appear in userspace blocks")
-            }
-        });
+        let uses_scratch = block_compare_depth(block) > 0
+            || block.stmts.iter().any(|stmt| match stmt {
+                TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
+                TypedStmt::Printf { .. }
+                | TypedStmt::Exit { .. }
+                | TypedStmt::Let { .. }
+                | TypedStmt::Delete { .. } => true,
+                TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
+                    unreachable!("print() and clear() only appear in userspace blocks")
+                }
+            });
         if uses_scratch {
             self.lookup_array(self.scratch, 0);
             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), exit);
@@ -800,6 +903,16 @@ impl Lower<'_> {
                     BpfHelperFunction::ProbeReadKernelStr
                 }));
             }
+            TypedExprKind::Str(bytes) => {
+                // The caller zeroed the space, so only store the words that
+                // have bytes in them.
+                for (index, word) in literal_words(bytes, len as u32).into_iter().enumerate() {
+                    if word != 0 {
+                        self.load_const(Reg::R0, word);
+                        self.store_u64(Reg::R7, off + 8 * index as i16, Reg::R0);
+                    }
+                }
+            }
             TypedExprKind::Var(var) => {
                 // Both sides are padded to 8 bytes with zeros, so copy whole
                 // words.
@@ -817,6 +930,91 @@ impl Lower<'_> {
             other => unreachable!("{other:?} isn't a string"),
         }
         Ok(())
+    }
+
+    // `lhs == rhs` (or `!=` when `equal` is false) for strings, into r0.
+    //
+    // Every string in scratch is zero from its first NUL to the end of its
+    // space, rounded up to 8 bytes, so two strings are equal when their words
+    // are, taking missing words of the shorter space as zero. Under that
+    // rule, only the first word past the shorter space needs checking.
+    fn compare_strings(
+        &mut self,
+        equal: bool,
+        lhs: &TypedExpr,
+        rhs: &TypedExpr,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let area = self.strings_base + (self.compare_level * COMPARE_AREA) as i16;
+        self.compare_level += 1;
+        let a = self.string_operand(lhs, area)?;
+        let b = self.string_operand(rhs, area + MAX_STR_LEN as i16)?;
+        self.compare_level -= 1;
+        self.b.set_span(span);
+
+        let (wa, wb) = (a.words(), b.words());
+        let mut pairs: Vec<(Word, Word)> =
+            (0..wa.min(wb)).map(|i| (a.word(i), b.word(i))).collect();
+        if wa > wb {
+            pairs.push((a.word(wb), Word::Const(0)));
+        } else if wb > wa {
+            pairs.push((b.word(wa), Word::Const(0)));
+        }
+        // Words known at compile time decide nothing, or decide everything.
+        let differ = pairs
+            .iter()
+            .any(|pair| matches!(pair, (Word::Const(x), Word::Const(y)) if x != y));
+        pairs.retain(|pair| !matches!(pair, (Word::Const(_), Word::Const(_))));
+        if differ || pairs.is_empty() {
+            let result = !differ == equal;
+            self.mov(Reg::R0, Operand::Imm(result.into()));
+            return Ok(());
+        }
+
+        let (different, done) = (self.b.label(), self.b.label());
+        for (x, y) in pairs {
+            for (reg, word) in [(Reg::R1, x), (Reg::R2, y)] {
+                match word {
+                    Word::Const(value) => self.load_const(reg, value),
+                    Word::At(off) => self.b.emit(Insn::Load {
+                        size: Size::U64,
+                        dst: reg,
+                        src: Reg::R7,
+                        off,
+                    }),
+                }
+            }
+            self.b
+                .jump_if(JmpOp::Ne, Reg::R1, Operand::Reg(Reg::R2), different);
+        }
+        self.mov(Reg::R0, Operand::Imm(equal.into()));
+        self.b.jump(done);
+        self.b.bind(different);
+        self.mov(Reg::R0, Operand::Imm((!equal).into()));
+        self.b.bind(done);
+        Ok(())
+    }
+
+    // Where a string comparison's operand is: a literal stays a constant, a
+    // variable is already in scratch, and anything else is written to
+    // `area`.
+    fn string_operand(&mut self, expr: &TypedExpr, area: i16) -> Result<StringOperand, Diagnostic> {
+        let Type::Str { len } = expr.ty else {
+            unreachable!("{:?} isn't a string", expr.ty)
+        };
+        let len = len as u32;
+        Ok(match &expr.kind {
+            TypedExprKind::Str(bytes) => StringOperand::Literal(literal_words(bytes, len)),
+            TypedExprKind::Var(var) => StringOperand::Scratch {
+                off: self.vars[*var],
+                len,
+            },
+            _ => {
+                self.zero_range(area, len.next_multiple_of(8));
+                self.string(expr, area, len as i32)?;
+                StringOperand::Scratch { off: area, len }
+            }
+        })
     }
 
     // Zeroes the bytes after the first NUL of the `len`-byte string at `off`
@@ -879,6 +1077,7 @@ impl Lower<'_> {
         let previous = self.b.set_span(expr.span);
         match &expr.kind {
             TypedExprKind::Int(value) => self.load_const(Reg::R0, *value),
+            TypedExprKind::Str(_) => unreachable!("a string isn't an integer"),
             TypedExprKind::Var(var) => self.b.emit(Insn::Load {
                 size: Size::U64,
                 dst: Reg::R0,
@@ -950,6 +1149,9 @@ impl Lower<'_> {
         rhs: &TypedExpr,
         span: Span,
     ) -> Result<(), Diagnostic> {
+        if !lhs.ty.is_int() {
+            return self.compare_strings(op == BinaryOp::Eq, lhs, rhs, span);
+        }
         // `&&` and `||` skip the right side when the left decides the result.
         if let BinaryOp::And | BinaryOp::Or = op {
             let (decided, decided_value) = match op {
@@ -1372,6 +1574,49 @@ mod tests {
             2,
             "{listing}"
         );
+    }
+
+    #[test]
+    fn compares_strings_a_word_at_a_time() {
+        let compiled =
+            compile_ok(r#"tracepoint:a:b /comm == "systemd-journal"/ { @n = count(); }"#);
+        let text = listing(&compiled.object.programs[0]);
+        // comm's 16 bytes against the literal's 16, NUL included, as two
+        // words: "systemd-" and "journal\0".
+        assert!(
+            text.contains(&format!("{:#x}", u64::from_le_bytes(*b"systemd-"))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{:#x}", u64::from_le_bytes(*b"journal\0"))),
+            "{text}"
+        );
+        assert_eq!(text.matches("if r1 != r2").count(), 2, "{text}");
+        // Scratch holds an 8-byte record header, then the comparison area.
+        let scratch = compiled
+            .object
+            .maps
+            .iter()
+            .find(|d| d.name == "scratch")
+            .unwrap();
+        assert_eq!(scratch.value_size, RECORD_HEADER_SIZE + COMPARE_AREA);
+
+        // Literals against literals, or a literal too long to fit, are known
+        // at compile time.
+        for (predicate, result) in [
+            (r#""ab" == "ab""#, 1),
+            (r#""ab" != "ab""#, 0),
+            (r#""ab" == "abc""#, 0),
+            (r#"comm == "a-name-of-16-chars""#, 0),
+        ] {
+            let compiled = compile_ok(&format!("tracepoint:a:b /{predicate}/ {{ @n = count(); }}"));
+            let text = listing(&compiled.object.programs[0]);
+            assert!(!text.contains("if r1 != r2"), "{predicate}: {text}");
+            assert!(
+                text.contains(&format!("r0 = {result}\n")),
+                "{predicate}: {text}"
+            );
+        }
     }
 
     #[test]

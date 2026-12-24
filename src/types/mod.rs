@@ -11,6 +11,7 @@ pub mod tracepoint;
 use std::time::Duration;
 
 use crate::format;
+use crate::protocol::Value;
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::{Source, Span};
@@ -273,6 +274,9 @@ pub struct TypedExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedExprKind {
     Int(u64),
+    /// A string literal's bytes, without a NUL. Its type's length counts
+    /// the NUL.
+    Str(Vec<u8>),
     Builtin(Builtin),
     /// An integer tracepoint argument of `size` bytes at `offset` in the
     /// context. Pointers are integers here too.
@@ -1227,6 +1231,10 @@ impl Checker<'_> {
 
     fn int_expr(&mut self, expr: &ast::Expr, what: &str) -> Result<TypedExpr, Diagnostic> {
         let typed = self.expr(expr)?;
+        self.require_int(typed, what)
+    }
+
+    fn require_int(&self, typed: TypedExpr, what: &str) -> Result<TypedExpr, Diagnostic> {
         if !typed.ty.is_int() {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
@@ -1328,9 +1336,39 @@ impl Checker<'_> {
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let what = format!("each side of `{}`", op.as_str());
-                let lhs = self.int_expr(lhs, &what)?;
-                let rhs = self.int_expr(rhs, &what)?;
-                let ty = binary_type(*op, lhs.ty, rhs.ty);
+                let (lhs, rhs) = if let BinaryOp::Eq | BinaryOp::Ne = op {
+                    // Equality also compares strings.
+                    let (lhs, rhs) = (self.expr(lhs)?, self.expr(rhs)?);
+                    if lhs.ty.is_int() != rhs.ty.is_int() {
+                        return Err(Diagnostic::new(
+                            Code::TypeMismatch,
+                            expr.span,
+                            format!(
+                                "`{}` can't compare {} with {}",
+                                op.as_str(),
+                                lhs.ty.describe(),
+                                rhs.ty.describe()
+                            ),
+                        ));
+                    }
+                    (lhs, rhs)
+                } else {
+                    let lhs = self.expr(lhs)?;
+                    if !lhs.ty.is_int() && op.is_comparison() {
+                        return Err(Diagnostic::new(
+                            Code::TypeMismatch,
+                            expr.span,
+                            "strings can only be compared with `==` and `!=`",
+                        ));
+                    }
+                    let lhs = self.require_int(lhs, &what)?;
+                    (lhs, self.int_expr(rhs, &what)?)
+                };
+                let ty = if lhs.ty.is_int() {
+                    binary_type(*op, lhs.ty, rhs.ty)
+                } else {
+                    Type::I64
+                };
                 (
                     TypedExprKind::Binary {
                         op: *op,
@@ -1357,11 +1395,28 @@ impl Checker<'_> {
                     format!("unknown function `{name}()`"),
                 ));
             }
-            ExprKind::Str(_) => {
-                return Err(unsupported(
-                    expr.span,
-                    "string literals aren't supported yet",
-                ));
+            ExprKind::Str(text) => {
+                if text.contains('\0') {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        expr.span,
+                        "strings can't contain `\\0`",
+                    ));
+                }
+                let len = text.len() + 1;
+                if len > MAX_STR_LEN {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        expr.span,
+                        format!(
+                            "this string takes {len} bytes with its NUL, over the limit of {MAX_STR_LEN}"
+                        ),
+                    ));
+                }
+                (
+                    TypedExprKind::Str(text.as_bytes().to_vec()),
+                    Type::Str { len },
+                )
             }
             ExprKind::Var(name) => match self.vars.iter().position(|v| v.name == *name) {
                 Some(id) => (TypedExprKind::Var(id), self.vars[id].ty),
@@ -1396,11 +1451,16 @@ impl Checker<'_> {
 ///
 /// It is for `BEGIN` and `END` blocks, where the type checker rules out
 /// builtins, so it panics on one. `vars` holds the values of scratch
-/// variables, by id.
-pub fn evaluate(expr: &TypedExpr, vars: &[u64]) -> u64 {
+/// variables, by id. Strings are compared with [`evaluate_str`].
+pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
     match &expr.kind {
         TypedExprKind::Int(value) => *value,
-        TypedExprKind::Var(var) => vars[*var],
+        TypedExprKind::Var(var) => match &vars[*var] {
+            Value::Int(n) => *n as u64,
+            Value::Uint(n) => *n,
+            Value::Str(_) => panic!("variable {var} holds a string"),
+        },
+        TypedExprKind::Str(_) => panic!("a string isn't an integer"),
         TypedExprKind::Builtin(_)
         | TypedExprKind::Arg { .. }
         | TypedExprKind::CharArrayArg { .. }
@@ -1426,6 +1486,10 @@ pub fn evaluate(expr: &TypedExpr, vars: &[u64]) -> u64 {
                 }
                 BinaryOp::Or => {
                     return u64::from(evaluate(lhs, vars) != 0 || evaluate(rhs, vars) != 0);
+                }
+                BinaryOp::Eq | BinaryOp::Ne if !lhs.ty.is_int() => {
+                    let equal = evaluate_str(lhs, vars) == evaluate_str(rhs, vars);
+                    return u64::from(equal == (*op == BinaryOp::Eq));
                 }
                 _ => {}
             }
@@ -1460,6 +1524,19 @@ pub fn evaluate(expr: &TypedExpr, vars: &[u64]) -> u64 {
                 BinaryOp::And | BinaryOp::Or => unreachable!("handled above"),
             }
         }
+    }
+}
+
+/// Evaluates a string expression in userspace: a literal, or a variable
+/// holding one.
+pub fn evaluate_str<'a>(expr: &'a TypedExpr, vars: &'a [Value]) -> &'a [u8] {
+    match &expr.kind {
+        TypedExprKind::Str(bytes) => bytes,
+        TypedExprKind::Var(var) => match &vars[*var] {
+            Value::Str(bytes) => bytes,
+            other => panic!("variable {var} holds {other:?}, not a string"),
+        },
+        other => panic!("{other:?} can't be evaluated as a string in userspace"),
     }
 }
 
@@ -1761,7 +1838,7 @@ mod tests {
         let err = check_err(&format!("{SYS_ENTER} /comm == 1/ {{ }}"));
         assert_eq!(
             err.message,
-            "each side of `==` must be an integer, but this is a string of up to 16 bytes"
+            "`==` can't compare a string of up to 16 bytes with an integer"
         );
     }
 
@@ -2251,8 +2328,8 @@ mod tests {
         else {
             panic!()
         };
-        let mut vars = vec![6];
-        vars[0] = evaluate(value, &vars);
+        let mut vars = vec![Value::Int(6)];
+        vars[0] = Value::Int(evaluate(value, &vars) as i64);
         assert_eq!(evaluate(&args[0], &vars), 42);
     }
 
@@ -2344,6 +2421,74 @@ mod tests {
     }
 
     #[test]
+    fn compares_strings() {
+        let script = check_ok(&format!(
+            "{SYS_ENTER} /comm == \"bash\" || comm != \"sh\"/ {{ $s = \"x\"; @[\"key\", $s == comm] = count(); printf(\"%s\\n\", \"hi\"); }}"
+        ));
+        let block = &script.blocks[0];
+        let Some(TypedExpr {
+            kind: TypedExprKind::Binary { lhs, .. },
+            ..
+        }) = &block.predicate
+        else {
+            panic!()
+        };
+        let TypedExprKind::Binary {
+            op: BinaryOp::Eq,
+            rhs,
+            ..
+        } = &lhs.kind
+        else {
+            panic!("{lhs:?}")
+        };
+        assert_eq!(rhs.kind, TypedExprKind::Str(b"bash".to_vec()));
+        // The length counts the NUL.
+        assert_eq!(rhs.ty, Type::Str { len: 5 });
+        assert_eq!(script.maps[0].key, [Type::Str { len: 4 }, Type::I64]);
+
+        for (body, message) in [
+            (
+                "@[comm < \"a\"] = count()",
+                "strings can only be compared with `==` and `!=`",
+            ),
+            (
+                "@[comm == 1] = count()",
+                "`==` can't compare a string of up to 16 bytes with an integer",
+            ),
+            (
+                "@[1 != comm] = count()",
+                "`!=` can't compare an integer with a string",
+            ),
+            (
+                "@[comm + 1] = count()",
+                "each side of `+` must be an integer",
+            ),
+            ("@[\"a\\0b\"] = count()", "strings can't contain"),
+        ] {
+            let err = check_err(&format!("{SYS_ENTER} {{ {body}; }}"));
+            assert_eq!(err.code, Code::TypeMismatch, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+        let long = "x".repeat(256);
+        let err = check_err(&format!("{SYS_ENTER} {{ @[\"{long}\"] = count(); }}"));
+        assert!(err.message.contains("257 bytes"), "{}", err.message);
+
+        // Userspace blocks compare literals and variables holding them.
+        let script = check_ok(
+            "BEGIN { $s = \"abc\"; printf(\"%d %d %s\", $s == \"abc\", $s == \"ab\", $s); }",
+        );
+        let [TypedStmt::Let { value, .. }, TypedStmt::Printf { args, .. }] =
+            script.blocks[0].stmts.as_slice()
+        else {
+            panic!()
+        };
+        let vars = [Value::Str(evaluate_str(value, &[]).to_vec())];
+        assert_eq!(evaluate(&args[0], &vars), 1);
+        assert_eq!(evaluate(&args[1], &vars), 0);
+        assert_eq!(evaluate_str(&args[2], &vars), b"abc");
+    }
+
+    #[test]
     fn tells_unknown_names_from_later_features() {
         for (body, code, message) in [
             ("@[foo] = count()", Code::UnknownName, "unknown name `foo`"),
@@ -2366,11 +2511,6 @@ mod tests {
                 "$x = count()",
                 Code::Unsupported,
                 "`count()` can only be assigned to a map, as in `@[comm] = count()`",
-            ),
-            (
-                "@[\"a\"] = count()",
-                Code::Unsupported,
-                "string literals aren't supported yet",
             ),
             (
                 "@ = 1",

@@ -167,6 +167,14 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// `<`, `<=`, `>`, `>=`, `==` and `!=`.
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Ne
+        )
+    }
+
     /// The operator as written in a script, for error messages.
     pub fn as_str(self) -> &'static str {
         match self {

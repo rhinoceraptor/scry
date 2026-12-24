@@ -1,0 +1,10 @@
+// Print who opens /etc/passwd with openat(2), by comparing strings in a
+// predicate.
+
+BEGIN {
+    printf("PID     COMM             PATH\n");
+}
+
+tracepoint:syscalls:sys_enter_openat /str(args.filename) == "/etc/passwd"/ {
+    printf("%-7d %-16s %s\n", pid, comm, str(args.filename));
+}
