@@ -314,6 +314,9 @@ impl Session<'_> {
                         return Ok(Some(reason));
                     }
                 }
+                TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
+                    unreachable!("pairs are only in kernel probes")
+                }
                 TypedStmt::Print { map, .. } => {
                     emit(Message::Map(self.snapshot(map.0)?));
                     // A print counts toward the event limit like a printf,

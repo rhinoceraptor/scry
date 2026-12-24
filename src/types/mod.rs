@@ -28,6 +28,27 @@ pub struct TypedScript {
     pub maps: Vec<MapInfo>,
     /// Every `printf` format. [`TypedStmt::Printf`] indexes into this.
     pub formats: Vec<FormatInfo>,
+    /// Every pair. [`TypedStmt::PairStart`] and [`TypedStmt::PairEnd`]
+    /// index into this.
+    pub pairs: Vec<PairInfo>,
+}
+
+/// A pair: its name, the types of its key, and the values it keeps at the
+/// start, which are integers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairInfo {
+    pub name: String,
+    pub key: Vec<Type>,
+    pub captures: Vec<String>,
+    pub span: Span,
+}
+
+/// One `NAME:end` block, run by the pair's end probe if its predicate holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handler {
+    pub predicate: Option<TypedExpr>,
+    pub stmts: Vec<TypedStmt>,
+    pub span: Span,
 }
 
 /// A `printf` format and the types of its arguments.
@@ -433,6 +454,24 @@ pub enum TypedStmt {
     /// `exit()`: stop the run once userspace sees this, and skip the rest of
     /// the block.
     Exit { span: Span },
+    /// Records when pair `pair` started for `keys`, with the values it
+    /// keeps. Made for the pair's start probe.
+    PairStart {
+        pair: usize,
+        keys: Vec<TypedExpr>,
+        captures: Vec<TypedExpr>,
+        span: Span,
+    },
+    /// Ends pair `pair` for `keys`: finds and removes its start, sets
+    /// `vars` to the nanoseconds since then and each kept value, and runs
+    /// each handler whose predicate holds. Made for the pair's end probe.
+    PairEnd {
+        pair: usize,
+        keys: Vec<TypedExpr>,
+        vars: Vec<usize>,
+        handlers: Vec<Handler>,
+        span: Span,
+    },
     /// `print(@map)`: print the map now. Userspace only, for now.
     Print { map: MapId, span: Span },
     /// `clear(@map)`: remove every entry. Userspace only, for now.
@@ -1034,15 +1073,23 @@ pub fn check_with_params(
         context: BlockKind::Probe,
         probes: Vec::new(),
         vars: Vec::new(),
+        pairs: script
+            .pairs
+            .iter()
+            .map(|decl| PairState {
+                decl: decl.clone(),
+                key: None,
+                captures: Vec::new(),
+            })
+            .collect(),
+        current_pair: None,
     };
-    if let Some(pair) = script.pairs.first() {
-        return Err(unsupported(pair.span, "pairs aren't supported yet"));
-    }
+    let probes = pair_blocks(script)?;
     // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
     // a map that a later probe creates.
-    let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; script.probes.len()];
+    let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; probes.len()];
     for userspace in [false, true] {
-        for (index, block) in script.probes.iter().enumerate() {
+        for (index, block) in probes.iter().enumerate() {
             if block_kind(block).in_userspace() == userspace {
                 let mut split = Vec::new();
                 for typed in checker.block(block)? {
@@ -1058,9 +1105,169 @@ pub fn check_with_params(
             blocks,
             maps: checker.maps,
             formats: checker.formats,
+            pairs: checker
+                .pairs
+                .into_iter()
+                .map(|p| PairInfo {
+                    key: p.key.unwrap_or_default(),
+                    captures: p
+                        .decl
+                        .captures
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                    name: p.decl.name,
+                    span: p.decl.span,
+                })
+                .collect(),
         },
         warnings: checker.warnings,
     })
+}
+
+/// The most pairs a script can have.
+pub const MAX_PAIRS: usize = 16;
+/// The most values a pair can keep.
+pub const MAX_CAPTURES: usize = 8;
+
+// The script's blocks in source order, with each pair's `NAME:end`
+// handlers taken out and two blocks made for each pair: one for its start
+// probe, where it is declared, and one for its end probe, which runs the
+// handlers, where the last of them is.
+fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, Diagnostic> {
+    if let Some(pair) = script.pairs.get(MAX_PAIRS) {
+        return Err(Diagnostic::new(
+            Code::InvalidPair,
+            pair.span,
+            format!("a script can have at most {MAX_PAIRS} pairs"),
+        ));
+    }
+    for (index, pair) in script.pairs.iter().enumerate() {
+        let invalid = |message: String| Diagnostic::new(Code::InvalidPair, pair.span, message);
+        if script.pairs[..index].iter().any(|p| p.name == pair.name) {
+            return Err(invalid(format!(
+                "there is already a pair called `{}`",
+                pair.name
+            )));
+        }
+        match (&pair.keys, &pair.start.keys, &pair.end.keys) {
+            (Some(_), None, None) | (None, Some(_), Some(_)) => {}
+            (None, None, None) => {
+                return Err(invalid(format!(
+                    "pair `{}` needs a key to match its probes by",
+                    pair.name
+                ))
+                .with_note(format!("such as `pair {}[tid] = ...`", pair.name)));
+            }
+            (Some(_), _, _) => {
+                return Err(invalid(
+                    "a pair's key goes either after its name or after each probe, not both"
+                        .to_string(),
+                ));
+            }
+            _ => {
+                return Err(invalid(
+                    "when the probes have their own keys, both need one".to_string(),
+                ));
+            }
+        }
+        if pair.captures.len() > MAX_CAPTURES {
+            return Err(invalid(format!(
+                "a pair can keep at most {MAX_CAPTURES} values"
+            )));
+        }
+        for (i, (name, _)) in pair.captures.iter().enumerate() {
+            if name == "ns" || pair.captures[..i].iter().any(|(n, _)| n == name) {
+                return Err(invalid(format!(
+                    "pair `{}` can't keep two values called `{name}`",
+                    pair.name
+                ))
+                .with_note("`ns` is the time between the probes"));
+            }
+        }
+    }
+    let pair_of = |block: &ast::ProbeBlock| {
+        let parts = &block.probes[0].parts;
+        script.pairs.iter().position(|p| p.name == parts[0])
+    };
+    let mut handlers: Vec<Vec<ast::ProbeBlock>> = vec![Vec::new(); script.pairs.len()];
+    // Each block, with where it goes: its own place, or a pair's.
+    let mut placed: Vec<(u32, ast::ProbeBlock)> = Vec::new();
+    for block in &script.probes {
+        let Some(pair) = pair_of(block) else {
+            placed.push((block.span.start, block.clone()));
+            continue;
+        };
+        let probe = &block.probes[0];
+        if probe.parts.len() != 2 || probe.parts[1] != "end" {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!(
+                    "`{}` is a pair, so its probe is `{}:end`",
+                    probe.parts[0], probe.parts[0]
+                ),
+            ));
+        }
+        if let Some(other) = block.probes.get(1) {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                other.span,
+                format!(
+                    "`{}` must be the only probe in its block",
+                    probe.parts.join(":")
+                ),
+            ));
+        }
+        handlers[pair].push(block.clone());
+    }
+    for (index, (pair, handlers)) in script.pairs.iter().zip(handlers).enumerate() {
+        let make = |probe: &ast::Probe, kind: StmtKind| ast::ProbeBlock {
+            probes: vec![probe.clone()],
+            predicate: None,
+            body: ast::Block {
+                stmts: vec![ast::Stmt {
+                    kind,
+                    span: pair.span,
+                }],
+                span: pair.span,
+            },
+            span: pair.span,
+        };
+        placed.push((
+            pair.span.start,
+            make(&pair.start.probe, StmtKind::PairStart { pair: index }),
+        ));
+        let at = handlers.last().map_or(pair.span.start, |h| h.span.start);
+        placed.push((
+            at,
+            make(
+                &pair.end.probe,
+                StmtKind::PairEnd {
+                    pair: index,
+                    handlers,
+                },
+            ),
+        ));
+    }
+    // Stable, so a pair's start comes before its end.
+    placed.sort_by_key(|(at, _)| *at);
+    Ok(placed.into_iter().map(|(_, block)| block).collect())
+}
+
+// Unifies a pair's key types: integers as map keys do, and strings to the
+// longer one, since each side's string is zero-padded to it.
+fn unify_pair_key(a: &[Type], b: &[Type]) -> Option<Vec<Type>> {
+    if a.len() != b.len() {
+        return None;
+    }
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| match (a, b) {
+            (Type::Str { len: x }, Type::Str { len: y }) => Some(Type::Str { len: *x.max(y) }),
+            _ => a.unify(*b),
+        })
+        .collect()
 }
 
 // Replaces `probe` in a block with the name of its probe. A kernel block
@@ -1204,6 +1411,25 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
             TypedStmt::Delete { keys, .. } => keys.iter_mut().for_each(|e| walk(e, f)),
             TypedStmt::Let { value, .. } => walk(value, f),
             TypedStmt::Printf { args, .. } => args.iter_mut().for_each(|e| walk(e, f)),
+            TypedStmt::PairStart { keys, captures, .. } => {
+                keys.iter_mut().chain(captures).for_each(|e| walk(e, f))
+            }
+            TypedStmt::PairEnd { keys, handlers, .. } => {
+                keys.iter_mut().for_each(|e| walk(e, f));
+                for handler in handlers {
+                    let mut inner = TypedBlock {
+                        kind: BlockKind::Probe,
+                        attach: Vec::new(),
+                        predicate: handler.predicate.take(),
+                        stmts: std::mem::take(&mut handler.stmts),
+                        vars: Vec::new(),
+                        span: handler.span,
+                    };
+                    for_each_expr(&mut inner, f);
+                    handler.predicate = inner.predicate;
+                    handler.stmts = inner.stmts;
+                }
+            }
             TypedStmt::Exit { .. } | TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {}
         }
     }
@@ -1225,6 +1451,18 @@ struct Checker<'a> {
     reading_map: bool,
     // The script's arguments.
     params: &'a [String],
+    // The script's pairs, with what checking has learned of them.
+    pairs: Vec<PairState>,
+    // The pair whose end handlers are being checked, if any.
+    current_pair: Option<usize>,
+}
+
+struct PairState {
+    decl: ast::Pair,
+    // The key's types, once a side has been checked.
+    key: Option<Vec<Type>>,
+    // The kept values' types, once the start has been checked.
+    captures: Vec<Type>,
 }
 
 struct VarInfo {
@@ -2283,10 +2521,11 @@ impl Checker<'_> {
 
     fn stmt(&mut self, stmt: &ast::Stmt) -> Result<TypedStmt, Diagnostic> {
         let (target, op, value) = match &stmt.kind {
-            StmtKind::Assign { target, op, value } => (target, op, value),
-            StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
-                unreachable!("pairs are refused before their blocks are checked")
+            StmtKind::PairStart { pair } => return self.pair_start(*pair, stmt.span),
+            StmtKind::PairEnd { pair, handlers } => {
+                return self.pair_end(*pair, handlers, stmt.span);
             }
+            StmtKind::Assign { target, op, value } => (target, op, value),
             StmtKind::Expr(expr) => {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     match name.as_str() {
@@ -2382,6 +2621,157 @@ impl Checker<'_> {
             keys,
             value: argument,
             span: stmt.span,
+        })
+    }
+
+    // A pair's key at one of its probes, checked against the other side's.
+    fn pair_key(&mut self, pair: usize, start: bool) -> Result<Vec<TypedExpr>, Diagnostic> {
+        let decl = &self.pairs[pair].decl;
+        let side = if start { &decl.start } else { &decl.end };
+        let exprs = side
+            .keys
+            .clone()
+            .or_else(|| decl.keys.clone())
+            .expect("pair_blocks checks keys");
+        let (name, span) = (decl.name.clone(), decl.span);
+        let keys = exprs
+            .iter()
+            .map(|e| {
+                let typed = self.expr(e)?;
+                self.refuse_stack(&typed)?;
+                Ok(typed)
+            })
+            .collect::<Result<Vec<_>, Diagnostic>>()?;
+        let types: Vec<Type> = keys.iter().map(|k| k.ty).collect();
+        let unified = match &self.pairs[pair].key {
+            None => Some(types.clone()),
+            Some(existing) => unify_pair_key(existing, &types),
+        };
+        let Some(unified) = unified else {
+            return Err(Diagnostic::new(
+                Code::MapKeyMismatch,
+                span,
+                format!(
+                    "pair `{name}`'s key is {} at one probe but {} at the other",
+                    describe_key(self.pairs[pair].key.as_deref().unwrap_or_default()),
+                    describe_key(&types)
+                ),
+            ));
+        };
+        self.pairs[pair].key = Some(unified);
+        Ok(keys)
+    }
+
+    fn pair_start(&mut self, pair: usize, span: Span) -> Result<TypedStmt, Diagnostic> {
+        let keys = self.pair_key(pair, true)?;
+        let decl = self.pairs[pair].decl.clone();
+        let mut captures = Vec::new();
+        for (name, expr) in &decl.captures {
+            captures.push(self.int_expr(expr, &format!("`{name}`"))?);
+        }
+        self.pairs[pair].captures = captures.iter().map(|c| c.ty).collect();
+        Ok(TypedStmt::PairStart {
+            pair,
+            keys,
+            captures,
+            span,
+        })
+    }
+
+    fn pair_end(
+        &mut self,
+        pair: usize,
+        handlers: &[ast::ProbeBlock],
+        span: Span,
+    ) -> Result<TypedStmt, Diagnostic> {
+        let keys = self.pair_key(pair, false)?;
+        let decl = self.pairs[pair].decl.clone();
+        // The duration and kept values are variables the handlers read as
+        // `NAME.ns` and `NAME.field`; `$` names can't hold a `.`.
+        let mut vars = Vec::new();
+        let types = std::iter::once(Type::U64).chain(self.pairs[pair].captures.clone());
+        let names = std::iter::once("ns").chain(decl.captures.iter().map(|(n, _)| n.as_str()));
+        for (name, ty) in names.zip(types) {
+            self.vars.push(VarInfo {
+                name: format!("{}.{name}", decl.name),
+                ty,
+                size: 8,
+                span,
+            });
+            vars.push(self.vars.len() - 1);
+        }
+        self.current_pair = Some(pair);
+        let mut typed = Vec::new();
+        for handler in handlers {
+            let first_var = self.vars.len();
+            let predicate = match &handler.predicate {
+                Some(expr) => Some(self.int_expr(expr, "a predicate")?),
+                None => None,
+            };
+            let stmts = handler
+                .body
+                .stmts
+                .iter()
+                .map(|stmt| self.stmt(stmt))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Each handler's variables are its own, as each block's are.
+            for var in &mut self.vars[first_var..] {
+                var.name.insert(0, '\0');
+            }
+            typed.push(Handler {
+                predicate,
+                stmts,
+                span: handler.span,
+            });
+        }
+        self.current_pair = None;
+        Ok(TypedStmt::PairEnd {
+            pair,
+            keys,
+            vars,
+            handlers: typed,
+            span,
+        })
+    }
+
+    // `NAME.ns` or `NAME.field` in a `NAME:end` handler, if `base` names a
+    // pair.
+    fn pair_field(
+        &self,
+        base: &ast::Expr,
+        field: &str,
+        span: Span,
+    ) -> Option<Result<(TypedExprKind, Type), Diagnostic>> {
+        let ExprKind::Ident(name) = &base.kind else {
+            return None;
+        };
+        let pair = self.pairs.iter().position(|p| &p.decl.name == name)?;
+        if self.current_pair != Some(pair) {
+            return Some(Err(Diagnostic::new(
+                Code::Unsupported,
+                span,
+                format!("`{name}.{field}` can only be read in `{name}:end` blocks"),
+            )));
+        }
+        let full = format!("{name}.{field}");
+        Some(match self.vars.iter().position(|v| v.name == full) {
+            Some(id) => Ok((TypedExprKind::Var(id), self.vars[id].ty)),
+            None => {
+                let mut fields = vec!["ns".to_string()];
+                fields.extend(
+                    self.pairs[pair]
+                        .decl
+                        .captures
+                        .iter()
+                        .map(|(n, _)| n.clone()),
+                );
+                Err(Diagnostic::new(
+                    Code::UnknownName,
+                    span,
+                    format!("pair `{name}` has no `{field}`"),
+                )
+                .with_note(format!("it has {}", fields.join(", "))))
+            }
         })
     }
 
@@ -3143,6 +3533,13 @@ impl Checker<'_> {
                     "`args` needs a field, as in `args.fd`",
                 ));
             }
+            ExprKind::Field {
+                base,
+                field,
+                arrow: false,
+            } if self.pair_field(base, field, expr.span).is_some() => self
+                .pair_field(base, field, expr.span)
+                .expect("checked above")?,
             ExprKind::Field { .. } if self.kernel_place(expr)?.is_some() => {
                 let place = self.kernel_place(expr)?.expect("checked above");
                 self.finish_place(place, expr.span)?
@@ -4097,6 +4494,106 @@ mod tests {
             first_key(&script).kind,
             TypedExprKind::ReadStr { user: true, .. }
         ));
+    }
+
+    #[test]
+    fn checks_pairs() {
+        let script = check_ok(
+            "pair read[tid] = kprobe:vfs_read with { bytes = args.count } -> kretprobe:vfs_read
+             tracepoint:raw_syscalls:sys_enter { @x = 1; }
+             read:end /read.ns > 1000/ { $us = read.ns / 1000; @us[comm] = hist($us); }
+             read:end { $us = read.bytes; @bytes = sum($us); }",
+        );
+        assert_eq!(
+            script.pairs,
+            [PairInfo {
+                name: "read".to_string(),
+                key: vec![Type::U64],
+                captures: vec!["bytes".to_string()],
+                span: script.pairs[0].span,
+            }]
+        );
+        // The start where the pair is declared, the end where its last
+        // handler is.
+        let kinds: Vec<&str> = script.blocks.iter().map(|b| b.attach[0].kind()).collect();
+        assert_eq!(kinds, ["kprobe", "tracepoint", "kretprobe"]);
+        let TypedStmt::PairEnd { vars, handlers, .. } = &script.blocks[2].stmts[0] else {
+            panic!("{:?}", script.blocks[2].stmts)
+        };
+        assert_eq!(handlers.len(), 2);
+        // ns, bytes, then each handler's own $us.
+        assert_eq!(vars, &[0, 1]);
+        assert_eq!(script.blocks[2].vars.len(), 4);
+        // Keys on each probe, with strings padded to the longer one.
+        let script = check_ok(
+            "pair x = tracepoint:sched:sched_wakeup[args.comm] -> tracepoint:sched:sched_switch[args.next_comm]",
+        );
+        assert_eq!(script.pairs[0].key, [Type::Str { len: 16 }]);
+        for (text, code, message) in [
+            (
+                "pair x = kprobe:a -> kprobe:b",
+                Code::InvalidPair,
+                "needs a key",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read[tid] -> kretprobe:vfs_read",
+                Code::InvalidPair,
+                "not both",
+            ),
+            (
+                "pair x = kprobe:vfs_read[tid] -> kretprobe:vfs_read",
+                Code::InvalidPair,
+                "both need one",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read pair x[tid] = kprobe:vfs_write -> kretprobe:vfs_write",
+                Code::InvalidPair,
+                "already a pair",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read with { ns = 1 } -> kretprobe:vfs_read",
+                Code::InvalidPair,
+                "two values called `ns`",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read x:start { }",
+                Code::InvalidProbe,
+                "`x:end`",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read x:end { @ = hist(x.bytes); }",
+                Code::UnknownName,
+                "has no `bytes`",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read kprobe:vfs_write { @ = hist(x.ns); }",
+                Code::Unsupported,
+                "only be read in `x:end`",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read[comm]",
+                Code::InvalidPair,
+                "not both",
+            ),
+            (
+                "pair x = kprobe:vfs_read[tid] -> kretprobe:vfs_read[comm]",
+                Code::MapKeyMismatch,
+                "at one probe but",
+            ),
+            (
+                "pair x[tid] = kprobe:vfs_read -> kretprobe:vfs_read x:end { $a = 1; } x:end { @ = sum($a); }",
+                Code::UnsetVariable,
+                "`$a`",
+            ),
+        ] {
+            let err = check_err(text);
+            assert_eq!(err.code, code, "{text}: {}", err.message);
+            assert!(
+                err.message.contains(message) || err.notes.iter().any(|n| n.contains(message)),
+                "{text}: {}",
+                err.message
+            );
+        }
     }
 
     #[test]

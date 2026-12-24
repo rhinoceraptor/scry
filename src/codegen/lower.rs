@@ -221,6 +221,13 @@ pub fn compile(
     only: Option<u32>,
 ) -> Result<Compiled, Diagnostic> {
     assert!(map_entries > 0, "maps need at least one entry");
+    if let Some(pair) = script.pairs.first() {
+        return Err(Diagnostic::new(
+            Code::Unsupported,
+            pair.span,
+            "pairs can't be compiled yet",
+        ));
+    }
     assert!(
         exclude.len() <= MAX_EXCLUDED,
         "too many processes to exclude"
@@ -549,6 +556,9 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
             TypedStmt::Printf { args, .. } => exprs.extend(args),
             TypedStmt::Let { value, .. } => exprs.push(value),
             TypedStmt::Delete { keys, .. } => exprs.extend(keys),
+            TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
+                unreachable!("compile() refuses pairs")
+            }
             TypedStmt::Exit { .. } | TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {}
         }
     }
@@ -633,6 +643,9 @@ impl Lower<'_> {
                 | TypedStmt::Exit { .. }
                 | TypedStmt::Let { .. }
                 | TypedStmt::Delete { .. } => true,
+                TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
+                    unreachable!("compile() refuses pairs")
+                }
                 TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
                     unreachable!("print() and clear() only appear in userspace blocks")
                 }
@@ -671,6 +684,9 @@ impl Lower<'_> {
                 }
                 TypedStmt::Print { .. } | TypedStmt::Clear { .. } => {
                     unreachable!("print() and clear() only appear in userspace blocks")
+                }
+                TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
+                    unreachable!("compile() refuses pairs")
                 }
             }
         }
