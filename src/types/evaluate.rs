@@ -41,6 +41,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
         | TypedExprKind::Context
         | TypedExprKind::CharArrayArg { .. }
         | TypedExprKind::DataLocArg { .. }
+        | TypedExprKind::Join { .. }
         | TypedExprKind::ReadStr { .. } => {
             panic!(
                 "{:?} describes an event, so it can't be evaluated in userspace",

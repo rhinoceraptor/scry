@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use super::shown::Shown;
 use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Value};
-use crate::types::{MapValue, Type};
+use crate::types::{JOIN_ARG_LEN, JOIN_ARGS, MapValue, Type};
 
 /// One CPU's value: one `u64`, or two for `min`, `max` and `avg`.
 trait Slot: Pod {
@@ -338,6 +338,18 @@ pub fn decode_key(
                     }
                 }
                 Type::Formatted(how) => shown.show(how, word(offset)),
+                Type::Joined => {
+                    // The strings up to the first empty slot, with spaces.
+                    let slots =
+                        bytes[offset..offset + JOIN_ARGS * JOIN_ARG_LEN].chunks(JOIN_ARG_LEN);
+                    let strings: Vec<&[u8]> = slots
+                        .map(|slot| {
+                            &slot[..slot.iter().position(|&b| b == 0).unwrap_or(slot.len())]
+                        })
+                        .take_while(|s| !s.is_empty())
+                        .collect();
+                    Value::Str(strings.join(&b' '))
+                }
                 Type::Stack { user } => {
                     let name = stacks.expect("a way to name stacks for a key with stacks");
                     name(word(offset), user.then(|| word(offset + 8) as u32))

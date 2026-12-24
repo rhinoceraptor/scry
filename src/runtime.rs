@@ -852,6 +852,7 @@ fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
 fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Value {
     match expr.ty {
         Type::Formatted(how) => shown.show(how, evaluate(expr, vars)),
+        Type::Joined => unreachable!("the type checker keeps join() out of userspace"),
         Type::Str { .. } => Value::Str(evaluate_str(expr, vars).to_vec()),
         Type::Int { signed: true } => Value::Int(evaluate(expr, vars) as i64),
         Type::Int { signed: false } => Value::Uint(evaluate(expr, vars)),
@@ -2708,6 +2709,50 @@ mod tests {
             [(vec![Value::Str(b"bb".to_vec())], Aggregate::Count(3))]
         );
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
+    }
+
+    // Needs root. join() reads an argv array: up to 16 strings, each cut
+    // to 63 bytes and a NUL.
+    #[test]
+    #[ignore]
+    fn joins_arguments_in_the_kernel() {
+        let pid = std::process::id();
+        let script = format!(
+            r#"tracepoint:syscalls:sys_enter_execve /pid != {pid} && ppid == {pid}/ {{ printf("%s\n", join(args.argv)); }}"#
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let long = "x".repeat(70);
+        let mut args = vec!["a".to_string(), "bb".to_string(), long];
+        args.extend((0..17).map(|_| "z".to_string()));
+        let child_args = args.clone();
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            std::process::Command::new("/bin/echo")
+                .args(&child_args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+        });
+        let messages = run_briefly(&compiled);
+        worker.join().unwrap();
+        let printed: Vec<&Vec<Value>> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Printf { args, .. } => Some(args),
+                _ => None,
+            })
+            .collect();
+        let mut expected = vec![
+            "/bin/echo".to_string(),
+            "a".into(),
+            "bb".into(),
+            "x".repeat(63),
+        ];
+        expected.extend((0..12).map(|_| "z".to_string()));
+        assert_eq!(
+            printed,
+            [&vec![Value::Str(expected.join(" ").into_bytes())]]
+        );
     }
 
     // Needs root. username, ntop() and strftime() reach userspace as

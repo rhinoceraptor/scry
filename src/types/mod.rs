@@ -455,7 +455,15 @@ pub enum Type {
     /// user ID shown as the user's name. It can be a map key or a `printf`
     /// `%s` argument.
     Formatted(Formatted),
+    /// The strings of an array of pointers, such as `execve`'s `argv`,
+    /// from `join()`: [`JOIN_ARGS`] slots of [`JOIN_ARG_LEN`] bytes, which
+    /// userspace joins with spaces. It can only be a `printf` `%s` argument.
+    Joined,
 }
+
+/// How many strings `join()` reads, and the most bytes it reads of each.
+pub const JOIN_ARGS: usize = 16;
+pub const JOIN_ARG_LEN: usize = 64;
 
 /// How a [`Type::Formatted`] integer is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,6 +493,7 @@ impl Type {
             Type::Formatted(Formatted::User) => "username".to_string(),
             Type::Formatted(Formatted::Ipv4) => "ntop".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "strftime".to_string(),
+            Type::Joined => "join".to_string(),
         }
     }
 
@@ -498,6 +507,7 @@ impl Type {
             Type::Formatted(Formatted::User) => "a user name".to_string(),
             Type::Formatted(Formatted::Ipv4) => "an IP address".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "a formatted time".to_string(),
+            Type::Joined => "joined strings".to_string(),
         }
     }
 
@@ -658,6 +668,12 @@ pub enum TypedExprKind {
         operand: Box<TypedExpr>,
     },
     /// Comparisons and `&&`/`||` give 0 or 1.
+    /// `join(ptr)`: the strings an array of pointers at `ptr` points to,
+    /// read from user memory if `user`.
+    Join {
+        ptr: Box<TypedExpr>,
+        user: bool,
+    },
     /// `strncmp(lhs, rhs, len)`: 0 if the strings' first `len` bytes
     /// match, else 1.
     StrNcmp {
@@ -1278,7 +1294,9 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
     fn walk(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
         f(expr);
         match &mut expr.kind {
-            TypedExprKind::ReadStr { ptr, .. } | TypedExprKind::Load { ptr, .. } => walk(ptr, f),
+            TypedExprKind::ReadStr { ptr, .. }
+            | TypedExprKind::Load { ptr, .. }
+            | TypedExprKind::Join { ptr, .. } => walk(ptr, f),
             TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
                 keys.iter_mut().for_each(|k| walk(k, f))
             }
@@ -2065,10 +2083,10 @@ impl Checker<'_> {
         let mut typed = Vec::new();
         for (arg, conversion) in rest.iter().zip(conversions) {
             let arg = self.expr(arg)?;
-            if !matches!(arg.ty, Type::Formatted(_)) {
+            if !matches!(arg.ty, Type::Formatted(_) | Type::Joined) {
                 self.refuse_stack(&arg)?;
             }
-            let text = matches!(arg.ty, Type::Str { .. } | Type::Formatted(_));
+            let text = matches!(arg.ty, Type::Str { .. } | Type::Formatted(_) | Type::Joined);
             if conversion.kind.takes_string() != text {
                 let wanted = if conversion.kind.takes_string() {
                     "a string"
@@ -2377,6 +2395,24 @@ impl Checker<'_> {
                 ));
             }
         };
+        let (ptr, user) = self.pointer(ptr, "str")?;
+        Ok((
+            TypedExprKind::ReadStr {
+                ptr: Box::new(ptr),
+                user,
+            },
+            Type::Str { len },
+        ))
+    }
+
+    // The pointer `function()` reads through, and whether it points to user
+    // memory: pointers from `syscalls:*` tracepoints and user probes do, and
+    // pointers from kernel functions and other tracepoints don't.
+    fn pointer(
+        &mut self,
+        ptr: &ast::Expr,
+        function: &str,
+    ) -> Result<(TypedExpr, bool), Diagnostic> {
         // A value with a kernel type, such as a kernel function's argument
         // or a member reached from one, is in kernel memory.
         if let Some(place) = self.kernel_place(ptr)? {
@@ -2389,19 +2425,12 @@ impl Checker<'_> {
                     Code::TypeMismatch,
                     ptr.span,
                     format!(
-                        "`str()` needs a pointer, but this is `{}`",
+                        "`{function}()` needs a pointer, but this is `{}`",
                         btf.describe(place.ty)
                     ),
                 ));
             }
-            let ptr = place.load(8, ptr.span);
-            return Ok((
-                TypedExprKind::ReadStr {
-                    ptr: Box::new(ptr),
-                    user: false,
-                },
-                Type::Str { len },
-            ));
+            return Ok((place.load(8, ptr.span), false));
         }
         let (found, user, field) = match &ptr.kind {
             ExprKind::Field { base, field, .. } => {
@@ -2422,7 +2451,9 @@ impl Checker<'_> {
             _ => {
                 return Err(unsupported(
                     ptr.span,
-                    "`str()` only reads pointer arguments such as `args.filename` so far",
+                    format!(
+                        "`{function}()` only reads pointer arguments such as `args.filename` so far"
+                    ),
                 ));
             }
         };
@@ -2431,7 +2462,7 @@ impl Checker<'_> {
                 Code::TypeMismatch,
                 ptr.span,
                 format!(
-                    "`str()` needs a pointer, but `{field}` is `{}`",
+                    "`{function}()` needs a pointer, but `{field}` is `{}`",
                     found.c_type
                 ),
             ));
@@ -2440,7 +2471,7 @@ impl Checker<'_> {
             return Err(Diagnostic::new(
                 Code::Unsupported,
                 ptr.span,
-                "`str()` can't tell user pointers from kernel ones when a block mixes syscall and other tracepoints",
+                format!("`{function}()` can't tell user pointers from kernel ones when a block mixes syscall and other tracepoints"),
             )
             .with_note("split the probes into separate blocks"));
         };
@@ -2449,13 +2480,7 @@ impl Checker<'_> {
             ty: Type::U64,
             span: ptr.span,
         };
-        Ok((
-            TypedExprKind::ReadStr {
-                ptr: Box::new(ptr),
-                user,
-            },
-            Type::Str { len },
-        ))
+        Ok((ptr, user))
     }
 
     // Finds the map called `name`, or adds it. A map's key types are fixed by
@@ -2469,6 +2494,9 @@ impl Checker<'_> {
         span: Span,
         value_span: Span,
     ) -> Result<MapId, Diagnostic> {
+        if let Some(joined) = keys.iter().find(|k| k.ty == Type::Joined) {
+            self.refuse_stack(joined)?;
+        }
         // Each event's time differs, so a key of formatted times would make
         // an entry per event, all printed alike.
         if let Some(time) = keys
@@ -2612,6 +2640,7 @@ impl Checker<'_> {
         self.refuse_stack(&value)?;
         let size = match value.ty {
             Type::Int { .. } | Type::Stack { .. } | Type::Formatted(_) => 8,
+            Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
             Type::Str { len } => (len as u32).next_multiple_of(8),
         };
         let var = match self.vars.iter().position(|v| v.name == name) {
@@ -2680,6 +2709,11 @@ impl Checker<'_> {
                     "{} is shown as text, so it can only be a map key or a `printf` `%s` argument",
                     typed.ty.describe(),
                 ),
+            )),
+            Type::Joined => Err(Diagnostic::new(
+                Code::TypeMismatch,
+                typed.span,
+                "`join()` can only be a `printf` `%s` argument",
             )),
             Type::Stack { .. } => Err(Diagnostic::new(
                 Code::TypeMismatch,
@@ -2762,6 +2796,23 @@ impl Checker<'_> {
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
             ExprKind::Call { name, args } if name == "strncmp" => self.strncmp(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "join" => {
+                let [ptr] = args.as_slice() else {
+                    return Err(Diagnostic::new(
+                        Code::WrongArgCount,
+                        expr.span,
+                        "`join()` takes an array of string pointers, as in `join(args.argv)`",
+                    ));
+                };
+                let (ptr, user) = self.pointer(ptr, "join")?;
+                (
+                    TypedExprKind::Join {
+                        ptr: Box::new(ptr),
+                        user,
+                    },
+                    Type::Joined,
+                )
+            }
             ExprKind::Call { name, args } if name == "ntop" => {
                 let [arg] = args.as_slice() else {
                     return Err(Diagnostic::new(

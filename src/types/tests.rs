@@ -137,6 +137,7 @@ impl FakeTarget {
                 ("syscalls", "sys_enter_openat"),
                 ("sched", "sched_process_exec"),
                 ("sched", "sched_wakeup"),
+                ("syscalls", "sys_enter_execve"),
             ],
             unknown: false,
             lookups: RefCell::new(Vec::new()),
@@ -157,6 +158,10 @@ fn fake_format(name: &str) -> &'static str {
 \tfield:pid_t prev_pid;\toffset:24;\tsize:4;\tsigned:1;
 \tfield:char next_comm[16];\toffset:40;\tsize:16;\tsigned:0;
 \tfield:pid_t next_pid;\toffset:56;\tsize:4;\tsigned:1;"
+        }
+        "sys_enter_execve" => {
+            "\tfield:const char * filename;\toffset:16;\tsize:8;\tsigned:0;
+\tfield:const char *const * argv;\toffset:24;\tsize:8;\tsigned:0;"
         }
         "sys_enter_openat" => {
             "\tfield:int dfd;\toffset:16;\tsize:8;\tsigned:0;
@@ -2512,6 +2517,44 @@ fn checks_formatted_values() {
         ("@[strftime(\"%T\", nsecs)] = count()", "can't be a map key"),
     ] {
         let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
+fn checks_join() {
+    let script =
+        check_ok("tracepoint:syscalls:sys_enter_execve { printf(\"%s\\n\", join(args.argv)); }");
+    let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(args[0].ty, Type::Joined);
+    assert!(matches!(
+        args[0].kind,
+        TypedExprKind::Join { user: true, .. }
+    ));
+    for (text, message) in [
+        (
+            "@[join(args.argv)] = count()",
+            "can only be a `printf` `%s` argument",
+        ),
+        (
+            "$a = join(args.argv)",
+            "can only be a `printf` `%s` argument",
+        ),
+        (
+            "printf(\"%d\", join(args.argv))",
+            "needs an integer, but this is joined strings",
+        ),
+        (
+            "printf(\"%s\", join(args.argv, 2))",
+            "takes an array of string pointers",
+        ),
+        ("printf(\"%s\", join(pid))", "only reads pointer arguments"),
+    ] {
+        let err = check_err(&format!(
+            "tracepoint:syscalls:sys_enter_execve {{ {text}; }}"
+        ));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
 }

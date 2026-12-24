@@ -246,6 +246,15 @@ bytes; `str(ptr, n)` reads up to `n` bytes, at most 256. Pointers from
 memory, as are pointers from kernel functions. A string read when a system
 call starts can come back empty if its page hasn't been touched yet.
 
+`join(ptr)` reads an array of string pointers, such as `execve`'s
+`args.argv`, and joins the strings with spaces: up to 16 of them, each cut
+to 63 bytes, stopping at the first null pointer. It can only be a `printf`
+`%s` argument.
+
+```
+tracepoint:syscalls:sys_enter_execve { printf("%d %s\n", pid, join(args.argv)); }
+```
+
 `strncmp(a, b, n)` compares the first `n` bytes of two strings, as C's
 does, but only for equality: it is 0 if they match and 1 if not. `n` must be
 a constant. A string shorter than `n` doesn't match a longer one.

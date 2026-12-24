@@ -20,8 +20,9 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    BlockKind, Builtin, MAX_NESTING, MAX_STR_LEN, MapInfo, MapValue, PairInfo, Type, TypedBlock,
-    TypedExpr, TypedExprKind, TypedScript, TypedStmt, operation_is_signed,
+    BlockKind, Builtin, JOIN_ARG_LEN, JOIN_ARGS, MAX_NESTING, MAX_STR_LEN, MapInfo, MapValue,
+    PairInfo, Type, TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt,
+    operation_is_signed,
 };
 use std::time::Duration;
 
@@ -269,6 +270,7 @@ impl KeyLayout {
             fields.push((ty, size));
             size += match ty {
                 Type::Int { .. } | Type::Stack { user: false } | Type::Formatted(_) => 8,
+                Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
                 // The stack's hash, then the process ID.
                 Type::Stack { user: true } => 16,
                 Type::Str { len } => (len as u32).next_multiple_of(8),
@@ -1571,6 +1573,7 @@ impl Lower<'_> {
                 self.b.set_span(span);
                 self.store_u64(Reg::R7, off, Reg::R0);
             }
+            Type::Joined => unreachable!("the type checker keeps join() out of variables"),
             // Setting a variable to itself changes nothing, and zeroing it
             // first would empty it.
             Type::Str { .. } if value.kind == TypedExprKind::Var(var) => {}
@@ -1605,6 +1608,13 @@ impl Lower<'_> {
                 Type::Stack { user } => {
                     self.b.set_span(value.span);
                     self.stack(user, off);
+                    self.b.set_span(span);
+                }
+                Type::Joined => {
+                    let TypedExprKind::Join { ptr, user } = &value.kind else {
+                        unreachable!("only join() makes joined strings")
+                    };
+                    self.join(ptr, *user, off)?;
                     self.b.set_span(span);
                 }
                 Type::Str { len } => {
@@ -2077,6 +2087,7 @@ impl Lower<'_> {
             TypedExprKind::Builtin(Builtin::Comm)
             | TypedExprKind::CharArrayArg { .. }
             | TypedExprKind::DataLocArg { .. }
+            | TypedExprKind::Join { .. }
             | TypedExprKind::ReadStr { .. } => {
                 unreachable!("the type checker keeps strings out of integer expressions")
             }
@@ -2224,6 +2235,61 @@ impl Lower<'_> {
         self.b.jump_if(op, dst, src, end);
         self.mov(Reg::R0, Operand::Imm(0));
         self.b.bind(end);
+    }
+
+    // Reads the strings that the array of pointers at `ptr` points to into
+    // scratch at `off`, one per slot of JOIN_ARG_LEN bytes, up to the first
+    // null pointer or a pointer that can't be read. The slots were zeroed,
+    // so the ones not read stay empty. Unrolled: the verifier needs every
+    // slot's offset to be fixed.
+    fn join(&mut self, ptr: &TypedExpr, user: bool, off: i16) -> Result<(), Diagnostic> {
+        let (read, read_str) = if user {
+            (
+                BpfHelperFunction::ProbeReadUser,
+                BpfHelperFunction::ProbeReadUserStr,
+            )
+        } else {
+            (
+                BpfHelperFunction::ProbeReadKernel,
+                BpfHelperFunction::ProbeReadKernelStr,
+            )
+        };
+        self.expr(ptr)?;
+        self.b.set_span(ptr.span);
+        let array = self.push_temp(ptr.span)?;
+        let element = self.push_temp(ptr.span)?;
+        self.store_u64(Reg::R10, array, Reg::R0);
+        let end = self.b.label();
+        for index in 0..JOIN_ARGS {
+            // element = array[index]
+            self.mov(Reg::R1, Operand::Reg(Reg::R10));
+            self.alu(AluOp::Add, Reg::R1, Operand::Imm(element.into()));
+            self.mov(Reg::R2, Operand::Imm(8));
+            self.b.emit(Insn::Load {
+                size: Size::U64,
+                dst: Reg::R3,
+                src: Reg::R10,
+                off: array,
+            });
+            self.alu(AluOp::Add, Reg::R3, Operand::Imm(8 * index as i32));
+            self.b.emit(Insn::Call(read));
+            self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), end);
+            self.b.emit(Insn::Load {
+                size: Size::U64,
+                dst: Reg::R3,
+                src: Reg::R10,
+                off: element,
+            });
+            self.b.jump_if(JmpOp::Eq, Reg::R3, Operand::Imm(0), end);
+            self.mov(Reg::R1, Operand::Reg(Reg::R7));
+            let slot = off as i32 + (index * JOIN_ARG_LEN) as i32;
+            self.alu(AluOp::Add, Reg::R1, Operand::Imm(slot));
+            self.mov(Reg::R2, Operand::Imm(JOIN_ARG_LEN as i32));
+            self.b.emit(Insn::Call(read_str));
+        }
+        self.b.bind(end);
+        self.temps -= 2;
+        Ok(())
     }
 
     // Reserves a stack slot for a temporary value and returns its offset from
