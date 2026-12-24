@@ -1379,9 +1379,9 @@ fn pair_blocks(
         handlers[pair].push(block.clone());
     }
     for (index, (pair, handlers)) in script.pairs.iter().zip(handlers).enumerate() {
-        let make = |probe: &ast::Probe, kind: StmtKind| ast::ProbeBlock {
-            probes: vec![probe.clone()],
-            predicate: None,
+        let make = |side: &ast::PairSide, kind: StmtKind| ast::ProbeBlock {
+            probes: vec![side.probe.clone()],
+            predicate: side.predicate.clone(),
             body: ast::Block {
                 stmts: vec![ast::Stmt {
                     kind,
@@ -1393,13 +1393,13 @@ fn pair_blocks(
         };
         placed.push((
             pair.span.start,
-            make(&pair.start.probe, StmtKind::PairStart { pair: index }),
+            make(&pair.start, StmtKind::PairStart { pair: index }),
         ));
         let at = handlers.last().map_or(pair.span.start, |h| h.span.start);
         placed.push((
             at,
             make(
-                &pair.end.probe,
+                &pair.end,
                 StmtKind::PairEnd {
                     pair: index,
                     handlers,

@@ -2399,6 +2399,7 @@ mod tests {
             gp:end /gp.ns > 0/ { @handlers = count(); }
             pair lonely[tid] = tracepoint:syscalls:sys_enter_getpgid -> tracepoint:syscalls:sys_exit_getppid
             pair hang[tid, comm] = tracepoint:syscalls:sys_enter_getppid -> tracepoint:syscalls:sys_enter_getpgid
+            pair never[tid] = tracepoint:syscalls:sys_enter_getppid /pid == 0/ -> tracepoint:syscalls:sys_exit_getppid
             END { print(open(hang)); }";
         let source = Source::new("-e", script).unwrap();
         let checked = parse(&source)
@@ -2473,6 +2474,18 @@ mod tests {
                 unmatched: 3,
                 dropped: 0
             })
+        );
+        // Its start's predicate never held, so no start was recorded.
+        assert!(
+            matches!(
+                stats_of("never"),
+                Some(PairStats {
+                    open: 0,
+                    unmatched: 3,
+                    ..
+                })
+            ),
+            "{stats:?}"
         );
         assert_eq!(
             stats_of("hang"),

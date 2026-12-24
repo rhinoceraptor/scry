@@ -61,8 +61,9 @@ impl Parser<'_> {
         Ok(Script { probes, pairs })
     }
 
-    // `pair NAME[KEYS] = START[KEYS] with { NAME = expr, ... } -> END[KEYS]`,
-    // after `pair`. Ends without reading ahead, since a probe comes next.
+    // `pair NAME[KEYS] = START[KEYS] /PRED/ with { NAME = expr, ... } ->
+    // END[KEYS]`, after `pair`. Ends without reading ahead, since a probe
+    // comes next.
     fn pair(&mut self, start_span: Span) -> Result<Pair, Diagnostic> {
         let token = self.bump()?;
         let TokenKind::Ident(name) = token.kind else {
@@ -74,7 +75,12 @@ impl Parser<'_> {
             None
         };
         self.expect(TokenKind::Assign, "`=` and the pair's two probes")?;
-        let start = self.pair_side()?;
+        let mut start = self.pair_side()?;
+        if self.peek()?.kind == TokenKind::Slash {
+            self.bump()?;
+            start.predicate = Some(self.expr()?);
+            self.expect(TokenKind::Slash, "`/` to end the predicate")?;
+        }
         let mut captures = Vec::new();
         if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "with") {
             self.bump()?;
@@ -103,6 +109,17 @@ impl Parser<'_> {
             return Err(self.unexpected(&arrow, "`->` and the probe that ends the pair"));
         }
         let end = self.pair_side()?;
+        if self.lexer.next_is(b'/')? {
+            let slash = self.bump()?;
+            return Err(Diagnostic::new(
+                Code::InvalidPair,
+                slash.span,
+                "a pair's end probe can't have a predicate",
+            )
+            .with_note(format!(
+                "an end that didn't match would leave its start open; filter in a block instead, as in `{name}:end /PREDICATE/ {{ ... }}`"
+            )));
+        }
         let last = end
             .keys
             .as_ref()
@@ -135,7 +152,11 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(PairSide { probe, keys })
+        Ok(PairSide {
+            probe,
+            keys,
+            predicate: None,
+        })
     }
 
     // `[expr, ...]`, which must not be empty.
@@ -250,9 +271,17 @@ impl Parser<'_> {
                 break;
             }
             // A `/` followed by `{` ends a predicate. It can't be division,
-            // because no expression starts with `{`.
-            if op == BinaryOp::Div && self.peek2()?.kind == TokenKind::LBrace {
-                break;
+            // because no expression starts with `{`. Nor can a `/` followed
+            // by `->` or `with`, which end the predicate of a pair's start.
+            if op == BinaryOp::Div {
+                let ends_predicate = match &self.peek2()?.kind {
+                    TokenKind::LBrace | TokenKind::Arrow => true,
+                    TokenKind::Ident(word) => word == "with",
+                    _ => false,
+                };
+                if ends_predicate {
+                    break;
+                }
             }
             self.bump()?;
             let rhs = self.binary(power + 1)?;
@@ -602,6 +631,9 @@ mod tests {
                 keys(&pair.start.keys)
             )
             .unwrap();
+            if let Some(predicate) = &pair.start.predicate {
+                write!(out, " /{}/", expr(predicate)).unwrap();
+            }
             for (name, value) in &pair.captures {
                 write!(out, " ({name} {})", expr(value)).unwrap();
             }
@@ -764,6 +796,16 @@ mod tests {
         assert_eq!(
             parse_err("pair x[tid] = kprobe:a kretprobe:a").message,
             "expected `->` and the probe that ends the pair, found `kretprobe`"
+        );
+        assert_eq!(
+            parse_ok(
+                "pair x[tid] = kprobe:a /pid == 1/ -> kprobe:b pair y[tid] = kprobe:a /a / 2/ with { n = 1 } -> kprobe:b"
+            ),
+            "(pair x[tid] kprobe:a /(== pid 1)/ -> kprobe:b)(pair y[tid] kprobe:a /(/ a 2)/ (n 1) -> kprobe:b)"
+        );
+        assert_eq!(
+            parse_err("pair x[tid] = kprobe:a -> kprobe:b /pid == 1/ x:end {}").message,
+            "a pair's end probe can't have a predicate"
         );
         assert_eq!(
             parse_err("pair x[tid] kprobe:a -> kprobe:b").message,

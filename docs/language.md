@@ -363,6 +363,16 @@ read:end /read.ns > 100000000/ {
 }
 ```
 
+A predicate after the start probe decides which starts are recorded, which
+keeps the map small:
+
+```
+pair read[tid] = kprobe:vfs_read /comm == "postgres"/ -> kretprobe:vfs_read
+```
+
+The end probe can't have one, because an end that didn't match would leave
+its start open. Filter in a `NAME:end` block instead.
+
 A kept kernel pointer keeps its type, so a handler can follow it:
 
 ```

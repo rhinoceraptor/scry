@@ -32,6 +32,9 @@ pub struct Pair {
 pub struct PairSide {
     pub probe: Probe,
     pub keys: Option<Vec<Expr>>,
+    /// `/expr/`: only the start can have one, and a start that fails it
+    /// isn't recorded.
+    pub predicate: Option<Expr>,
 }
 
 /// One or more probes sharing an optional predicate and a body, as in
