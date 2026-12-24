@@ -461,6 +461,7 @@ fn clean(reply: &mut Reply) {
             }
         }
         Reply::Plan(plan) => {
+            plan.params.iter_mut().for_each(text);
             plan.probes.iter_mut().for_each(text);
             names(&mut plan.maps);
             text(&mut plan.target.hostname);
@@ -505,6 +506,7 @@ mod tests {
             action,
             source_name: "-e".to_string(),
             script: script.to_string(),
+            params: Vec::new(),
             limits: Limits {
                 duration: None,
                 map_entries: 16,

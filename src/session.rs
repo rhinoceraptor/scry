@@ -76,7 +76,13 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
     }
     let source = Source::new(request.source_name.clone(), request.script.clone())
         .map_err(|err| Failure::new("script-too-large", err.to_string()))?;
-    let compiled = prepare(&source, &request.limits, request.include_self, emit)?;
+    let compiled = prepare(
+        &source,
+        &request.params,
+        &request.limits,
+        request.include_self,
+        emit,
+    )?;
     match request.action {
         Action::Probes { .. } | Action::Doctor => unreachable!("handled above"),
         Action::Check => {
@@ -91,12 +97,14 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
 // reported as a diagnostic, then as the failure.
 fn prepare(
     source: &Source,
+    params: &[String],
     limits: &Limits,
     include_self: bool,
     emit: &mut dyn FnMut(Reply),
 ) -> Result<Compiled, Failure> {
     let script = parse(source).map_err(|d| script_error(d, emit))?;
-    let checked = types::check(source, &script, &LocalTarget).map_err(|d| script_error(d, emit))?;
+    let checked = types::check_with_params(source, &script, &LocalTarget, params)
+        .map_err(|d| script_error(d, emit))?;
     for warning in &checked.warnings {
         emit(Reply::Diagnostic(warning.clone()));
     }
@@ -169,6 +177,7 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
     let probes = probe_names(compiled);
     let target = approval::this_target();
     Ok(Plan {
+        params: request.params.clone(),
         hash: plan_hash(request, &probes, &target),
         target,
         probes,
@@ -202,6 +211,7 @@ fn probe_names(compiled: &Compiled) -> Vec<String> {
 fn plan_hash(request: &Request, probes: &[String], target: &crate::protocol::TargetInfo) -> String {
     PlanIdentity {
         script: &request.script,
+        params: &request.params,
         limits: &request.limits,
         include_self: request.include_self,
         probes,
@@ -264,6 +274,7 @@ mod tests {
             action,
             source_name: "-e".to_string(),
             script: "BEGIN { printf(\"hi\\n\"); exit(); }".to_string(),
+            params: Vec::new(),
             limits: Limits {
                 duration: None,
                 map_entries: 16,

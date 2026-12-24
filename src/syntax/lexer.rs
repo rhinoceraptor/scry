@@ -185,6 +185,10 @@ impl<'a> Lexer<'a> {
             }
             b'$' => {
                 self.pos += 1;
+                if self.peek() == Some(b'#') {
+                    self.pos += 1;
+                    return Ok(self.token(TokenKind::Var("#".to_string()), start));
+                }
                 if !self.peek().is_some_and(is_ident_continue) {
                     return Err(Diagnostic::new(
                         Code::UnexpectedCharacter,

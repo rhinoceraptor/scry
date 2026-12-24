@@ -1,5 +1,5 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -129,10 +129,12 @@ struct RemoteArgs {
 #[derive(Args)]
 struct ScriptArgs {
     /// The script itself
-    #[arg(short = 'e', value_name = "SCRIPT", conflicts_with = "file")]
+    #[arg(short = 'e', value_name = "SCRIPT")]
     expr: Option<String>,
-    /// A file holding the script, or - for stdin
-    file: Option<PathBuf>,
+    /// A file holding the script (or - for stdin) unless -e gives it, then
+    /// the script's arguments, $1 and on
+    #[arg(value_name = "FILE] [ARGS")]
+    args: Vec<String>,
 }
 
 // The defaults are strings so `--help` shows them the way users type them. A
@@ -187,11 +189,18 @@ impl LimitArgs {
 
 impl ScriptArgs {
     fn input(&self) -> ScriptInput<'_> {
-        match (&self.expr, &self.file) {
+        match (&self.expr, self.args.first()) {
             (Some(text), _) => ScriptInput::Inline(text),
-            (None, Some(path)) => ScriptInput::File(path),
+            (None, Some(path)) => ScriptInput::File(Path::new(path)),
             (None, None) => ScriptInput::Default,
         }
+    }
+
+    // The script's arguments: everything after the file, or everything
+    // with -e.
+    fn params(&self) -> Vec<String> {
+        let skip = usize::from(self.expr.is_none());
+        self.args.iter().skip(skip).cloned().collect()
     }
 }
 
@@ -300,6 +309,10 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
         action: action.clone(),
         source_name: source.name().to_string(),
         script: source.text().to_string(),
+        params: invocation
+            .script
+            .map(ScriptArgs::params)
+            .unwrap_or_default(),
         limits: invocation.limits.clone(),
         include_self: invocation.include_self,
         approved: invocation.approved.clone(),
@@ -360,6 +373,7 @@ fn start_log(
         source_name: &request.source_name,
         script: &request.script,
         limits: &request.limits,
+        params: &request.params,
         include_self: request.include_self,
         approved: request.approved.as_deref(),
     };

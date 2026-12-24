@@ -103,6 +103,7 @@ mod tests {
             action: Action::Run,
             source_name: "-e".to_string(),
             script: "BEGIN { printf(\"hi\\n\"); }".to_string(),
+            params: vec!["10".to_string(), "x y".to_string()],
             limits: Limits {
                 duration: None,
                 map_entries: 4096,

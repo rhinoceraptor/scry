@@ -245,6 +245,23 @@ From tightest to loosest:
 
 An operation is signed if either side is signed.
 
+## Script arguments
+
+Arguments after the script's file, or all of them after `-e SCRIPT`, are
+`$1`, `$2` and on:
+
+```
+creeprs run -e 'tracepoint:syscalls:sys_enter_openat /pid == $1/ { @[str(args.filename)] = count(); }' 1234
+creeprs run opens-by.trace nginx
+```
+
+`$1` is the argument as an integer (decimal, or hex after `0x`, with an
+optional `-`), and `str($1)` is the argument as a string. `$#` is the number
+of arguments. A script that uses an argument that wasn't given is refused
+rather than reading it as 0 or empty. Arguments are part of the plan that
+`check` hashes, so `--approved` refuses a run with different arguments.
+With a script piped on stdin, give `-` as the file: `creeprs run - 1234`.
+
 ## Scratch variables
 
 `$name = expression` sets a variable for the rest of the block's run. It

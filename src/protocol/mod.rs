@@ -224,6 +224,8 @@ pub struct Request {
     /// The name to show for the script in errors: `-e`, `stdin` or a path.
     pub source_name: String,
     pub script: String,
+    /// The script's arguments, `$1` and on.
+    pub params: Vec<String>,
     pub limits: Limits,
     /// Trace this tool's own processes too, which are left out by default.
     pub include_self: bool,
@@ -341,6 +343,8 @@ pub struct ProbeArg {
 /// What `check` reports: what a run would attach and allocate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
+    /// The script's arguments.
+    pub params: Vec<String>,
     pub probes: Vec<String>,
     /// The period of each `interval` block.
     pub intervals: Vec<Duration>,

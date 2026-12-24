@@ -696,6 +696,27 @@ pub fn usdt_field(index: usize, arg: &crate::usdt::Arg) -> Field {
     }
 }
 
+// Whether `$name` is a script argument: `$1` and on, or `$#`.
+fn is_param(name: &str) -> bool {
+    name == "#" || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// A script argument as an integer: decimal or 0x hex, with an optional `-`.
+fn parse_int_param(text: &str) -> Option<i64> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let value = match digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        Some(hex) => i64::from_str_radix(hex, 16).ok()?,
+        None => digits.parse::<i64>().ok()?,
+    };
+    Some(if negative { -value } else { value })
+}
+
 // `(u32)x` and the like: masks an unsigned value to its size, or shifts a
 // signed one up and back down to extend its sign.
 fn int_cast(operand: TypedExpr, size: u32, signed: bool) -> TypedExpr {
@@ -992,9 +1013,20 @@ pub fn check(
     script: &ast::Script,
     target: &dyn Target,
 ) -> Result<Checked, Diagnostic> {
+    check_with_params(source, script, target, &[])
+}
+
+/// [`check`], with the script's arguments for `$1`, `str($1)` and `$#`.
+pub fn check_with_params(
+    source: &Source,
+    script: &ast::Script,
+    target: &dyn Target,
+    params: &[String],
+) -> Result<Checked, Diagnostic> {
     let mut checker = Checker {
         source,
         target,
+        params,
         maps: Vec::new(),
         formats: Vec::new(),
         reading_map: false,
@@ -1188,6 +1220,8 @@ struct Checker<'a> {
     vars: Vec<VarInfo>,
     // Whether the keys of a map read are being checked.
     reading_map: bool,
+    // The script's arguments.
+    params: &'a [String],
 }
 
 struct VarInfo {
@@ -2741,6 +2775,19 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        // str($1) is the argument as a string.
+        if let [arg] = args
+            && let ExprKind::Var(name) = &arg.kind
+            && is_param(name)
+            && name != "#"
+        {
+            let text = self.param(name, arg.span)?.to_string();
+            let typed = self.expr(&ast::Expr {
+                kind: ExprKind::Str(text),
+                span: arg.span,
+            })?;
+            return Ok((typed.kind, typed.ty));
+        }
         let (ptr, len) = match args {
             [ptr] => (ptr, None),
             [ptr, len] => (ptr, Some(len)),
@@ -2916,6 +2963,43 @@ impl Checker<'_> {
 
     // `$name = value`, or `$name += value` and the like, which mean
     // `$name = $name + value`.
+    // The script argument `$N`, which must have been given.
+    fn param(&self, name: &str, span: Span) -> Result<&str, Diagnostic> {
+        let index: usize = name.parse().unwrap_or(0);
+        match index.checked_sub(1).and_then(|i| self.params.get(i)) {
+            Some(param) => Ok(param),
+            None => Err(Diagnostic::new(
+                Code::MissingArgument,
+                span,
+                format!(
+                    "the script uses `${name}`, but {} given",
+                    match self.params.len() {
+                        0 => "no arguments were".to_string(),
+                        1 => "only 1 argument was".to_string(),
+                        n => format!("only {n} arguments were"),
+                    }
+                ),
+            )
+            .with_note("arguments follow the script's file, or all come after -e SCRIPT")),
+        }
+    }
+
+    // `$N` as an integer, or `$#`, the number of arguments.
+    fn param_int(&self, name: &str, span: Span) -> Result<i64, Diagnostic> {
+        if name == "#" {
+            return Ok(self.params.len() as i64);
+        }
+        let text = self.param(name, span)?;
+        parse_int_param(text).ok_or_else(|| {
+            Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                format!("`${name}` is {text:?}, which isn't an integer"),
+            )
+            .with_note(format!("`str(${name})` gives it as a string"))
+        })
+    }
+
     fn set_var(
         &mut self,
         name: &str,
@@ -2924,6 +3008,13 @@ impl Checker<'_> {
         value: &ast::Expr,
         stmt_span: Span,
     ) -> Result<TypedStmt, Diagnostic> {
+        if is_param(name) {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                format!("`${name}` is a script argument, which can't be set"),
+            ));
+        }
         let value = match op.binary() {
             None => self.expr(value)?,
             Some(op) => {
@@ -3222,6 +3313,19 @@ impl Checker<'_> {
                     TypedExprKind::Str(text.as_bytes().to_vec()),
                     Type::Str { len },
                 )
+            }
+            ExprKind::Var(name) if is_param(name) => {
+                let value = self.param_int(name, expr.span)?;
+                return self
+                    .expr(&ast::Expr {
+                        kind: ExprKind::Int(value as u64),
+                        span: expr.span,
+                    })
+                    .map(|mut typed| {
+                        // Negative arguments stay signed; others are like literals.
+                        typed.ty = Type::I64;
+                        typed
+                    });
             }
             ExprKind::Var(name) => match self.vars.iter().position(|v| v.name == *name) {
                 Some(id) => (TypedExprKind::Var(id), self.vars[id].ty),
@@ -3987,6 +4091,71 @@ mod tests {
             first_key(&script).kind,
             TypedExprKind::ReadStr { user: true, .. }
         ));
+    }
+
+    #[test]
+    fn substitutes_script_arguments() {
+        let check_params = |text: &str, params: &[&str]| {
+            let source = Source::new("-e", text).unwrap();
+            let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+            check_with_params(
+                &source,
+                &parse(&source).unwrap(),
+                &FakeTarget::new(),
+                &params,
+            )
+        };
+        let checked = check_params(
+            "tracepoint:raw_syscalls:sys_enter /pid == $1 && comm == str($2) && $# == 3/ { @[$3] = count(); }",
+            &["42", "bash", "-0x10"],
+        )
+        .unwrap();
+        let key = first_key(&checked.script);
+        assert_eq!(
+            (&key.kind, key.ty),
+            (&TypedExprKind::Int(-16i64 as u64), Type::I64)
+        );
+        let predicate = checked.script.blocks[0].predicate.as_ref().unwrap();
+        let mut constants = Vec::new();
+        let mut block = checked.script.blocks[0].clone();
+        for_each_expr(&mut block, &mut |e| {
+            if let TypedExprKind::Int(_) | TypedExprKind::Str(_) = e.kind {
+                constants.push(e.kind.clone());
+            }
+        });
+        assert!(constants.contains(&TypedExprKind::Int(42)), "{predicate:?}");
+        assert!(constants.contains(&TypedExprKind::Str(b"bash".to_vec())));
+        assert!(constants.contains(&TypedExprKind::Int(3)));
+        for (text, params, code, message) in [
+            (
+                "BEGIN { printf(\"%d\\n\", $2); }",
+                &["1"][..],
+                Code::MissingArgument,
+                "only 1 argument was given",
+            ),
+            (
+                "BEGIN { printf(\"%d\\n\", $1); }",
+                &[][..],
+                Code::MissingArgument,
+                "no arguments were given",
+            ),
+            (
+                "BEGIN { printf(\"%d\\n\", $1); }",
+                &["abc"][..],
+                Code::TypeMismatch,
+                "isn't an integer",
+            ),
+            (
+                "BEGIN { $1 = 2; }",
+                &["1"][..],
+                Code::TypeMismatch,
+                "can't be set",
+            ),
+        ] {
+            let err = check_params(text, params).unwrap_err();
+            assert_eq!(err.code, code, "{text}");
+            assert!(err.message.contains(message), "{text}: {}", err.message);
+        }
     }
 
     #[test]

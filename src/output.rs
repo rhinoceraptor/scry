@@ -208,6 +208,7 @@ impl<'a> Output<'a> {
             return self.json_line(json!({
                 "type": "check",
                 "source": source,
+                "params": report.params,
                 "probes": report.probes,
                 "intervals_ms": report.intervals.iter().map(|d| d.as_millis() as u64).collect::<Vec<_>>(),
                 "maps": report.maps.iter().map(json_map_meta).collect::<Vec<_>>(),
@@ -234,6 +235,14 @@ impl<'a> Output<'a> {
                 "  interval: every {} (in userspace)",
                 format_duration(*period)
             )?;
+        }
+        if !report.params.is_empty() {
+            let params: Vec<String> = report
+                .params
+                .iter()
+                .map(|p| format!("{:?}", escape_text(p)))
+                .collect();
+            writeln!(self.out, "arguments: {}", params.join(" "))?;
         }
         if !report.maps.is_empty() {
             writeln!(self.out, "maps:")?;

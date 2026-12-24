@@ -20,6 +20,8 @@ const HASH_DIGITS: usize = 16;
 /// What a plan hash covers.
 pub struct PlanIdentity<'a> {
     pub script: &'a str,
+    /// The script's arguments.
+    pub params: &'a [String],
     pub limits: &'a Limits,
     pub include_self: bool,
     /// Every probe the run attaches to, as `tracepoint:CATEGORY:NAME`.
@@ -33,8 +35,12 @@ impl PlanIdentity<'_> {
         let mut hasher = Fields(Sha256::new());
         // Bump the version whenever what goes in changes, so an old hash
         // never matches a plan it didn't cover.
-        hasher.field(b"creeprs plan v1");
+        hasher.field(b"creeprs plan v2");
         hasher.field(self.script.as_bytes());
+        hasher.field(&(self.params.len() as u64).to_le_bytes());
+        for param in self.params {
+            hasher.field(param.as_bytes());
+        }
         let Limits {
             duration,
             map_entries,
@@ -146,6 +152,7 @@ mod tests {
         let mut target = target();
         change(&mut script, &mut limits, &mut probes, &mut target);
         PlanIdentity {
+            params: &[],
             script: &script,
             limits: &limits,
             include_self: false,
@@ -178,6 +185,7 @@ mod tests {
             assert_ne!(&base, other, "change {index} kept the hash");
         }
         let include_self = PlanIdentity {
+            params: &[],
             script: "tracepoint:sched:sched_switch { @ = count(); }",
             limits: &limits(),
             include_self: true,

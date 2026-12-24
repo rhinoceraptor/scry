@@ -42,6 +42,7 @@ pub struct RunStart<'a> {
     /// The script's name: `-e`, `stdin` or a path.
     pub source_name: &'a str,
     pub script: &'a str,
+    pub params: &'a [String],
     pub limits: &'a Limits,
     pub include_self: bool,
     pub approved: Option<&'a str>,
@@ -90,6 +91,7 @@ impl RunLog {
             "host": run.host,
             "source": run.source_name,
             "script": run.script,
+            "params": run.params,
             "limits": json_limits(run.limits),
             "include_self": run.include_self,
             "approved": run.approved,
@@ -238,6 +240,7 @@ mod tests {
             source_name: "-e",
             script: "BEGIN { exit(); }",
             limits: &LIMITS,
+            params: &[],
             include_self: false,
             approved: Some("0123456789abcdef"),
         }
