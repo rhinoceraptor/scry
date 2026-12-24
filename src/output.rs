@@ -112,6 +112,18 @@ impl<'a> Output<'a> {
         }
     }
 
+    /// Tells the user something that doesn't stop the run, such as how the
+    /// agent was delivered.
+    pub fn notice(&mut self, message: &str) -> io::Result<()> {
+        match self.format {
+            Format::Human => writeln!(self.status, "notice: {message}"),
+            Format::Json => self.json_line(json!({
+                "type": "notice",
+                "message": message,
+            })),
+        }
+    }
+
     /// Reports what `check` found for the script called `source`.
     pub fn check_report(&mut self, source: &str, report: &Plan) -> io::Result<()> {
         if self.format == Format::Json {

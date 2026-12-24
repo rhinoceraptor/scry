@@ -13,6 +13,7 @@
 
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,6 +26,30 @@ use crate::protocol::wire::{read_frame, write_frame};
 use crate::protocol::{Control, Hello, Message, Reply, Request, StopReason, VERSION};
 use crate::runtime::signals::{StopSignals, Thread};
 use crate::session;
+
+/// Sets the agent up before it serves: names the process `creeprs`, so it is
+/// recognizable however it was started (a memfd runs with a number for a
+/// name), and deletes `remove`, the temp file it was started from, if any.
+pub fn start(remove: Option<&Path>) -> Result<()> {
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"creeprs".as_ptr()) };
+    let Some(path) = remove else {
+        return Ok(());
+    };
+    // Only ever delete our own binary, in the private directory made for it.
+    let exe = std::fs::read_link("/proc/self/exe").context("reading /proc/self/exe failed")?;
+    ensure!(
+        exe == path,
+        "won't remove {}, which isn't this binary ({})",
+        path.display(),
+        exe.display()
+    );
+    std::fs::remove_file(path).with_context(|| format!("removing {} failed", path.display()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::remove_dir(dir).with_context(|| format!("removing {} failed", dir.display()))?;
+    }
+    Ok(())
+}
 
 /// Serves one request as the agent: reads it from `input`, runs it here, and
 /// writes the replies to `output`.
@@ -104,8 +129,8 @@ fn watch(mut input: impl Read + Send + 'static, runner: Thread) -> Arc<Mutex<boo
     finished
 }
 
-/// Starts an agent with `command`, sends it `request`, and passes each reply
-/// to `on_reply`. Text in the replies has its control characters escaped,
+/// Starts an agent with `command`, sends it `preamble` (the binary, for a
+/// bootstrap) and then `request`, and passes each reply to `on_reply`. Text in the replies has its control characters escaped,
 /// since the agent's host may not be trustworthy.
 ///
 /// The agent runs in its own process group, so a Ctrl-C in this terminal
@@ -113,19 +138,28 @@ fn watch(mut input: impl Read + Send + 'static, runner: Thread) -> Arc<Mutex<boo
 /// to stop and send its results; a second one exits without waiting.
 pub fn call(
     mut command: Command,
+    preamble: &[u8],
     request: &Request,
     on_reply: &mut dyn FnMut(Reply),
 ) -> Result<()> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .process_group(0);
-    // Spawn before blocking signals: the mask is inherited across exec.
+    // Spawn before blocking signals, since the mask is inherited across
+    // exec, but block them before starting any thread, since threads
+    // inherit it too, and a thread without them blocked would take them.
     let mut child = command.spawn().context("starting the agent failed")?;
-    let mut stdin = child.stdin.take();
-    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
     let signals = StopSignals::block().context("blocking signals failed")?;
+    relay_stderr(child.stderr.take().expect("stderr is piped"));
+    let mut stdin = child.stdin.take();
+    if let Some(input) = &mut stdin {
+        // The agent doesn't talk until it has started, so if this fails,
+        // the conversation below reports why.
+        let _ = input.write_all(preamble).and_then(|()| input.flush());
+    }
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
 
     let mut stopper = None;
     let mut converse = || -> Result<()> {
@@ -209,6 +243,24 @@ impl Stopper {
         *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         let _ = self.thread.join();
     }
+}
+
+// Copies the agent's stderr (and ssh's) to ours a line at a time, with
+// control characters escaped: the host may not be trustworthy.
+fn relay_stderr(stderr: impl Read + Send + 'static) {
+    thread::spawn(move || {
+        let mut lines = BufReader::new(stderr);
+        let mut line = Vec::new();
+        while let Ok(n) = std::io::BufRead::read_until(&mut lines, b'\n', &mut line) {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&line);
+            let text = escape_text(text.trim_end_matches('\n')).replace('\n', "\\n");
+            notice(format!("{text}\n").as_bytes());
+            line.clear();
+        }
+    });
 }
 
 // Writes to stderr without taking its lock, which the main thread holds

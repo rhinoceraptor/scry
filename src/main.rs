@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 
 use creeprs::codegen::lower::DEFAULT_MAP_ENTRIES;
 use creeprs::input::{ScriptInput, read_script};
-use creeprs::output::{Format, Output};
+use creeprs::output::{Format, Output, escape_text};
 use creeprs::protocol::{Action, Limits, Reply, Request};
 use creeprs::runtime::DEFAULT_MAX_EVENTS;
 use creeprs::syntax::span::Source;
@@ -30,7 +30,11 @@ enum Command {
     Check(CommonArgs),
     /// Serve one request from stdin as the agent of a remote run
     #[command(hide = true)]
-    Agent,
+    Agent {
+        /// Delete this file, which must be this binary, once started
+        #[arg(long, value_name = "PATH")]
+        remove: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -42,9 +46,29 @@ struct CommonArgs {
     /// Print one JSON object per line instead of text
     #[arg(long)]
     json: bool,
+    #[command(flatten)]
+    remote: RemoteArgs,
+}
+
+/// Where to run. Without these, the script runs on this machine.
+#[derive(Args)]
+struct RemoteArgs {
+    /// Run on this host over SSH: anything `ssh` accepts, such as user@web1
+    /// or a name from ~/.ssh/config
+    #[arg(long, value_name = "HOST")]
+    host: Option<String>,
+    /// Reach the host with this shell command instead of `ssh`, such as
+    /// 'gcloud compute ssh web1 --'. The remote command is added at the end
+    #[arg(long, value_name = "COMMAND")]
+    ssh_command: Option<String>,
+    /// Start the remote agent from a temp file instead of from memory. For
+    /// testing the fallback
+    #[arg(long, hide = true)]
+    temp_file: bool,
     /// Run the script through an agent started by this shell command, such
     /// as `sudo creeprs agent`. For testing the agent protocol
-    #[arg(long, value_name = "COMMAND", hide = true)]
+    #[arg(long, value_name = "COMMAND", hide = true,
+          conflicts_with_all = ["host", "ssh_command"])]
     agent_command: Option<String>,
 }
 
@@ -107,7 +131,7 @@ fn main() -> ExitCode {
     let (action, args) = match &cli.command {
         Command::Run(args) => (Action::Run, args),
         Command::Check(args) => (Action::Check, args),
-        Command::Agent => return agent(),
+        Command::Agent { remove } => return agent(remove.as_deref()),
     };
     let format = if args.json {
         Format::Json
@@ -130,7 +154,12 @@ fn main() -> ExitCode {
 
 // Serves a request on stdin and stdout. Problems with the conversation
 // itself go to stderr, which the local side shows.
-fn agent() -> ExitCode {
+fn agent(remove: Option<&std::path::Path>) -> ExitCode {
+    let started = remote::agent::start(remove);
+    if let Err(err) = &started {
+        eprintln!("creeprs agent: {err:#}");
+        return ExitCode::FAILURE;
+    }
     match remote::agent::serve(io::stdin(), io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -156,14 +185,37 @@ fn execute(action: Action, args: &CommonArgs, output: &mut Output) -> Result<boo
         succeeded: false,
         output_error: None,
     };
-    let mut on_reply = |reply| presenter.reply(reply);
-    match &args.agent_command {
-        Some(command) => {
-            let mut shell = std::process::Command::new("/bin/sh");
-            shell.arg("-c").arg(command);
-            remote::agent::call(shell, &request, &mut on_reply)?;
+    let remote = &args.remote;
+    if let Some(command) = &remote.agent_command {
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.arg("-c").arg(command);
+        remote::agent::call(shell, &[], &request, &mut |reply| presenter.reply(reply))?;
+    } else if remote.host.is_some() || remote.ssh_command.is_some() {
+        let connection = remote::connect(&remote::Options {
+            host: remote.host.clone(),
+            ssh_command: remote.ssh_command.clone(),
+            force_temp_file: remote.temp_file,
+        })?;
+        let what = match action {
+            Action::Run => "running",
+            Action::Check => {
+                "checking (this binary is sent there to compile against its kernel; nothing is loaded or attached)"
+            }
+        };
+        presenter
+            .output
+            .notice(&format!("{what} on {}", escape_text(&connection.target)))?;
+        for notice in &connection.notices {
+            presenter.output.notice(notice)?;
         }
-        None => session::execute(&request, &mut on_reply),
+        remote::agent::call(
+            connection.command,
+            &connection.binary,
+            &request,
+            &mut |reply| presenter.reply(reply),
+        )?;
+    } else {
+        session::execute(&request, &mut |reply| presenter.reply(reply));
     }
     if let Some(err) = presenter.output_error {
         return Err(anyhow::Error::new(err).context("writing the results failed"));
