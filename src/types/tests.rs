@@ -1025,9 +1025,14 @@ fn keeps_and_reads_map_values() {
             "assigned values",
         ),
         (
-            "tracepoint:raw_syscalls:sys_enter { @x = 1; } END { printf(\"%d\\n\", @x); }",
+            "tracepoint:raw_syscalls:sys_enter { @s = stats(1); } END { printf(\"%d\\n\", @s); }",
             Code::Unsupported,
-            "print()",
+            "aren't one number",
+        ),
+        (
+            "tracepoint:raw_syscalls:sys_enter { @x[1] = 1; } END { printf(\"%d\\n\", @x[ntop(1)]); }",
+            Code::Unsupported,
+            "only look up integers and strings",
         ),
         ("BEGIN { @x = 1; }", Code::Unsupported, "kernel probes"),
     ] {
@@ -1039,6 +1044,25 @@ fn keeps_and_reads_map_values() {
             err.message
         );
     }
+}
+
+#[test]
+fn reads_maps_in_userspace() {
+    // Aggregates read in userspace, a read inside a key, has_key(), and a
+    // string key.
+    let script = check_ok(
+        "tracepoint:raw_syscalls:sys_enter { @n[comm] = count(); @s[pid] = sum(-1); @a = avg(1); @i[1] = 2; }
+         END { $x = @n[\"sh\"] + @s[@i[1]] + @a; if (has_key(@i[1])) { printf(\"%d\\n\", $x); } }",
+    );
+    let TypedStmt::Let { value, .. } = &script.blocks[1].stmts[0] else {
+        panic!("{:?}", script.blocks[1].stmts)
+    };
+    // count() is unsigned, and sum() of a signed value signed, so signed.
+    assert_eq!(value.ty, Type::I64);
+    let TypedStmt::If { cond, .. } = &script.blocks[1].stmts[1] else {
+        panic!("{:?}", script.blocks[1].stmts)
+    };
+    assert!(matches!(cond.kind, TypedExprKind::HasKey { .. }));
 }
 
 #[test]

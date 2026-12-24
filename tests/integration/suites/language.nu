@@ -183,6 +183,24 @@ export def tests []: nothing -> list<record> {
             expect equal ((do $map "@wide").entries.0.llhist) [{min: 768, max: 783, count: 3}] "777 in [768, 784), buckets 16 wide from 512"
         }}
 
+        {name: "reading maps in END", run: { |ctx|
+            # Aggregates add up every CPU's part, a key can read a map, and
+            # each statement sees the map as it is then.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @n[comm] = count(); @s[args.fd] = sum(args.count); @a = avg(args.count);
+                @v[1] = 0; @v[2] = args.fd + 5;
+            }
+            END {
+                $k = 2;
+                printf("%d %d %d %d %d %d %d\n", @n["dd"], @n["nope"], @s[@v[1]], @a, @v[$k], has_key(@v[2]), has_key(@v[3]));
+                clear(@n);
+                printf("%d\n", @n["dd"]);
+            }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal ($run.printed | str join "") "3 0 2331 777 5 1 0\n0\n" "values read in END"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'

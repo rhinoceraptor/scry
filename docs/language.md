@@ -450,8 +450,8 @@ tracepoint:syscalls:sys_exit_read /@start[tid] != 0/ {
 Delete entries once they are used, or the map fills up with threads that
 never came back. Maps hold only integers so far. Reading and assigning
 aren't one step, so `@n[k] = @n[k] + 1` on two CPUs at once can lose an
-update; `count()` never does. A map's key can't read another map, and
-`BEGIN`, `END` and `interval` blocks can't read or assign maps yet.
+update; `count()` never does. In a probe, a map's key can't read another
+map. `BEGIN`, `END` and `interval` blocks can read maps but not assign them.
 
 
 ### Thread variables
@@ -486,6 +486,22 @@ block:
 
 ```
 interval:s:5 { printf("%d threads seen\n", len(@seen)); }
+```
+
+`BEGIN`, `END` and `interval` blocks can also read maps and use
+`has_key()`. They read aggregates too: the total of `count()` and `sum()`
+over every CPU, the smallest of `min()`, the largest of `max()` and the mean
+of `avg()`, as printed. A key that isn't there reads as 0. Keys there are
+integers and strings, and can read maps themselves. Each statement reads the
+map as it is when it runs, and `normalize()` doesn't change what is read.
+Probes can read only assigned values, since each CPU keeps its own part of
+an aggregate.
+
+```
+END {
+    printf("%d of %d reads were slow\n", @slow, @reads);
+    printf("sh: %d\n", @calls["sh"]);
+}
 ```
 
 ## Pairs

@@ -387,7 +387,8 @@ impl Session<'_> {
                     otherwise,
                     ..
                 } => {
-                    let side = if evaluate(cond, vars) != 0 {
+                    let cond = self.read_maps(cond, vars)?;
+                    let side = if evaluate(&cond, vars) != 0 {
                         then
                     } else {
                         otherwise
@@ -397,17 +398,20 @@ impl Session<'_> {
                     }
                 }
                 TypedStmt::Let { var, value, .. } => {
-                    let value = evaluate_value(value, vars, &self.shown);
+                    let value = self.read_maps(value, vars)?;
+                    let value = evaluate_value(&value, vars, &self.shown);
                     if vars.len() <= *var {
                         vars.resize(var + 1, Value::Uint(0));
                     }
                     vars[*var] = value;
                 }
                 TypedStmt::Printf { format, args, .. } => {
-                    let args = args
-                        .iter()
-                        .map(|arg| evaluate_value(arg, vars, &self.shown))
-                        .collect();
+                    let mut values = Vec::new();
+                    for arg in args {
+                        let arg = self.read_maps(arg, vars)?;
+                        values.push(evaluate_value(&arg, vars, &self.shown));
+                    }
+                    let args = values;
                     if let Some(reason) = self.printf(*format as u32, args, emit) {
                         return Ok(Some(reason));
                     }
@@ -476,14 +480,8 @@ impl Session<'_> {
                     });
                     for entry in snapshot.entries {
                         let mut args = entry.key;
-                        let value = match entry.value {
-                            Aggregate::Count(n) => Value::Uint(n),
-                            Aggregate::Sum(v)
-                            | Aggregate::Min(v)
-                            | Aggregate::Max(v)
-                            | Aggregate::Value(v)
-                            | Aggregate::Avg { average: v, .. } => v,
-                            _ => continue,
+                        let Some(value) = entry.value.number() else {
+                            continue;
                         };
                         args.insert((*value_at).min(args.len()), value);
                         emit(Message::Printf {
@@ -504,6 +502,45 @@ impl Session<'_> {
             }
         }
         Ok(None)
+    }
+
+    // `expr` with each map read and `has_key()` in it replaced by what the
+    // map holds now. Keys are evaluated first, so they can read maps too.
+    fn read_maps(&self, expr: &TypedExpr, vars: &[Value]) -> Result<TypedExpr> {
+        let mut expr = expr.clone();
+        self.fill_reads(&mut expr, vars)?;
+        Ok(expr)
+    }
+
+    fn fill_reads(&self, expr: &mut TypedExpr, vars: &[Value]) -> Result<()> {
+        for child in crate::types::children_mut(expr) {
+            self.fill_reads(child, vars)?;
+        }
+        let (TypedExprKind::MapRead { map, keys } | TypedExprKind::HasKey { map, keys }) =
+            &expr.kind
+        else {
+            return Ok(());
+        };
+        let keys: Vec<Value> = keys
+            .iter()
+            .map(|key| evaluate_value(key, vars, &self.shown))
+            .collect();
+        let compiled = &self.compiled.maps[map.0];
+        let key = maps::encode_key(compiled, &keys);
+        let found = maps::lookup(compiled, &self.maps[map.0], &key)
+            .with_context(|| format!("reading {} failed", compiled.info.display_name()))?;
+        let value = if matches!(expr.kind, TypedExprKind::HasKey { .. }) {
+            u64::from(found.is_some())
+        } else {
+            // A key that isn't there, or holds nothing yet, reads as 0.
+            match found.flatten().and_then(Aggregate::number) {
+                Some(Value::Int(n)) => n as u64,
+                Some(Value::Uint(n)) => n,
+                _ => 0,
+            }
+        };
+        expr.kind = TypedExprKind::Int(value);
+        Ok(())
     }
 
     // Reports a `printf`, and stops the run once enough have been printed.

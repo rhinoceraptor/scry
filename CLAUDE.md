@@ -119,6 +119,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - A map's value kind is fixed by its first use. Key types unify across uses: integer parts become signed if any use is, and string parts take the longest use's length.
 - `min`/`max` keep a value and a set flag per CPU; `avg` and `stats` keep sum and count. `hist`, `lhist` and `llhist` add a `u64` bucket to the key. `llhist`'s bucket bounds come from `protocol::LogLinear::bounds`, shared by codegen (a forward-only binary tree of comparisons) and output.
 - Plain values (`@m[k] = expr`) are `MapValue::Value` in a shared `HASH`. Reads are `MapRead` (0 if missing), built in their own scratch area (`lookup_base`). `@n[k] = @n[k] + 1` isn't atomic across CPUs (documented).
+- In userspace blocks, `Session::read_maps` replaces each `MapRead` and `HasKey`, innermost first, just before its statement runs: the key is laid out by `maps::encode_key` (integers and strings only) and looked up, and aggregates merge across CPUs as `print()` does. Probes can't read aggregates, since they see only their CPU's part (`bpf_map_lookup_percpu_elem` needs 5.19).
 - `self->x` is the map `self->x[tid]`, made by the parser.
 - `has_key` runs in probes; `len` and `print(@m, N)` in userspace. `clear`, `zero` and `trunc` are one `TypedStmt::Clear` with a `Keep`; `zero` replaces values with `BPF_EXIST`, so nothing a probe deleted comes back. `normalize` divides in `Session::snapshot`, and the snapshot says so (`divided_by`). `printa` registers a format whose arguments are the key's types with the value's inserted at `value_at` (`%@`, else last), and sends each entry as a printf message.
 - Hash keys are read through `[u8; N]` dispatch, so keys are capped at `MAX_KEY_SIZE` = 128.
@@ -314,7 +315,7 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 ### Language
 - [ ] Loops with bounds known only at run time (verifier-checked bounded loops, 5.3+), and `break`.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
-- [ ] Map values: strings as values, reads in userspace blocks, reads nested in read keys, reading aggregates in expressions.
+- [ ] Map values: strings as values, reads nested in read keys in probes.
 - [ ] Lift "a map must be assigned above a `delete` of it" with a second checker pass, if it bites.
 - [ ] `self->x` holding strings.
 - [ ] Reading pair values outside handlers.

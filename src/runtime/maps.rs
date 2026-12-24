@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use aya::Pod;
-use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray, PerCpuHashMap, PerCpuValues};
+use aya::maps::{Array, HashMap, Map, MapData, MapError, PerCpuArray, PerCpuHashMap, PerCpuValues};
 
 use crate::codegen::lower::{CompiledMap, KeyLayout, MAX_KEY_SIZE, value_size};
 use std::collections::BTreeMap;
@@ -62,7 +62,79 @@ pub fn read_map(
     stacks: Option<StackNamer>,
     shown: &Shown,
 ) -> Result<Vec<MapEntry>> {
-    let raw = if compiled.is_shared() {
+    let raw = read_raw(compiled, map)?;
+    if compiled.is_hist() {
+        return Ok(merge_hist(compiled, raw, stacks, shown));
+    }
+    Ok(raw
+        .into_iter()
+        .filter_map(|(key, cpus)| {
+            Some(MapEntry {
+                key: decode_key(&compiled.key, &key, stacks, shown),
+                value: merge(compiled.info.value, &cpus)?,
+            })
+        })
+        .collect())
+}
+
+/// Lays out a key for a lookup: `values` are the script's key, integers
+/// and strings only. A string is cut at its first NUL and zero after it,
+/// as in the kernel.
+pub fn encode_key(compiled: &CompiledMap, values: &[Value]) -> Vec<u8> {
+    let mut key = vec![0; compiled.kernel_key_size() as usize];
+    for (&(ty, offset), value) in compiled.key.fields.iter().zip(values) {
+        let offset = offset as usize;
+        match (ty, value) {
+            (Type::Str { len }, Value::Str(bytes)) => {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let end = end.min(len);
+                key[offset..offset + end].copy_from_slice(&bytes[..end]);
+            }
+            (_, Value::Int(n)) => key[offset..offset + 8].copy_from_slice(&n.to_le_bytes()),
+            (_, Value::Uint(n)) => key[offset..offset + 8].copy_from_slice(&n.to_le_bytes()),
+            _ => unreachable!("the type checker allows integer and string keys only"),
+        }
+    }
+    key
+}
+
+/// The value under a key laid out by [`encode_key`], merged across CPUs.
+/// `Ok(None)` if the map doesn't have the key, `Ok(Some(None))` if it has
+/// it but nothing is in it: a `min`, `max` or `avg` after `zero()`.
+pub fn lookup(compiled: &CompiledMap, map: &Map, key: &[u8]) -> Result<Option<Option<Aggregate>>> {
+    let cpus = if compiled.is_array() {
+        read_raw(compiled, map)?.pop().map(|(_, cpus)| cpus)
+    } else if compiled.is_shared() {
+        dispatch!(compiled, get_shared_hash, (map, key))?
+    } else {
+        dispatch!(compiled, get_hash, (map, key))?
+    };
+    Ok(cpus.map(|cpus| merge(compiled.info.value, &cpus)))
+}
+
+fn get_shared_hash<const N: usize, V: Slot>(
+    (map, key): (&Map, &[u8]),
+) -> Result<Option<Vec<[u64; 2]>>> {
+    let hash: HashMap<&MapData, [u8; N], V> = map.try_into()?;
+    match hash.get(&key.try_into()?, 0) {
+        Ok(value) => Ok(Some(vec![value.words()])),
+        Err(MapError::KeyNotFound) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn get_hash<const N: usize, V: Slot>((map, key): (&Map, &[u8])) -> Result<Option<Vec<[u64; 2]>>> {
+    let hash: PerCpuHashMap<&MapData, [u8; N], V> = map.try_into()?;
+    match hash.get(&key.try_into()?, 0) {
+        Ok(values) => Ok(Some(values.iter().map(Slot::words).collect())),
+        Err(MapError::KeyNotFound) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+// Every key of a map and its values, one per CPU, or one for a shared map.
+fn read_raw(compiled: &CompiledMap, map: &Map) -> Result<Raw> {
+    Ok(if compiled.is_shared() {
         if compiled.is_array() {
             let array: Array<&MapData, u64> = map.try_into()?;
             vec![(Vec::new(), vec![[array.get(&0, 0)?, 0]])]
@@ -77,19 +149,7 @@ pub fn read_map(
         }
     } else {
         dispatch!(compiled, read_hash, map)?
-    };
-    if compiled.is_hist() {
-        return Ok(merge_hist(compiled, raw, stacks, shown));
-    }
-    Ok(raw
-        .into_iter()
-        .filter_map(|(key, cpus)| {
-            Some(MapEntry {
-                key: decode_key(&compiled.key, &key, stacks, shown),
-                value: merge(compiled.info.value, &cpus)?,
-            })
-        })
-        .collect())
+    })
 }
 
 /// The keys of a hash map, without their values.
@@ -478,6 +538,30 @@ pub fn decode_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_keys_as_the_kernel_lays_them_out() {
+        let compiled = CompiledMap {
+            info: crate::types::MapInfo {
+                name: Some("m".to_string()),
+                key: vec![Type::I64, Type::Str { len: 8 }],
+                value: MapValue::Count,
+                span: crate::syntax::span::Span::new(0, 0),
+                deleted: false,
+            },
+            map: crate::codegen::insn::MapId(0),
+            key: KeyLayout::new(&[Type::I64, Type::Str { len: 8 }]),
+        };
+        let mut expected = vec![0; 16];
+        expected[..8].copy_from_slice(&(-2i64).to_le_bytes());
+        expected[8..10].copy_from_slice(b"sh");
+        let key = |s: &[u8]| encode_key(&compiled, &[Value::Int(-2), Value::Str(s.to_vec())]);
+        assert_eq!(key(b"sh"), expected);
+        // Cut at a NUL, as kernel strings are, and at the key's length.
+        assert_eq!(key(b"sh\0junk"), expected);
+        expected[8..].copy_from_slice(b"too long");
+        assert_eq!(key(b"too long by far"), expected);
+    }
 
     #[test]
     fn decodes_keys() {

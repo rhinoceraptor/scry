@@ -1397,42 +1397,45 @@ pub fn map_exprs(stmts: &mut [TypedStmt], f: &mut dyn FnMut(&mut TypedExpr)) {
     stmts.clone_from_slice(&block.stmts);
 }
 
+/// The expressions directly inside `expr`, such as a binary operation's
+/// two sides or a map read's keys.
+pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
+    match &mut expr.kind {
+        TypedExprKind::ReadStr { ptr, .. }
+        | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
+        | TypedExprKind::Load { ptr, .. }
+        | TypedExprKind::Join { ptr, .. } => vec![&mut **ptr],
+        TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
+            keys.iter_mut().collect()
+        }
+        TypedExprKind::Unary { operand, .. } => vec![&mut **operand],
+        TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
+            vec![&mut **lhs, &mut **rhs]
+        }
+        TypedExprKind::Cond {
+            cond,
+            then,
+            otherwise,
+        } => vec![&mut **cond, &mut **then, &mut **otherwise],
+        TypedExprKind::Int(_)
+        | TypedExprKind::Context
+        | TypedExprKind::Str(_)
+        | TypedExprKind::Builtin(_)
+        | TypedExprKind::Arg { .. }
+        | TypedExprKind::CharArrayArg { .. }
+        | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
+        | TypedExprKind::DataLocArg { .. }
+        | TypedExprKind::MapLen { .. }
+        | TypedExprKind::Var(_) => Vec::new(),
+    }
+}
+
 // Calls `f` on every expression in a block, outer ones first.
 fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
     fn walk(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
         f(expr);
-        match &mut expr.kind {
-            TypedExprKind::ReadStr { ptr, .. }
-            | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
-            | TypedExprKind::Load { ptr, .. }
-            | TypedExprKind::Join { ptr, .. } => walk(ptr, f),
-            TypedExprKind::MapRead { keys, .. } | TypedExprKind::HasKey { keys, .. } => {
-                keys.iter_mut().for_each(|k| walk(k, f))
-            }
-            TypedExprKind::Unary { operand, .. } => walk(operand, f),
-            TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
-                walk(lhs, f);
-                walk(rhs, f);
-            }
-            TypedExprKind::Cond {
-                cond,
-                then,
-                otherwise,
-            } => {
-                walk(cond, f);
-                walk(then, f);
-                walk(otherwise, f);
-            }
-            TypedExprKind::Int(_)
-            | TypedExprKind::Context
-            | TypedExprKind::Str(_)
-            | TypedExprKind::Builtin(_)
-            | TypedExprKind::Arg { .. }
-            | TypedExprKind::CharArrayArg { .. }
-            | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
-            | TypedExprKind::DataLocArg { .. }
-            | TypedExprKind::MapLen { .. }
-            | TypedExprKind::Var(_) => {}
+        for child in children_mut(expr) {
+            walk(child, f);
         }
     }
     if let Some(predicate) = &mut block.predicate {
@@ -2052,12 +2055,6 @@ impl Checker<'_> {
         keys: &[ast::Expr],
         span: Span,
     ) -> Result<(TypedExprKind, Type), Diagnostic> {
-        if self.context.in_userspace() {
-            return Err(unsupported(
-                span,
-                "reading a map in BEGIN, END and interval blocks isn't supported yet; `print()` shows it",
-            ));
-        }
         let Some(existing) = self.maps.iter().find(|m| &m.name == name) else {
             return Err(Diagnostic::new(
                 Code::UnknownName,
@@ -2069,37 +2066,81 @@ impl Checker<'_> {
             ));
         };
         let value = existing.value;
-        if !matches!(value, MapValue::Value { .. }) {
+        // Userspace merges an aggregate's values from every CPU, as
+        // `print()` does. A probe sees only its own CPU's.
+        let userspace = self.context.in_userspace();
+        let ty = match value {
+            MapValue::Value { signed } => Type::Int { signed },
+            MapValue::Count if userspace => Type::U64,
+            MapValue::Sum { signed }
+            | MapValue::Min { signed }
+            | MapValue::Max { signed }
+            | MapValue::Avg { signed }
+                if userspace =>
+            {
+                Type::Int { signed }
+            }
+            _ if userspace => {
+                return Err(unsupported(
+                    span,
+                    format!(
+                        "`{}` holds {} values, which aren't one number; `print()` shows them",
+                        map_name(name),
+                        aggregate_name(value)
+                    ),
+                ));
+            }
+            _ => {
+                return Err(unsupported(
+                    span,
+                    format!(
+                        "`{}` holds {} values, which each CPU keeps apart, so a probe can't read them",
+                        map_name(name),
+                        aggregate_name(value)
+                    ),
+                )
+                .with_note("BEGIN, END and interval blocks can read them, adding up every CPU's")
+                .with_note("a map that is assigned to, as in `@start[tid] = nsecs`, can be read anywhere"));
+            }
+        };
+        let keys = self.read_keys(keys)?;
+        let map = self.map(name, &keys, value, span, span)?;
+        Ok((TypedExprKind::MapRead { map, keys }, ty))
+    }
+
+    // The keys of a map read or `has_key()`. In a probe they can't read a
+    // map themselves, since there is one place to build a read's key. In
+    // userspace they can, but they must be integers or strings, the only
+    // keys userspace can make.
+    fn read_keys(&mut self, keys: &[ast::Expr]) -> Result<Vec<TypedExpr>, Diagnostic> {
+        let userspace = self.context.in_userspace();
+        if self.reading_map && !userspace {
             return Err(unsupported(
-                span,
-                format!(
-                    "`{}` holds {} values, which each CPU keeps apart, so a probe can't read them yet",
-                    map_name(name),
-                    aggregate_name(value)
-                ),
-            )
-            .with_note("a map that is assigned to, as in `@start[tid] = nsecs`, can be read"));
-        }
-        if self.reading_map {
-            return Err(unsupported(
-                span,
+                keys.first().map_or(Span::new(0, 0), |k| k.span),
                 "a map's key can't read another map yet; use a scratch variable",
             ));
         }
-        self.reading_map = true;
-        let keys = keys
+        let outer = std::mem::replace(&mut self.reading_map, true);
+        let typed = keys
             .iter()
             .map(|key| self.expr(key))
             .collect::<Result<Vec<_>, _>>();
-        self.reading_map = false;
-        let keys = keys?;
-        let map = self.map(name, &keys, value, span, span)?;
-        Ok((
-            TypedExprKind::MapRead { map, keys },
-            Type::Int {
-                signed: value.is_signed(),
-            },
-        ))
+        self.reading_map = outer;
+        let typed = typed?;
+        if userspace
+            && let Some(key) = typed
+                .iter()
+                .find(|k| !matches!(k.ty, Type::Int { .. } | Type::Str { .. }))
+        {
+            return Err(unsupported(
+                key.span,
+                format!(
+                    "BEGIN, END and interval blocks can only look up integers and strings, but this is {}",
+                    key.ty.describe()
+                ),
+            ));
+        }
+        Ok(typed)
     }
 
     // `strncmp(a, b, n)`: compares the first `n` bytes of two strings.
@@ -2167,12 +2208,6 @@ impl Checker<'_> {
                 "`has_key()` takes a map and a key, as in `has_key(@start[tid])`",
             ));
         };
-        if self.context.in_userspace() {
-            return Err(unsupported(
-                span,
-                "`has_key()` can only be used in probes so far",
-            ));
-        }
         let Some(existing) = self.maps.iter().find(|m| &m.name == name) else {
             return Err(Diagnostic::new(
                 Code::UnknownName,
@@ -2197,19 +2232,7 @@ impl Checker<'_> {
                 "`has_key()` can't look in a histogram yet",
             ));
         }
-        if self.reading_map {
-            return Err(unsupported(
-                span,
-                "a map's key can't read another map yet; use a scratch variable",
-            ));
-        }
-        self.reading_map = true;
-        let keys = keys
-            .iter()
-            .map(|key| self.expr(key))
-            .collect::<Result<Vec<_>, _>>();
-        self.reading_map = false;
-        let keys = keys?;
+        let keys = self.read_keys(keys)?;
         let map = self.map(name, &keys, value, span, span)?;
         Ok((TypedExprKind::HasKey { map, keys }, Type::U64))
     }

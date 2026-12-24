@@ -319,6 +319,20 @@ impl Aggregate {
         }
     }
 
+    /// The one number the entry shows, if it shows one: not for
+    /// `stats()`, histograms or ages.
+    pub fn number(self) -> Option<Value> {
+        match self {
+            Aggregate::Count(n) => Some(Value::Uint(n)),
+            Aggregate::Sum(v)
+            | Aggregate::Min(v)
+            | Aggregate::Max(v)
+            | Aggregate::Value(v)
+            | Aggregate::Avg { average: v, .. } => Some(v),
+            _ => None,
+        }
+    }
+
     pub fn magnitude(&self) -> i128 {
         let value = match self {
             Aggregate::Count(n) | Aggregate::Age(n) => return i128::from(*n),
