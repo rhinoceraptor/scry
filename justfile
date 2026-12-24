@@ -49,12 +49,16 @@ vm-shell vm=default_vm:
 vm-info vm=default_vm:
     limactl shell --workdir /tmp creeprs-{{vm}} sh -c 'uname -mr; ls -l /sys/kernel/btf/vmlinux'
 
-# Build the static binary, copy it into the VM and run count-syscalls as root
+# Build the static binary, copy it into the VM and run count-syscalls as root.
+# The old copy is removed first: it is read-only, like everything in the nix
+# store, and scp (used when the VM has no rsync) can't overwrite it.
 vm-run vm=default_vm seconds="5": static
+    limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs
     limactl copy result/bin/creeprs creeprs-{{vm}}:/tmp/creeprs
     limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs count-syscalls {{seconds}}
 
 # Build the static test binary, copy it into the VM and run the #[ignore] root tests
 vm-test vm=default_vm: static-tests
+    limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs-tests
     limactl copy result-tests/bin/creeprs-tests creeprs-{{vm}}:/tmp/creeprs-tests
     limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs-tests --ignored --test-threads=1
