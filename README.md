@@ -48,7 +48,9 @@ object per line.
 ## Safety
 
 - **Observe only.** creeprs can't change what the system does: no signals,
-  no changed return values, no writes to memory, no running commands.
+  no changed return values, no writes to memory, no running commands. The
+  one exception: for a USDT probe guarded by a semaphore, the kernel raises
+  the semaphore while the probe is attached, and creeprs warns when it does.
 - **Always bounded.** Every run has caps on probes, map memory and printed
   events, shown by `check` and raised only on request. Probes that fire
   very often, such as `raw_syscalls:sys_enter`, get a warning when nothing

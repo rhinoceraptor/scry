@@ -498,24 +498,35 @@ impl Checker<'_> {
                 "`creeprs probes 'usdt:{binary}'` lists the probes it has"
             )));
         }
-        let wildcard = format!("{provider}:{name}").contains(['*', '?']);
-        let mut guarded = 0;
+        let mut guarded = Vec::new();
         for site in matches {
-            if site.semaphore != 0 {
-                // Its code only runs while a counter in the process is
-                // raised, which would mean changing the process.
-                if !wildcard {
+            // A guarded probe's code only runs while a counter in the
+            // process is raised. The kernel raises it while we're attached.
+            let semaphore = if site.semaphore == 0 {
+                None
+            } else {
+                let Some(offset) = table.file_offset(site.semaphore) else {
+                    return Err(Diagnostic::new(
+                        Code::ProbeNotFound,
+                        probe.span,
+                        format!(
+                            "the semaphore of `{}:{}` in {path} isn't in a part of the file that is loaded",
+                            site.provider, site.name
+                        ),
+                    ));
+                };
+                // The kernel takes the offset in 32 bits.
+                if offset > u64::from(u32::MAX) {
                     return Err(unsupported(
                         probe.span,
                         format!(
-                            "`{}:{}` in {path} is guarded by a semaphore, which isn't supported yet",
+                            "the semaphore of `{}:{}` in {path} is past 4 GiB in the file",
                             site.provider, site.name
                         ),
                     ));
                 }
-                guarded += 1;
-                continue;
-            }
+                Some(offset)
+            };
             let Some(offset) = table.file_offset(site.address) else {
                 return Err(Diagnostic::new(
                     Code::ProbeNotFound,
@@ -531,10 +542,14 @@ impl Checker<'_> {
                 provider: site.provider.clone(),
                 name: site.name.clone(),
                 offset,
+                semaphore,
                 span: probe.span,
             };
             if attach.contains(&point) {
                 continue;
+            }
+            if semaphore.is_some() {
+                guarded.push(format!("{}:{}", site.provider, site.name));
             }
             self.probes.push(ProbeArgs {
                 what: format!("usdt `{}:{}`", site.provider, site.name),
@@ -550,18 +565,20 @@ impl Checker<'_> {
             });
             attach.push(point);
         }
-        if guarded > 0 {
-            self.warnings.push(Diagnostic::warning(
-                Code::Unsupported,
-                probe.span,
-                format!("left out {guarded} USDT probes guarded by a semaphore, which isn't supported yet"),
-            ));
-        }
-        if attach.is_empty() {
-            return Err(unsupported(
-                probe.span,
-                format!("every USDT probe matching `{provider}:{name}` is guarded by a semaphore"),
-            ));
+        if !guarded.is_empty() {
+            guarded.dedup();
+            let which = match guarded.as_slice() {
+                [one] => format!("`{one}` is"),
+                many => format!("{} of these probes are", many.len()),
+            };
+            self.warnings.push(
+                Diagnostic::warning(
+                    Code::UsdtSemaphore,
+                    probe.span,
+                    format!("{which} guarded by a semaphore in {path}: while traced, the kernel raises it in every process using the file"),
+                )
+                .with_note("the process then runs the code that prepares the probe's arguments, which it skips otherwise; the kernel lowers the semaphore again when the probe detaches"),
+            );
         }
         Ok(())
     }

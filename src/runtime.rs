@@ -7,6 +7,7 @@ pub mod command;
 mod maps;
 mod memlock;
 mod pairs;
+mod refcount;
 mod shown;
 pub mod signals;
 mod stacks;
@@ -88,7 +89,7 @@ pub fn run_command(
     // When the run started, in `bpf_ktime_get_ns` time, for `elapsed`.
     let start_ns = monotonic_ns();
     memlock::make_room(estimated_map_memory);
-    let mut ebpf = load(compiled, start_ns)?;
+    let Loaded { mut ebpf, uprobes } = load(compiled, start_ns)?;
     let mut maps = Vec::new();
     for map in &compiled.maps {
         maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
@@ -240,6 +241,7 @@ pub fn run_command(
             probes: probes as u32,
         });
     }
+    drop(uprobes);
     drop(ebpf);
 
     // Print what was sent before the probes were detached, unless the script
@@ -647,12 +649,18 @@ pub fn check_map_memory(
     Ok(estimated)
 }
 
-/// Loads every program in `compiled` and attaches it to its probes. The
-/// programs stay attached until the returned [`Ebpf`] is dropped or the
-/// process exits.
+/// Loaded programs, attached until this is dropped or the process exits.
+pub struct Loaded {
+    pub ebpf: Ebpf,
+    /// Uprobes we opened ourselves, for USDT probes with a semaphore. Each
+    /// is removed, and its semaphore lowered, when its descriptor closes.
+    pub uprobes: Vec<std::os::fd::OwnedFd>,
+}
+
+/// Loads every program in `compiled` and attaches it to its probes.
 ///
 /// If the verifier rejects a program, the error is a [`VerifierRejected`].
-pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Ebpf> {
+pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
     let elf = build_object(&compiled.object).context("building the ELF object failed")?;
     let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
     // Written before anything is attached, so `elapsed` never sees it unset.
@@ -667,6 +675,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Ebpf> {
     }
     // aya reads the kernel's BTF itself to load trampolines, once.
     let mut kernel_btf = None;
+    let mut uprobes = Vec::new();
     for program in &compiled.object.programs {
         // A trampoline is loaded for the one function it attaches to.
         let function = match program.attach.as_slice() {
@@ -737,6 +746,29 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Ebpf> {
         for attach in &program.attach {
             let failed = || format!("attaching to {} failed", attach.name());
             match (&mut *loaded, attach) {
+                (
+                    AyaProgram::UProbe(p),
+                    AttachPoint::Usdt {
+                        binary,
+                        offset,
+                        semaphore: Some(semaphore),
+                        ..
+                    },
+                ) => {
+                    use std::os::fd::AsFd;
+                    let fd = p.fd().with_context(failed)?;
+                    let uprobe = refcount::attach(fd.as_fd(), binary, *offset, *semaphore)
+                        .map_err(|err| match err.raw_os_error() {
+                            // Also what a kernel gives when the probe is
+                            // already attached with a different semaphore.
+                            Some(libc::EINVAL) => anyhow::anyhow!(
+                                "the kernel refused to raise the probe's semaphore: {err}"
+                            ),
+                            _ => err.into(),
+                        })
+                        .with_context(failed)?;
+                    uprobes.push(uprobe);
+                }
                 (AyaProgram::TracePoint(p), AttachPoint::Tracepoint { category, name, .. }) => {
                     p.attach(category, name).with_context(failed)?;
                 }
@@ -794,7 +826,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Ebpf> {
             }
         }
     }
-    Ok(ebpf)
+    Ok(Loaded { ebpf, uprobes })
 }
 
 /// The maps would need more kernel memory than the limit allows.
@@ -2301,6 +2333,116 @@ mod tests {
         assert_eq!(
             entries,
             [(vec![Value::Uint(5), Value::Int(-3), Value::Int(-1234)], 10)]
+        );
+    }
+
+    // A USDT probe `creeprs:guarded` behind a semaphore, as `sys/sdt.h`
+    // writes one: a u16 in `.probes`, named in the note, which the program
+    // checks before reaching the probe.
+    #[unsafe(link_section = ".probes")]
+    #[used]
+    static CREEPRS_SEMAPHORE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+    // How sys/sdt.h writes a register in a note: `%rdi` on x86_64, `x0` on
+    // aarch64. Rust's x86 asm uses Intel syntax, which leaves out the `%`.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! usdt_register {
+        () => {
+            "%"
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    macro_rules! usdt_register {
+        () => {
+            ""
+        };
+    }
+
+    #[inline(never)]
+    fn creeprs_guarded_site(a: u64) {
+        // SAFETY: a nop, and data in a note section that isn't loaded.
+        unsafe {
+            std::arch::asm!(
+                "990: nop",
+                ".pushsection .note.stapsdt,\"\",%note",
+                ".balign 4",
+                ".4byte 992f-991f, 994f-993f, 3",
+                "991: .asciz \"stapsdt\"",
+                "992: .balign 4",
+                "993: .8byte 990b",
+                ".8byte 0",
+                ".8byte {semaphore}",
+                ".asciz \"creeprs\"",
+                ".asciz \"guarded\"",
+                concat!(".asciz \"8@", usdt_register!(), "{a}\""),
+                "994: .balign 4",
+                ".popsection",
+                a = in(reg) a,
+                semaphore = sym CREEPRS_SEMAPHORE,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+    }
+
+    // Needs root. The kernel raises a guarded USDT probe's semaphore while
+    // the probe is attached, so the program reaches the probe, and lowers it
+    // again when the probe detaches.
+    #[test]
+    #[ignore]
+    fn raises_usdt_semaphores() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let compiled = compile_with(
+            &format!("usdt:{exe}:creeprs:guarded /pid == {pid}/ {{ @[args.arg0] = count(); }}"),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        assert_eq!(CREEPRS_SEMAPHORE.load(Ordering::Relaxed), 0);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let fired = std::sync::Arc::new(AtomicU32::new(0));
+        let worker = thread::spawn({
+            let (stop, fired) = (stop.clone(), fired.clone());
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if CREEPRS_SEMAPHORE.load(Ordering::Relaxed) > 0 {
+                        creeprs_guarded_site(std::hint::black_box(7));
+                        fired.fetch_add(1, Ordering::Relaxed);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert_eq!(
+            CREEPRS_SEMAPHORE.load(Ordering::Relaxed),
+            0,
+            "lowered on detach"
+        );
+        let fired = fired.load(Ordering::Relaxed);
+        assert!(fired > 10, "the semaphore was raised for {fired} calls");
+        let maps = snapshots(&messages);
+        let entries: Vec<_> = maps[0]
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.value.magnitude()))
+            .collect();
+        // Calls between the probe detaching and the semaphore going down
+        // aren't counted.
+        let [(key, count)] = &entries[..] else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(key, &[Value::Uint(7)]);
+        assert!(
+            *count > 10 && *count <= i128::from(fired),
+            "{count} of {fired}"
         );
     }
 

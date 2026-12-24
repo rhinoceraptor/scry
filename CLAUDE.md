@@ -18,7 +18,7 @@ The project has no name yet. The crate and binary are called `creeprs` for now, 
 
 - Never put LLVM, clang, libbpf, bcc, libelf, bpftool or bpftrace into the product, whether at build time, link time or runtime. The dev shell may include them for checking our work, for example `llvm-objdump` and `bpftool`. Prefer pure-Rust crates, and ask before adding any crate that links C.
 - The release binary must be fully static (musl).
-- **Observe only.** Never emit helpers that change system behavior, including `bpf_override_return`, `bpf_send_signal`, `bpf_send_signal_thread` and `bpf_probe_write_user`. Keep an allowlist of helpers in `codegen`, and test that nothing outside it can be emitted.
+- **Observe only.** Never emit helpers that change system behavior, including `bpf_override_return`, `bpf_send_signal`, `bpf_send_signal_thread` and `bpf_probe_write_user`. Keep an allowlist of helpers in `codegen`, and test that nothing outside it can be emitted. One exception (decided 2026-12-24, as other tracers do): a USDT probe guarded by a semaphore may be enabled through the kernel's uprobe reference counter (`ref_ctr_offset`). The kernel raises the semaphore in each process while the probe is attached and lowers it on detach; we never write to a process ourselves. `check` and `run` say when this happens.
 - **Always bounded.** Every run has caps on probes, map memory and output (`--max-events`). Users can raise a cap explicitly, but can't end up without one by accident. The time limit is the exception (changed 2026-12-23): there is none unless `--duration` is given, so a run lasts until Ctrl-C, `exit()` or another cap. A run with no probes, no intervals and no time limit stops right after `BEGIN`.
 - **Leave nothing behind.** Never pin BPF objects. Probes must detach when the process exits, is killed or loses its connection.
 - Aim for "bpftrace-like", not bpftrace-compatible. Don't add a feature only because bpftrace has it.
@@ -108,7 +108,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - **fentry/fexit:** arguments from the trampoline's u64 slots (read with `Load`, since the verifier refuses arithmetic on a direct ctx load), `retval` after them. aya loads a trampoline per function, so each gets its own program. Blocks with one program per probe are type-checked once per attach point.
 - **Struct access:** `->` and `.` on BTF-typed values become `Load { ptr, offset, size }` (one `bpf_probe_read_kernel` per pointer, so NULL reads as 0) or `ReadStr` for `char` arrays. Codegen needs no BTF. Casts to `(struct NAME *)` work on kernel pointers.
 - **uprobe/uretprobe:** `symbols` reads `.symtab`/`.dynsym` and maps addresses to file offsets. `find_binary` takes a path, a program in `PATH`, or `libNAME.so*` in the usual library directories. Arguments are untyped `args.arg0..5`, user memory for `str()`.
-- **USDT:** `.note.stapsdt` sites attach as uprobes. Arguments are `Location::{Register, Memory, Constant}`.
+- **USDT:** `.note.stapsdt` sites attach as uprobes. Arguments are `Location::{Register, Memory, Constant}`. A probe guarded by a semaphore carries the semaphore's file offset, and `runtime/refcount.rs` opens its uprobe with `perf_event_open` and `ref_ctr_offset` (aya passes that only on its 6.6+ multi-uprobe path), attaching the program with `PERF_EVENT_IOC_SET_BPF`. `Loaded.uprobes` holds those descriptors; dropping them detaches and lowers the semaphore. The checker warns `usdt-semaphore`.
 - **profile:** a CPU clock perf event per online CPU, at most 1000 Hz.
 
 ### Maps and values
@@ -325,7 +325,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 
 ### Probes
 - [ ] Kernel module functions, with their BTF from `/sys/kernel/btf/MODULE`.
-- [ ] USDT probes with semaphores (refused now: enabling them writes to the process, and aya has no `ref_ctr_offset`, so this needs a decision against "observe only").
 - [ ] USDT `%rip`-relative and indexed operands. Test against a real program with notes (Debian's libc and python3 have none).
 - [ ] Library lookup through `ld.so.cache` for uprobes.
 - [ ] Names for user stacks of processes that exit within a second: `BPF_F_USER_BUILD_ID` and lookup by build ID.

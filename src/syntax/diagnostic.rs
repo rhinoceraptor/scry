@@ -30,6 +30,9 @@ pub enum Code {
     AmbiguousPair,
     /// A block with no predicate on a probe that fires very often.
     BusyProbe,
+    /// A USDT probe guarded by a semaphore, which the kernel raises in the
+    /// traced processes while it is attached.
+    UsdtSemaphore,
     UnsupportedProbe,
     ProbeNotFound,
     ProbeUnverified,
@@ -90,6 +93,7 @@ impl Code {
             Code::MapKeyTooLarge => "map-key-too-large",
             Code::InvalidFormat => "invalid-format",
             Code::UnreachableCode => "unreachable-code",
+            Code::UsdtSemaphore => "usdt-semaphore",
             Code::VerifierRejected => "verifier-rejected",
         }
     }

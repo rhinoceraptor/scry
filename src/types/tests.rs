@@ -1089,14 +1089,23 @@ fn types_usdt_arguments() {
         panic!()
     };
     assert!(matches!(ptr.kind, TypedExprKind::Load { user: true, .. }));
-    // A semaphore is refused by name, and left out of a wildcard.
-    let err = check_err("usdt:fake:app:guarded { @ = count(); }");
-    assert_eq!(err.code, Code::Unsupported);
-    assert!(err.message.contains("semaphore"), "{}", err.message);
+    // A probe guarded by a semaphore carries the semaphore's file offset,
+    // with a warning that the kernel will raise it.
+    let source = Source::new("-e", "usdt:fake:app:guarded { @ = count(); }").unwrap();
+    let checked = check(&source, &parse(&source).unwrap(), &FakeTarget::new()).unwrap();
+    assert!(matches!(
+        checked.script.blocks[0].attach[..],
+        [AttachPoint::Usdt {
+            semaphore: Some(0x4000),
+            ..
+        }]
+    ));
+    assert_eq!(checked.warnings[0].code, Code::UsdtSemaphore);
+    assert!(checked.warnings[0].message.contains("`app:guarded` is"));
     let source = Source::new("-e", "usdt:fake:app:* { @ = count(); }").unwrap();
     let checked = check(&source, &parse(&source).unwrap(), &FakeTarget::new()).unwrap();
-    assert_eq!(checked.script.blocks.len(), 3);
-    assert_eq!(checked.warnings[0].code, Code::Unsupported);
+    assert_eq!(checked.script.blocks.len(), 4);
+    assert_eq!(checked.warnings[0].code, Code::UsdtSemaphore);
     let err = check_err("usdt:fake:nope { @ = count(); }");
     assert_eq!(err.code, Code::ProbeNotFound);
 }

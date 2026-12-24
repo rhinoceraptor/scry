@@ -221,9 +221,16 @@ function that returns a 32-bit `int` needs a cast: `(int32)retval`. `str(args.ar
 `sys/sdt.h` writes them; `creeprs probes 'usdt:/path/to/program'` lists
 them. Their arguments, `args.arg0` and on, have the size and signedness the
 note gives, and are read from the registers or memory it names. A probe
-written into several places in the file attaches at each. Probes guarded
-by a semaphore aren't supported yet: their code only runs while a counter
-in the process is raised, which would mean changing the process.
+written into several places in the file attaches at each.
+
+Some probes are guarded by a semaphore: a counter in the program that its
+code checks before preparing the probe's arguments, so a probe nobody
+traces costs nothing. For these, creeprs asks the kernel to raise the
+semaphore while the probe is attached, as other tracers do. The kernel
+raises it in every process using the file, including ones started during
+the run, and lowers it when the probe detaches, also if creeprs is killed.
+That is the only way creeprs changes a traced process, and `check` and
+`run` warn when it applies (`usdt-semaphore`).
 
 ### Stacks
 

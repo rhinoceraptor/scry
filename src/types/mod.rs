@@ -149,6 +149,9 @@ pub enum AttachPoint {
         provider: String,
         name: String,
         offset: u64,
+        /// The file offset of the probe's semaphore, if it has one: the
+        /// kernel raises it while the probe is attached.
+        semaphore: Option<u64>,
         span: Span,
     },
     /// `profile:hz:N` and the like: a timer on every CPU.
