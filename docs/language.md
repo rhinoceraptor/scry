@@ -81,15 +81,27 @@ There are two types: 64-bit integers, signed or unsigned, and strings.
 |---|---|
 | `pid` | The process ID (thread group ID) of the task that hit the probe |
 | `tid` | Its thread ID |
+| `ppid` | Its parent's process ID |
+| `uid`, `gid` | Its user and group IDs |
 | `comm` | Its name, up to 15 characters |
+| `cgroup` | Its cgroup v2 ID, as in `/sys/fs/cgroup` inode numbers |
+| `curtask` | Its `struct task_struct *`, for reading members: `curtask->prio` |
+| `nsecs` | Nanoseconds since boot (`CLOCK_MONOTONIC`, which stops during suspend) |
+| `elapsed` | Nanoseconds since the run started |
 | `probe` | The probe that fired, such as `tracepoint:sched:sched_switch`, or `BEGIN` |
+| `func` | The traced function, in `kprobe`, `kretprobe`, `fentry`, `fexit`, `uprobe` and `uretprobe` blocks |
 | `retval` | The return value, in `kretprobe`, `fexit` and `uretprobe` blocks |
 | `cpu` | The CPU the probe fired on |
 | `kstack` | The kernel stack, as a map key |
 | `ustack` | The user stack, as a map key |
 
-`pid` and `tid` are as the kernel's initial PID namespace sees them, which
-differs from the IDs inside a container.
+`pid`, `tid` and `ppid` are as the kernel's initial PID namespace sees
+them, which differs from the IDs inside a container. `ppid` and `curtask`
+need the kernel's BTF.
+
+`BEGIN`, `END` and `interval` blocks run in creeprs itself, not for a
+traced task, so of the builtins they have only `probe`, `nsecs` and
+`elapsed`.
 
 ### Tracepoint arguments
 

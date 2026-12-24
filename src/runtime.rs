@@ -7,6 +7,7 @@ mod maps;
 pub mod signals;
 mod stacks;
 
+use crate::types::{Builtin, TypedExprKind};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -67,7 +68,9 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
     // handled by us and never kills the process halfway through.
     let signals = StopSignals::block().context("blocking signals failed")?;
 
-    let mut ebpf = load(compiled)?;
+    // When the run started, in `bpf_ktime_get_ns` time, for `elapsed`.
+    let start_ns = monotonic_ns();
+    let mut ebpf = load(compiled, start_ns)?;
     let mut maps = Vec::new();
     for map in &compiled.maps {
         maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
@@ -117,6 +120,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
         stacks,
         printed: 0,
         malformed: 0,
+        start_ns,
     };
     let started = Instant::now();
     let deadline = limits.duration.map(|d| started + d);
@@ -254,6 +258,8 @@ struct Session<'a> {
     // Records too short for their format, which would be a bug. They are
     // reported as lost rather than ending the run.
     malformed: u64,
+    // When the run started, in `bpf_ktime_get_ns` time.
+    start_ns: u64,
 }
 
 impl Session<'_> {
@@ -263,6 +269,31 @@ impl Session<'_> {
         stmts: &[TypedStmt],
         emit: &mut dyn FnMut(Message),
     ) -> Result<Option<StopReason>> {
+        // The time is the one builtin userspace blocks have, as of now.
+        let mut timed;
+        let mut stmts = stmts;
+        let uses_time = {
+            let mut found = false;
+            crate::types::visit_exprs(stmts, None, &mut |e| {
+                found |= matches!(
+                    e.kind,
+                    TypedExprKind::Builtin(Builtin::Nsecs | Builtin::Elapsed)
+                );
+            });
+            found
+        };
+        if uses_time {
+            let now = monotonic_ns();
+            timed = stmts.to_vec();
+            crate::types::map_exprs(&mut timed, &mut |e| match e.kind {
+                TypedExprKind::Builtin(Builtin::Nsecs) => e.kind = TypedExprKind::Int(now),
+                TypedExprKind::Builtin(Builtin::Elapsed) => {
+                    e.kind = TypedExprKind::Int(now.saturating_sub(self.start_ns))
+                }
+                _ => {}
+            });
+            stmts = &timed;
+        }
         // Scratch variables, by id.
         let mut vars: Vec<Value> = Vec::new();
         for stmt in stmts {
@@ -453,9 +484,19 @@ pub fn check_map_memory(
 /// process exits.
 ///
 /// If the verifier rejects a program, the error is a [`VerifierRejected`].
-pub fn load(compiled: &Compiled) -> Result<Ebpf> {
+pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Ebpf> {
     let elf = build_object(&compiled.object).context("building the ELF object failed")?;
     let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
+    // Written before anything is attached, so `elapsed` never sees it unset.
+    if let Some(start) = compiled.start {
+        let name = &compiled.object.maps[start.0].name;
+        let map = ebpf
+            .map_mut(name)
+            .with_context(|| format!("map {name:?} is missing from the object"))?;
+        aya::maps::Array::<_, u64>::try_from(map)?
+            .set(0, &start_ns, 0)
+            .context("setting the run's start time failed")?;
+    }
     // aya reads the kernel's BTF itself to load trampolines, once.
     let mut kernel_btf = None;
     for program in &compiled.object.programs {
@@ -693,6 +734,17 @@ pub fn format_bytes(bytes: u64) -> String {
     // Round to one decimal first, so 447.99 shows as 448, not 448.0.
     let rounded = format!("{value:.1}");
     format!("{} {}", rounded.trim_end_matches(".0"), UNITS[unit])
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the clock `bpf_ktime_get_ns` reads.
+fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec we pass.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
 #[cfg(test)]
@@ -1634,6 +1686,62 @@ mod tests {
         assert_eq!(key, &[Value::Int(1)]);
         assert_eq!(calls, i128::from(reads));
         assert_eq!(value("@returns").1, i128::from(reads));
+    }
+
+    // Needs root. The identity builtins match what this process knows about
+    // itself, and the time builtins agree with each other.
+    #[test]
+    #[ignore]
+    fn reads_time_and_identity_builtins() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                "tracepoint:syscalls:sys_enter_getppid /pid == {pid}/ {{
+                    @ids[uid, gid, ppid, curtask->tgid] = count();
+                    @checks[cgroup != 0, elapsed > 0, elapsed < 60000000000, nsecs > elapsed] = count();
+                }}
+                kprobe:vfs_read /pid == {pid}/ {{ @funcs[func] = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            for _ in 0..3 {
+                // SAFETY: getppid has no preconditions.
+                unsafe { libc::getppid() };
+            }
+            let _ = std::fs::read("/proc/self/stat");
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let keys = |name: &str| -> Vec<Vec<Value>> {
+            maps.iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("{messages:?}"))
+                .entries
+                .iter()
+                .map(|e| e.key.clone())
+                .collect()
+        };
+        // SAFETY: these have no preconditions.
+        let (uid, gid, ppid) = unsafe { (libc::getuid(), libc::getgid(), libc::getppid()) };
+        assert_eq!(
+            keys("@ids"),
+            [vec![
+                Value::Uint(uid.into()),
+                Value::Uint(gid.into()),
+                Value::Int(ppid.into()),
+                Value::Int(pid.into()),
+            ]]
+        );
+        assert_eq!(keys("@checks"), [vec![Value::Int(1); 4]]);
+        assert_eq!(keys("@funcs"), [vec![Value::Str(b"vfs_read".to_vec())]]);
     }
 
     // Needs root. A profile probe fires on every CPU, and `cpu` says which.

@@ -46,6 +46,7 @@ impl Object {
                         entries * (64 + key + per_cpu) + entries.next_power_of_two() * 16
                     }
                     MapType::PerCpuArray => entries * per_cpu,
+                    MapType::Array => entries * u64::from(map.value_size).next_multiple_of(8),
                     // The data pages, plus a page each for the consumer and
                     // producer positions (counted as 64 KiB, the largest
                     // page size, to err high).
@@ -82,6 +83,8 @@ pub enum MapType {
     RingBuf,
     /// A hash map shared by all CPUs.
     Hash,
+    /// An array shared by all CPUs.
+    Array,
 }
 
 impl MapType {
@@ -92,6 +95,7 @@ impl MapType {
             MapType::PerCpuArray => 6,
             MapType::RingBuf => 27,
             MapType::Hash => 1,
+            MapType::Array => 2,
         }
     }
 }

@@ -503,6 +503,20 @@ pub enum Builtin {
     Comm,
     /// The CPU the probe fired on.
     Cpu,
+    /// Nanoseconds since boot, from `bpf_ktime_get_ns`.
+    Nsecs,
+    /// Nanoseconds since the run started.
+    Elapsed,
+    Uid,
+    Gid,
+    /// The task's cgroup v2 ID.
+    Cgroup,
+    /// The current `struct task_struct *`. Typed from BTF, so the checker
+    /// makes it a kernel place, and `curtask->...` reads its members.
+    CurTask,
+    /// The traced function's name. Like `probe`, the checker replaces it
+    /// with a string constant.
+    Func,
     /// The kernel stack, as a [`Type::Stack`].
     KStack,
     /// The user stack and process ID, as a [`Type::Stack`].
@@ -521,8 +535,14 @@ pub const PROBE_LEN: usize = 64;
 /// The length of `comm`, the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
 
-const BUILTINS: [(&str, Builtin, Type); 7] = [
+const BUILTINS: [(&str, Builtin, Type); 13] = [
     ("pid", Builtin::Pid, Type::U64),
+    ("nsecs", Builtin::Nsecs, Type::U64),
+    ("elapsed", Builtin::Elapsed, Type::U64),
+    ("uid", Builtin::Uid, Type::U64),
+    ("gid", Builtin::Gid, Type::U64),
+    ("cgroup", Builtin::Cgroup, Type::U64),
+    ("func", Builtin::Func, Type::Str { len: PROBE_LEN }),
     ("kstack", Builtin::KStack, Type::Stack { user: false }),
     ("ustack", Builtin::UStack, Type::Stack { user: true }),
     ("cpu", Builtin::Cpu, Type::U64),
@@ -533,7 +553,7 @@ const BUILTINS: [(&str, Builtin, Type); 7] = [
 
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
-const LATER_BUILTINS: [&str; 4] = ["uid", "gid", "nsecs", "func"];
+const LATER_BUILTINS: [&str; 1] = ["username"];
 // Functions that are statements of their own, and give no value.
 const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 
@@ -951,14 +971,33 @@ pub fn check(
 // with several probes that uses `probe` becomes one block per probe.
 fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedBlock>, Diagnostic> {
     let mut uses_probe = false;
+    let mut func: Option<Span> = None;
     let mut block = block;
     for_each_expr(&mut block, &mut |expr| {
         uses_probe |= expr.kind == TypedExprKind::Builtin(Builtin::Probe);
+        if expr.kind == TypedExprKind::Builtin(Builtin::Func) {
+            func.get_or_insert(expr.span);
+        }
     });
-    if !uses_probe {
+    if !uses_probe && func.is_none() {
         return Ok(vec![block]);
     }
-    let named = |name: String, mut block: TypedBlock| {
+    // Each probe's function, for `func`.
+    let function = |point: &AttachPoint| match point {
+        AttachPoint::Function { function, .. } => Some(function.clone()),
+        AttachPoint::User { symbol, .. } => Some(symbol.clone()),
+        _ => None,
+    };
+    if let Some(span) = func
+        && (block.kind.in_userspace() || block.attach.iter().any(|p| function(p).is_none()))
+    {
+        return Err(Diagnostic::new(
+            Code::Unsupported,
+            span,
+            "only kprobe, kretprobe, fentry, fexit, uprobe and uretprobe blocks have `func`",
+        ));
+    }
+    let named = |name: String, func: Option<String>, mut block: TypedBlock| {
         if name.len() >= PROBE_LEN {
             return Err(Diagnostic::new(
                 Code::Unsupported,
@@ -973,13 +1012,17 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
             if expr.kind == TypedExprKind::Builtin(Builtin::Probe) {
                 expr.kind = TypedExprKind::Str(name.as_bytes().to_vec());
             }
+            if let (TypedExprKind::Builtin(Builtin::Func), Some(func)) = (&expr.kind, &func) {
+                expr.kind =
+                    TypedExprKind::Str(func.as_bytes()[..func.len().min(PROBE_LEN - 1)].to_vec());
+            }
         });
         Ok(block)
     };
     if block.kind.in_userspace() {
         // As written: `BEGIN`, `END` or `interval:s:1`.
         let name = ast.probes[0].parts.join(":");
-        return Ok(vec![named(name, block)?]);
+        return Ok(vec![named(name, None, block)?]);
     }
     let attach = std::mem::take(&mut block.attach);
     attach
@@ -988,6 +1031,7 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
             let full = point.name();
             named(
                 full,
+                function(&point),
                 TypedBlock {
                     attach: vec![point],
                     ..block.clone()
@@ -995,6 +1039,39 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
             )
         })
         .collect()
+}
+
+/// Calls `f` on every expression in `stmts` and `predicate`, outer ones
+/// first.
+pub fn visit_exprs(
+    stmts: &[TypedStmt],
+    predicate: Option<&TypedExpr>,
+    f: &mut dyn FnMut(&TypedExpr),
+) {
+    let mut block = TypedBlock {
+        kind: BlockKind::Probe,
+        attach: Vec::new(),
+        predicate: predicate.cloned(),
+        stmts: stmts.to_vec(),
+        vars: Vec::new(),
+        span: Span::new(0, 0),
+    };
+    for_each_expr(&mut block, &mut |e| f(e));
+}
+
+/// Calls `f` on every expression in `stmts`, outer ones first, to change
+/// them: the runtime uses it to put the time into userspace blocks.
+pub fn map_exprs(stmts: &mut [TypedStmt], f: &mut dyn FnMut(&mut TypedExpr)) {
+    let mut block = TypedBlock {
+        kind: BlockKind::Probe,
+        attach: Vec::new(),
+        predicate: None,
+        stmts: stmts.to_vec(),
+        vars: Vec::new(),
+        span: Span::new(0, 0),
+    };
+    for_each_expr(&mut block, f);
+    stmts.clone_from_slice(&block.stmts);
 }
 
 // Calls `f` on every expression in a block, outer ones first.
@@ -1869,6 +1946,39 @@ impl Checker<'_> {
                 Ok(found
                     .btf_type
                     .map(|ty| KernelPlace::value(&found, ty, expr.span)))
+            }
+            ExprKind::Ident(name) if name == "curtask" || name == "ppid" => {
+                if self.context.in_userspace() {
+                    return Err(Diagnostic::new(
+                        Code::Unsupported,
+                        expr.span,
+                        format!(
+                            "`{name}` describes the traced event, so BEGIN, END and interval blocks don't have it"
+                        ),
+                    ));
+                }
+                let btf = self.btf(expr.span)?;
+                let Some(ty) = btf.pointer_to_struct("task_struct") else {
+                    return Err(Diagnostic::new(
+                        Code::ProbeUnverified,
+                        expr.span,
+                        "the kernel's types have no `struct task_struct *`",
+                    ));
+                };
+                let task = KernelPlace {
+                    place: Location::Value(TypedExpr {
+                        kind: TypedExprKind::Builtin(Builtin::CurTask),
+                        ty: Type::U64,
+                        span: expr.span,
+                    }),
+                    ty,
+                };
+                if name == "curtask" {
+                    return Ok(Some(task));
+                }
+                // ppid is curtask->real_parent->tgid.
+                let parent = self.member(task, "real_parent", true, expr.span)?;
+                self.member(parent, "tgid", true, expr.span).map(Some)
             }
             ExprKind::Ident(name) if name == "retval" && !self.context.in_userspace() => {
                 let found = self.retval_field(expr.span)?;
@@ -2773,6 +2883,12 @@ impl Checker<'_> {
             }
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
+            ExprKind::Ident(name) if name == "curtask" || name == "ppid" => {
+                let place = self
+                    .kernel_place(expr)?
+                    .expect("curtask and ppid are kernel places");
+                self.finish_place(place, expr.span)?
+            }
             ExprKind::Ident(name) => {
                 let Some(&(_, builtin, ty)) = BUILTINS.iter().find(|(n, ..)| n == name) else {
                     if LATER_BUILTINS.contains(&name.as_str()) {
@@ -2786,9 +2902,12 @@ impl Checker<'_> {
                         expr.span,
                         format!("unknown name `{name}`"),
                     )
-                    .with_note("the builtins are pid, tid, comm and probe"));
+                    .with_note("the builtins are pid, tid, ppid, uid, gid, comm, cpu, cgroup, nsecs, elapsed, probe, func, retval, curtask, kstack and ustack"));
                 };
-                if self.context.in_userspace() && builtin != Builtin::Probe {
+                // The runtime gives userspace blocks the time when they run.
+                let timeless =
+                    matches!(builtin, Builtin::Probe | Builtin::Nsecs | Builtin::Elapsed);
+                if self.context.in_userspace() && !timeless {
                     return Err(Diagnostic::new(
                         Code::Unsupported,
                         expr.span,
@@ -3207,6 +3326,20 @@ mod tests {
         );
         b.function("by_value", &[("ts", ts)], bool);
         b.function("unnamed", &[("", int)], int);
+        // task_struct points to itself, so its pointer comes first.
+        let pid_t = b.typedef("pid_t", int);
+        let task_ptr = b.next_id() + 1;
+        let task_ptr = b.ptr(task_ptr);
+        b.composite(
+            "task_struct",
+            32,
+            false,
+            &[
+                ("pid", pid_t, 0, 0),
+                ("tgid", pid_t, 32, 0),
+                ("real_parent", task_ptr, 64, 0),
+            ],
+        );
         crate::btf::Btf::parse(&b.build()).unwrap()
     }
 
@@ -3654,6 +3787,62 @@ mod tests {
             first_key(&script).kind,
             TypedExprKind::ReadStr { user: true, .. }
         ));
+    }
+
+    #[test]
+    fn checks_time_and_identity_builtins() {
+        let script = check_ok(
+            "tracepoint:raw_syscalls:sys_enter { @[uid, gid, cgroup, nsecs / 1000, elapsed] = count(); }",
+        );
+        let keys: Vec<_> = match &script.blocks[0].stmts[0] {
+            TypedStmt::Update { keys, .. } => keys.iter().map(|k| k.ty).collect(),
+            other => panic!("{other:?}"),
+        };
+        // A literal is signed, so the division is too.
+        assert_eq!(
+            keys,
+            [Type::U64, Type::U64, Type::U64, Type::I64, Type::U64]
+        );
+        // Userspace blocks have the time, but nothing about a task.
+        check_ok("BEGIN { printf(\"%d %d\\n\", nsecs, elapsed); }");
+        assert_eq!(
+            check_err("BEGIN { printf(\"%d\\n\", uid); }").code,
+            Code::Unsupported
+        );
+        assert_eq!(
+            check_err("END { printf(\"%d\\n\", ppid); }").code,
+            Code::Unsupported
+        );
+        // func is the function's name, as a string, one block per function.
+        let script = check_ok("kprobe:vfs_read, kprobe:vfs_write { @[func] = count(); }");
+        assert_eq!(script.blocks.len(), 2);
+        assert_eq!(
+            first_key(&script).kind,
+            TypedExprKind::Str(b"vfs_read".to_vec())
+        );
+        assert_eq!(
+            check_err("tracepoint:raw_syscalls:sys_enter { @[func] = count(); }").code,
+            Code::Unsupported
+        );
+    }
+
+    #[test]
+    fn reads_ppid_and_curtask_members_through_btf() {
+        let script =
+            check_ok("tracepoint:raw_syscalls:sys_enter { @[ppid, curtask->pid] = count(); }");
+        let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+            panic!()
+        };
+        // ppid: curtask->real_parent, then ->tgid of that.
+        let TypedExprKind::Load { ptr, size: 4, .. } = &keys[0].kind else {
+            panic!("{:?}", keys[0])
+        };
+        let TypedExprKind::Load { ptr, size: 8, .. } = &ptr.kind else {
+            panic!("{ptr:?}")
+        };
+        assert_eq!(ptr.kind, TypedExprKind::Builtin(Builtin::CurTask));
+        assert!(matches!(keys[1].kind, TypedExprKind::Load { size: 4, .. }));
+        assert_eq!(keys[0].ty, Type::I64);
     }
 
     #[test]
@@ -4862,9 +5051,9 @@ mod tests {
         for (body, code, message) in [
             ("@[foo] = count()", Code::UnknownName, "unknown name `foo`"),
             (
-                "@[nsecs] = count()",
+                "@[username] = count()",
                 Code::Unsupported,
-                "`nsecs` isn't supported yet",
+                "`username` isn't supported yet",
             ),
             (
                 "@[f()] = count()",

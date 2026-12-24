@@ -415,6 +415,17 @@ impl Btf {
     }
 
     /// The names of the functions described, in no particular order.
+    /// A pointer type to the struct called `name`, if the kernel's types
+    /// have one.
+    pub fn pointer_to_struct(&self, name: &str) -> Option<TypeId> {
+        (1..self.types.len() as TypeId).find(|&id| match self.kind(id) {
+            Kind::Ptr { to } => {
+                matches!(self.kind(*to), Kind::Struct(c) if self.name(c.name) == name)
+            }
+            _ => false,
+        })
+    }
+
     pub fn function_names(&self) -> impl Iterator<Item = &str> {
         self.function_index().keys().map(String::as_str)
     }
@@ -590,6 +601,12 @@ pub mod builder {
             let id = self.record(name, 1, 0, false, size);
             self.word(((signed as u32) << 24) | (size * 8));
             id
+        }
+
+        /// The id the next type will get, for types that refer to
+        /// themselves.
+        pub fn next_id(&self) -> TypeId {
+            self.count + 1
         }
 
         pub fn ptr(&mut self, to: TypeId) -> TypeId {

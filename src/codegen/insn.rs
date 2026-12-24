@@ -51,10 +51,14 @@ pub enum BpfHelperFunction {
     MapLookupElem = 1,
     MapUpdateElem = 2,
     MapDeleteElem = 3,
+    KtimeGetNs = 5,
     GetSmpProcessorId = 8,
     GetCurrentPidTgid = 14,
+    GetCurrentUidGid = 15,
     GetCurrentComm = 16,
+    GetCurrentTask = 35,
     GetStack = 67,
+    GetCurrentCgroupId = 80,
     ProbeReadUser = 112,
     ProbeReadKernel = 113,
     ProbeReadUserStr = 114,
@@ -69,6 +73,10 @@ impl BpfHelperFunction {
             BpfHelperFunction::MapLookupElem => "bpf_map_lookup_elem",
             BpfHelperFunction::MapUpdateElem => "bpf_map_update_elem",
             BpfHelperFunction::MapDeleteElem => "bpf_map_delete_elem",
+            BpfHelperFunction::KtimeGetNs => "bpf_ktime_get_ns",
+            BpfHelperFunction::GetCurrentUidGid => "bpf_get_current_uid_gid",
+            BpfHelperFunction::GetCurrentTask => "bpf_get_current_task",
+            BpfHelperFunction::GetCurrentCgroupId => "bpf_get_current_cgroup_id",
             BpfHelperFunction::GetSmpProcessorId => "bpf_get_smp_processor_id",
             BpfHelperFunction::GetCurrentPidTgid => "bpf_get_current_pid_tgid",
             BpfHelperFunction::GetCurrentComm => "bpf_get_current_comm",
@@ -718,6 +726,10 @@ mod tests {
         assert_eq!(call(BpfHelperFunction::GetCurrentPidTgid), 14);
         assert_eq!(call(BpfHelperFunction::GetCurrentComm), 16);
         assert_eq!(call(BpfHelperFunction::GetSmpProcessorId), 8);
+        assert_eq!(call(BpfHelperFunction::KtimeGetNs), 5);
+        assert_eq!(call(BpfHelperFunction::GetCurrentUidGid), 15);
+        assert_eq!(call(BpfHelperFunction::GetCurrentTask), 35);
+        assert_eq!(call(BpfHelperFunction::GetCurrentCgroupId), 80);
         assert_eq!(call(BpfHelperFunction::GetStack), 67);
         assert_eq!(call(BpfHelperFunction::ProbeReadUser), 112);
         assert_eq!(call(BpfHelperFunction::ProbeReadKernel), 113);

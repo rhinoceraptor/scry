@@ -80,6 +80,10 @@ pub struct Compiled {
     /// The map of stacks' frames, keyed by their hash, if a map's key holds
     /// a stack.
     pub stacks: Option<MapId>,
+    /// A one-entry array holding the run's start in `bpf_ktime_get_ns`
+    /// time, which the runtime writes before attaching, if a kernel probe
+    /// uses `elapsed`.
+    pub start: Option<MapId>,
     /// The statements of every `BEGIN` block, in order, for userspace to
     /// run once the probes are attached.
     pub begin: Vec<TypedStmt>,
@@ -289,6 +293,22 @@ pub fn compile(
         MapId(defs.len() - 1)
     });
 
+    let mut uses_elapsed = false;
+    for block in kernel_blocks() {
+        crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
+            uses_elapsed |= e.kind == TypedExprKind::Builtin(Builtin::Elapsed);
+        });
+    }
+    let start = uses_elapsed.then(|| {
+        defs.push(MapDef {
+            name: "start".to_string(),
+            kind: MapType::Array,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 1,
+        });
+        MapId(defs.len() - 1)
+    });
     let uses_stacks = script
         .maps
         .iter()
@@ -371,6 +391,7 @@ pub fn compile(
                 formats: &formats,
                 ring,
                 stacks,
+                start,
                 stack_base: stack_base as i16,
                 scratch,
                 exclude: &excluded_pids,
@@ -398,6 +419,7 @@ pub fn compile(
         formats,
         ring,
         stacks,
+        start,
         begin: userspace(BlockKind::Begin),
         end: userspace(BlockKind::End),
         intervals: script
@@ -531,6 +553,7 @@ struct Lower<'a> {
     formats: &'a [CompiledFormat],
     ring: Option<MapId>,
     stacks: Option<MapId>,
+    start: Option<MapId>,
     // Where a stack's frames are read, in scratch.
     stack_base: i16,
     scratch: MapId,
@@ -1185,6 +1208,58 @@ impl Lower<'_> {
             TypedExprKind::Builtin(Builtin::Cpu) => {
                 self.b
                     .emit(Insn::Call(BpfHelperFunction::GetSmpProcessorId));
+            }
+            TypedExprKind::Builtin(Builtin::Nsecs) => {
+                self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
+            }
+            TypedExprKind::Builtin(Builtin::Elapsed) => {
+                // nsecs minus the start the runtime wrote, or 0 if the
+                // lookup somehow fails.
+                let start = self.start.expect("a start map when elapsed is used");
+                let missing = self.b.label();
+                let done = self.b.label();
+                self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
+                let slot = self.push_temp(expr.span)?;
+                self.store_u64(Reg::R10, slot, Reg::R0);
+                self.lookup_array(start, 0);
+                self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
+                self.b.emit(Insn::Load {
+                    size: Size::U64,
+                    dst: Reg::R1,
+                    src: Reg::R0,
+                    off: 0,
+                });
+                self.b.emit(Insn::Load {
+                    size: Size::U64,
+                    dst: Reg::R0,
+                    src: Reg::R10,
+                    off: slot,
+                });
+                self.alu(AluOp::Sub, Reg::R0, Operand::Reg(Reg::R1));
+                self.b.jump(done);
+                self.b.bind(missing);
+                self.mov(Reg::R0, Operand::Imm(0));
+                self.b.bind(done);
+                self.temps -= 1;
+            }
+            TypedExprKind::Builtin(Builtin::Uid) => {
+                self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentUidGid));
+                self.alu(AluOp::Lsh, Reg::R0, Operand::Imm(32));
+                self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            }
+            TypedExprKind::Builtin(Builtin::Gid) => {
+                self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentUidGid));
+                self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            }
+            TypedExprKind::Builtin(Builtin::Cgroup) => {
+                self.b
+                    .emit(Insn::Call(BpfHelperFunction::GetCurrentCgroupId));
+            }
+            TypedExprKind::Builtin(Builtin::CurTask) => {
+                self.b.emit(Insn::Call(BpfHelperFunction::GetCurrentTask));
+            }
+            TypedExprKind::Builtin(Builtin::Func) => {
+                unreachable!("the checker replaces func with a string")
             }
             TypedExprKind::Builtin(Builtin::Tid) => {
                 // The kernel's pid is in the lower 32 bits. Shift up and back
