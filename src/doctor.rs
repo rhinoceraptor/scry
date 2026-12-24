@@ -218,10 +218,6 @@ fn lockdown() -> DoctorCheck {
     }
 }
 
-/// Below this, a run with the default map memory limit may fail to load on
-/// kernels that charge BPF memory to `RLIMIT_MEMLOCK`.
-const MEMLOCK_WANTED: u64 = 64 << 20;
-
 fn memlock(version: Option<(u32, u32)>) -> DoctorCheck {
     if version.is_some_and(|v| v >= (5, 11)) {
         return check(
@@ -235,19 +231,17 @@ fn memlock(version: Option<(u32, u32)>) -> DoctorCheck {
     if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
         return check("memlock", CheckStatus::Warning, "can't read RLIMIT_MEMLOCK");
     }
-    let current = limit.rlim_cur as u64;
-    if limit.rlim_cur == libc::RLIM_INFINITY || current >= MEMLOCK_WANTED {
-        check("memlock", CheckStatus::Ok, "RLIMIT_MEMLOCK is high enough")
-    } else {
-        check(
-            "memlock",
-            CheckStatus::Warning,
-            format!(
-                "RLIMIT_MEMLOCK is {} and kernels before 5.11 charge BPF maps to it, so large maps may fail to load",
-                crate::runtime::format_bytes(current)
-            ),
-        )
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        return check("memlock", CheckStatus::Ok, "RLIMIT_MEMLOCK is unlimited");
     }
+    check(
+        "memlock",
+        CheckStatus::Ok,
+        format!(
+            "RLIMIT_MEMLOCK is {}; this kernel charges BPF memory to it, and each run raises it by what it needs",
+            crate::runtime::format_bytes(limit.rlim_cur as u64)
+        ),
+    )
 }
 
 const BPF_MAP_CREATE: libc::c_long = 0;

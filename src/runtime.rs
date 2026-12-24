@@ -4,6 +4,7 @@
 //! same code can serve a local terminal and, later, a remote agent.
 
 mod maps;
+mod memlock;
 mod pairs;
 pub mod signals;
 mod stacks;
@@ -73,6 +74,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
 
     // When the run started, in `bpf_ktime_get_ns` time, for `elapsed`.
     let start_ns = monotonic_ns();
+    memlock::make_room(estimated_map_memory);
     let mut ebpf = load(compiled, start_ns)?;
     let mut maps = Vec::new();
     for map in &compiled.maps {
@@ -2521,6 +2523,49 @@ mod tests {
                 too_deep: 0,
             })
         );
+    }
+
+    // Needs root. On kernels that charge BPF memory to RLIMIT_MEMLOCK (before
+    // 5.11), a run raises a low limit by what it needs, rather than leaving
+    // aya to raise it to unlimited.
+    #[test]
+    #[ignore]
+    fn loads_under_a_low_memlock_limit() {
+        // SAFETY: getrlimit fills in the struct; setrlimit reads it.
+        let mut original: libc::rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut original) },
+            0
+        );
+        let low = libc::rlimit {
+            rlim_cur: 64 << 10,
+            rlim_max: original.rlim_max,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &low) }, 0);
+        let compiled = compile_with(
+            "tracepoint:raw_syscalls:sys_enter { @[comm] = count(); @t[tid] = sum(1); }",
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let mut messages = Vec::new();
+        let result = run(&compiled, &limits(Duration::from_millis(100)), &mut |m| {
+            messages.push(m)
+        });
+        let mut after: libc::rlimit = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut after) };
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &original) },
+            0
+        );
+        result.unwrap_or_else(|err| panic!("{err:#}"));
+        let release = crate::approval::this_target().kernel;
+        if crate::remote::preflight::kernel_version(&release).is_some_and(|v| v < (5, 11)) {
+            // Raised, but not to unlimited.
+            assert!(after.rlim_cur > low.rlim_cur, "{}", after.rlim_cur);
+            assert_ne!(after.rlim_cur, libc::RLIM_INFINITY);
+        } else {
+            assert_eq!(after.rlim_cur, low.rlim_cur);
+        }
     }
 
     // Needs root. Nested pairs stack starts for one key, and each end
