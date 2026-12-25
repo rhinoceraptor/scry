@@ -392,8 +392,9 @@ impl Stopper {
                     let _ = write_frame(&mut agent, &Control::Ping).and_then(|()| agent.flush());
                 }
                 match signals.wait(Duration::from_millis(100)) {
-                    Ok(Some(_)) if !asked => {
+                    Ok(Some(signal)) if !asked => {
                         asked = true;
+                        crate::runtime::signals::end_echoed_line(signal);
                         notice(b"Stopping the remote run...\n");
                         let _ =
                             write_frame(&mut agent, &Control::Stop).and_then(|()| agent.flush());

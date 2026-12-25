@@ -215,6 +215,7 @@ pub fn run_command(
                 wait = wait.min(next.saturating_duration_since(now));
             }
             if let Some(signal) = signals.wait(wait).context("waiting for signals failed")? {
+                signals::end_echoed_line(signal);
                 break StopReason::Signal {
                     name: signals::name(signal).to_string(),
                 };
