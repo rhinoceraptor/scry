@@ -90,13 +90,15 @@ pub enum StmtKind {
         otherwise: Option<Block>,
     },
     /// `for $var in start..end { ... }`: the body once for each value from
-    /// `start` up to but not including `end`, which must be constants.
+    /// `start` up to but not including `end`.
     For {
         var: String,
         start: Expr,
         end: Expr,
         body: Block,
     },
+    /// `break`: leaves the innermost `for` loop.
+    Break,
     /// Records the start of pair number `pair`. Made by the type checker for
     /// the pair's start probe; scripts can't write it.
     PairStart { pair: usize },

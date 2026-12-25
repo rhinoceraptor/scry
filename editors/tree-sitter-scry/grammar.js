@@ -160,7 +160,7 @@ module.exports = grammar({
         '}',
       ),
 
-    _simple_statement: ($) => choice($.assignment, $.expression_statement),
+    _simple_statement: ($) => choice($.assignment, $.break_statement, $.expression_statement),
 
     _compound_statement: ($) => choice($.if_statement, $.for_statement),
 
@@ -172,6 +172,8 @@ module.exports = grammar({
       ),
 
     expression_statement: ($) => $._expression,
+
+    break_statement: (_) => seq('break', blank()),
 
     if_statement: ($) =>
       seq(

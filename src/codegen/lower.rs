@@ -20,9 +20,9 @@ use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::{
-    BlockKind, Builtin, BytesFrom, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_NESTING, MAX_STR_LEN,
-    MapInfo, MapValue, PairInfo, StartPart, Type, TypedBlock, TypedExpr, TypedExprKind,
-    TypedScript, TypedStmt, operation_is_signed,
+    BlockKind, Builtin, BytesFrom, Counter, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_NESTING,
+    MAX_STR_LEN, MapInfo, MapValue, PairInfo, StartPart, Type, TypedBlock, TypedExpr,
+    TypedExprKind, TypedScript, TypedStmt, operation_is_signed,
 };
 use std::time::Duration;
 
@@ -194,6 +194,7 @@ fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
                 all.extend(all_stmts(then));
                 all.extend(all_stmts(otherwise));
             }
+            TypedStmt::Loop { body, .. } => all.extend(all_stmts(body)),
             _ => {}
         }
     }
@@ -211,6 +212,12 @@ impl Compiled {
     /// The index in [`Compiled::errors`] that counts lost events.
     pub fn lost_events_index(&self) -> u32 {
         self.maps.len() as u32
+    }
+
+    /// The index in [`Compiled::errors`] that counts loops stopped after
+    /// their most passes.
+    pub fn cut_loops_index(&self) -> u32 {
+        cut_loops_index(self.maps.len(), self.pairs.len())
     }
 }
 
@@ -411,7 +418,7 @@ pub fn compile(
         kind: MapType::PerCpuArray,
         key_size: 4,
         value_size: 8,
-        max_entries: script.maps.len() as u32 + 1 + PAIR_COUNTERS * script.pairs.len() as u32,
+        max_entries: cut_loops_index(script.maps.len(), script.pairs.len()) + 1,
     });
 
     let mut pairs = Vec::new();
@@ -655,6 +662,8 @@ pub fn compile(
                 exclude: &excluded_pids,
                 only,
                 temps: 0,
+                breaks: Vec::new(),
+                cut_loops_index: cut_loops_index(maps.len(), pairs.len()),
             }
             .block(index, block)
         })
@@ -697,6 +706,12 @@ pub fn compile(
         only,
         pairs,
     })
+}
+
+// The errors map holds a counter per map, lost events, each pair's
+// counters, then loops stopped after their most passes.
+fn cut_loops_index(maps: usize, pairs: usize) -> u32 {
+    maps as u32 + 1 + PAIR_COUNTERS * pairs as u32
 }
 
 /// The most frames a stack keeps: the kernel's default for
@@ -818,7 +833,13 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
             TypedStmt::Printf { args, .. } => exprs.extend(args),
             TypedStmt::Let { value, .. } => exprs.push(value),
             TypedStmt::Delete { keys, .. } => exprs.extend(keys),
-            TypedStmt::Exit { .. }
+            TypedStmt::Loop {
+                counter: Some(counter),
+                ..
+            } => exprs.extend([&counter.start, &counter.end]),
+            TypedStmt::Loop { counter: None, .. }
+            | TypedStmt::Break { .. }
+            | TypedStmt::Exit { .. }
             | TypedStmt::Print { .. }
             | TypedStmt::PrintOpen { .. }
             | TypedStmt::Clear { .. }
@@ -888,6 +909,12 @@ struct Lower<'a> {
     only: Option<u32>,
     // Temporary stack slots in use.
     temps: usize,
+    // Where each loop around the code being lowered ends, for `break`, and
+    // whether a `break` jumps there.
+    breaks: Vec<(Label, bool)>,
+    // The errors map index that counts loops stopped after their most
+    // passes.
+    cut_loops_index: u32,
 }
 
 impl Lower<'_> {
@@ -930,7 +957,12 @@ impl Lower<'_> {
             || all_stmts(&block.stmts).iter().any(|stmt| match stmt {
                 TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
                 // Their statements are in the list too.
-                TypedStmt::If { .. } => false,
+                TypedStmt::If { .. } | TypedStmt::Loop { counter: None, .. } => false,
+                TypedStmt::Break { .. } => false,
+                // The counter is a variable.
+                TypedStmt::Loop {
+                    counter: Some(_), ..
+                } => true,
                 TypedStmt::Printf { .. }
                 | TypedStmt::Exit { .. }
                 | TypedStmt::Let { .. }
@@ -962,12 +994,44 @@ impl Lower<'_> {
         self.finish_block(index, block)
     }
 
-    // Lowers statements, up to an `exit()`. Returns whether there was one,
-    // since nothing after it can be reached.
+    // Lowers statements, up to an `exit()` or `break`. Returns whether there
+    // was one, since nothing after it can be reached.
     fn stmts(&mut self, stmts: &[TypedStmt], exit: Label) -> Result<bool, Diagnostic> {
         let maps = self.maps;
         for stmt in stmts {
             match stmt {
+                TypedStmt::Break { span } => {
+                    let previous = self.b.set_span(*span);
+                    let (end, used) = self
+                        .breaks
+                        .last_mut()
+                        .expect("the parser keeps `break` in loops");
+                    *used = true;
+                    let end = *end;
+                    self.b.jump(end);
+                    self.b.set_span(previous);
+                    return Ok(true);
+                }
+                TypedStmt::Loop {
+                    counter: None,
+                    body,
+                    ..
+                } => {
+                    // An unrolled loop's passes: a `break` jumps past them.
+                    let end = self.b.label();
+                    self.breaks.push((end, false));
+                    let ended = self.stmts(body, exit);
+                    let (_, used) = self.breaks.pop().expect("pushed above");
+                    self.b.bind(end);
+                    if ended? && !used {
+                        return Ok(true);
+                    }
+                }
+                TypedStmt::Loop {
+                    counter: Some(counter),
+                    body,
+                    span,
+                } => self.counted_loop(counter, body, exit, *span)?,
                 TypedStmt::If {
                     cond,
                     then,
@@ -1088,6 +1152,66 @@ impl Lower<'_> {
             }
         }
         Ok(false)
+    }
+
+    // A loop run as a loop: the body once for each value of the counter, up
+    // to the end, at most `max_passes` times. The verifier follows every
+    // pass, so it must see that the passes are bounded: the counter and end
+    // are in scratch, where it doesn't know their values, so a count of the
+    // passes so far is kept on the stack, where it does.
+    fn counted_loop(
+        &mut self,
+        counter: &Counter,
+        body: &[TypedStmt],
+        exit: Label,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(span);
+        self.set_var(counter.var, &counter.start, span)?;
+        self.set_var(counter.end_var, &counter.end, span)?;
+        self.b.set_span(span);
+        let passes = self.push_temp(span)?;
+        self.mov(Reg::R0, Operand::Imm(0));
+        self.store_u64(Reg::R10, passes, Reg::R0);
+        let (top, cut, end) = (self.b.label(), self.b.label(), self.b.label());
+        let (var, end_var) = (self.vars[counter.var], self.vars[counter.end_var]);
+        self.b.bind(top);
+        self.load_u64(Reg::R1, Reg::R7, var);
+        self.load_u64(Reg::R2, Reg::R7, end_var);
+        let at_end = if counter.signed {
+            JmpOp::Sge
+        } else {
+            JmpOp::Ge
+        };
+        self.b.jump_if(at_end, Reg::R1, Operand::Reg(Reg::R2), end);
+        self.load_u64(Reg::R0, Reg::R10, passes);
+        self.b.jump_if(
+            JmpOp::Ge,
+            Reg::R0,
+            Operand::Imm(counter.max_passes as i32),
+            cut,
+        );
+        self.breaks.push((end, false));
+        let ended = self.stmts(body, exit);
+        self.breaks.pop();
+        self.b.set_span(span);
+        // A body that always leaves never comes back for another pass, and
+        // the kernel refuses code that can't be reached.
+        if !ended? {
+            self.load_u64(Reg::R0, Reg::R10, passes);
+            self.alu(AluOp::Add, Reg::R0, Operand::Imm(1));
+            self.store_u64(Reg::R10, passes, Reg::R0);
+            self.load_u64(Reg::R0, Reg::R7, var);
+            self.alu(AluOp::Add, Reg::R0, Operand::Imm(1));
+            self.store_u64(Reg::R7, var, Reg::R0);
+            self.b.jump(top);
+        }
+        self.b.bind(cut);
+        self.count_error(self.cut_loops_index);
+        self.b.bind(end);
+        self.temps -= 1;
+        self.b.set_span(previous);
+        Ok(())
     }
 
     // Adds 1 to a slot of the errors map.
@@ -3033,7 +3157,8 @@ mod tests {
                 ("m0", MapType::PerCpuHash, 16, 8, DEFAULT_MAP_ENTRIES),
                 ("m1", MapType::PerCpuHash, 32, 8, DEFAULT_MAP_ENTRIES),
                 ("m2", MapType::PerCpuArray, 4, 8, 1),
-                ("errors", MapType::PerCpuArray, 4, 8, 4),
+                // A counter per map, lost events and loops cut short.
+                ("errors", MapType::PerCpuArray, 4, 8, 5),
                 ("scratch", MapType::PerCpuArray, 4, 32, 1),
             ]
         );

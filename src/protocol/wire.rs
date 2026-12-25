@@ -126,6 +126,7 @@ mod tests {
                 elapsed: Duration::from_millis(1500),
                 lost_events: 0,
                 dropped_events: 0,
+                cut_loops: 0,
             }),
             Reply::Done,
         ];

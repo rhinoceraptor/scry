@@ -160,6 +160,7 @@ pub fn run_command(
         stacks,
         printed: 0,
         malformed: 0,
+        cut_loops: 0,
         start_ns,
         pair_maps,
         shown: shown::Shown::new(compiled.time_formats.clone()),
@@ -309,11 +310,13 @@ pub fn run_command(
     }
 
     let lost_events = session.read_errors(compiled.lost_events_index())? + session.malformed;
+    let cut_loops = session.read_errors(compiled.cut_loops_index())? + session.cut_loops;
     emit(Message::Finished {
         reason,
         elapsed,
         lost_events,
         dropped_events: 0,
+        cut_loops,
     });
     Ok(())
 }
@@ -332,6 +335,8 @@ struct Session<'a> {
     // Records too short for their format, which would be a bug. They are
     // reported as lost rather than ending the run.
     malformed: u64,
+    // Loops in userspace blocks stopped after their most passes.
+    cut_loops: u64,
     // When the run started, in `bpf_ktime_get_ns` time.
     start_ns: u64,
     // The maps of open pair starts, in the order of `Compiled::pairs`.
@@ -340,6 +345,14 @@ struct Session<'a> {
     shown: shown::Shown,
     // What `normalize()` divides each map's values by, 1 if nothing.
     divisors: Vec<u64>,
+}
+
+// Where a userspace block goes after a statement.
+enum Flow {
+    Next,
+    // Out of the innermost loop.
+    Break,
+    Stop(StopReason),
 }
 
 impl Session<'_> {
@@ -384,16 +397,26 @@ impl Session<'_> {
         }
         // Scratch variables, by id.
         let mut vars: Vec<Value> = Vec::new();
-        self.run_stmts(stmts, &mut vars, emit)
+        Ok(match self.run_stmts(stmts, &mut vars, emit)? {
+            Flow::Stop(reason) => Some(reason),
+            Flow::Next | Flow::Break => None,
+        })
     }
 
-    // Runs a userspace block's statements, up to an `exit()` or a limit.
+    // Runs a userspace block's statements, up to an `exit()`, a `break` or a
+    // limit.
     fn run_stmts(
         &mut self,
         stmts: &[TypedStmt],
         vars: &mut Vec<Value>,
         emit: &mut dyn FnMut(Message),
-    ) -> Result<Option<StopReason>> {
+    ) -> Result<Flow> {
+        let set = |vars: &mut Vec<Value>, var: usize, value: Value| {
+            if vars.len() <= var {
+                vars.resize(var + 1, Value::Uint(0));
+            }
+            vars[var] = value;
+        };
         for stmt in stmts {
             match stmt {
                 TypedStmt::If {
@@ -408,17 +431,64 @@ impl Session<'_> {
                     } else {
                         otherwise
                     };
-                    if let Some(reason) = self.run_stmts(side, vars, emit)? {
-                        return Ok(Some(reason));
+                    match self.run_stmts(side, vars, emit)? {
+                        Flow::Next => {}
+                        flow => return Ok(flow),
+                    }
+                }
+                TypedStmt::Break { .. } => return Ok(Flow::Break),
+                TypedStmt::Loop {
+                    counter: None,
+                    body,
+                    ..
+                } => match self.run_stmts(body, vars, emit)? {
+                    Flow::Next | Flow::Break => {}
+                    flow => return Ok(flow),
+                },
+                TypedStmt::Loop {
+                    counter: Some(counter),
+                    body,
+                    ..
+                } => {
+                    // As the kernel's loops do: the bounds once, then at most
+                    // its most passes, counting a loop cut short.
+                    let start = self.read_maps(&counter.start, vars)?;
+                    let start = evaluate(&start, vars);
+                    let end = self.read_maps(&counter.end, vars)?;
+                    let end = evaluate(&end, vars);
+                    let value = |n: u64| match counter.signed {
+                        true => Value::Int(n as i64),
+                        false => Value::Uint(n),
+                    };
+                    set(vars, counter.end_var, value(end));
+                    let mut i = start;
+                    let mut passes = 0;
+                    loop {
+                        let done = match counter.signed {
+                            true => i as i64 >= end as i64,
+                            false => i >= end,
+                        };
+                        if done {
+                            break;
+                        }
+                        if passes == counter.max_passes {
+                            self.cut_loops += 1;
+                            break;
+                        }
+                        set(vars, counter.var, value(i));
+                        match self.run_stmts(body, vars, emit)? {
+                            Flow::Next => {}
+                            Flow::Break => break,
+                            flow => return Ok(flow),
+                        }
+                        i = i.wrapping_add(1);
+                        passes += 1;
                     }
                 }
                 TypedStmt::Let { var, value, .. } => {
                     let value = self.read_maps(value, vars)?;
                     let value = evaluate_value(&value, vars, &self.shown);
-                    if vars.len() <= *var {
-                        vars.resize(var + 1, Value::Uint(0));
-                    }
-                    vars[*var] = value;
+                    set(vars, *var, value);
                 }
                 TypedStmt::Printf { format, args, .. } => {
                     let mut values = Vec::new();
@@ -428,7 +498,7 @@ impl Session<'_> {
                     }
                     let args = values;
                     if let Some(reason) = self.printf(*format as u32, args, emit) {
-                        return Ok(Some(reason));
+                        return Ok(Flow::Stop(reason));
                     }
                 }
                 TypedStmt::PairStart { .. } | TypedStmt::PairEnd { .. } => {
@@ -459,7 +529,7 @@ impl Session<'_> {
                     }
                     self.printed += 1;
                     if self.printed >= self.limits.max_events {
-                        return Ok(Some(StopReason::EventLimit));
+                        return Ok(Flow::Stop(StopReason::EventLimit));
                     }
                 }
                 TypedStmt::Print { map, top, .. } => {
@@ -476,7 +546,7 @@ impl Session<'_> {
                     // so an interval that prints a map stays bounded.
                     self.printed += 1;
                     if self.printed >= self.limits.max_events {
-                        return Ok(Some(StopReason::EventLimit));
+                        return Ok(Flow::Stop(StopReason::EventLimit));
                     }
                 }
                 TypedStmt::Clear { map, keep, .. } => self.clear(map.0, *keep)?,
@@ -507,16 +577,16 @@ impl Session<'_> {
                     // Like print(), one event however many lines.
                     self.printed += 1;
                     if self.printed >= self.limits.max_events {
-                        return Ok(Some(StopReason::EventLimit));
+                        return Ok(Flow::Stop(StopReason::EventLimit));
                     }
                 }
-                TypedStmt::Exit { .. } => return Ok(Some(StopReason::Exit)),
+                TypedStmt::Exit { .. } => return Ok(Flow::Stop(StopReason::Exit)),
                 TypedStmt::Update { .. } | TypedStmt::Delete { .. } => {
                     unreachable!("the type checker keeps map updates out of userspace")
                 }
             }
         }
-        Ok(None)
+        Ok(Flow::Next)
     }
 
     // `expr` with each map read and `has_key()` in it replaced by what the
@@ -621,7 +691,7 @@ impl Session<'_> {
                 self.malformed += 1;
                 continue;
             }
-            if let Some(reason) = self.run_stmts(&[action], &mut Vec::new(), emit)? {
+            if let Flow::Stop(reason) = self.run_stmts(&[action], &mut Vec::new(), emit)? {
                 return Ok(Some(reason));
             }
         }
@@ -3104,6 +3174,92 @@ mod tests {
                 .any(|key| key[0] == Value::Uint(40) && byte(&key[1], 0)),
             "{k:?}"
         );
+    }
+
+    // Needs root. Loops run as loops in the kernel, bounded by a syscall's
+    // argument, with `break`, and one stopped after its most passes; an
+    // unrolled loop with `break`; and loops in a userspace block.
+    #[test]
+    #[ignore]
+    fn runs_loops_in_the_kernel() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                r#"BEGIN {{
+                    for $i in 0..nsecs {{ if ($i == 2) {{ break; }} printf("%d\n", $i); }}
+                    for $j in 0..nsecs {{ }}
+                }}
+                tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek}/ {{
+                    $n = args.args[2];
+                    for $i in 0..$n {{
+                        @passes[$n] = count();
+                        if ($i < 6) {{ @arg[$n, $i] = sum(args.args[$i]); }}
+                        if ($i == 3 && $n < 100) {{ break; }}
+                    }}
+                    for $j in 0..6 {{
+                        if (args.args[$j] == 12345) {{ @found[$n] = max($j); break; }}
+                    }}
+                }}"#,
+                lseek = libc::SYS_lseek,
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            wait_for_attach();
+            for whence in [2u64, 5, 5000] {
+                unsafe { libc::syscall(libc::SYS_lseek, -1i64, 12345u64, whence) };
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        assert_eq!(
+            printfs(&messages),
+            [[Value::Int(0)].as_slice(), [Value::Int(1)].as_slice()]
+        );
+        let maps = snapshots(&messages);
+        let entries = |map: &str| -> Vec<(Vec<Value>, i128)> {
+            let snapshot = maps.iter().find(|m| m.name == map).unwrap();
+            snapshot
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.value.magnitude()))
+                .collect()
+        };
+        // 2 passes; 4, up to the break; and the most, 100.
+        let mut passes = entries("@passes");
+        passes.sort();
+        assert_eq!(
+            passes,
+            [
+                (vec![Value::Uint(2)], 2),
+                (vec![Value::Uint(5)], 4),
+                (vec![Value::Uint(5000)], 100),
+            ]
+        );
+        let args = entries("@arg");
+        assert!(
+            args.contains(&(vec![Value::Uint(5), Value::Int(1)], 12345)),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&(vec![Value::Uint(5), Value::Int(2)], 5)),
+            "{args:?}"
+        );
+        assert_eq!(args.len(), 2 + 4 + 6, "{args:?}");
+        let found = entries("@found");
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().all(|(_, j)| *j == 1), "{found:?}");
+        // The kernel's loop to 5000, and BEGIN's to nsecs.
+        let cut = messages.iter().find_map(|m| match m {
+            Message::Finished { cut_loops, .. } => Some(*cut_loops),
+            _ => None,
+        });
+        assert_eq!(cut, Some(2));
     }
 
     // Needs root. Run it in a VM with `just vm-test`.

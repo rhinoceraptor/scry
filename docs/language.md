@@ -82,7 +82,7 @@ kretprobe:vfs_read {
 ```
 
 The braces are required. A variable set on only one side of an `if` can't
-be read after it, unless the other side always calls `exit()`.
+be read after it, unless the other side always calls `exit()` or `break`.
 
 `for $i in START..END { ... }` runs its body once for each value from
 `START` up to, but not including, `END`:
@@ -94,12 +94,47 @@ tracepoint:raw_syscalls:sys_enter /args.id == 0/ {
 }
 ```
 
-`START` and `END` must be constants, such as numbers or script arguments.
-Each pass is generated as code of its own, because the kernel's verifier
-must see that every loop ends, so a loop, with any loops inside it
-multiplied, runs its body at most 100 times. `$i` is a constant in each
-pass, so it can index an array, and it can't be set. There is no `break`;
-`if` and `exit()` work as anywhere else.
+`START` and `END` are evaluated once, before the first pass, and `$i`
+can't be set. The kernel's verifier must see that every loop ends, and it
+follows each pass, so loops, nested ones multiplied, run a body at most 100
+times:
+
+- When `START` and `END` are constants, such as numbers or script
+  arguments, each pass is generated as code of its own, with `$i` a
+  constant in it. A loop that would run more than 100 passes, counting the
+  loops around it, is refused.
+- Otherwise the loop runs as a loop, and `$i` is a variable. It stops
+  after 100 passes, or fewer when constant loops around it or inside it
+  repeat too: inside `for $j in 0..4`, a loop runs at most 25 passes. A
+  loop stopped before its end is counted, and the count is printed when the
+  run stops (`cut_loops` in JSON). A loop can't be inside another whose
+  bounds aren't constants.
+
+```
+// The length of each process's name: a constant loop with `break`.
+kprobe:vfs_read {
+    $len = 0;
+    for $i in 0..16 {
+        if (curtask->comm[$i] == 0) { break; }
+        $len += 1;
+    }
+    @name_len[$len] = count();
+}
+
+// Which of read()'s arguments are 0, up to a number worked out per event.
+tracepoint:raw_syscalls:sys_enter /args.id == 0/ {
+    $n = args.args[2] > 3 ? 3 : args.args[2];
+    for $i in 0..$n {
+        if (args.args[$i] == 0) { @zero_arg[$i] = count(); }
+    }
+}
+```
+
+`break` leaves the innermost loop. A variable set in a loop can't be read
+after it if the loop has a `break`, or if its bounds aren't constants,
+since it might run no passes. The verifier can still give up on a loop with
+a long body, especially one that compares many strings: scry then says so,
+and a shorter loop or a simpler body helps.
 
 A block with no predicate on a probe that fires very often, such as
 `raw_syscalls:sys_enter`, `sched:sched_switch` or `kprobe:kfree`, gets a

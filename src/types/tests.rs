@@ -3056,7 +3056,7 @@ fn unrolls_for_loops() {
     let script = check_ok("BEGIN { for $i in 3..3 { printf(\"x\"); } }");
     assert!(script.blocks[0].stmts.is_empty());
     for (text, message) in [
-        ("BEGIN { for $i in 0..nsecs { } }", "must be constants"),
+        ("BEGIN { for $i in 0..\"x\" { } }", "an integer"),
         (
             "BEGIN { for $i in 0..101 { printf(\"x\"); } }",
             "at most 100",
@@ -3066,6 +3066,11 @@ fn unrolls_for_loops() {
             "for each pass of the loops around it",
         ),
         ("BEGIN { for $i in 0..2 { $i = 1; } }", "can't be set"),
+        ("BEGIN { for $i in 0..nsecs { $i = 1; } }", "can't be set"),
+        (
+            "BEGIN { for $i in 0..nsecs { for $j in 0..nsecs { } } }",
+            "a loop inside a loop whose bounds aren't constants needs constant bounds",
+        ),
         (
             "BEGIN { for $i in 0..2 { for $i in 0..2 { } } }",
             "already in use",
@@ -3082,7 +3087,123 @@ fn unrolls_for_loops() {
     )
     .unwrap();
     assert_eq!(checked.warnings[0].code, Code::UnreachableCode);
-    assert_eq!(checked.script.blocks[0].stmts.len(), 2);
+    assert_eq!(checked.script.blocks[0].stmts.len(), 1);
+}
+
+#[test]
+fn runs_loops_with_bounds_known_at_run_time() {
+    // Bounds that aren't constants make a loop with a counter variable, and
+    // the end in a variable of its own.
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ $n = args.id; for $i in 0..$n {{ @[$i] = count(); if ($i > 3) {{ break; }} }} @done = count(); }}"
+    ));
+    let stmts = &script.blocks[0].stmts;
+    assert_eq!(stmts.len(), 3);
+    let TypedStmt::Loop {
+        counter: Some(counter),
+        body,
+        ..
+    } = &stmts[1]
+    else {
+        panic!("{:?}", stmts[1])
+    };
+    assert_eq!(counter.start.kind, TypedExprKind::Int(0));
+    assert_eq!(counter.end.kind, TypedExprKind::Var(0));
+    // The literal 0 is signed, and signed wins.
+    assert!(counter.signed);
+    assert_eq!(script.blocks[0].vars, [8, 8, 8]);
+    let TypedStmt::Update { keys, .. } = &body[0] else {
+        panic!("{body:?}")
+    };
+    assert_eq!(keys[0].kind, TypedExprKind::Var(counter.var));
+    assert_eq!(keys[0].ty, Type::I64);
+    assert!(
+        matches!(&body[1], TypedStmt::If { then, .. } if matches!(then[..], [TypedStmt::Break { .. }]))
+    );
+
+    assert_eq!(counter.max_passes, 100);
+
+    // Unrolled loops around it or in it take their share of the passes.
+    let script = check_ok(
+        "BEGIN { for $j in 0..4 { for $i in 0..nsecs { for $k in 0..5 { printf(\"x\"); } } } }",
+    );
+    let stmts = &script.blocks[0].stmts;
+    assert_eq!(stmts.len(), 4);
+    let TypedStmt::Loop {
+        counter: Some(counter),
+        body,
+        ..
+    } = &stmts[0]
+    else {
+        panic!("{stmts:?}")
+    };
+    assert_eq!(counter.max_passes, 5);
+    assert_eq!(body.len(), 5);
+
+    // The body may run no times, so what it sets isn't set after it.
+    let err = check_err("BEGIN { for $i in 0..nsecs { $x = 1; } printf(\"%d\", $x); }");
+    assert_eq!(err.code, Code::UnsetVariable);
+}
+
+#[test]
+fn breaks_out_of_loops() {
+    // An unrolled loop with a `break` keeps its passes together, for the
+    // `break` to jump past.
+    let script =
+        check_ok("BEGIN { for $i in 0..3 { if ($i == nsecs) { break; } printf(\"%d\", $i); } }");
+    let TypedStmt::Loop {
+        counter: None,
+        body,
+        ..
+    } = &script.blocks[0].stmts[0]
+    else {
+        panic!("{:?}", script.blocks[0].stmts)
+    };
+    assert_eq!(body.len(), 6);
+    // Without one, the passes are statements of the block, as before.
+    let script = check_ok("BEGIN { for $i in 0..3 { printf(\"%d\", $i); } }");
+    assert_eq!(script.blocks[0].stmts.len(), 3);
+
+    // A pass that always breaks is the last, and the loop carries on after.
+    let checked = check_with(
+        "BEGIN { for $i in 0..3 { printf(\"%d\", $i); break; printf(\"no\"); } printf(\"after\"); }",
+        &FakeTarget::new(),
+    )
+    .unwrap();
+    let stmts = &checked.script.blocks[0].stmts;
+    assert_eq!(stmts.len(), 2);
+    let TypedStmt::Loop { body, .. } = &stmts[0] else {
+        panic!("{stmts:?}")
+    };
+    assert!(matches!(
+        body[..],
+        [TypedStmt::Printf { .. }, TypedStmt::Break { .. }]
+    ));
+    assert!(matches!(stmts[1], TypedStmt::Printf { .. }));
+    assert_eq!(checked.warnings[0].code, Code::UnreachableCode);
+    assert!(
+        checked.warnings[0].message.contains("`break` comes first"),
+        "{}",
+        checked.warnings[0].message
+    );
+
+    // A variable set before a `break` might not be set after the loop.
+    let err = check_err(
+        "BEGIN { for $i in 0..3 { if ($i == nsecs) { break; } $x = 1; } printf(\"%d\", $x); }",
+    );
+    assert_eq!(err.code, Code::UnsetVariable);
+    // But a side of an `if` that breaks doesn't count against one set on
+    // the other side, within the loop.
+    check_ok(
+        "BEGIN { for $i in 0..3 { if ($i == nsecs) { break; } else { $x = 1; } printf(\"%d\", $x); } }",
+    );
+    // A loop that always exits, with no `break`, still ends the block.
+    let checked = check_with(
+        "BEGIN { for $i in 0..nsecs { exit(); } printf(\"x\"); }",
+        &FakeTarget::new(),
+    )
+    .unwrap();
+    assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
 }
 
 #[test]

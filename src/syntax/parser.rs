@@ -26,6 +26,7 @@ pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
         filters: HashMap::new(),
         names: HashMap::new(),
         in_predicate: false,
+        loops: 0,
     }
     .script()
 }
@@ -45,6 +46,8 @@ struct Parser<'a> {
     names: HashMap<String, Span>,
     // Whether a predicate is being read, where filters can be used.
     in_predicate: bool,
+    // How many `for` loops the statement being read is in.
+    loops: usize,
 }
 
 impl Parser<'_> {
@@ -415,6 +418,22 @@ impl Parser<'_> {
         {
             return self.for_stmt();
         }
+        if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "break")
+            && matches!(self.peek2()?.kind, TokenKind::Semi | TokenKind::RBrace)
+        {
+            let span = self.bump()?.span;
+            if self.loops == 0 {
+                return Err(Diagnostic::new(
+                    Code::UnexpectedToken,
+                    span,
+                    "`break` leaves a `for` loop, but this isn't in one",
+                ));
+            }
+            return Ok(Stmt {
+                kind: StmtKind::Break,
+                span,
+            });
+        }
         let expr = self.expr()?;
         let Some(op) = assign_op(&self.peek()?.kind) else {
             let span = expr.span;
@@ -450,7 +469,10 @@ impl Parser<'_> {
             "`..` between the loop's first and last values",
         )?;
         let end = self.expr()?;
-        let body = self.block_after("`{` to start the loop's body")?;
+        self.loops += 1;
+        let body = self.block_after("`{` to start the loop's body");
+        self.loops -= 1;
+        let body = body?;
         let span = start_span.to(body.span);
         Ok(Stmt {
             kind: StmtKind::For {
@@ -1012,6 +1034,7 @@ mod tests {
                 expr(end),
                 block(body)
             ),
+            StmtKind::Break => "break".to_string(),
             StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
                 unreachable!("the parser doesn't make these")
             }
@@ -1374,6 +1397,17 @@ mod tests {
 
     #[test]
     fn parses_for_loops() {
+        let text = parse_ok("BEGIN { for $i in 0..2 { if ($i) { break; } break } }");
+        assert!(
+            text.contains("(for $i 0 2 [(if $i [break]) break])"),
+            "{text}"
+        );
+        let err = parse_err("BEGIN { for $i in 0..2 { } break; }");
+        assert_eq!(
+            err.message,
+            "`break` leaves a `for` loop, but this isn't in one"
+        );
+        assert_eq!(err.span, Span::new(27, 32));
         let text = parse_ok("BEGIN { for $i in 0..$1 + 1 { @[$i] = 1; } @ = for }");
         assert!(
             text.contains("(for $i 0 (+ $1 1) [(Assign @[$i] 1)])"),

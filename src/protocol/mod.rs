@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -62,6 +62,8 @@ pub enum Message {
         /// `printf` events an agent dropped because the connection to the
         /// local side couldn't keep up.
         dropped_events: u64,
+        /// Loops stopped after their most passes, short of their end.
+        cut_loops: u64,
     },
 }
 

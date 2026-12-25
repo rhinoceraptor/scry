@@ -56,7 +56,7 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 | `elf` | In-memory ELF object for aya |
 | `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
 | `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `raw` (maps with values of varying size, through `bpf(2)`), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`. Emits messages, never prints |
-| `protocol/` | Versioned messages (`VERSION` 10); `wire`: postcard frames for remote mode |
+| `protocol/` | Versioned messages (`VERSION` 11); `wire`: postcard frames for remote mode |
 | `output` | Human text or JSON Lines from messages; escapes traced text |
 | `session` | Runs one `Request` (run, check, probes, doctor) for both local runs and the agent |
 | `remote/` | `ssh` (command line, ControlMaster), `preflight`, `bootstrap` (memfd or temp file), `agent` (both ends of the link) |
@@ -78,7 +78,10 @@ Outside the crate, `editors/vim` holds Vim syntax highlighting, filetype detecti
 
 ### Other decisions
 
-- **Loops are unrolled in the checker:** `for $i in A..B` (constant bounds, `MAX_UNROLLED` = 100 passes including nesting) checks the body once per value with `$i` a constant, flattened into the statement list, so codegen and userspace blocks need nothing. Jumps stay forward only.
+- **Loops share one budget of passes:** loops, nested ones multiplied, run a body at most `MAX_LOOP_PASSES` = 100 times. The verifier follows each pass of a real loop, and keeps every branch it hasn't taken yet on a stack it caps at 8192 entries (`The sequence of 8193 jumps is too complex`), so a cap of 1000 passes left room for only about 8 branches per pass. Unrolled passes count against the same stack, hence one budget for both.
+  - With constant bounds, `for $i in A..B` is unrolled in the checker: the body is checked once per value with `$i` a constant and flattened into the statement list, or more than 100 passes are refused.
+  - Otherwise it is `TypedStmt::Loop` with a `Counter`: `$i` and the end are hidden scratch variables, the bounds are evaluated once, and the loop stops after `max_passes`, which is 100 divided by the unrolled passes around and inside it (`Checker::deepest`). A loop stopped there is counted in `errors` (kernel) or `Session::cut_loops` (userspace) and reported as `Finished.cut_loops`. A loop like that can't contain another one. Codegen keeps the pass count in a stack slot, where the verifier knows its value, since scratch values are unknown to it; the slot is dead after the loop, so states after it still prune.
+  - `break` jumps to the end of the innermost loop. An unrolled loop whose passes contain a `break` stays a `TypedStmt::Loop` with no counter, for the jump to have an end. A variable set in a loop with a `break`, or with bounds that aren't constants, isn't set after it.
 - **Probe groups and filters are expanded by the parser:** `probes NAME = ...` becomes its probes wherever the name is used as a probe, and `filter NAME = expr` becomes its expression (with the declaration's spans) in predicates, so the checker and codegen never see them. They and pairs share one namespace, declared above use. A filter's expression ends where the next item starts, so the parser rewinds the lexer to read that token again as a probe. A block mixing kinds of probes is checked once per kind.
 - **Hand-written parser**, no parser crates. The parser drives the lexer: `next_token()` for ordinary tokens, `probe_spec()` only where a probe can start, so probe names need no lexer modes. A predicate's closing `/` is the one followed by `{`. Nesting is capped at 64.
 - **Diagnostics are data:** a stable kebab-case `Code`, a byte `Span`, a message and notes. `render()` is separate, so `--json` reuses them. Error codes are part of the JSON interface; don't rename them.
@@ -230,8 +233,8 @@ Conventions in `codegen/lower.rs`:
 - One program per block (`p0`, `p1`, ...), sharing maps `m0..`, `errors`, `scratch`, `start` (run start time for `elapsed`), `stacks`, `pairN` and the ring buffer.
 - `r6` holds ctx, `r7` points to scratch, and `r8`/`r9` are used by nested pairs. The update slot is 16 bytes at `r10-24`; expression temps start at `r10-32` (`expression-too-complex` past that).
 - Scratch holds the key/record area, the lookup area, pair state, then variables (at most `MAX_VAR_BYTES` = 4 KiB per block).
-- `errors` holds one failed-update counter per map, then lost ring buffer events, then pair counters (`PAIR_COUNTERS` per pair).
-- Jumps only go forward, and the kernel rejects unreachable code, so nothing after an unconditional `exit()` is generated (with an `unreachable-code` warning).
+- `errors` holds one failed-update counter per map, then lost ring buffer events, then pair counters (`PAIR_COUNTERS` per pair), then loops stopped at their most passes.
+- Jumps only go forward, except a loop's jump back to its top. The kernel rejects unreachable code, so the checker leaves out statements after an unconditional `exit()` or `break` (with an `unreachable-code` warning, after checking them), and a loop whose body always leaves gets no jump back.
 - Ring buffer records are a `u32` kind, a `u32` format index (or map or pair index for `RECORD_PRINT`, `RECORD_CLEAR`, `RECORD_PRINT_OPEN`: userspace does those as a userspace block would, checking the index), then arguments laid out like keys, sent with `BPF_RB_NO_WAKEUP` to a 256 KiB ring polled every 100ms.
 - `BpfHelperFunction` is the observe-only allowlist. Add a helper only in the same change as the code that emits it. Don't add helpers the kernel refuses in tracing programs (spin locks), or helpers newer than 5.8 without a fallback.
 
@@ -319,7 +322,8 @@ Test environment:
 Pick from this list rather than doing it in order. Leave out anything that only exists for compatibility. Never, by design (observe only): `system()`, `signal()`, `override()`, `cat()` of arbitrary files, DTrace destructive actions (`-w`).
 
 ### Language
-- [ ] Loops with bounds known only at run time (verifier-checked bounded loops, 5.3+), and `break`.
+- [ ] Loops of more than 100 passes, through `bpf_loop` (5.17, which verifies the body once as a callback; needs BPF-to-BPF calls, and a fallback for older kernels).
+- [ ] Check the loop codegen (a pass count spilled to the stack, a jump back) against the verifier on a 5.x kernel: it has only run on 7.0.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
 
 ### Probes

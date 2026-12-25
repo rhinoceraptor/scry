@@ -639,6 +639,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "break_statement"
+        },
+        {
+          "type": "SYMBOL",
           "name": "expression_statement"
         }
       ]
@@ -726,6 +730,18 @@
     "expression_statement": {
       "type": "SYMBOL",
       "name": "_expression"
+    },
+    "break_statement": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "break"
+        },
+        {
+          "type": "BLANK"
+        }
+      ]
     },
     "if_statement": {
       "type": "SEQ",

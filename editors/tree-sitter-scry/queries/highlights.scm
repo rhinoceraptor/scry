@@ -30,6 +30,7 @@
 [
   "for"
   "in"
+  "break"
 ] @keyword.repeat
 
 "struct" @keyword.type

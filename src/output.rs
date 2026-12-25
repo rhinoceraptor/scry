@@ -406,7 +406,16 @@ impl<'a> Output<'a> {
                 elapsed,
                 lost_events,
                 dropped_events,
+                cut_loops,
             } => {
+                if *cut_loops > 0 {
+                    writeln!(
+                        self.status,
+                        "{cut_loops} {} stopped at the most passes allowed, before {} end.",
+                        if *cut_loops == 1 { "loop" } else { "loops" },
+                        if *cut_loops == 1 { "its" } else { "their" },
+                    )?;
+                }
                 if *dropped_events > 0 {
                     writeln!(
                         self.status,
@@ -619,6 +628,7 @@ impl Output<'_> {
                 elapsed,
                 lost_events,
                 dropped_events,
+                cut_loops,
             } => {
                 let exit_code = match reason {
                     StopReason::CommandExited { code, .. } => *code,
@@ -633,6 +643,7 @@ impl Output<'_> {
                     "elapsed_ms": elapsed.as_millis() as u64,
                     "lost_events": lost_events,
                     "dropped_events": dropped_events,
+                    "cut_loops": cut_loops,
                 })
             }
         }
@@ -1083,6 +1094,7 @@ mod tests {
             elapsed: Duration::from_millis(4210),
             lost_events: 0,
             dropped_events: 0,
+            cut_loops: 0,
         }
     }
 
@@ -1110,6 +1122,7 @@ mod tests {
                     elapsed: Duration::from_secs(1),
                     lost_events: 3,
                     dropped_events: 2,
+                    cut_loops: 1,
                 },
             ],
         );
@@ -1118,7 +1131,8 @@ mod tests {
             "bash: -1\n\\x1b[2Jevil: 2\n(an event with unknown format 9)\n"
         );
         assert!(status.ends_with(
-            "Dropped 2 events because the connection couldn't keep up. Print less, or filter with a predicate.\n\
+            "1 loop stopped at the most passes allowed, before its end.\n\
+             Dropped 2 events because the connection couldn't keep up. Print less, or filter with a predicate.\n\
              Lost 3 events because the ring buffer was full. Print less, or filter with a predicate.\n\
              Stopped after 1.0s (printed 10000 events, the limit; raise it with --max-events).\n"
         ), "{status}");
@@ -1504,7 +1518,7 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "exit_code": null, "elapsed_ms": 4210, "lost_events": 0, "dropped_events": 0})
+            json!({"schema": 1, "type": "finished", "reason": "time_limit", "signal": null, "exit_code": null, "elapsed_ms": 4210, "lost_events": 0, "dropped_events": 0, "cut_loops": 0})
         );
         assert!(out.lines().all(|line| line.starts_with("{\"schema\":1,")));
         assert!(!out.contains('\u{1b}'), "JSON escapes control characters");

@@ -403,6 +403,10 @@
           "named": true
         },
         {
+          "type": "break_statement",
+          "named": true
+        },
+        {
           "type": "expression_statement",
           "named": true
         },
@@ -416,6 +420,11 @@
         }
       ]
     }
+  },
+  {
+    "type": "break_statement",
+    "named": true,
+    "fields": {}
   },
   {
     "type": "call_expression",
@@ -2139,6 +2148,10 @@
   },
   {
     "type": "^",
+    "named": false
+  },
+  {
+    "type": "break",
     "named": false
   },
   {

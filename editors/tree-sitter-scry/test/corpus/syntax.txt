@@ -318,7 +318,7 @@ kprobe:f {
   $x = 1; $x += 2;
   self->start = nsecs;
   if (retval < 0) { @errors[comm] = count(); } else if (retval == 0) { } else { @b = sum(retval) }
-  for $i in 0..3 { @args[$i] = hist(args.args[$i]); }
+  for $i in 0..3 { @args[$i] = hist(args.args[$i]); if ($i == 1) { break; } }
   delete(@m[pid, $1]);
   $s = $# > 1 ? str($2) : "none";
 }
@@ -382,7 +382,13 @@ kprobe:f {
                   (field_expression
                     (identifier)
                     (field_identifier))
-                  (variable)))))))
+                  (variable)))))
+          (if_statement
+            (binary_expression
+              (variable)
+              (integer))
+            (block
+              (break_statement)))))
       (expression_statement
         (call_expression
           (identifier)
