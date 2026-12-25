@@ -3393,14 +3393,8 @@ fn knows_every_listed_function() {
     assert_eq!(err.code, Code::UnknownFunction);
 }
 
-#[test]
-fn vim_syntax_knows_every_name() {
-    let syntax = include_str!("../../editors/vim/syntax/scry.vim");
-    let definitions: String = syntax
-        .lines()
-        .filter(|line| line.starts_with("syn "))
-        .collect::<Vec<_>>()
-        .join("\n");
+/// The names in `names` that `definitions` doesn't hold as whole words.
+fn missing_words<'a>(definitions: &str, names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let has_word = |word: &str| {
         definitions.match_indices(word).any(|(at, _)| {
@@ -3409,6 +3403,17 @@ fn vim_syntax_knows_every_name() {
             !before.is_some_and(is_word) && !after.is_some_and(is_word)
         })
     };
+    names.filter(|name| !has_word(name)).collect()
+}
+
+#[test]
+fn vim_syntax_knows_every_name() {
+    let syntax = include_str!("../../editors/vim/syntax/scry.vim");
+    let definitions: String = syntax
+        .lines()
+        .filter(|line| line.starts_with("syn "))
+        .collect::<Vec<_>>()
+        .join("\n");
     let names = super::FUNCTIONS
         .iter()
         .chain(&super::PAIR_FUNCTIONS)
@@ -3416,9 +3421,31 @@ fn vim_syntax_knows_every_name() {
         .chain(super::probe_kinds())
         .copied()
         .chain(super::builtin_names());
-    let missing: Vec<&str> = names.filter(|name| !has_word(name)).collect();
+    let missing = missing_words(&definitions, names);
     assert!(
         missing.is_empty(),
         "editors/vim/syntax/scry.vim lacks {missing:?}"
+    );
+}
+
+// Probe kinds aren't listed, since the grammar reads a probe as one token.
+#[test]
+fn tree_sitter_highlights_know_every_name() {
+    let highlights = include_str!("../../editors/tree-sitter-scry/queries/highlights.scm");
+    let definitions: String = highlights
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(';'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let names = super::FUNCTIONS
+        .iter()
+        .chain(&super::PAIR_FUNCTIONS)
+        .chain(&super::KEYWORDS)
+        .copied()
+        .chain(super::builtin_names());
+    let missing = missing_words(&definitions, names);
+    assert!(
+        missing.is_empty(),
+        "editors/tree-sitter-scry/queries/highlights.scm lacks {missing:?}"
     );
 }

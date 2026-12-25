@@ -91,6 +91,10 @@ ln -s "$PWD/editors/vim" ~/.vim/pack/scry/start/scry
 
 For Neovim, use `~/.local/share/nvim/site/pack/scry/start` instead.
 
+`editors/tree-sitter-scry` is a tree-sitter grammar with highlight and fold
+queries, for Neovim, Helix and other editors that use tree-sitter. Its
+[README](editors/tree-sitter-scry/README.md) says how to set it up.
+
 ## Building
 
 Development uses Nix. `nix develop` gives a shell with the tools, and

@@ -63,7 +63,7 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 | `approval`, `runlog` | Plan hash for `--approved`; the local run log |
 | `probes`, `doctor` | The `probes` and `doctor` commands |
 
-Outside the crate, `editors/vim` holds Vim syntax highlighting, filetype detection and a filetype plugin. A unit test (`vim_syntax_knows_every_name`) checks its `syn` lines name every entry of `types::FUNCTIONS`, `PAIR_FUNCTIONS`, `KEYWORDS`, the builtins and the probe kinds, so add a new one there too. `.gitattributes` shows `*.scry` as Awk on GitHub until Linguist knows scry.
+Outside the crate, `editors/vim` holds Vim syntax highlighting, filetype detection and a filetype plugin. A unit test (`vim_syntax_knows_every_name`) checks its `syn` lines name every entry of `types::FUNCTIONS`, `PAIR_FUNCTIONS`, `KEYWORDS`, the builtins and the probe kinds, so add a new one there too. `editors/tree-sitter-scry` is a tree-sitter grammar (`grammar.js`, with an external scanner in `src/scanner.c` for probes and a predicate's closing `/`, mirroring `probe_spec` and the parser's `/` rule) plus highlight and fold queries; `src/parser.c` and the other generated files are committed, and the `tree-sitter` flake check fails if they don't match `grammar.js`. The highlight queries are written so no two patterns capture one node, since Neovim lets the last match win and Helix the first. `tree_sitter_highlights_know_every_name` checks `queries/highlights.scm` like the Vim test does, so a change to the syntax means updating the grammar, its corpus (`just tree-sitter`) and both editors' files. `.gitattributes` shows `*.scry` as Awk on GitHub until Linguist knows scry.
 
 ### Decisions and why
 
@@ -253,7 +253,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt
 nix build .#static          # static musl release binary in result/bin/scry
 nix build .#static-aarch64  # cross-built for arm64 (from x86_64)
-nix flake check             # build + tests, clippy and fmt, as CI will run them
+nix flake check             # build + tests, clippy, fmt and the tree-sitter grammar, as CI will run them
+just tree-sitter            # regenerate the tree-sitter grammar, test it, parse the examples
 just vm-test VM             # root tests in a Lima VM, for its architecture
 just itest VM               # integration tests against a Lima VM
 just vm-run VM 5s 'SCRIPT'  # run a script in a VM
@@ -340,7 +341,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] Remote `doctor` without root or `sudo -n`, to explain what's missing (the preflight refuses now).
 
 ### Editors
-- [ ] A tree-sitter grammar (Neovim, Helix, Zed, Emacs), probably with an external scanner for probe names and predicates. It lives outside the product, so its C scanner doesn't break the no-C rule.
 - [ ] A TextMate grammar (VS Code, Sublime, `bat`, Shiki), and later GitHub Linguist, which needs the language in a few hundred repositories.
 - [ ] A language server: diagnostics as you type from the checker, and probe completion and argument types from the host's BTF and tracefs. Decide what it can check without root, and whether it belongs in the main binary.
 

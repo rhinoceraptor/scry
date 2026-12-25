@@ -1,0 +1,5 @@
+[
+  (block)
+  (captures)
+  (comment)
+] @fold
