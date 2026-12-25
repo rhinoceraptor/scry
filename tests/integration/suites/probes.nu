@@ -178,6 +178,22 @@ except OSError:
             expect equal (keys $run "@ok") [[1]] "malloc returned memory"
         }}
 
+        {name: "uprobes on libraries the dynamic linker's cache names", run: { |ctx|
+            # A copy of libz in a directory only ld.so.conf.d names, which
+            # the cache then gives for libz.so.1.
+            let dir = "/opt/scry-test-lib"
+            let libz = vm out $ctx.vm "readlink -f /lib/*-linux-gnu/libz.so.1" | str trim
+            vm will-undo $ctx.vm $"rm -rf ($dir) /etc/ld.so.conf.d/0-scry-test.conf; ldconfig"
+            vm out $ctx.vm $"sudo mkdir ($dir) && sudo cp ($libz) ($dir)/libz.so.1 && echo ($dir) | sudo tee /etc/ld.so.conf.d/0-scry-test.conf >/dev/null && sudo ldconfig" | ignore
+            let cached = vm out $ctx.vm "ldconfig -p | grep 'libz.so.1 '"
+            let plan = on $ctx check --json -e 'uprobe:libz:inflate { @ = count(); }'
+            vm undo $ctx.vm
+            expect contains $cached $dir "the cache"
+            expect ok $plan
+            let plan = $plan.stdout | lines | each { from json } | where type == check | first
+            expect equal $plan.probes [$"uprobe:($dir)/libz.so.1:inflate"] "the probe"
+        }}
+
         {name: "uprobes on files matching a wildcard", run: { |ctx|
             let run = trace $ctx 'uprobe:/usr/lib/*-linux-gnu/libc.so.?:malloc { @[probe] = count(); }' -c "ls /"
             ok $run

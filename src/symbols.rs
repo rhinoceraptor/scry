@@ -272,8 +272,90 @@ fn is_elf(path: &Path) -> bool {
         && magic == *b"\x7fELF"
 }
 
+/// The dynamic linker's cache of libraries.
+const LD_CACHE: &str = "/etc/ld.so.cache";
+/// The largest cache we read. Real ones are tens of KiB.
+const MAX_LD_CACHE_SIZE: u64 = 16 << 20;
+/// The start of glibc's cache format, version 1.1.
+const LD_CACHE_MAGIC: &[u8] = b"glibc-ld.so.cache1.1";
+/// The older format that may come first, before glibc 2.32.
+const LD_CACHE_OLD_MAGIC: &[u8] = b"ld.so-1.7.0";
+/// The size of the header, and of each entry, in the 1.1 format.
+const LD_CACHE_HEADER: usize = 48;
+const LD_CACHE_ENTRY: usize = 24;
+
+/// The flags of a cache entry for a library of this machine's
+/// architecture: `FLAG_ELF_LIBC6` and `FLAG_X8664_LIB64` or
+/// `FLAG_AARCH64_LIB64`.
+#[cfg(target_arch = "x86_64")]
+const LD_CACHE_FLAGS: i32 = 0x0303;
+#[cfg(target_arch = "aarch64")]
+const LD_CACHE_FLAGS: i32 = 0x0a03;
+
+fn read_ld_cache() -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(LD_CACHE)
+        .ok()?
+        .take(MAX_LD_CACHE_SIZE)
+        .read_to_end(&mut data)
+        .ok()?;
+    Some(data)
+}
+
+/// The path of the library called `library`, such as `libc`, in the
+/// dynamic linker's cache: the entry for this architecture whose name is
+/// `library.so` or `library.so.N...`, the longest name if there are
+/// several. A cache in a format we don't know gives nothing.
+fn ld_cache_lookup(cache: &[u8], library: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // An old-format cache is followed by a new one, 8-byte aligned.
+    let start = if cache.starts_with(LD_CACHE_OLD_MAGIC) {
+        let count = u32::from_le_bytes(cache.get(12..16)?.try_into().ok()?) as usize;
+        (16usize.checked_add(count.checked_mul(12)?)?).next_multiple_of(8)
+    } else {
+        0
+    };
+    let cache = cache.get(start..)?;
+    if !cache.starts_with(LD_CACHE_MAGIC) {
+        return None;
+    }
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(cache.get(at..at + 4)?.try_into().ok()?))
+    };
+    // A big-endian cache, which our architectures don't have.
+    if cache.get(28) == Some(&3) {
+        return None;
+    }
+    let count = word(20)? as usize;
+    // Strings are offsets from the start of the header.
+    let string = |at: u32| -> Option<&[u8]> {
+        let rest = cache.get(at as usize..)?;
+        Some(&rest[..rest.iter().position(|&b| b == 0)?])
+    };
+    let mut best: Option<(&[u8], &[u8])> = None;
+    for index in 0..count {
+        let entry = LD_CACHE_HEADER.checked_add(index.checked_mul(LD_CACHE_ENTRY)?)?;
+        let flags = word(entry)? as i32;
+        if flags != LD_CACHE_FLAGS {
+            continue;
+        }
+        let (Some(name), Some(path)) = (string(word(entry + 4)?), string(word(entry + 8)?)) else {
+            continue;
+        };
+        let matches = name
+            .strip_prefix(library.as_bytes())
+            .is_some_and(|rest| rest == b".so" || rest.starts_with(b".so."));
+        if matches && best.is_none_or(|(longest, _)| name.len() > longest.len()) {
+            best = Some((name, path));
+        }
+    }
+    best.map(|(_, path)| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+}
+
 /// Finds the file a uprobe names: an absolute path, a program in `PATH`,
-/// or a library such as `libc` in the usual library directories.
+/// or a library such as `libc` in the dynamic linker's cache or the usual
+/// library directories.
 pub fn find_binary(name: &str) -> Result<PathBuf, String> {
     if name.starts_with('/') {
         let path = PathBuf::from(name);
@@ -300,6 +382,13 @@ pub fn find_binary(name: &str) -> Result<PathBuf, String> {
     } else {
         format!("lib{name}")
     };
+    // The dynamic linker's cache knows libraries in directories of its
+    // own configuration, which the list below may not have.
+    if let Some(path) = read_ld_cache().and_then(|cache| ld_cache_lookup(&cache, &library))
+        && path.is_file()
+    {
+        return Ok(path);
+    }
     for dir in LIBRARY_DIRS {
         // libc.so.6 rather than libc.so, which may be a linker script.
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -427,5 +516,76 @@ mod tests {
     #[test]
     fn refuses_files_that_arent_elf() {
         assert!(SymbolTable::parse(b"#!/bin/sh\n").is_err());
+    }
+
+    // A cache in glibc's 1.1 format, after an old-format one if `old`.
+    fn ld_cache(entries: &[(i32, &str, &str)], old: bool) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let table = LD_CACHE_HEADER + entries.len() * LD_CACHE_ENTRY;
+        let mut offsets = Vec::new();
+        for (_, name, path) in entries {
+            for text in [name, path] {
+                offsets.push((table + strings.len()) as u32);
+                strings.extend(text.as_bytes());
+                strings.push(0);
+            }
+        }
+        let mut new = LD_CACHE_MAGIC.to_vec();
+        new.extend((entries.len() as u32).to_le_bytes());
+        new.extend((strings.len() as u32).to_le_bytes());
+        new.extend([2, 0, 0, 0]);
+        new.extend([0; 16]);
+        assert_eq!(new.len(), LD_CACHE_HEADER);
+        for (i, (flags, _, _)) in entries.iter().enumerate() {
+            new.extend(flags.to_le_bytes());
+            new.extend(offsets[2 * i].to_le_bytes());
+            new.extend(offsets[2 * i + 1].to_le_bytes());
+            new.extend([0; 12]);
+        }
+        new.extend(strings);
+        if !old {
+            return new;
+        }
+        let mut file = LD_CACHE_OLD_MAGIC.to_vec();
+        file.push(0);
+        file.extend(1u32.to_le_bytes());
+        file.extend([0; 12]);
+        file.extend([0; 4]);
+        assert_eq!(file.len() % 8, 0);
+        file.extend(new);
+        file
+    }
+
+    #[test]
+    fn finds_libraries_in_the_ld_cache() {
+        let other = if LD_CACHE_FLAGS == 0x0303 {
+            0x0a03
+        } else {
+            0x0303
+        };
+        let entries = [
+            (LD_CACHE_FLAGS, "libssl.so.3", "/opt/ssl/lib/libssl.so.3"),
+            (LD_CACHE_FLAGS, "libssl.so", "/opt/ssl/lib/libssl.so"),
+            (other, "libc.so.6", "/other/libc.so.6"),
+            (LD_CACHE_FLAGS, "libc.so.6", "/lib/libc.so.6"),
+            (LD_CACHE_FLAGS, "libcrypt.so.1", "/lib/libcrypt.so.1"),
+        ];
+        for old in [false, true] {
+            let cache = ld_cache(&entries, old);
+            let lookup = |name| ld_cache_lookup(&cache, name).map(|p| p.display().to_string());
+            assert_eq!(
+                lookup("libssl").as_deref(),
+                Some("/opt/ssl/lib/libssl.so.3")
+            );
+            assert_eq!(lookup("libc").as_deref(), Some("/lib/libc.so.6"));
+            assert_eq!(lookup("libcry"), None);
+            assert_eq!(lookup("libz"), None);
+        }
+        // Anything cut short or unknown gives nothing.
+        let cache = ld_cache(&entries, false);
+        for len in 0..cache.len() {
+            let _ = ld_cache_lookup(&cache[..len], "libc");
+        }
+        assert_eq!(ld_cache_lookup(b"something else", "libc"), None);
     }
 }
