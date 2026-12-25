@@ -1,0 +1,8 @@
+tracepoint:syscalls:sys_enter_*nanosleep { @start[tid] = nsecs; }
+tracepoint:syscalls:sys_exit_*nanosleep /has_key(@start[tid])/ {
+    printf("%d %s %s slept=%d us result=%d\n", pid, comm, probe,
+           (nsecs - @start[tid]) / 1000, args.ret);
+    delete(@start[tid]);
+}
+END { clear(@start); }
+// TODO: Read the requested timespec with typed user memory access.

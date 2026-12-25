@@ -1,0 +1,32 @@
+pair call0[tid] = uprobe:libssl.so.3:SSL_do_handshake
+    -> uretprobe:libssl.so.3:SSL_do_handshake
+
+call0:end {
+    printf("%d %s %s %d us result=%d\n", tid, comm, func, call0.ns / 1000, (s32)retval);
+}
+
+pair call1[tid] = uprobe:libssl.so.3:SSL_read
+    -> uretprobe:libssl.so.3:SSL_read
+
+call1:end {
+    printf("%d %s %s %d us result=%d\n", tid, comm, func, call1.ns / 1000, (s32)retval);
+}
+
+pair call2[tid] = uprobe:libssl.so.3:SSL_write
+    -> uretprobe:libssl.so.3:SSL_write
+
+call2:end {
+    printf("%d %s %s %d us result=%d\n", tid, comm, func, call2.ns / 1000, (s32)retval);
+}
+
+uprobe:libcrypto.so.3:RSA_sign, uprobe:libcrypto.so.3:RSA_verify {
+    @crypto[tid, func] = nsecs;
+}
+
+uretprobe:libcrypto.so.3:RSA_sign, uretprobe:libcrypto.so.3:RSA_verify
+    /has_key(@crypto[tid, func])/ {
+    $us = (nsecs - @crypto[tid, func]) / 1000;
+    delete(@crypto[tid, func]);
+    printf("%d %s %s %d us result=%d\n", tid, comm, func, $us, (s32)retval);
+}
+END { clear(@crypto); }

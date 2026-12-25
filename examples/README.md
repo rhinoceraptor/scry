@@ -1,5 +1,7 @@
 # Example scripts
 
+See [tools](tools/README.md) for ports of the bpftrace tool collection.
+
 Each `.scry` file is a script for `scry run`. Loading eBPF needs root:
 
 ```sh

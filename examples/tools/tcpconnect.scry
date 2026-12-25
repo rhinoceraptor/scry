@@ -1,0 +1,7 @@
+tracepoint:sock:inet_sock_set_state /args.protocol == 6 && args.newstate == 2/ {
+    if (args.family == 2) {
+        printf("%d %s %s:%d -> %s:%d\n", pid, comm, ntop(args.saddr), args.sport, ntop(args.daddr), args.dport);
+    } else if (args.family == 10) {
+        printf("%d %s [%s]:%d -> [%s]:%d\n", pid, comm, ntop(args.saddr_v6), args.sport, ntop(args.daddr_v6), args.dport);
+    }
+}

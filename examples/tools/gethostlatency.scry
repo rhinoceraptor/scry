@@ -1,0 +1,11 @@
+uprobe:libc.so.6:getaddrinfo, uprobe:libc.so.6:gethostbyname, uprobe:libc.so.6:gethostbyname2 {
+    @query[tid, func] = (nsecs, str(args.arg0));
+}
+
+uretprobe:libc.so.6:getaddrinfo, uretprobe:libc.so.6:gethostbyname, uretprobe:libc.so.6:gethostbyname2
+    /has_key(@query[tid, func])/ {
+    $start = @query[tid, func];
+    printf("%d %s %s %d us %s\n", pid, comm, func, (nsecs - $start.0) / 1000, $start.1);
+    delete(@query[tid, func]);
+}
+END { clear(@query); }

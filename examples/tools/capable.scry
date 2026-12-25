@@ -1,0 +1,3 @@
+fexit:cap_capable {
+    printf("uid=%d pid=%d comm=%s cap=%d result=%d\n", uid, pid, comm, args.cap, (s32)retval);
+}

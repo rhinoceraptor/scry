@@ -1,0 +1,4 @@
+kprobe:oom_kill_process {
+    printf("trigger=%d %s selected=%d %s pages=%d\n", pid, comm,
+           args.oc->chosen->pid, args.oc->chosen->comm, args.oc->totalpages);
+}

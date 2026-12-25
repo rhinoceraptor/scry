@@ -1,0 +1,10 @@
+// Count process creation each second.
+tracepoint:sched:sched_process_fork {
+    @forks = count();
+}
+
+interval:s:1 {
+    printf("new processes: ");
+    print(@forks);
+    clear(@forks);
+}

@@ -1,0 +1,6 @@
+pair sent[tid] = tracepoint:syscalls:sys_enter_kill
+    with { target = args.pid, signal = args.sig } -> tracepoint:syscalls:sys_exit_kill
+
+sent:end {
+    printf("%d %s signal=%d target=%d result=%d\n", pid, comm, sent.signal, sent.target, args.ret);
+}

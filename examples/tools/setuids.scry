@@ -1,0 +1,35 @@
+pair setuid[tid] = tracepoint:syscalls:sys_enter_setuid
+    with { before = uid, uid = args.uid }
+    -> tracepoint:syscalls:sys_exit_setuid
+
+setuid:end {
+    printf("%d %s uid=%d setuid(%d) result=%d\n",
+           pid, comm, setuid.before, setuid.uid, args.ret);
+}
+
+pair setreuid[tid] = tracepoint:syscalls:sys_enter_setreuid
+    with { before = uid, ruid = args.ruid, euid = args.euid }
+    -> tracepoint:syscalls:sys_exit_setreuid
+
+setreuid:end {
+    printf("%d %s uid=%d setreuid(%d, %d) result=%d\n",
+           pid, comm, setreuid.before, setreuid.ruid, setreuid.euid, args.ret);
+}
+
+pair setresuid[tid] = tracepoint:syscalls:sys_enter_setresuid
+    with { before = uid, ruid = args.ruid, euid = args.euid, suid = args.suid }
+    -> tracepoint:syscalls:sys_exit_setresuid
+
+setresuid:end {
+    printf("%d %s uid=%d setresuid(%d, %d, %d) result=%d\n",
+           pid, comm, setresuid.before, setresuid.ruid, setresuid.euid, setresuid.suid, args.ret);
+}
+
+pair setfsuid[tid] = tracepoint:syscalls:sys_enter_setfsuid
+    with { before = uid, uid = args.uid }
+    -> tracepoint:syscalls:sys_exit_setfsuid
+
+setfsuid:end {
+    printf("%d %s uid=%d setfsuid(%d) result=%d\n",
+           pid, comm, setfsuid.before, setfsuid.uid, args.ret);
+}

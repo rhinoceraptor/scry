@@ -1,0 +1,3 @@
+kprobe:tcp_v4_syn_recv_sock, kprobe:tcp_v6_syn_recv_sock {
+    @backlog[args.sk->sk_max_ack_backlog] = hist(args.sk->sk_ack_backlog);
+}

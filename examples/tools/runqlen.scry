@@ -1,0 +1,4 @@
+profile:hz:99 /pid != 0/ {
+    $running = curtask->se.cfs_rq->rq->nr_running;
+    if ($running > 0) { @waiting = lhist($running - 1, 0, 100, 1); }
+}

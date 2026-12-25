@@ -1,0 +1,9 @@
+tracepoint:skb:kfree_skb /args.reason > 1/ {
+    $skb = (struct sk_buff *)args.skbaddr;
+    $sk = $skb->sk;
+    if ($sk != 0 && $sk->sk_protocol == 6) {
+        @drops[args.reason, kstack] = count();
+        printf("reason=%d local_port=%d bytes=%d state=%d\n", args.reason,
+               $sk->__sk_common.skc_num, $skb->len, $sk->__sk_common.skc_state);
+    }
+}

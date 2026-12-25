@@ -1,0 +1,3 @@
+kprobe:md_flush_request {
+    printf("%d %s %s\n", pid, comm, args.mddev->gendisk->disk_name);
+}

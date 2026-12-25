@@ -1,0 +1,4 @@
+// Count calls to VFS functions, grouped by function name.
+kprobe:vfs_* {
+    @calls[probe] = count();
+}

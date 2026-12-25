@@ -1,0 +1,3 @@
+uretprobe:bash:readline /retval != 0/ {
+    printf("%d %s\n", pid, str(retval, 200));
+}

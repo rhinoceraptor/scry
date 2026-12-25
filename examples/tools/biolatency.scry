@@ -1,0 +1,4 @@
+pair io[args.dev, args.sector] = tracepoint:block:block_rq_issue
+    with { rwbs = args.rwbs } -> tracepoint:block:block_rq_complete
+
+io:end { @us[io.rwbs] = hist(io.ns / 1000); }

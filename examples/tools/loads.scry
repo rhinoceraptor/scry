@@ -1,0 +1,8 @@
+// TODO: Read avenrun periodically once kernel globals are available.
+fexit:do_sysinfo {
+    $one = args.info->loads[0] * 100 / 65536;
+    $five = args.info->loads[1] * 100 / 65536;
+    $quarter = args.info->loads[2] * 100 / 65536;
+    printf("%d.%02d %d.%02d %d.%02d\n", $one / 100, $one % 100,
+           $five / 100, $five % 100, $quarter / 100, $quarter % 100);
+}

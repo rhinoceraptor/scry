@@ -1,0 +1,2 @@
+// TODO: Resolve syscall IDs to names without attaching hundreds of probes.
+tracepoint:raw_syscalls:sys_enter { @calls[args.id] = count(); }

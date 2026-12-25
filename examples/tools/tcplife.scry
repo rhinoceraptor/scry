@@ -1,0 +1,16 @@
+tracepoint:sock:inet_sock_set_state /args.protocol == 6 && args.newstate == 1/ {
+    @start[args.skaddr] = nsecs;
+}
+
+tracepoint:sock:inet_sock_set_state
+    /args.protocol == 6 && args.newstate == 7 && has_key(@start[args.skaddr])/ {
+    $ms = (nsecs - @start[args.skaddr]) / 1000000;
+    delete(@start[args.skaddr]);
+    $tcp = (struct tcp_sock *)args.skaddr;
+    if (args.family == 2) {
+        printf("%d ms tx=%d rx=%d %s:%d -> %s:%d\n", $ms, $tcp->bytes_acked, $tcp->bytes_received, ntop(args.saddr), args.sport, ntop(args.daddr), args.dport);
+    } else if (args.family == 10) {
+        printf("%d ms tx=%d rx=%d [%s]:%d -> [%s]:%d\n", $ms, $tcp->bytes_acked, $tcp->bytes_received, ntop(args.saddr_v6), args.sport, ntop(args.daddr_v6), args.dport);
+    }
+}
+END { clear(@start); }

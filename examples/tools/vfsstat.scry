@@ -1,0 +1,7 @@
+kprobe:vfs_read, kprobe:vfs_write, kprobe:vfs_fsync, kprobe:vfs_open, kprobe:vfs_create {
+    @calls[func] = count();
+}
+interval:s:1 {
+    print(@calls);
+    clear(@calls);
+}

@@ -1,0 +1,9 @@
+tracepoint:syscalls:sys_enter_newfstatat, tracepoint:syscalls:sys_enter_statx {
+    @path[tid] = str(args.filename);
+}
+tracepoint:syscalls:sys_exit_newfstatat, tracepoint:syscalls:sys_exit_statx
+    /has_key(@path[tid])/ {
+    printf("%d %s %s result=%d %s\n", pid, comm, probe, args.ret, @path[tid]);
+    delete(@path[tid]);
+}
+END { clear(@path); }

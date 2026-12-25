@@ -1,0 +1,4 @@
+// Block request sizes, by operation type.
+tracepoint:block:block_rq_issue {
+    @bytes[args.rwbs] = hist(args.bytes);
+}

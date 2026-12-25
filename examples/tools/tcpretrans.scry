@@ -1,0 +1,7 @@
+tracepoint:tcp:tcp_retransmit_skb {
+    if (args.family == 2) {
+        printf("state=%d %s:%d -> %s:%d\n", args.state, ntop(args.saddr), args.sport, ntop(args.daddr), args.dport);
+    } else if (args.family == 10) {
+        printf("state=%d [%s]:%d -> [%s]:%d\n", args.state, ntop(args.saddr_v6), args.sport, ntop(args.daddr_v6), args.dport);
+    }
+}

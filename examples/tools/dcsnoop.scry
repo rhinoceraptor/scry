@@ -1,0 +1,6 @@
+pair lookup[tid] = kprobe:d_lookup with { name = str(args.name->name) }
+    -> kretprobe:d_lookup
+
+lookup:end {
+    printf("%d %s hit=%d %s\n", pid, comm, retval != 0, lookup.name);
+}

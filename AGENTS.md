@@ -324,6 +324,17 @@ Test environment:
 
 Pick from this list rather than doing it in order. Leave out anything that only exists for compatibility. Never, by design (observe only): `system()`, `signal()`, `override()`, `cat()` of arbitrary files, DTrace destructive actions (`-w`).
 
+### Tool examples
+
+The target-specific scripts in `examples/tools/` are separate from the portable top-level `EXAMPLES` list.
+
+- [ ] Carry stack keys across pairs so `biostacks` can group completion latency by the issuing stack.
+- [ ] Support safe periodic reads of named kernel globals such as `avenrun` for `loads`.
+- [ ] Read typed user structures for the requested sleep time in `naptime`.
+- [ ] Resolve syscall IDs by target ABI in `syscount`.
+- [ ] Symbolize individual user addresses for the thread entry point in `threadsnoop`.
+- [ ] Support runtime lengths with a fixed upper bound in `buf()` for `undump`.
+
 ### Probes
 - [ ] Names for user stacks of processes that exit within a second: `BPF_F_USER_BUILD_ID` and lookup by build ID.
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.

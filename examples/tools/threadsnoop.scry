@@ -1,0 +1,4 @@
+uprobe:libc.so.6:pthread_create {
+    printf("%d ms %d %s start=0x%x\n", elapsed / 1000000, pid, comm, args.arg2);
+}
+// TODO: Resolve the start routine address to a user symbol.

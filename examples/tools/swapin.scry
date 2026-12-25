@@ -1,0 +1,1 @@
+kprobe:swap_read_folio { @reads[pid, comm] = count(); }

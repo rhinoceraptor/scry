@@ -1,0 +1,6 @@
+pair flush[args.sb_dev] = tracepoint:writeback:writeback_start
+    -> tracepoint:writeback:writeback_written
+
+flush:end {
+    printf("%s pages=%d reason=%d %d us\n", args.name, args.nr_pages, args.reason, flush.ns / 1000);
+}

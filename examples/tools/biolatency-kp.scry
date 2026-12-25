@@ -1,0 +1,4 @@
+pair request = kprobe:blk_mq_start_request[args.rq]
+    -> kprobe:blk_mq_end_request[args.rq]
+
+request:end { @us = hist(request.ns / 1000); }

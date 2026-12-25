@@ -1,0 +1,14 @@
+tracepoint:sched:sched_wakeup, tracepoint:sched:sched_wakeup_new {
+    @ready[args.pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch {
+    if (args.prev_pid != 0 && (args.prev_state == 0 || args.prev_state == 256)) {
+        @ready[args.prev_pid] = nsecs;
+    }
+    if (has_key(@ready[args.next_pid])) {
+        @us = hist((nsecs - @ready[args.next_pid]) / 1000);
+        delete(@ready[args.next_pid]);
+    }
+}
+END { clear(@ready); }

@@ -1,0 +1,9 @@
+pair disk[args.dev, args.sector] = tracepoint:block:block_rq_issue
+    with { issuer = pid, task = comm, size = args.bytes, op = args.rwbs }
+    -> tracepoint:block:block_rq_complete
+
+BEGIN { printf("PID COMM DEV SECTOR OP BYTES ERROR US\n"); }
+disk:end {
+    printf("%d %s %d %d %s %d %d %d\n", disk.issuer, disk.task, args.dev,
+           args.sector, disk.op, disk.size, args.error, disk.ns / 1000);
+}
