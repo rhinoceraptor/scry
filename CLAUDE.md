@@ -12,7 +12,7 @@ It ships as **one static binary with no runtime dependencies**: no LLVM, libbpf,
 
 The tool is called **scry** (named 2026-12-24). The binary and library are `scry`; the Cargo package is `scrytrace`, since `scry` is taken on crates.io. Scripts use the `.scry` extension.
 
-**Status:** everything in "What it does" below works. It was tested on x86_64 (kernels 5.10 and 6.12) and aarch64 (6.12) until the test VMs moved to Ubuntu 26.04 (7.0) on 2026-12-24; there is no VM on an older kernel now. What's left is in the TODO list at the end.
+**Status:** everything in "What it does" below works. It is tested on x86_64 with kernels 5.15, 6.8 and 7.0 (Ubuntu 22.04, 24.04 and 26.04 VMs) and on aarch64 with 7.0; earlier it was also tested on 5.10 and 6.12. What's left is in the TODO list at the end.
 
 ## Hard constraints
 
@@ -269,7 +269,7 @@ The dev shell's rustc has no musl target, so `cargo build --target ...-musl` won
 
 Build as a normal user and use `sudo` only to run the finished binary. Never run `sudo cargo`.
 
-**Test VMs** (`lima/`, no host mounts): `ubuntu-26` (x86_64, Ubuntu 26.04, kernel pinned to 7.0.0-34-generic, which doesn't lose syscall entry events) and `ubuntu-26-arm64` (the same, emulated with qemu, slow). `just vm-create VM` creates one and boots it twice, the second time on the pinned kernel; `just vm-start VM` starts it. Don't touch other Lima VMs, such as `aarch64vm`.
+**Test VMs** (`lima/`, no host mounts): `ubuntu-22` (x86_64, Ubuntu 22.04, kernel 5.15), `ubuntu-24` (x86_64, Ubuntu 24.04, kernel 6.8), `ubuntu-26` (x86_64, Ubuntu 26.04, kernel pinned to 7.0.0-34-generic, which doesn't lose syscall entry events) and `ubuntu-26-arm64` (the same, emulated with qemu, slow). `just vm-create VM` creates one and boots it twice, the second time on the pinned kernel; `just vm-start VM` starts it. Run only one at a time: `just vm-stop` the running one before starting another. Don't touch other Lima VMs, such as `aarch64vm`.
 
 ## Testing
 
@@ -324,11 +324,10 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 
 ### Language
 - [ ] Loops of more than 100 passes, through `bpf_loop` (5.17, which verifies the body once as a callback; needs BPF-to-BPF calls, and a fallback for older kernels).
-- [ ] Check the loop codegen (a pass count spilled to the stack, a jump back) against the verifier on a 5.x kernel: it has only run on 7.0.
 
 ### Probes
 - [ ] fentry/fexit on kernel module functions (needs the module's BTF object fd at load, which aya doesn't pass).
-- [ ] USDT `%rip`-relative and indexed operands. Test against a real program with notes (Debian's libc and python3 have none).
+- [ ] USDT `%rip`-relative and indexed operands. Ubuntu's libc has notes with them, such as `libc:memory_mallopt_trim_threshold`'s `8@mp_(%rip)` (Debian's libc and python3 have no notes).
 - [ ] Library lookup through `ld.so.cache` for uprobes.
 - [ ] Names for user stacks of processes that exit within a second: `BPF_F_USER_BUILD_ID` and lookup by build ID.
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.
@@ -348,7 +347,7 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 
 ### Quality and release
 - [ ] CI: run `nix flake check` on every push, and the VM tests where a runner allows KVM.
-- [ ] Kernel matrix: VM tests over more kernels, including 5.8 itself (the oldest supported), a 5.x kernel again (the test VMs are all 7.0 now), and a 16 KiB page arm64 kernel.
+- [ ] Kernel matrix: VM tests on 5.8 itself (the oldest supported; the oldest test VM is 5.15) and on a 16 KiB page arm64 kernel.
 - [ ] Integration tests of remote mode on arm64, which need an arm64 machine to run from.
 - [ ] Fuzz the lexer, parser and checker: scripts may come from an AI agent, so they must never panic or hang.
 - [ ] Measure probe overhead (per event, per map update, per ring buffer record) to ground the busy-probe warnings and docs.
