@@ -41,6 +41,11 @@ cc -shared -fPIC -O2 -Isrc src/parser.c src/scanner.c \
 ln -s "$PWD/queries" ~/.local/share/nvim/site/queries/scry
 ```
 
+The link must hold the absolute path to `queries`: check it with
+`ls -l ~/.local/share/nvim/site/queries`. Without the queries, Neovim
+still starts tree-sitter, which turns off the Vim syntax, so the file shows
+no colour at all.
+
 Then, in `init.lua`:
 
 ```lua
