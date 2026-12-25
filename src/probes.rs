@@ -14,9 +14,13 @@ pub const MAX_PROBES: usize = 20_000;
 /// tracepoints. A leading `kprobe:`, `kretprobe:`, `fentry:` or `fexit:`
 /// searches kernel functions only, and `tracepoint:` tracepoints only.
 /// Without either, tracepoints come first, then kernel functions as
-/// kprobes.
+/// kprobes. A kind with wildcards, such as `k*probe:`, searches every kind
+/// it matches (see [`by_kinds`]).
 pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     let text = pattern.unwrap_or("");
+    if let Some(found) = by_kinds(text, with_args) {
+        return found;
+    }
     if let Some((kind @ ("uprobe" | "uretprobe"), rest)) = text.split_once(':') {
         return user_functions(kind, rest, with_args);
     }
@@ -44,6 +48,58 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
         Some(None) => {}
     }
     Ok(found)
+}
+
+/// The kinds of probe a pattern can name before its first `:`.
+const KINDS: [&str; 8] = [
+    "tracepoint",
+    "kprobe",
+    "kretprobe",
+    "fentry",
+    "fexit",
+    "uprobe",
+    "uretprobe",
+    "usdt",
+];
+
+// Searches each kind that the part before the first `:` matches, when it
+// has wildcards and matches a kind: `k*probe:vfs_read` is `kprobe:vfs_read`
+// and `kretprobe:vfs_read`. One that matches no kind, such as `s?hed:*`, is
+// a tracepoint category, so this returns `None`. A kind whose search fails,
+// as `uprobe` does for `*:vfs_read` with no program `vfs_read`, is left out,
+// unless every one fails.
+fn by_kinds(text: &str, with_args: bool) -> Option<Result<Vec<ProbeInfo>, String>> {
+    let (kind, rest) = text.split_once(':')?;
+    if !kind.contains(['*', '?']) {
+        return None;
+    }
+    let kinds = matching_kinds(kind);
+    if kinds.is_empty() {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut failure = None;
+    let mut succeeded = false;
+    for kind in kinds {
+        match search(Some(&format!("{kind}:{rest}")), with_args) {
+            Ok(probes) => {
+                succeeded = true;
+                found.extend(probes);
+            }
+            Err(why) => {
+                failure.get_or_insert(why);
+            }
+        }
+    }
+    found.truncate(MAX_PROBES);
+    Some(match failure {
+        Some(why) if !succeeded => Err(why),
+        _ => Ok(found),
+    })
+}
+
+fn matching_kinds(pattern: &str) -> Vec<&'static str> {
+    KINDS.into_iter().filter(|kind| glob(pattern, kind)).collect()
 }
 
 fn tracepoints(
@@ -253,6 +309,19 @@ fn describe_field(field: &Field) -> ProbeArg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_kinds_with_wildcards() {
+        assert_eq!(matching_kinds("k*probe"), ["kprobe", "kretprobe"]);
+        assert_eq!(matching_kinds("f*"), ["fentry", "fexit"]);
+        assert_eq!(matching_kinds("u*"), ["uprobe", "uretprobe", "usdt"]);
+        assert_eq!(matching_kinds("*").len(), KINDS.len());
+        // A tracepoint category, not a kind.
+        assert!(matching_kinds("s?hed").is_empty());
+        assert!(by_kinds("s?hed:*", false).is_none());
+        assert!(by_kinds("kprobe:vfs_*", false).is_none());
+        assert!(by_kinds("vfs_read", false).is_none());
+    }
 
     #[test]
     fn describes_arguments() {

@@ -112,7 +112,7 @@ nothing was loaded or attached
 ```
 
 ### `scry probes [PATTERN] [-v]`
-Lists the host's tracepoints and kernel functions, such as `scry probes 'syscalls:*open*' -v` or `scry probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, `'uprobe:/opt/app/lib/lib*.so:*publish*'` those of every matching library, and `'usdt:/path/to/program'` its USDT probes 
+Lists the host's tracepoints and kernel functions, such as `scry probes 'syscalls:*open*' -v` or `scry probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, `'uprobe:/opt/app/lib/lib*.so:*publish*'` those of every matching library, and `'usdt:/path/to/program'` its USDT probes. A wildcard in the kind searches every kind it matches: `'k*probe:vfs_read'` lists kprobes and kretprobes 
 
 ```bash
 ```
