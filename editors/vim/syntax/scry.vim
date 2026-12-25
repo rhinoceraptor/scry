@@ -29,7 +29,7 @@ syn keyword scryProbe BEGIN END
 syn match scryProbe "\<\h\w*:end\>"
 
 " Declarations and statements.
-syn keyword scryDeclaration pair nested with probes filter
+syn keyword scryDeclaration pair nested with probeset filter
 syn keyword scryConditional if else
 syn keyword scryRepeat for in break
 syn keyword scryStructure struct

@@ -1091,7 +1091,7 @@ pub const PAIR_FUNCTIONS: [&str; 1] = ["open"];
 
 /// The words the parser gives a meaning of its own.
 pub const KEYWORDS: [&str; 10] = [
-    "if", "else", "for", "in", "break", "pair", "nested", "with", "probes", "filter",
+    "if", "else", "for", "in", "break", "pair", "nested", "with", "probeset", "filter",
 ];
 
 /// The names `BUILTINS` holds, and those the checker resolves itself.

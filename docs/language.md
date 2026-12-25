@@ -149,13 +149,13 @@ A block with no predicate on a probe that fires very often, such as
 
 ## Probe groups and filters
 
-`probes NAME = ...` names a list of probes, and `filter NAME = ...` names a
+`probeset NAME = ...` names a list of probes, and `filter NAME = ...` names a
 condition. Use a group wherever a probe can go, and a filter in any
 predicate:
 
 ```
-probes reads = tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_pread64
-probes read_ends = tracepoint:syscalls:sys_exit_read, tracepoint:syscalls:sys_exit_pread64
+probeset reads = tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_pread64
+probeset read_ends = tracepoint:syscalls:sys_exit_read, tracepoint:syscalls:sys_exit_pread64
 filter pg = comm == "postgres" && pid != 1
 
 reads /pg/ { @calls[probe] = count(); }

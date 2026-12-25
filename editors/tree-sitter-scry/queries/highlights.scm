@@ -18,7 +18,7 @@
   "pair"
   "nested"
   "with"
-  "probes"
+  "probeset"
   "filter"
 ] @keyword
 

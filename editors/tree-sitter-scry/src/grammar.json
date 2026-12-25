@@ -486,7 +486,7 @@
       "members": [
         {
           "type": "STRING",
-          "value": "probes"
+          "value": "probeset"
         },
         {
           "type": "FIELD",

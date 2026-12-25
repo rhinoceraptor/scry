@@ -691,17 +691,17 @@ fn checks_probe_groups_and_filters_where_they_are_used() {
     // A filter only some of a group's probes can evaluate is an error
     // where it is used, naming the probe.
     let err = check_err(
-        "probes opens = tracepoint:syscalls:sys_enter_openat, kprobe:vfs_read\nfilter cwd = args.dfd < 0\nopens /cwd/ { @ = count(); }",
+        "probeset opens = tracepoint:syscalls:sys_enter_openat, kprobe:vfs_read\nfilter cwd = args.dfd < 0\nopens /cwd/ { @ = count(); }",
     );
     assert_eq!(err.message, "kprobe `vfs_read` has no argument `dfd`");
     // Used with probes that have the field, it is fine.
     let script = check_ok(
-        "probes opens = tracepoint:syscalls:sys_enter_openat, kprobe:vfs_read\nfilter cwd = args.dfd < 0\ntracepoint:syscalls:sys_enter_openat /cwd/ { @a = count(); }\nopens /pid != 1/ { @b = count(); }",
+        "probeset opens = tracepoint:syscalls:sys_enter_openat, kprobe:vfs_read\nfilter cwd = args.dfd < 0\ntracepoint:syscalls:sys_enter_openat /cwd/ { @a = count(); }\nopens /pid != 1/ { @b = count(); }",
     );
     assert_eq!(script.blocks.len(), 3);
     // Groups on both sides of a pair.
     let script = check_with(
-        "probes s = kprobe:vfs_read, tracepoint:syscalls:sys_enter_openat\nprobes e = kretprobe:vfs_read, tracepoint:sched:sched_switch\npair x[tid] = s -> e\nx:end { @ = hist(x.ns); }",
+        "probeset s = kprobe:vfs_read, tracepoint:syscalls:sys_enter_openat\nprobeset e = kretprobe:vfs_read, tracepoint:sched:sched_switch\npair x[tid] = s -> e\nx:end { @ = hist(x.ns); }",
         &FakeTarget::new(),
     )
     .unwrap()

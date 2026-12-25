@@ -237,13 +237,13 @@ export def tests []: nothing -> list<record> {
         {name: "probe groups and filters", run: { |ctx|
             # Kernel functions and a syscall exit, rather than syscall
             # entries, which some 7.0 kernels run on one CPU only.
-            let script = 'probes io = kprobe:vfs_read, kprobe:vfs_write
-            probes io_returns = kretprobe:vfs_read, kretprobe:vfs_write
+            let script = 'probeset io = kprobe:vfs_read, kprobe:vfs_write
+            probeset io_returns = kretprobe:vfs_read, kretprobe:vfs_write
             filter sized = args.count == 777
             filter from_dd = comm == "dd"
             io /sized && from_dd/ { @calls[func] = count(); }
 
-            probes mixed = io, tracepoint:syscalls:sys_exit_read
+            probeset mixed = io, tracepoint:syscalls:sys_exit_read
             mixed /from_dd/ { @kinds[probe] = count(); }
 
             pair op[tid, func] = io /sized/ -> io_returns

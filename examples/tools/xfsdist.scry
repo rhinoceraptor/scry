@@ -4,12 +4,12 @@
 // Adapted from xfsdist.bt originally written by Brendan Gregg:
 // https://github.com/bpftrace/bpftrace/blob/master/tools/xfsdist.bt
 
-probes xfs_call_enter = kprobe:xfs_file_read_iter,
+probeset xfs_call_enter = kprobe:xfs_file_read_iter,
     kprobe:xfs_file_write_iter,
     kprobe:xfs_file_open,
     kprobe:xfs_file_fsync
 
-probes xfs_call_exit = kretprobe:xfs_file_read_iter,
+probeset xfs_call_exit = kretprobe:xfs_file_read_iter,
     kretprobe:xfs_file_write_iter,
     kretprobe:xfs_file_open,
     kretprobe:xfs_file_fsync

@@ -139,7 +139,7 @@ module.exports = grammar({
     key_list: ($) => seq('[', commaSep1($._expression), ']'),
 
     probe_group: ($) =>
-      seq('probes', field('name', $.identifier), '=', commaSep1(field('probe', $.probe))),
+      seq('probeset', field('name', $.identifier), '=', commaSep1(field('probe', $.probe))),
 
     // The condition ends where the next item starts.
     filter_declaration: ($) =>

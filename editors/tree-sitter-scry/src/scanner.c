@@ -50,7 +50,7 @@ static bool is_probe_char(int32_t c) {
 }
 
 // Words that start an item but aren't probes. The grammar reads them itself.
-static const char *const ITEM_KEYWORDS[] = {"pair", "probes", "filter"};
+static const char *const ITEM_KEYWORDS[] = {"pair", "probeset", "filter"};
 
 // Probes whose second part is a file's path, which may hold `/`.
 static const char *const USER_PROBES[] = {"uprobe:", "uretprobe:", "usdt:"};

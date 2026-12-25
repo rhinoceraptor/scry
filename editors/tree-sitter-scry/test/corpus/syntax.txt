@@ -264,7 +264,7 @@ END { print(open(read)); }
 Probe groups and filters
 ================================================================================
 
-probes reads = tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_pread64
+probeset reads = tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_pread64
 filter pg = comm == "postgres"
   && pid != 1
 filter big = args.count > 65536;

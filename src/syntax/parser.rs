@@ -37,7 +37,7 @@ struct Parser<'a> {
     // Tokens read ahead but not yet consumed. Never more than two.
     peeked: VecDeque<Token>,
     depth: usize,
-    // `probes NAME = ...`, as the probes each stands for.
+    // `probeset NAME = ...`, as the probes each stands for.
     groups: HashMap<String, Vec<Probe>>,
     // `filter NAME = expr`, as the expression each stands for.
     filters: HashMap<String, Expr>,
@@ -63,7 +63,7 @@ impl Parser<'_> {
                 pairs.push(self.pair(token.span)?);
                 continue;
             }
-            if token.kind == TokenKind::Probe("probes".to_string()) {
+            if token.kind == TokenKind::Probe("probeset".to_string()) {
                 self.group()?;
                 continue;
             }
@@ -202,13 +202,13 @@ impl Parser<'_> {
         ))
     }
 
-    // `probes NAME = PROBE, ...`, after `probes`, where each probe may be
+    // `probeset NAME = PROBE, ...`, after `probeset`, where each probe may be
     // a group declared above. Ends without reading ahead, since a probe
     // comes next.
     fn group(&mut self) -> Result<(), Diagnostic> {
         let token = self.bump()?;
         let TokenKind::Ident(name) = token.kind else {
-            return Err(self.unexpected(&token, "the group's name after `probes`"));
+            return Err(self.unexpected(&token, "the group's name after `probeset`"));
         };
         self.declare(&name, token.span, "probe group")?;
         self.expect(TokenKind::Assign, "`=` and the group's probes")?;
@@ -1231,7 +1231,7 @@ mod tests {
         // Groups expand where they're used, in blocks, groups and pairs.
         assert_eq!(
             parse_ok(
-                "probes reads = kprobe:a, tracepoint:x:y\nprobes all = reads, kprobe:b\nall, kprobe:c { @ = count(); }"
+                "probeset reads = kprobe:a, tracepoint:x:y\nprobeset all = reads, kprobe:b\nall, kprobe:c { @ = count(); }"
             ),
             "(probe [kprobe:a tracepoint:x:y kprobe:b kprobe:c] (Assign @ (count)))"
         );
@@ -1244,7 +1244,7 @@ mod tests {
         );
         assert_eq!(
             parse_ok(
-                "probes s = kprobe:a, kprobe:b\nprobes e = kretprobe:a, kretprobe:b\nfilter one = pid == 1\npair x[tid] = s /one/ -> e\nx:end /one/ { }"
+                "probeset s = kprobe:a, kprobe:b\nprobeset e = kretprobe:a, kretprobe:b\nfilter one = pid == 1\npair x[tid] = s /one/ -> e\nx:end /one/ { }"
             ),
             "(pair x[tid] kprobe:a,kprobe:b /(== pid 1)/ -> kretprobe:a,kretprobe:b)(probe [x:end] /(== pid 1)/)"
         );
@@ -1275,18 +1275,18 @@ mod tests {
             )
         );
         assert_eq!(
-            err("probes g = kprobe:a\nkprobe:b { @[g] = count(); }"),
+            err("probeset g = kprobe:a\nkprobe:b { @[g] = count(); }"),
             (
                 Code::UnknownName,
                 "`g` is a probe group, not a value".to_string()
             )
         );
         assert_eq!(
-            err("probes g = kprobe:a /pid == 1/ { }").1,
+            err("probeset g = kprobe:a /pid == 1/ { }").1,
             "a probe group is only a list of probes, so `g` can't have a predicate or actions here"
         );
         assert_eq!(
-            err("probes x = kprobe:a\npair x[tid] = kprobe:a -> kprobe:b"),
+            err("probeset x = kprobe:a\npair x[tid] = kprobe:a -> kprobe:b"),
             (
                 Code::DuplicateName,
                 "`x` is already the name of a probe group, filter or pair".to_string()
@@ -1296,7 +1296,7 @@ mod tests {
             err("filter comm = pid == 1\nkprobe:a { }").1,
             "`comm` is a builtin, so a filter can't be called that"
         );
-        assert_eq!(err("probes g = \n").1, "expected a probe for group `g`");
+        assert_eq!(err("probeset g = \n").1, "expected a probe for group `g`");
     }
 
     #[test]
