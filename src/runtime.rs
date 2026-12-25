@@ -43,7 +43,11 @@ pub const DEFAULT_MAX_MAP_MEMORY: u64 = 64 << 20;
 /// before it stops.
 pub const DEFAULT_MAX_EVENTS: u64 = 10_000;
 /// From how many probes a run says that it is detaching them.
-const DETACH_NOTICE_PROBES: usize = 20;
+const DETACH_NOTICE_PROBES: usize = crate::codegen::lower::STOP_FLAG_PROBES;
+
+/// How long to wait after telling the programs the run stopped, for those
+/// already running to finish. They take microseconds.
+const STOP_GRACE: Duration = Duration::from_millis(20);
 
 /// The most probes a script may attach to unless `--max-probes` says more.
 pub const DEFAULT_MAX_PROBES: u32 = 100;
@@ -246,21 +250,30 @@ pub fn run_command(
     let elapsed = started.elapsed();
 
     // Detach and unload the programs. The maps live on in `session`. The
-    // kernel takes about 50ms per tracepoint, one at a time, so say why
-    // there's a wait when there are many.
+    // kernel takes about 50ms per tracepoint, one at a time, so with many
+    // probes the programs are told to stop instead, and detached once the
+    // results are out.
     let probes = compiled
         .object
         .programs
         .iter()
         .map(|p| p.attach.len())
         .sum::<usize>();
-    if probes >= DETACH_NOTICE_PROBES {
-        emit(Message::Detaching {
-            probes: probes as u32,
-        });
+    let mut attached = Some((uprobes, ebpf));
+    match compiled.stopped {
+        Some(stopped) => {
+            let (_, ebpf) = attached.as_mut().expect("attached above");
+            let name = &compiled.object.maps[stopped.0].name;
+            let map = ebpf
+                .map_mut(name)
+                .with_context(|| format!("map {name:?} is missing from the object"))?;
+            aya::maps::Array::<_, u64>::try_from(map)?
+                .set(0, &1, 0)
+                .context("telling the programs the run stopped failed")?;
+            std::thread::sleep(STOP_GRACE);
+        }
+        None => detach(&mut attached, probes, emit),
     }
-    drop(uprobes);
-    drop(ebpf);
 
     // Print what was sent before the probes were detached, unless the script
     // already asked to stop.
@@ -311,6 +324,7 @@ pub fn run_command(
 
     let lost_events = session.read_errors(compiled.lost_events_index())? + session.malformed;
     let cut_loops = session.read_errors(compiled.cut_loops_index())? + session.cut_loops;
+    detach(&mut attached, probes, emit);
     emit(Message::Finished {
         reason,
         elapsed,
@@ -319,6 +333,24 @@ pub fn run_command(
         cut_loops,
     });
     Ok(())
+}
+
+// Detaches and unloads the programs, unless that is done already, saying
+// why there's a wait when there are many probes.
+fn detach(
+    attached: &mut Option<(Vec<std::os::fd::OwnedFd>, Ebpf)>,
+    probes: usize,
+    emit: &mut dyn FnMut(Message),
+) {
+    if let Some((uprobes, ebpf)) = attached.take() {
+        if probes >= DETACH_NOTICE_PROBES {
+            emit(Message::Detaching {
+                probes: probes as u32,
+            });
+        }
+        drop(uprobes);
+        drop(ebpf);
+    }
 }
 
 // What a run holds once its programs are loaded: the maps, and the counts
@@ -1758,6 +1790,44 @@ mod tests {
             [Value::Int(3), Value::Uint(u64::MAX)]
         );
         assert!(snapshots(&messages)[0].entries[0].value.magnitude() > 0);
+    }
+
+    // Needs root. With many probes, the programs are told the run stopped,
+    // and the results come before they are detached.
+    #[test]
+    #[ignore]
+    fn prints_results_before_detaching_many_probes() {
+        let pid = std::process::id();
+        let probes: Vec<String> = [
+            "read", "write", "openat", "close", "lseek", "mmap", "munmap", "brk", "ioctl",
+            "pread64", "pwrite64", "readv", "writev", "dup", "dup3", "getpid", "getppid", "getuid",
+            "geteuid", "getgid", "getegid", "gettid",
+        ]
+        .iter()
+        .map(|name| format!("tracepoint:syscalls:sys_enter_{name}"))
+        .collect();
+        let compiled = compile_with(
+            &format!(
+                "{} /pid == {pid}/ {{ @n[probe] = count(); }} END {{ printf(\"end\\n\"); }}",
+                probes.join(", ")
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        assert!(compiled.stopped.is_some());
+        let messages = run_briefly(&compiled);
+        let kinds: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Printf { .. } => Some("printf"),
+                Message::Map(_) => Some("map"),
+                Message::Detaching { .. } => Some("detaching"),
+                Message::Finished { .. } => Some("finished"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["printf", "map", "detaching", "finished"]);
+        assert!(!snapshots(&messages)[0].entries.is_empty());
     }
 
     // Needs root. A script that is only BEGIN and exit() attaches nothing and

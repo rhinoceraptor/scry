@@ -89,7 +89,7 @@ Outside the crate, `editors/vim` holds Vim syntax highlighting, filetype detecti
 - **Signedness:** each value keeps its own, and signed wins when they mix. Tracepoint fields keep their declared signedness, `pid`/`tid`/counts are unsigned, literals are signed (unsigned past `i64::MAX`). Shifts follow the left side. Signed `/` and `%` are emulated, since `sdiv` needs 6.6.
 - **`BEGIN`, `END` and `interval` run in userspace, without locking that in.** `printf`, `print`, `clear` and `exit` are actions with one meaning; userspace blocks perform them directly, kernel probes send them as ring buffer records. Where an `interval` block runs is a compiler decision, so a perf-event version can come later without changing what scripts mean.
 - **Stacks don't use the kernel's `STACK_TRACE` map,** which refuses a stack whose bucket holds a different one (`EEXIST`), so it loses stacks long before it is full. See "Stacks" below.
-- **Detaching many probes is slow** (about 50ms per tracepoint, serialized in the kernel; threads didn't help). Results come after detaching, so with 20 or more probes the runtime sends `Message::Detaching` and says so, rather than printing results first.
+- **Detaching many probes is slow** (about 50ms per tracepoint, serialized in the kernel; threads didn't help). With 20 or more probes (`STOP_FLAG_PROBES`), every program first checks a one-entry array `stopped` and does nothing once it is set (an array lookup per event). When the run stops, the runtime sets it, waits 20ms for programs already running, drains the ring buffer, runs `END` and sends the results, then sends `Message::Detaching` and detaches. With fewer probes it detaches first, which is quick.
 - **Protocol changes bump `protocol::VERSION`.** Strings are raw bytes in the protocol and escaped only by `output`.
 
 ## What it does
@@ -331,7 +331,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] Names for user stacks of processes that exit within a second: `BPF_F_USER_BUILD_ID` and lookup by build ID.
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.
 - [ ] Self-exclusion and `-p` inside containers: translate PIDs to the root namespace.
-- [ ] Print results before detaching when a run has hundreds of probes (detaching takes about 50ms each).
 
 ### Remote and hosts
 - [ ] Several hosts at once.

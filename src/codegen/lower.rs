@@ -35,6 +35,10 @@ pub const DEFAULT_MAP_ENTRIES: u32 = 4096;
 /// runtime reads keys through fixed-size arrays up to this size.
 pub const MAX_KEY_SIZE: u32 = 128;
 
+/// From how many probes a run's programs check whether it has stopped, so
+/// it can print results before detaching them.
+pub const STOP_FLAG_PROBES: usize = 20;
+
 /// The kernel's stack limit for one eBPF program.
 const STACK_SIZE: i16 = 512;
 /// A u32 key for array lookups.
@@ -105,10 +109,16 @@ pub struct Compiled {
     /// time, which the runtime writes before attaching, if a kernel probe
     /// uses `elapsed`.
     pub start: Option<MapId>,
+    /// A one-entry array the runtime sets to 1 when the run stops, which
+    /// every program checks first, so the maps stop changing and results
+    /// can be printed before the probes are detached. Only for runs with
+    /// [`STOP_FLAG_PROBES`] probes or more, since detaching takes the
+    /// kernel about 50ms for each.
+    pub stopped: Option<MapId>,
     /// The statements of every `BEGIN` block, in order, for userspace to
     /// run once the probes are attached.
     pub begin: Vec<TypedStmt>,
-    /// The same for `END`, run after the probes are detached.
+    /// The same for `END`, run once the probes have stopped.
     pub end: Vec<TypedStmt>,
     /// The `interval` blocks, which userspace runs on a timer for now.
     pub intervals: Vec<Interval>,
@@ -510,6 +520,17 @@ pub fn compile(
         });
         MapId(defs.len() - 1)
     });
+    let probes: usize = kernel_blocks().map(|b| b.attach.len()).sum();
+    let stopped = (probes >= STOP_FLAG_PROBES).then(|| {
+        defs.push(MapDef {
+            name: "stopped".to_string(),
+            kind: MapType::Array,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 1,
+        });
+        MapId(defs.len() - 1)
+    });
     let uses_stacks = script
         .maps
         .iter()
@@ -665,6 +686,7 @@ pub fn compile(
                 ring,
                 stacks,
                 start,
+                stopped,
                 stack_base: stack_base as i16,
                 lookup_base: lookup_base as i16,
                 lookup_size: lookup_size as i16,
@@ -703,6 +725,7 @@ pub fn compile(
         ring,
         stacks,
         start,
+        stopped,
         begin: userspace(BlockKind::Begin),
         end: userspace(BlockKind::End),
         intervals: script
@@ -906,6 +929,7 @@ struct Lower<'a> {
     ring: Option<MapId>,
     stacks: Option<MapId>,
     start: Option<MapId>,
+    stopped: Option<MapId>,
     // Where a stack's frames are read, in scratch.
     stack_base: i16,
     // Where the key of a map read is built, in scratch, and how much room
@@ -938,6 +962,14 @@ impl Lower<'_> {
     fn block(mut self, index: usize, block: &TypedBlock) -> Result<Program, Diagnostic> {
         let exit = self.b.label();
         self.mov(Reg::R6, Operand::Reg(Reg::R1));
+
+        // Do nothing once the run has stopped.
+        if let Some(stopped) = self.stopped {
+            self.lookup_array(stopped, 0);
+            self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), exit);
+            self.load_u64(Reg::R1, Reg::R0, 0);
+            self.b.jump_if(JmpOp::Ne, Reg::R1, Operand::Imm(0), exit);
+        }
 
         // Leave out excluded processes before anything else. Process IDs are
         // at most 2^22, so they fit an immediate.

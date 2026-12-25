@@ -27,6 +27,20 @@ def refused [run: record]: nothing -> record {
 
 export def tests []: nothing -> list<record> {
     [
+        {name: "results come before detaching many probes", run: { |ctx|
+            # Detaching takes the kernel about 50ms a probe, so with 20 or
+            # more the programs are told to stop, and the results come
+            # first.
+            let names = [read write openat close lseek mmap munmap brk ioctl pread64 pwrite64 readv writev dup dup3 getpid getppid getuid geteuid getgid getegid gettid]
+            let probes = $names | each { |n| $"tracepoint:syscalls:sys_enter_($n)" } | str join ", "
+            let run = trace $ctx $"($probes) { @n[probe] = count\(\); }" -c "dd if=/dev/zero of=/dev/null bs=1 count=10 status=none"
+            expect ok $run
+            let kinds = $run.messages | get type | where { |t| $t in [map detaching finished] }
+            expect equal $kinds [map detaching finished] "the order of the messages"
+            let reads = entries $run "@n" | where { |e| $e.key == ["tracepoint:syscalls:sys_enter_read"] } | get 0.count
+            expect that ($reads >= 11) $"dd's reads, and its libraries': ($reads)"
+        }}
+
         {name: "check shows the plan and loads nothing", run: { |ctx|
             let plan = check-json $ctx -e 'tracepoint:syscalls:sys_enter_openat { @[comm] = count(); }'
             expect equal $plan.loaded false "loaded"

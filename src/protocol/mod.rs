@@ -48,7 +48,7 @@ pub enum Message {
     /// The probes are being detached, which takes the kernel a moment for
     /// each. Only sent when there are enough of them for the wait to show.
     Detaching { probes: u32 },
-    /// A map's contents after the probes were detached.
+    /// A map's contents once the probes have stopped.
     Map(MapSnapshot),
     /// The run is over.
     /// What a pair couldn't match, sent at the end with the maps.
