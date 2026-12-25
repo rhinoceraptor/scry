@@ -1143,6 +1143,22 @@ pub struct VerifierRejected {
 
 impl fmt::Display for VerifierRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The verifier follows every path, and gives up past a limit: a
+        // script can be correct and still have too many, mostly from loops.
+        let too_complex = ["is too complex", "BPF program is too large"]
+            .iter()
+            .any(|limit| self.log.contains(limit));
+        if too_complex {
+            return write!(
+                f,
+                "the kernel's verifier gave up on program {:?} ({}): it has too many paths for it to follow\n\
+                 loops multiply them, each pass of a loop counting again, so a shorter loop or a simpler body may help\n\
+                 the verifier's log:\n{}",
+                self.program,
+                self.error,
+                self.log.trim_end()
+            );
+        }
         write!(
             f,
             "the kernel's verifier rejected program {:?} ({})\n\
