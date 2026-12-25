@@ -135,6 +135,8 @@ pub fn run_command(
         excluded: compiled.excluded.clone(),
         only: compiled.only,
     });
+    #[cfg(test)]
+    let _attached = tests::Attached::new();
 
     let mut session = Session {
         compiled,
@@ -1264,6 +1266,36 @@ mod tests {
 
     // Runs `compiled` for a moment while a thread named "syscaller" makes
     // syscalls, and returns every message.
+    // Whether a run's probes are attached: set from `Started` until the run
+    // returns. Root tests run one at a time.
+    static ATTACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) struct Attached;
+
+    impl Attached {
+        pub(super) fn new() -> Attached {
+            ATTACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+            Attached
+        }
+    }
+
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            ATTACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    // Waits until a run's probes are attached, so a workload started next to
+    // the run isn't over before then. Loading takes much longer on some
+    // kernels and on the emulated arm64 VM than a fixed delay allows.
+    fn wait_for_attach() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ATTACHED.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the run never attached");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn run_briefly(compiled: &Compiled) -> Vec<Message> {
         run_briefly_with(compiled, &limits(Duration::from_millis(400)))
     }
@@ -1274,6 +1306,7 @@ mod tests {
         let worker = thread::Builder::new()
             .name("syscaller".to_string())
             .spawn(|| {
+                wait_for_attach();
                 let deadline = Instant::now() + Duration::from_millis(300);
                 while Instant::now() < deadline {
                     let _ = std::fs::metadata("/");
@@ -1549,6 +1582,7 @@ mod tests {
         );
         // Call openat directly: musl's open() uses the open syscall.
         let opener = thread::spawn(|| {
+            wait_for_attach();
             for _ in 0..50 {
                 let path = c"/creeprs-test/missing";
                 // AT_FDCWD zero-extended, as glibc's callers pass it: only
@@ -1601,6 +1635,7 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let opener = thread::spawn(|| {
+            wait_for_attach();
             for _ in 0..50 {
                 let path = c"/creeprs-test/missing";
                 unsafe {
@@ -1652,6 +1687,7 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let caller = thread::spawn(|| {
+            wait_for_attach();
             for _ in 0..50 {
                 unsafe { libc::getppid() };
                 thread::sleep(Duration::from_millis(5));
@@ -1721,7 +1757,7 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let writer = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(50));
+            wait_for_attach();
             // /tmp may be a tmpfs, so write somewhere on disk.
             let path = "/var/tmp/creeprs-block-test";
             for _ in 0..5 {
@@ -1869,6 +1905,7 @@ mod tests {
         let opener = thread::Builder::new()
             .name("creeprs-opener".to_string())
             .spawn(move || {
+                wait_for_attach();
                 for _ in 0..50 {
                     let path = c"/creeprs-test/missing";
                     unsafe {
@@ -2142,7 +2179,7 @@ mod tests {
                 let mut buf = [0u8; 777];
                 // Start once the probes are attached, and stop before the
                 // run does.
-                thread::sleep(Duration::from_millis(100));
+                wait_for_attach();
                 let deadline = Instant::now() + Duration::from_millis(200);
                 while Instant::now() < deadline {
                     zero.read_exact(&mut buf).unwrap();
@@ -2191,7 +2228,7 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             let _ = std::fs::read("/proc/self/stat");
         });
         let mut messages = Vec::new();
@@ -2229,7 +2266,7 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let tid = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..3 {
                 // SAFETY: getppid has no preconditions.
                 unsafe { libc::getppid() };
@@ -2288,7 +2325,7 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..3 {
                 // SAFETY: getppid has no preconditions.
                 unsafe { libc::getppid() };
@@ -2392,7 +2429,7 @@ mod tests {
                 std::hint::black_box(creeprs_uprobe_target);
             let mut zero = std::fs::File::open("/dev/zero").unwrap();
             let mut buf = [0u8; 333];
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..20 {
                 zero.read_exact(&mut buf).unwrap();
                 target(1, c"x".as_ptr().cast());
@@ -2467,7 +2504,7 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let child = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             let status = std::process::Command::new(&exe)
                 .args([
                     "--ignored",
@@ -2573,7 +2610,7 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             let value = std::hint::black_box(-1234i64);
             for _ in 0..10 {
                 creeprs_usdt_site(std::hint::black_box(5), std::hint::black_box(-3), &value);
@@ -2734,7 +2771,7 @@ mod tests {
         let worker = thread::spawn(|| {
             let target: extern "C" fn(u64, *const u8) -> u64 =
                 std::hint::black_box(creeprs_uprobe_target);
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..30 {
                 assert_eq!(target(21, c"hello uprobe".as_ptr().cast()), 42);
             }
@@ -2787,7 +2824,7 @@ mod tests {
             .unwrap_or_else(|d| panic!("{}", d.render(&source)));
         let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], Some(pid)).unwrap();
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             let target: extern "C" fn(u64, *const u8) -> u64 =
                 std::hint::black_box(creeprs_uprobe_target);
             target(1, b"ab\0cd\x01\xff!".as_ptr());
@@ -2901,7 +2938,7 @@ mod tests {
             thread::spawn(move || {
                 let file = std::fs::File::open(&path).unwrap();
                 let mut buf = [0u8; 5];
-                thread::sleep(Duration::from_millis(100));
+                wait_for_attach();
                 for _ in 0..50 {
                     file.read_exact_at(&mut buf, 0).unwrap();
                 }
@@ -3017,7 +3054,7 @@ mod tests {
         let ours = std::process::id();
         let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], Some(ours)).unwrap();
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..3 {
                 // SAFETY: getppid has no preconditions.
                 unsafe { libc::getppid() };
@@ -3189,7 +3226,7 @@ mod tests {
         )
         .unwrap();
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..3 {
                 // SAFETY: getppid has no preconditions.
                 unsafe { libc::getppid() };
@@ -3298,7 +3335,7 @@ mod tests {
         args.extend((0..17).map(|_| "z".to_string()));
         let child_args = args.clone();
         let worker = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             std::process::Command::new("/bin/echo")
                 .args(&child_args)
                 .stdout(std::process::Stdio::null())
@@ -3342,7 +3379,7 @@ mod tests {
         );
         let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             // SAFETY: getppid has no preconditions.
             unsafe { libc::getppid() };
         });
@@ -3428,7 +3465,7 @@ mod tests {
         );
         let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..3 {
                 // SAFETY: getppid has no preconditions.
                 unsafe { libc::getppid() };
@@ -3457,7 +3494,7 @@ mod tests {
         );
         let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..2 {
                 std::process::Command::new("/bin/true").status().unwrap();
             }
@@ -3561,7 +3598,7 @@ mod tests {
         )
         .unwrap();
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..3 {
                 // SAFETY: getppid has no preconditions.
                 unsafe { libc::getppid() };
@@ -3629,7 +3666,7 @@ mod tests {
         )
         .unwrap();
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             for _ in 0..3 {
                 // SAFETY: getppid has no preconditions.
                 unsafe { libc::getppid() };
@@ -3694,7 +3731,7 @@ mod tests {
         )
         .unwrap();
         let worker = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(100));
+            wait_for_attach();
             // SAFETY: these calls have no preconditions.
             unsafe {
                 for _ in 0..10 {
