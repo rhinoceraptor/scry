@@ -63,8 +63,8 @@ pub fn read_map(
     stacks: Option<StackNamer>,
     shown: &Shown,
 ) -> Result<Vec<MapEntry>> {
-    if compiled.is_string() {
-        return Ok(read_strings(compiled, map)?
+    if compiled.is_raw() {
+        return Ok(read_raw_values(compiled, map, shown)?
             .into_iter()
             .map(|(key, value)| MapEntry {
                 key: decode_key(&compiled.key, &key, stacks, shown),
@@ -87,21 +87,28 @@ pub fn read_map(
         .collect())
 }
 
-/// Every key of a map of strings, with its string. aya's typed maps can't
-/// hold values of any length, so these go through [`raw`].
-fn read_strings(compiled: &CompiledMap, map: &Map) -> Result<Vec<(Vec<u8>, Value)>> {
+/// Every key of a map of strings or tuples, with its value. aya's typed
+/// maps can't hold values of any length, so these go through [`raw`].
+fn read_raw_values(
+    compiled: &CompiledMap,
+    map: &Map,
+    shown: &Shown,
+) -> Result<Vec<(Vec<u8>, Value)>> {
     let words = value_size(compiled.info.value) as usize / 8;
     Ok(
         raw::entries(map, compiled.kernel_key_size() as usize, words)?
             .into_iter()
-            .map(|(key, value)| (key, string_value(&value)))
+            .map(|(key, value)| (key, raw_value(compiled, &value, shown)))
             .collect(),
     )
 }
 
-// A string from a map's value, up to its first NUL.
-fn string_value(words: &[u64]) -> Value {
+// A string from a map's value, up to its first NUL, or a tuple.
+fn raw_value(compiled: &CompiledMap, words: &[u64], shown: &Shown) -> Value {
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    if let Some(layout) = compiled.tuple_layout() {
+        return Value::Tuple(decode_key(&layout, &bytes, None, shown));
+    }
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     Value::Str(bytes[..end].to_vec())
 }
@@ -130,11 +137,16 @@ pub fn encode_key(compiled: &CompiledMap, values: &[Value]) -> Vec<u8> {
 /// The value under a key laid out by [`encode_key`], merged across CPUs.
 /// `Ok(None)` if the map doesn't have the key, `Ok(Some(None))` if it has
 /// it but nothing is in it: a `min`, `max` or `avg` after `zero()`.
-pub fn lookup(compiled: &CompiledMap, map: &Map, key: &[u8]) -> Result<Option<Option<Aggregate>>> {
-    if compiled.is_string() {
+pub fn lookup(
+    compiled: &CompiledMap,
+    map: &Map,
+    key: &[u8],
+    shown: &Shown,
+) -> Result<Option<Option<Aggregate>>> {
+    if compiled.is_raw() {
         let words = value_size(compiled.info.value) as usize / 8;
         let value = raw::get(map, key, words)?;
-        return Ok(value.map(|words| Some(Aggregate::Value(string_value(&words)))));
+        return Ok(value.map(|words| Some(Aggregate::Value(raw_value(compiled, &words, shown)))));
     }
     let cpus = if compiled.is_array() {
         read_raw(compiled, map)?.pop().map(|(_, cpus)| cpus)
@@ -191,11 +203,14 @@ pub fn read_keys(compiled: &CompiledMap, map: &Map) -> Result<Vec<Vec<u8>>> {
     if compiled.is_array() {
         return Ok(Vec::new());
     }
-    if compiled.is_string() {
-        return Ok(read_strings(compiled, map)?
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect());
+    if compiled.is_raw() {
+        let words = value_size(compiled.info.value) as usize / 8;
+        return Ok(
+            raw::entries(map, compiled.kernel_key_size() as usize, words)?
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect(),
+        );
     }
     if compiled.is_shared() {
         return dispatch!(compiled, shared_hash_keys, map);
@@ -242,7 +257,7 @@ fn hash_keys<const N: usize, V: Slot>(map: &Map) -> Result<Vec<Vec<u8>>> {
 /// Removes every entry of a map. A map with no key is a one-entry array,
 /// which is zeroed instead.
 pub fn clear_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
-    if compiled.is_string() {
+    if compiled.is_raw() {
         for key in read_keys(compiled, map)? {
             raw::delete(map, &key)?;
         }
@@ -315,7 +330,7 @@ fn clear_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
 /// Zeroes every value of a map, keeping its keys: `zero()`. A key a probe
 /// deletes meanwhile stays deleted.
 pub fn zero_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
-    if compiled.is_string() {
+    if compiled.is_raw() {
         bail!("a map of strings can't be zeroed");
     }
     if compiled.is_array() {
@@ -355,7 +370,7 @@ fn zero_hash<const N: usize, V: Slot + Default + Clone>(
 /// them, and removes the rest: `trunc()`. A histogram's entry is all its
 /// buckets.
 pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<()> {
-    if compiled.is_string() {
+    if compiled.is_raw() {
         bail!("a map of strings can't be truncated");
     }
     if compiled.is_array() {
@@ -480,7 +495,9 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
         MapValue::Hist { .. } | MapValue::Lhist { .. } | MapValue::Llhist { .. } => {
             unreachable!("histograms are merged by merge_hist")
         }
-        MapValue::Str { .. } => unreachable!("strings are read by read_strings"),
+        MapValue::Str { .. } | MapValue::Tuple(_) => {
+            unreachable!("strings and tuples are read by read_raw_values")
+        }
         MapValue::Count => Aggregate::Count(cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]))),
         // One shared value, read as if from one CPU.
         MapValue::Value { signed } => Aggregate::Value(int(cpus[0][0], signed)),
@@ -583,6 +600,12 @@ pub fn decode_key(
                     let end = field.iter().position(|&b| b == 0).unwrap_or(len);
                     Value::Str(field[..end].to_vec())
                 }
+                Type::Tuple(elements) => Value::Tuple(decode_key(
+                    &KeyLayout::new(elements),
+                    &bytes[offset..],
+                    stacks,
+                    shown,
+                )),
             }
         })
         .collect()

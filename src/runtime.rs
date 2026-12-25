@@ -612,7 +612,7 @@ impl Session<'_> {
             .collect();
         let compiled = &self.compiled.maps[map.0];
         let key = maps::encode_key(compiled, &keys);
-        let found = maps::lookup(compiled, &self.maps[map.0], &key)
+        let found = maps::lookup(compiled, &self.maps[map.0], &key, &self.shown)
             .with_context(|| format!("reading {} failed", compiled.info.display_name()))?;
         let found = if matches!(expr.kind, TypedExprKind::HasKey { .. }) {
             Some(Value::Uint(u64::from(found.is_some())))
@@ -621,13 +621,7 @@ impl Session<'_> {
         };
         // A key that isn't there, or holds nothing yet, reads as 0 or an
         // empty string.
-        expr.kind = match found {
-            Some(Value::Int(n)) => TypedExprKind::Int(n as u64),
-            Some(Value::Uint(n)) => TypedExprKind::Int(n),
-            Some(Value::Str(bytes)) => TypedExprKind::Str(bytes),
-            _ if matches!(expr.ty, Type::Str { .. }) => TypedExprKind::Str(Vec::new()),
-            _ => TypedExprKind::Int(0),
-        };
+        expr.kind = written_value(found, expr.ty, expr.span);
         Ok(())
     }
 
@@ -1230,6 +1224,36 @@ fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
         .with_context(|| format!("map {name:?} is missing from the object"))
 }
 
+// The value a map read gave, written out as an expression of type `ty`, for
+// the statement to evaluate. A key that isn't there, or holds nothing yet,
+// reads as 0, an empty string, or a tuple of those.
+fn written_value(found: Option<Value>, ty: Type, span: Span) -> TypedExprKind {
+    match (found, ty) {
+        (Some(Value::Int(n)), _) => TypedExprKind::Int(n as u64),
+        (Some(Value::Uint(n)), _) => TypedExprKind::Int(n),
+        (Some(Value::Str(bytes)), _) => TypedExprKind::Str(bytes),
+        (found, Type::Tuple(elements)) => {
+            let mut items = match found {
+                Some(Value::Tuple(items)) => items,
+                _ => Vec::new(),
+            }
+            .into_iter();
+            TypedExprKind::Tuple(
+                elements
+                    .iter()
+                    .map(|&ty| TypedExpr {
+                        kind: written_value(items.next(), ty, span),
+                        ty,
+                        span,
+                    })
+                    .collect(),
+            )
+        }
+        (_, Type::Str { .. }) => TypedExprKind::Str(Vec::new()),
+        _ => TypedExprKind::Int(0),
+    }
+}
+
 // Evaluates an expression in userspace as the value it would have in an
 // event.
 fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Value {
@@ -1244,6 +1268,16 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Val
         Type::Int { signed: true } => Value::Int(evaluate(expr, vars) as i64),
         Type::Int { signed: false } => Value::Uint(evaluate(expr, vars)),
         Type::Stack { .. } => unreachable!("the checker keeps stacks out of userspace"),
+        Type::Tuple(_) => match &expr.kind {
+            TypedExprKind::Tuple(items) => Value::Tuple(
+                items
+                    .iter()
+                    .map(|item| evaluate_value(item, vars, shown))
+                    .collect(),
+            ),
+            TypedExprKind::Var(var) => vars[*var].clone(),
+            other => unreachable!("{other:?} isn't a tuple the runtime can evaluate"),
+        },
     }
 }
 
@@ -3197,6 +3231,112 @@ mod tests {
     // unrolled loop with `break`; and loops in a userspace block.
     #[test]
     #[ignore]
+    fn keeps_tuples_in_maps_and_variables() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                r#"tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek}/ {{
+                    $n = args.args[2];
+                    $t = ($n, comm);
+                    $t = ($t.0 + 1, $t.1);
+                    $s = ($t.1, $t.0);
+                    @last[$n] = $t;
+                    @pair = ("short", -1);
+                    @pair = ("a longer string", -2);
+                    @copy[$n] = @last[$n];
+                    @elem[$n] = @last[$n].0 + @copy[$n].0;
+                    @name[@last[$n].1] = count();
+                    printf("%s %s %d\n", $t, $s, $s.1);
+                }}
+                END {{
+                    $e = @last[7];
+                    printf("%s %d %s\n", $e, $e.0, @pair.0);
+                    $m = @last[999];
+                    printf("%s\n", $m);
+                }}"#,
+                lseek = libc::SYS_lseek,
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            wait_for_attach();
+            for whence in [7u64, 8] {
+                unsafe { libc::syscall(libc::SYS_lseek, -1i64, 0u64, whence) };
+            }
+            std::fs::read("/proc/thread-self/comm").unwrap()
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        let mut comm = worker.join().unwrap();
+        comm.pop();
+        let tuple = |n: i64, s: &[u8]| Value::Tuple(vec![Value::Int(n), Value::Str(s.to_vec())]);
+        let swapped = |n: i64| Value::Tuple(vec![Value::Str(comm.clone()), Value::Int(n)]);
+        assert_eq!(
+            printfs(&messages),
+            [
+                vec![tuple(8, &comm), swapped(8), Value::Int(8)],
+                vec![tuple(9, &comm), swapped(9), Value::Int(9)],
+                vec![
+                    tuple(8, &comm),
+                    Value::Int(8),
+                    Value::Str(b"a longer string".to_vec())
+                ],
+                vec![tuple(0, b"")],
+            ]
+        );
+        let maps = snapshots(&messages);
+        let entries = |map: &str| -> Vec<(Vec<Value>, Aggregate)> {
+            let snapshot = maps.iter().find(|m| m.name == map).unwrap();
+            let mut entries: Vec<_> = snapshot
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        // `@last` is read with a signed key in END, so its key is signed.
+        for (map, key) in [
+            ("@last", Value::Int as fn(i64) -> Value),
+            ("@copy", |n| Value::Uint(n as u64)),
+        ] {
+            assert_eq!(
+                entries(map),
+                [
+                    (vec![key(7)], Aggregate::Value(tuple(8, &comm))),
+                    (vec![key(8)], Aggregate::Value(tuple(9, &comm))),
+                ]
+            );
+        }
+        assert_eq!(
+            entries("@pair"),
+            [(
+                vec![],
+                Aggregate::Value(Value::Tuple(vec![
+                    Value::Str(b"a longer string".to_vec()),
+                    Value::Int(-2)
+                ]))
+            )]
+        );
+        assert_eq!(
+            entries("@elem"),
+            [
+                (vec![Value::Uint(7)], Aggregate::Value(Value::Int(16))),
+                (vec![Value::Uint(8)], Aggregate::Value(Value::Int(18))),
+            ]
+        );
+        assert_eq!(
+            entries("@name"),
+            [(vec![Value::Str(comm.clone())], Aggregate::Count(2))]
+        );
+    }
+
+    #[test]
+    #[ignore = "needs root"]
     fn runs_loops_in_the_kernel() {
         let pid = std::process::id();
         let compiled = compile_with(

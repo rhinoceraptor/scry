@@ -203,6 +203,7 @@ module.exports = grammar({
         $.unary_expression,
         $.cast_expression,
         $.field_expression,
+        $.element_expression,
         $.index_expression,
         $.call_expression,
         $.map,
@@ -212,6 +213,7 @@ module.exports = grammar({
         $.integer,
         $.string,
         $.parenthesized_expression,
+        $.tuple_expression,
       ),
 
     conditional_expression: ($) =>
@@ -272,6 +274,13 @@ module.exports = grammar({
         ),
       ),
 
+    // `t.0`: an element of a tuple.
+    element_expression: ($) =>
+      prec(
+        PREC.postfix,
+        seq(field('tuple', $._expression), '.', field('index', $.integer)),
+      ),
+
     index_expression: ($) =>
       prec(
         PREC.postfix,
@@ -299,6 +308,8 @@ module.exports = grammar({
     variable: (_) => /\$(#|[A-Za-z0-9_]+)/,
 
     parenthesized_expression: ($) => seq('(', $._expression, ')'),
+
+    tuple_expression: ($) => seq('(', $._expression, ',', commaSep1($._expression), ')'),
 
     identifier: (_) => /[A-Za-z_][A-Za-z0-9_]*/,
 

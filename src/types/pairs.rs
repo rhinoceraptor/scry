@@ -288,11 +288,14 @@ impl Checker<'_> {
         for (name, expr) in &decl.captures {
             capture_btf.push(self.pointer_type(expr)?);
             let value = self.expr(expr)?;
-            if matches!(value.ty, Type::Stack { .. }) {
+            if matches!(value.ty, Type::Stack { .. } | Type::Tuple(_)) {
                 return Err(Diagnostic::new(
                     Code::TypeMismatch,
                     expr.span,
-                    format!("`{name}` can't keep a stack; pairs keep integers and strings"),
+                    format!(
+                        "`{name}` can't keep {}; pairs keep integers and strings",
+                        value.ty.describe()
+                    ),
                 ));
             }
             captures.push(value);

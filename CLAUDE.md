@@ -56,7 +56,7 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 | `elf` | In-memory ELF object for aya |
 | `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
 | `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `raw` (maps with values of varying size, through `bpf(2)`), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`. Emits messages, never prints |
-| `protocol/` | Versioned messages (`VERSION` 11); `wire`: postcard frames for remote mode |
+| `protocol/` | Versioned messages (`VERSION` 12); `wire`: postcard frames for remote mode |
 | `output` | Human text or JSON Lines from messages; escapes traced text |
 | `session` | Runs one `Request` (run, check, probes, doctor) for both local runs and the agent |
 | `remote/` | `ssh` (command line, ControlMaster), `preflight`, `bootstrap` (memfd or temp file), `agent` (both ends of the link) |
@@ -128,6 +128,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - Strings as values (`MapValue::Str { len }`, the longest assigned) are shared like plain values, with the string after the key in scratch for the update. A keyless one is a hash under 8 zero bytes. A read copies whole words from the map's value into the string's space, which the caller zeroed.
 - In userspace blocks, `Session::read_maps` replaces each `MapRead` and `HasKey`, innermost first, just before its statement runs: the key is laid out by `maps::encode_key` (integers and strings only) and looked up, and aggregates merge across CPUs as `print()` does. Probes can't read aggregates, since they see only their CPU's part (`bpf_map_lookup_percpu_elem` needs 5.19).
 - `self->x` is the map `self->x[tid]`, made by the parser.
+- **Tuples** are `Type::Tuple(&'static [Type])`, interned by `Type::tuple` (leaked, one per distinct element list) so `Type` stays `Copy`. Elements are integers and strings, at most `MAX_TUPLE_LEN` = 8, laid out like key parts (`Type::size`). A variable or map assigned tuples in several places takes the widest of them (`Type::widen`), and codegen lays it out by that type (`TypedBlock.var_types`, `MapValue::Tuple`), not by the expression's, so tuples are copied element by element between layouts (`copy_tuple`). A tuple written out for a variable is built at the start of scratch and then copied, since its elements can read the variable. `t.N` of a tuple written out is that element (folded by the checker); otherwise it is `TypedExprKind::Element` of a variable or map read. Maps of tuples are shared hashes with the value built after the key and read through raw `bpf(2)`, like strings (`CompiledMap::is_raw`). In userspace, `Session::read_maps` writes a read tuple out as a `TypedExprKind::Tuple`. Tuples can't be compared, be keys, be kept by pairs or hold tuples; `printf` shows them with `%s`, JSON as arrays.
 - `has_key` runs in probes; `len` and `print(@m, N)` in userspace. `clear`, `zero` and `trunc` are one `TypedStmt::Clear` with a `Keep`; `zero` replaces values with `BPF_EXIST`, so nothing a probe deleted comes back. `normalize` divides in `Session::snapshot`, and the snapshot says so (`divided_by`). `printa` registers a format whose arguments are the key's types with the value's inserted at `value_at` (`%@`, else last), and sends each entry as a printf message.
 - Hash keys are read through `[u8; N]` dispatch, so keys are capped at `MAX_KEY_SIZE` = 128.
 - A `delete` may come above the map's first assignment. The checker goes in order, so the first pass passes over such a delete (`Checker::deferred`), and if there was one, a second pass checks the script again with the first pass's maps (`Checker::later`), which only `delete` looks at.
@@ -324,7 +325,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 ### Language
 - [ ] Loops of more than 100 passes, through `bpf_loop` (5.17, which verifies the body once as a callback; needs BPF-to-BPF calls, and a fallback for older kernels).
 - [ ] Check the loop codegen (a pass count spilled to the stack, a jump back) against the verifier on a 5.x kernel: it has only run on 7.0.
-- [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
 
 ### Probes
 - [ ] fentry/fexit on kernel module functions (needs the module's BTF object fd at load, which aya doesn't pass).

@@ -671,6 +671,18 @@ impl Parser<'_> {
                 TokenKind::Dot | TokenKind::Arrow => {
                     let arrow = self.bump()?.kind == TokenKind::Arrow;
                     let token = self.bump()?;
+                    // `t.0`: an element of a tuple.
+                    if let (TokenKind::Int(index), false) = (&token.kind, arrow) {
+                        let span = expr.span.to(token.span);
+                        expr = Expr {
+                            kind: ExprKind::TupleElement {
+                                base: Box::new(expr),
+                                index: *index,
+                            },
+                            span,
+                        };
+                        continue;
+                    }
                     let TokenKind::Ident(field) = token.kind else {
                         let after = if arrow { "->" } else { "." };
                         return Err(
@@ -780,8 +792,18 @@ impl Parser<'_> {
             ),
             TokenKind::LParen => {
                 let inner = self.expr()?;
-                let close = self.expect(TokenKind::RParen, "`)` to close the `(`")?;
-                (inner.kind, token.span.to(close.span))
+                if self.peek()?.kind != TokenKind::Comma {
+                    let close = self.expect(TokenKind::RParen, "`)` to close the `(`")?;
+                    return Ok(Expr {
+                        kind: inner.kind,
+                        span: token.span.to(close.span),
+                    });
+                }
+                // `(a, b, ...)`: a tuple.
+                self.bump()?;
+                let (mut rest, close) = self.list(TokenKind::RParen, "`)` to end the tuple")?;
+                rest.insert(0, inner);
+                (ExprKind::Tuple(rest), token.span.to(close))
             }
             _ => return Err(self.unexpected(&token, "an expression")),
         };
@@ -1065,6 +1087,11 @@ mod tests {
             }
             ExprKind::Unary { op, operand } => format!("({op:?} {})", expr(operand)),
             ExprKind::Cast { to, operand } => format!("(cast {to:?} {})", expr(operand)),
+            ExprKind::Tuple(items) => {
+                let items: Vec<String> = items.iter().map(expr).collect();
+                format!("(tuple {})", items.join(" "))
+            }
+            ExprKind::TupleElement { base, index } => format!("(. {} {index})", expr(base)),
             ExprKind::Cond {
                 cond,
                 then,
@@ -1304,6 +1331,18 @@ mod tests {
         assert_eq!(
             parse_err("BEGIN { self->(1); }").message,
             "expected a variable name after `self->`, found `(`"
+        );
+    }
+
+    #[test]
+    fn parses_tuples() {
+        assert_eq!(parse_expr("(1, comm)"), "(tuple 1 comm)");
+        assert_eq!(parse_expr("(1 + 2, (a, b))"), "(tuple (+ 1 2) (tuple a b))");
+        assert_eq!(parse_expr("(1 + 2) * 3"), "(* (+ 1 2) 3)");
+        assert_eq!(parse_expr("$t.0 + @m[1].1"), "(+ (. $t 0) (. @m[1] 1))");
+        assert_eq!(
+            parse_err("BEGIN { $t = (1, 2; }").message,
+            "expected `,` or `)` to end the tuple, found `;`"
         );
     }
 

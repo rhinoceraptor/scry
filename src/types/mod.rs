@@ -85,7 +85,11 @@ pub struct FormatInfo {
 fn unfit(kind: crate::format::Kind, ty: Type) -> Option<&'static str> {
     let text = matches!(
         ty,
-        Type::Str { .. } | Type::Formatted(_) | Type::Joined | Type::Bytes { address: true, .. }
+        Type::Str { .. }
+            | Type::Formatted(_)
+            | Type::Joined
+            | Type::Bytes { address: true, .. }
+            | Type::Tuple(_)
     );
     let (fits, wanted) = match kind {
         crate::format::Kind::Str => (text, "a string"),
@@ -111,6 +115,8 @@ pub struct TypedBlock {
     /// The bytes each scratch variable needs, by [`TypedExprKind::Var`] id:
     /// 8 for integers, and the longest string rounded up to 8.
     pub vars: Vec<u32>,
+    /// Each scratch variable's type, as wide as every value assigned to it.
+    pub var_types: Vec<Type>,
     pub span: Span,
 }
 
@@ -382,6 +388,8 @@ pub enum MapValue {
     /// The string last assigned, as in `@file[tid] = str(args.filename)`,
     /// shared like [`MapValue::Value`]. `len` is the longest assigned.
     Str { len: usize },
+    /// A tuple, last assigned, shared by all CPUs like a plain value.
+    Tuple(&'static [Type]),
 }
 
 impl MapValue {
@@ -414,6 +422,7 @@ impl MapValue {
             }
             MapValue::Value { signed } => return Type::Int { signed }.name().to_string(),
             MapValue::Str { len } => return Type::Str { len }.name(),
+            MapValue::Tuple(elements) => return Type::Tuple(elements).name(),
         };
         format!("{function}({})", Type::Int { signed }.name())
     }
@@ -421,7 +430,7 @@ impl MapValue {
     /// Whether the values are signed. Counts aren't.
     pub fn is_signed(self) -> bool {
         match self {
-            MapValue::Count | MapValue::Str { .. } => false,
+            MapValue::Count | MapValue::Str { .. } | MapValue::Tuple(_) => false,
             MapValue::Sum { signed }
             | MapValue::Min { signed }
             | MapValue::Max { signed }
@@ -489,6 +498,12 @@ impl MapValue {
             },
             (Value { signed: a }, Value { signed: b }) => Value { signed: a || b },
             (Str { len: a }, Str { len: b }) => Str { len: a.max(b) },
+            (Tuple(a), Tuple(b)) => {
+                let Some(Type::Tuple(widened)) = Type::Tuple(a).widen(Type::Tuple(b)) else {
+                    return None;
+                };
+                Tuple(widened)
+            }
             _ => return None,
         })
     }
@@ -518,7 +533,14 @@ pub enum Type {
     /// an IP address from `ntop()` of a 4- or 16-byte array when `address`,
     /// shown as text. It can be a map key or a `printf` argument.
     Bytes { len: usize, address: bool },
+    /// `(a, b, ...)`: integers and strings kept together, laid out one
+    /// after another as a map key's parts are. The element types are
+    /// interned by [`Type::tuple`], so that `Type` stays `Copy`.
+    Tuple(&'static [Type]),
 }
+
+/// The most elements a tuple can have.
+pub const MAX_TUPLE_LEN: usize = 8;
 
 /// The most bytes `buf()` reads.
 pub const MAX_BUF_LEN: usize = 64;
@@ -576,6 +598,61 @@ impl Type {
             Type::Bytes { address: false, .. } => "buf".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "strftime".to_string(),
             Type::Joined => "join".to_string(),
+            Type::Tuple(elements) => {
+                let names: Vec<String> = elements.iter().map(|e| e.name()).collect();
+                format!("({})", names.join(", "))
+            }
+        }
+    }
+
+    /// The tuple type with these elements. Each different list of elements
+    /// is kept once for the life of the process, so there are only as many
+    /// as there are tuple types in the scripts checked.
+    pub fn tuple(elements: &[Type]) -> Type {
+        static TUPLES: std::sync::Mutex<Vec<&'static [Type]>> = std::sync::Mutex::new(Vec::new());
+        let mut tuples = TUPLES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&found) = tuples.iter().find(|&&t| t == elements) {
+            return Type::Tuple(found);
+        }
+        let kept: &'static [Type] = Box::leak(elements.to_vec().into_boxed_slice());
+        tuples.push(kept);
+        Type::Tuple(kept)
+    }
+
+    /// The bytes a value of this type takes in a key, a record, a variable
+    /// or a map's value: always a multiple of 8, so integers stay aligned.
+    pub fn size(self) -> u32 {
+        match self {
+            Type::Int { .. } | Type::Stack { user: false } | Type::Formatted(_) => 8,
+            Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
+            Type::Str { len } | Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
+            // The stack's hash, then the process ID.
+            Type::Stack { user: true } => 16,
+            Type::Tuple(elements) => elements.iter().map(|e| e.size()).sum(),
+        }
+    }
+
+    /// The type that can hold values of both `self` and `other`, for a
+    /// variable or a map's value set in several places: an integer is
+    /// signed if either is, a string as long as the longer, and a tuple
+    /// does the same element by element.
+    pub fn widen(self, other: Type) -> Option<Type> {
+        match (self, other) {
+            (Type::Int { signed: a }, Type::Int { signed: b }) => {
+                Some(Type::Int { signed: a || b })
+            }
+            (Type::Str { len: a }, Type::Str { len: b }) => Some(Type::Str { len: a.max(b) }),
+            (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => {
+                let elements = a
+                    .iter()
+                    .zip(b)
+                    .map(|(a, b)| a.widen(*b))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Type::tuple(&elements))
+            }
+            _ => None,
         }
     }
 
@@ -592,6 +669,7 @@ impl Type {
             Type::Joined => "joined strings".to_string(),
             Type::Bytes { address: true, .. } => "an IP address".to_string(),
             Type::Bytes { len, .. } => format!("a buffer of {len} bytes"),
+            Type::Tuple(_) => format!("a tuple {}", self.name()),
         }
     }
 
@@ -762,6 +840,14 @@ pub struct TypedExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedExprKind {
     Int(u64),
+    /// `(a, b, ...)`, of [`Type::Tuple`].
+    Tuple(Vec<TypedExpr>),
+    /// Element `index` of a tuple held in a variable or a map. An element
+    /// of a tuple written out is that element itself.
+    Element {
+        tuple: Box<TypedExpr>,
+        index: usize,
+    },
     /// A string literal's bytes, without a NUL. Its type's length counts
     /// the NUL.
     Str(Vec<u8>),
@@ -1554,6 +1640,7 @@ pub fn visit_exprs(
         predicate: predicate.cloned(),
         stmts: stmts.to_vec(),
         vars: Vec::new(),
+        var_types: Vec::new(),
         span: Span::new(0, 0),
     };
     for_each_expr(&mut block, &mut |e| f(e));
@@ -1568,6 +1655,7 @@ pub fn map_exprs(stmts: &mut [TypedStmt], f: &mut dyn FnMut(&mut TypedExpr)) {
         predicate: None,
         stmts: stmts.to_vec(),
         vars: Vec::new(),
+        var_types: Vec::new(),
         span: Span::new(0, 0),
     };
     for_each_expr(&mut block, f);
@@ -1582,9 +1670,11 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
         | TypedExprKind::Load { ptr, .. }
         | TypedExprKind::Join { ptr, .. } => vec![&**ptr],
+        TypedExprKind::Element { tuple, .. } => vec![&**tuple],
         TypedExprKind::MapRead { keys, .. }
         | TypedExprKind::HasKey { keys, .. }
-        | TypedExprKind::OpenStart { keys, .. } => keys.iter().collect(),
+        | TypedExprKind::OpenStart { keys, .. }
+        | TypedExprKind::Tuple(keys) => keys.iter().collect(),
         TypedExprKind::Unary { operand, .. } => vec![&**operand],
         TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
             vec![&**lhs, &**rhs]
@@ -1614,9 +1704,11 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
         | TypedExprKind::Load { ptr, .. }
         | TypedExprKind::Join { ptr, .. } => vec![&mut **ptr],
+        TypedExprKind::Element { tuple, .. } => vec![&mut **tuple],
         TypedExprKind::MapRead { keys, .. }
         | TypedExprKind::HasKey { keys, .. }
-        | TypedExprKind::OpenStart { keys, .. } => keys.iter_mut().collect(),
+        | TypedExprKind::OpenStart { keys, .. }
+        | TypedExprKind::Tuple(keys) => keys.iter_mut().collect(),
         TypedExprKind::Unary { operand, .. } => vec![&mut **operand],
         TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
             vec![&mut **lhs, &mut **rhs]
@@ -1672,6 +1764,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                         predicate: None,
                         stmts: std::mem::take(side),
                         vars: Vec::new(),
+                        var_types: Vec::new(),
                         span: Span::new(0, 0),
                     };
                     for_each_expr(&mut inner, f);
@@ -1690,6 +1783,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                     predicate: None,
                     stmts: std::mem::take(body),
                     vars: Vec::new(),
+                    var_types: Vec::new(),
                     span: Span::new(0, 0),
                 };
                 for_each_expr(&mut inner, f);
@@ -1708,6 +1802,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                         predicate: handler.predicate.take(),
                         stmts: std::mem::take(&mut handler.stmts),
                         vars: Vec::new(),
+                        var_types: Vec::new(),
                         span: handler.span,
                     };
                     for_each_expr(&mut inner, f);
@@ -1916,6 +2011,7 @@ impl Checker<'_> {
             predicate,
             stmts,
             vars: self.vars.iter().map(|v| v.size).collect(),
+            var_types: self.vars.iter().map(|v| v.ty).collect(),
             span: block.span,
         })
     }
@@ -2388,11 +2484,12 @@ impl Checker<'_> {
         let map_value = match typed.ty {
             Type::Int { signed } => MapValue::Value { signed },
             Type::Str { len } => MapValue::Str { len },
+            Type::Tuple(elements) => MapValue::Tuple(elements),
             other => {
                 return Err(unsupported(
                     value.span,
                     format!(
-                        "maps can only hold integers and strings, but this is {}",
+                        "maps can only hold integers, strings and tuples, but this is {}",
                         other.describe()
                     ),
                 ));
@@ -2435,6 +2532,7 @@ impl Checker<'_> {
         let ty = match value {
             MapValue::Value { signed } => Type::Int { signed },
             MapValue::Str { len } => Type::Str { len },
+            MapValue::Tuple(elements) => Type::Tuple(elements),
             MapValue::Count if userspace => Type::U64,
             MapValue::Sum { signed }
             | MapValue::Min { signed }
@@ -2693,7 +2791,7 @@ impl Checker<'_> {
             let arg = self.expr(arg)?;
             if !matches!(
                 arg.ty,
-                Type::Formatted(_) | Type::Joined | Type::Bytes { .. }
+                Type::Formatted(_) | Type::Joined | Type::Bytes { .. } | Type::Tuple(_)
             ) {
                 self.refuse_stack(&arg)?;
             }
@@ -2848,6 +2946,7 @@ impl Checker<'_> {
             | MapValue::Avg { signed }
             | MapValue::Value { signed } => Type::Int { signed },
             MapValue::Str { len } => Type::Str { len },
+            MapValue::Tuple(elements) => Type::Tuple(elements),
             other => {
                 return Err(Diagnostic::new(
                     Code::TypeMismatch,
@@ -3015,17 +3114,21 @@ impl Checker<'_> {
             }
             None => None,
         };
-        // A string has no size to rank by, and nothing to divide or zero.
-        if matches!(self.maps[map.0].value, MapValue::Str { .. })
-            && matches!(action, "zero" | "trunc" | "normalize")
+        // A string or a tuple has no size to rank by, and nothing to divide
+        // or zero.
+        if matches!(
+            self.maps[map.0].value,
+            MapValue::Str { .. } | MapValue::Tuple(_)
+        ) && matches!(action, "zero" | "trunc" | "normalize")
             && !(action == "trunc" && top.is_none())
         {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
                 args[0].span,
                 format!(
-                    "`{}` holds strings, so `{action}()` can't work on it",
-                    self.maps[map.0].display_name()
+                    "`{}` holds {}s, so `{action}()` can't work on it",
+                    self.maps[map.0].display_name(),
+                    aggregate_name(self.maps[map.0].value)
                 ),
             ));
         }
@@ -3544,8 +3647,11 @@ impl Checker<'_> {
         span: Span,
         value_span: Span,
     ) -> Result<MapId, Diagnostic> {
-        if let Some(joined) = keys.iter().find(|k| k.ty == Type::Joined) {
-            self.refuse_stack(joined)?;
+        if let Some(refused) = keys
+            .iter()
+            .find(|k| matches!(k.ty, Type::Joined | Type::Tuple(_)))
+        {
+            self.refuse_stack(refused)?;
         }
         // Each event's time differs, so a key of formatted times would make
         // an entry per event, all printed alike.
@@ -3678,16 +3784,19 @@ impl Checker<'_> {
                 })?
             }
         };
-        self.refuse_stack(&value)?;
-        let size = match value.ty {
-            Type::Int { .. } | Type::Stack { .. } | Type::Formatted(_) => 8,
-            Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
-            Type::Str { len } | Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
-        };
+        if !matches!(value.ty, Type::Tuple(_)) {
+            self.refuse_stack(&value)?;
+        }
+        let size = value.ty.size();
         let var = match self.vars.iter().position(|v| v.name == name) {
             Some(id) => {
                 let existing = &mut self.vars[id];
-                if existing.ty.is_int() != value.ty.is_int() {
+                // A tuple variable keeps one layout, as wide as every tuple
+                // assigned to it.
+                let tuples =
+                    matches!(existing.ty, Type::Tuple(_)) || matches!(value.ty, Type::Tuple(_));
+                let widened = existing.ty.widen(value.ty);
+                if existing.ty.is_int() != value.ty.is_int() || (tuples && widened.is_none()) {
                     let (line, _) = self.source.line_col(existing.span.start);
                     return Err(Diagnostic::new(
                         Code::TypeMismatch,
@@ -3700,8 +3809,12 @@ impl Checker<'_> {
                     )
                     .with_note(format!("it was first set on line {line}")));
                 }
-                existing.ty = value.ty;
-                existing.size = existing.size.max(size);
+                existing.ty = if tuples {
+                    widened.expect("checked above")
+                } else {
+                    value.ty
+                };
+                existing.size = existing.size.max(existing.ty.size());
                 existing.set = true;
                 id
             }
@@ -3725,7 +3838,7 @@ impl Checker<'_> {
                     "this block's scratch variables take {total} bytes, over the limit of {MAX_VAR_BYTES}"
                 ),
             )
-            .with_note("integers take 8 bytes, and strings their length"));
+            .with_note("integers take 8 bytes, strings their length, and tuples the sum of their elements"));
         }
         Ok(TypedStmt::Let {
             var,
@@ -3743,6 +3856,14 @@ impl Checker<'_> {
     // frames.
     fn refuse_stack(&self, typed: &TypedExpr) -> Result<(), Diagnostic> {
         match typed.ty {
+            Type::Tuple(_) => Err(Diagnostic::new(
+                Code::TypeMismatch,
+                typed.span,
+                format!(
+                    "{} can only be assigned to a variable or a map, shown with `printf`'s `%s`, or have an element taken, as in `$t.0`",
+                    typed.ty.describe()
+                ),
+            )),
             Type::Formatted(_) => Err(Diagnostic::new(
                 Code::TypeMismatch,
                 typed.span,
@@ -4151,6 +4272,72 @@ impl Checker<'_> {
                     Type::Str { len },
                 )
             }
+            ExprKind::Tuple(items) => {
+                if items.len() > MAX_TUPLE_LEN {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        expr.span,
+                        format!(
+                            "this tuple has {} elements, over the limit of {MAX_TUPLE_LEN}",
+                            items.len()
+                        ),
+                    ));
+                }
+                let items = items
+                    .iter()
+                    .map(|item| self.expr(item))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(item) = items
+                    .iter()
+                    .find(|i| !matches!(i.ty, Type::Int { .. } | Type::Str { .. }))
+                {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        item.span,
+                        format!(
+                            "a tuple can only hold integers and strings, but this is {}",
+                            item.ty.describe()
+                        ),
+                    ));
+                }
+                let types: Vec<Type> = items.iter().map(|i| i.ty).collect();
+                (TypedExprKind::Tuple(items), Type::tuple(&types))
+            }
+            ExprKind::TupleElement { base, index } => {
+                let tuple = self.expr(base)?;
+                let Type::Tuple(elements) = tuple.ty else {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        expr.span,
+                        format!(
+                            "`.{index}` takes an element of a tuple, but this is {}",
+                            tuple.ty.describe()
+                        ),
+                    ));
+                };
+                let Some(&ty) = usize::try_from(*index).ok().and_then(|i| elements.get(i)) else {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        expr.span,
+                        format!(
+                            "this tuple has {} elements, so there is no `.{index}`",
+                            elements.len()
+                        ),
+                    )
+                    .with_note("elements count from 0"));
+                };
+                let index = *index as usize;
+                if let TypedExprKind::Tuple(mut items) = tuple.kind {
+                    return Ok(items.swap_remove(index));
+                }
+                (
+                    TypedExprKind::Element {
+                        tuple: Box::new(tuple),
+                        index,
+                    },
+                    ty,
+                )
+            }
             ExprKind::Cond {
                 cond,
                 then,
@@ -4319,6 +4506,7 @@ fn aggregate_name(value: MapValue) -> &'static str {
         MapValue::Llhist { .. } => "`llhist()`",
         MapValue::Value { .. } => "assigned",
         MapValue::Str { .. } => "string",
+        MapValue::Tuple(_) => "tuple",
     }
 }
 

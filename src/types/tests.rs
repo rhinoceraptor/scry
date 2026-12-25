@@ -849,7 +849,7 @@ fn keeps_strings_in_pairs() {
     assert_eq!(script.maps[0].key, [Type::Str { len: 16 }]);
     let err = check_err("pair x[tid] = kprobe:vfs_read with { s = kstack } -> kretprobe:vfs_read");
     assert!(
-        err.message.contains("can't keep a stack"),
+        err.message.contains("can't keep a kernel stack"),
         "{}",
         err.message
     );
@@ -1183,7 +1183,7 @@ fn keeps_and_reads_map_values() {
         (
             "tracepoint:raw_syscalls:sys_enter { @x = kstack; }",
             Code::Unsupported,
-            "only hold integers and strings",
+            "only hold integers, strings and tuples",
         ),
         (
             "tracepoint:raw_syscalls:sys_enter { @x = 1; @x = count(); }",
@@ -1245,6 +1245,109 @@ fn keeps_strings_in_maps() {
     check_ok(&format!(
         "{SYS_ENTER} {{ @s = comm; trunc(@s); clear(@s); }}"
     ));
+}
+
+#[test]
+fn keeps_tuples() {
+    let script = check_ok(
+        "tracepoint:raw_syscalls:sys_enter {
+             $t = (pid, comm);
+             $t = (1, \"sh\");
+             @last[tid] = $t;
+             @last[tid] = (-1, \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\");
+             $u = @last[tid];
+             printf(\"%s %d %s\\n\", $t, $t.0 + @last[tid].0, @last[tid].1);
+         }
+         END { $e = @last[1]; printf(\"%s %s\\n\", @last[1], $e.1); }",
+    );
+    let comm = Type::Str { len: COMM_LEN };
+    // Each element as wide as any assigned: signed, and the longest string.
+    let widest = Type::tuple(&[Type::I64, Type::Str { len: 64 }]);
+    let Type::Tuple(elements) = widest else {
+        unreachable!()
+    };
+    assert_eq!(script.maps[0].value, MapValue::Tuple(elements));
+    assert_eq!(script.maps[0].value.name(), "(int, string[64])");
+    assert_eq!(
+        script.blocks[0].var_types,
+        [Type::tuple(&[Type::I64, comm]), widest]
+    );
+    assert_eq!(script.blocks[0].vars, [24, 72]);
+    assert_eq!(script.formats[0].args[0], Type::tuple(&[Type::I64, comm]));
+    // Interned: the same elements make the same type.
+    assert_eq!(
+        Type::tuple(&[Type::I64, comm]),
+        Type::tuple(&[Type::I64, comm])
+    );
+    // An element of a tuple written out is that element.
+    let script = check_ok(&format!("{SYS_ENTER} {{ @x = (1, pid).1; }}"));
+    let TypedStmt::Update { value, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(
+        value.as_ref().unwrap().kind,
+        TypedExprKind::Builtin(Builtin::Pid)
+    );
+
+    for (text, message) in [
+        (
+            "$t = (1, 2); $t = 3",
+            "holds a tuple (int, int), so it can't",
+        ),
+        (
+            "$t = (1, 2); $t = (1, 2, 3)",
+            "can't be set to a tuple (int, int, int)",
+        ),
+        ("$t = (1, 2); $t = (1, comm)", "can't be set"),
+        ("$t = 3; $t = (1, 2)", "can't be set"),
+        ("@t = (1, 2); @t = 3", "holds tuple values"),
+        ("@t = (1, 2); @t = (comm, 2)", "holds tuple values"),
+        ("@t = (1, 2); zero(@t)", "holds tuples, so `zero()`"),
+        (
+            "$t = (1, kstack)",
+            "a tuple can only hold integers and strings",
+        ),
+        (
+            "$t = (1, (2, 3))",
+            "a tuple can only hold integers and strings",
+        ),
+        (
+            "$t = (1, 2, 3, 4, 5, 6, 7, 8, 9)",
+            "9 elements, over the limit of 8",
+        ),
+        (
+            "$t = (1, 2); $x = $t.2",
+            "this tuple has 2 elements, so there is no `.2`",
+        ),
+        (
+            "$x = pid.0",
+            "`.0` takes an element of a tuple, but this is an integer",
+        ),
+        ("$t = (1, 2); $x = $t + 1", "must be an integer"),
+        (
+            "$t = (1, 2); if ($t == $t) {}",
+            "can only be assigned to a variable or a map",
+        ),
+        (
+            "@[(1, 2)] = count()",
+            "can only be assigned to a variable or a map",
+        ),
+        (
+            "$t = (1, 2); printf(\"%d\\n\", $t)",
+            "needs an integer, but this is a tuple",
+        ),
+        ("@t = (1, 2); $x = @t ? 1 : 2", "must be an integer"),
+        ("$x = 1 ? (1, 2) : (3, 4)", "can only be assigned"),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ {text}; }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    let err = check_err("pair x[tid] = kprobe:vfs_read with { t = (1, 2) } -> kretprobe:vfs_read");
+    assert!(
+        err.message.contains("can't keep a tuple"),
+        "{}",
+        err.message
+    );
 }
 
 #[test]

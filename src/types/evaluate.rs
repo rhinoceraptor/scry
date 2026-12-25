@@ -26,14 +26,13 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
             }
         }
         TypedExprKind::Int(value) => *value,
-        TypedExprKind::Var(var) => match &vars[*var] {
-            Value::Int(n) => *n as u64,
-            Value::Uint(n) => *n,
-            Value::Str(_) => panic!("variable {var} holds a string"),
-            Value::Stack { .. } => panic!("variable {var} holds a stack"),
-            Value::Bytes(_) => panic!("variable {var} holds bytes"),
+        TypedExprKind::Var(var) => int_value(&vars[*var]),
+        TypedExprKind::Element { tuple, index } => match element(tuple, *index, vars) {
+            Element::Held(value) => int_value(value),
+            Element::Written(item) => evaluate(item, vars),
         },
         TypedExprKind::Str(_) => panic!("a string isn't an integer"),
+        TypedExprKind::Tuple(_) => panic!("a tuple isn't an integer"),
         TypedExprKind::Builtin(_)
         | TypedExprKind::ReadBytes(_)
         | TypedExprKind::MapRead { .. }
@@ -137,6 +136,38 @@ pub fn evaluate_str<'a>(expr: &'a TypedExpr, vars: &'a [Value]) -> &'a [u8] {
             Value::Str(bytes) => bytes,
             other => panic!("variable {var} holds {other:?}, not a string"),
         },
+        TypedExprKind::Element { tuple, index } => match element(tuple, *index, vars) {
+            Element::Held(Value::Str(bytes)) => bytes,
+            Element::Held(other) => panic!("element {index} is {other:?}, not a string"),
+            Element::Written(item) => evaluate_str(item, vars),
+        },
         other => panic!("{other:?} can't be evaluated as a string in userspace"),
+    }
+}
+
+fn int_value(value: &Value) -> u64 {
+    match value {
+        Value::Int(n) => *n as u64,
+        Value::Uint(n) => *n,
+        other => panic!("{other:?} isn't an integer"),
+    }
+}
+
+// An element of a tuple in userspace: a value a variable holds, or an
+// expression in a tuple written out, as the runtime writes out a tuple it
+// read from a map.
+enum Element<'a> {
+    Held(&'a Value),
+    Written(&'a TypedExpr),
+}
+
+fn element<'a>(tuple: &'a TypedExpr, index: usize, vars: &'a [Value]) -> Element<'a> {
+    match &tuple.kind {
+        TypedExprKind::Var(var) => match &vars[*var] {
+            Value::Tuple(items) => Element::Held(&items[index]),
+            other => panic!("variable {var} holds {other:?}, not a tuple"),
+        },
+        TypedExprKind::Tuple(items) => Element::Written(&items[index]),
+        other => panic!("{other:?} can't be evaluated as a tuple in userspace"),
     }
 }

@@ -179,6 +179,7 @@ read:end /pg/ { @us = hist(read.ns / 1000); }
 ## Values
 
 There are two types: 64-bit integers, signed or unsigned, and strings.
+Tuples keep several of them together.
 
 - Integer literals: `42`, `0x2a`. A literal is signed unless it is too large
   for a signed 64-bit integer.
@@ -444,6 +445,33 @@ tracepoint:syscalls:sys_enter_write /args.count >= 8/ {
 }
 ```
 
+### Tuples
+
+`(a, b, ...)` keeps up to 8 integers and strings together, and `t.0`,
+`t.1` and so on take its elements back out, counting from 0. A tuple can be
+assigned to a scratch variable or a map, and shown with `printf`'s `%s` as
+`(1, bash)`. In `--json` output it is an array. A tuple can't be compared,
+be a map key or hold another tuple.
+
+```
+tracepoint:syscalls:sys_enter_openat {
+    @last[tid] = (nsecs, str(args.filename));
+}
+
+tracepoint:syscalls:sys_exit_openat /has_key(@last[tid])/ {
+    $open = @last[tid];
+    printf("%s took %d ns: %s\n", comm, nsecs - $open.0, $open);
+    delete(@last[tid]);
+}
+```
+
+A variable or map that is assigned tuples in several places keeps them all
+in one shape: the same number of elements, each an integer or a string
+wherever it is assigned. As with plain values, an integer element is signed
+if any assignment makes it signed, and a string element is as long as the
+longest. A tuple read from a map where there is none is all zeros and
+empty strings.
+
 ### Integer casts
 
 `(u8)x`, `(u16)x`, `(u32)x` and `(u64)x` keep the low bits of `x` as an
@@ -493,7 +521,8 @@ With a script piped on stdin, give `-` as the file: `scry run - 1234`.
 
 `$name = expression` sets a variable for the rest of the block's run. It
 starts unset each time the block runs. `+=`, `-=`, `*=`, `/=` and `%=` work
-too. A variable keeps one type: it can't switch between integer and string.
+too. A variable keeps one type: it can't switch between integer, string and
+tuple.
 
 ```
 tracepoint:sched:sched_switch {
@@ -544,10 +573,10 @@ tracepoint:syscalls:sys_exit_read /@start[tid] != 0/ {
 ```
 
 Delete entries once they are used, or the map fills up with threads that
-never came back. A map holds integers or strings, as in
+never came back. A map holds integers, strings or [tuples](#tuples), as in
 `@file[tid] = str(args.filename)`, and a string read where there is none
 is empty. A map of strings is as long as the longest string assigned to it,
-and can't be zeroed, truncated or normalized. Reading and assigning
+and a map of strings or tuples can't be zeroed, truncated or normalized. Reading and assigning
 aren't one step, so `@n[k] = @n[k] + 1` on two CPUs at once can lose an
 update; `count()` never does. A key can read another map, as in
 `@bytes[@fd[tid]]`, up to 4 reads deep. `BEGIN`, `END` and `interval` blocks

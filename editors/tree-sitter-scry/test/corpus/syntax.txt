@@ -504,3 +504,38 @@ BEGIN { printf("%-16s %5.2d %lld %% 50% \t\"q\" %@8d\n", comm, 1, 2, 3); }
             (integer)
             (integer)
             (integer)))))))
+
+================================================================================
+Tuples
+================================================================================
+
+BEGIN { $t = (1, "a"); printf("%s %d\n", $t, $t.0 + (2)); }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (block
+      (assignment
+        (variable)
+        (tuple_expression
+          (integer)
+          (string
+            (string_content))))
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (string
+              (format_specifier)
+              (string_content)
+              (format_specifier)
+              (escape_sequence))
+            (variable)
+            (binary_expression
+              (element_expression
+                (variable)
+                (integer))
+              (parenthesized_expression
+                (integer)))))))))

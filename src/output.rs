@@ -833,6 +833,7 @@ fn json_value(value: &Value) -> Json {
         Value::Str(bytes) => json!(String::from_utf8_lossy(bytes)),
         Value::Stack { frames, lost } => json!({ "frames": frames, "lost": lost }),
         Value::Bytes(bytes) => json!({ "hex": hex(bytes) }),
+        Value::Tuple(items) => Json::Array(items.iter().map(json_value).collect()),
     }
 }
 
@@ -850,7 +851,7 @@ fn value_text(value: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Uint(n) => n.to_string(),
         Value::Str(bytes) => escape(bytes),
-        Value::Stack { .. } | Value::Bytes(_) => key_text(value),
+        Value::Stack { .. } | Value::Bytes(_) | Value::Tuple(_) => key_text(value),
     }
 }
 
@@ -865,6 +866,7 @@ fn key_text(value: &Value) -> String {
         Value::Uint(n) => n.to_string(),
         Value::Str(bytes) => escape(bytes),
         Value::Bytes(bytes) => crate::format::escape_raw(bytes),
+        Value::Tuple(items) => crate::format::tuple_text(items),
         Value::Stack {
             lost: Some(reason), ..
         } => format!("<stack lost: {}>", escape(reason.as_bytes())),
@@ -1324,6 +1326,13 @@ mod tests {
             json_value(&stack),
             json!({ "frames": ["vfs_read+0x5", "evil\u{1b}[2J"], "lost": null })
         );
+    }
+
+    #[test]
+    fn shows_tuples_as_text_and_json_arrays() {
+        let tuple = Value::Tuple(vec![Value::Int(-3), Value::Str(b"evil\x1b[2J".to_vec())]);
+        assert_eq!(value_text(&tuple), "(-3, evil\\x1b[2J)");
+        assert_eq!(json_value(&tuple), json!([-3, "evil\u{1b}[2J"]));
     }
 
     #[test]

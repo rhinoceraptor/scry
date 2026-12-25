@@ -119,6 +119,23 @@ impl Format {
     }
 }
 
+/// A tuple as text, such as `(1, bash)`: integers in decimal and strings
+/// escaped, as `%d` and `%s` show them.
+pub fn tuple_text(items: &[Value]) -> String {
+    let items: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            Value::Int(n) => n.to_string(),
+            Value::Uint(n) => n.to_string(),
+            Value::Str(bytes) => escape(bytes),
+            Value::Bytes(bytes) => escape_raw(bytes),
+            Value::Tuple(items) => tuple_text(items),
+            Value::Stack { .. } => "?".to_string(),
+        })
+        .collect();
+    format!("({})", items.join(", "))
+}
+
 impl Conversion {
     fn render(&self, value: &Value, out: &mut String) {
         // C reinterprets the bits when the signedness differs, and so do we.
@@ -139,8 +156,13 @@ impl Conversion {
                 };
                 return self.pad("", &escape_raw(shown), false, out);
             }
+            Value::Tuple(items) if self.kind == Kind::Str => {
+                return self.pad("", &tuple_text(items), false, out);
+            }
             // printf never gets a stack: the checker keeps them to map keys.
-            Value::Str(_) | Value::Stack { .. } | Value::Bytes(_) => return out.push('?'),
+            Value::Str(_) | Value::Stack { .. } | Value::Bytes(_) | Value::Tuple(_) => {
+                return out.push('?');
+            }
         };
         let (sign, digits) = match self.kind {
             Kind::Signed => {
@@ -373,6 +395,19 @@ mod tests {
         );
         assert_eq!(render("%s", &[Value::Str(b"\x1b[2J".to_vec())]), "\\x1b[2J");
         assert_eq!(render("%c%c", &[Value::Int(65), Value::Int(7)]), "A\\x07");
+    }
+
+    #[test]
+    fn formats_tuples_with_s() {
+        let tuple = Value::Tuple(vec![
+            Value::Int(-1),
+            Value::Uint(2),
+            Value::Str(b"a\x1b[2J".to_vec()),
+        ]);
+        assert_eq!(
+            render("[%s] [%14s] [%d]", &[tuple.clone(), tuple.clone(), tuple]),
+            "[(-1, 2, a\\x1b[2J)] [(-1, 2, a\\x1b[2J)] [?]"
+        );
     }
 
     #[test]

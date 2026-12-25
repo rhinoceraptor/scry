@@ -238,6 +238,13 @@ pub enum ExprKind {
         to: CastType,
         operand: Box<Expr>,
     },
+    /// `(a, b, ...)`: a tuple of two or more values.
+    Tuple(Vec<Expr>),
+    /// `tuple.N`: element `N` of a tuple, from 0.
+    TupleElement {
+        base: Box<Expr>,
+        index: u64,
+    },
     /// `cond ? then : otherwise`.
     Cond {
         cond: Box<Expr>,

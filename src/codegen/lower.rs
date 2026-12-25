@@ -249,13 +249,24 @@ impl CompiledMap {
     pub fn is_shared(&self) -> bool {
         matches!(
             self.info.value,
-            MapValue::Value { .. } | MapValue::Str { .. }
+            MapValue::Value { .. } | MapValue::Str { .. } | MapValue::Tuple(_)
         )
     }
 
-    /// Whether the map holds strings.
-    pub fn is_string(&self) -> bool {
-        matches!(self.info.value, MapValue::Str { .. })
+    /// Whether the map's values vary in size from map to map: strings and
+    /// tuples. aya's typed maps can't read them, so the runtime reads them
+    /// through raw `bpf(2)`, and an update builds the value in scratch
+    /// after the key.
+    pub fn is_raw(&self) -> bool {
+        matches!(self.info.value, MapValue::Str { .. } | MapValue::Tuple(_))
+    }
+
+    /// The layout of the map's tuples, if it holds tuples.
+    pub fn tuple_layout(&self) -> Option<KeyLayout> {
+        match self.info.value {
+            MapValue::Tuple(elements) => Some(KeyLayout::new(elements)),
+            _ => None,
+        }
     }
 
     /// Whether the map is a one-entry array: a map with no key, other than a
@@ -301,14 +312,7 @@ impl KeyLayout {
         let mut size = 0;
         for &ty in key {
             fields.push((ty, size));
-            size += match ty {
-                Type::Int { .. } | Type::Stack { user: false } | Type::Formatted(_) => 8,
-                Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
-                Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
-                // The stack's hash, then the process ID.
-                Type::Stack { user: true } => 16,
-                Type::Str { len } => (len as u32).next_multiple_of(8),
-            };
+            size += ty.size();
         }
         KeyLayout { fields, size }
     }
@@ -327,6 +331,7 @@ pub fn value_size(value: MapValue) -> u32 {
         | MapValue::Llhist { .. }
         | MapValue::Value { .. } => 8,
         MapValue::Str { len } => (len as u32).next_multiple_of(8),
+        MapValue::Tuple(elements) => Type::Tuple(elements).size(),
         MapValue::Min { .. }
         | MapValue::Max { .. }
         | MapValue::Avg { .. }
@@ -357,11 +362,11 @@ pub fn compile(
     let mut defs = Vec::new();
     for (index, info) in script.maps.iter().enumerate() {
         let mut key = KeyLayout::new(&info.key);
-        let string = matches!(info.value, MapValue::Str { .. });
-        if info.key.is_empty() && (info.deleted || string) && !info.value.is_hist() {
+        let raw = matches!(info.value, MapValue::Str { .. } | MapValue::Tuple(_));
+        if info.key.is_empty() && (info.deleted || raw) && !info.value.is_hist() {
             // A one-entry hash under a key of 8 zero bytes, so a delete
-            // empties it on every CPU, and a string, which an array can't
-            // be read as, is read like any other key's.
+            // empties it on every CPU, and a string or a tuple, which an
+            // array can't be read as, is read like any other key's.
             key.size = 8;
         }
         let map = CompiledMap {
@@ -529,18 +534,25 @@ pub fn compile(
         .max(if prints { RECORD_HEADER_SIZE + 8 } else { 0 });
     // Keys and records are built at the start of scratch, and scratch
     // variables go after them.
-    // A string's update has its value after the key.
+    // A string's or a tuple's update has its value after the key. A tuple
+    // written out for a variable is built there too, before it is copied.
     let vars_base = maps
         .iter()
         .map(|m| {
             m.kernel_key_size()
-                + if m.is_string() {
+                + if m.is_raw() {
                     value_size(m.info.value)
                 } else {
                     0
                 }
         })
         .chain(pairs.iter().map(|p| p.key.size))
+        .chain(kernel_blocks().flat_map(|b| {
+            b.var_types
+                .iter()
+                .filter(|t| matches!(t, Type::Tuple(_)))
+                .map(|t| t.size())
+        }))
         .max()
         .unwrap_or(0)
         .max(largest_record)
@@ -643,6 +655,7 @@ pub fn compile(
             Lower {
                 b: Builder::new(block.span),
                 vars,
+                var_types: &block.var_types,
                 strings_base: strings_base as i16,
                 compare_level: 0,
                 maps: &maps,
@@ -878,8 +891,9 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
 
 struct Lower<'a> {
     b: Builder,
-    // Where each scratch variable of the block is in scratch.
+    // Where each scratch variable of the block is in scratch, and its type.
     vars: Vec<i16>,
+    var_types: &'a [Type],
     // Where string comparisons copy their operands, and how many
     // comparisons are under way, one inside another.
     strings_base: i16,
@@ -1483,9 +1497,9 @@ impl Lower<'_> {
         let done = self.b.label();
         let aggregate = map.info.value;
 
-        if map.is_string() {
-            let value = value.expect("a string map is assigned a value");
-            self.assign_string(map, keys, value, span)?;
+        if map.is_raw() {
+            let value = value.expect("a map of strings or tuples is assigned a value");
+            self.assign_raw(map, keys, value, span)?;
             self.b.set_span(previous);
             return Ok(());
         }
@@ -1556,7 +1570,7 @@ impl Lower<'_> {
             | MapValue::Max { .. }
             | MapValue::Avg { .. }
             | MapValue::Stats { .. } => (None, Some(1)),
-            MapValue::Value { .. } | MapValue::Str { .. } => {
+            MapValue::Value { .. } | MapValue::Str { .. } | MapValue::Tuple(_) => {
                 unreachable!("assign() stores values")
             }
         };
@@ -1618,22 +1632,25 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // `@map[keys] = string`: the key in scratch, the string after it, then
-    // one update.
-    fn assign_string(
+    // `@map[keys] = string` or `= tuple`: the key in scratch, the value
+    // after it, then one update.
+    fn assign_raw(
         &mut self,
         map: &CompiledMap,
         keys: &[TypedExpr],
         value: &TypedExpr,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let MapValue::Str { len } = map.info.value else {
-            unreachable!("a string map holds strings")
-        };
         let key_size = map.kernel_key_size();
         self.zero_scratch(key_size + value_size(map.info.value));
         self.write_values(0, &map.key, keys, span)?;
-        self.string(value, key_size as i16, len as i32)?;
+        match map.info.value {
+            MapValue::Str { len } => self.string(value, key_size as i16, len as i32)?,
+            MapValue::Tuple(elements) => {
+                self.tuple(value, key_size as i16, &KeyLayout::new(elements))?
+            }
+            _ => unreachable!("only strings and tuples are built in scratch"),
+        }
         self.b.set_span(span);
         self.update_elem(map, Reg::R7, key_size as i16);
         Ok(())
@@ -1892,7 +1909,7 @@ impl Lower<'_> {
             | MapValue::Hist { .. }
             | MapValue::Lhist { .. }
             | MapValue::Llhist { .. } => self.increment_r0(),
-            MapValue::Value { .. } | MapValue::Str { .. } => {
+            MapValue::Value { .. } | MapValue::Str { .. } | MapValue::Tuple(_) => {
                 unreachable!("assign() stores values")
             }
             MapValue::Sum { .. } => {
@@ -2058,9 +2075,116 @@ impl Lower<'_> {
                 self.zero_range(off, (len as u32).next_multiple_of(8));
                 self.string(value, off, len as i32)?;
             }
+            Type::Tuple(_) if value.kind == TypedExprKind::Var(var) => {}
+            Type::Tuple(_) => {
+                let Type::Tuple(elements) = self.var_types[var] else {
+                    unreachable!("a variable set to a tuple holds tuples")
+                };
+                let layout = KeyLayout::new(elements);
+                if let TypedExprKind::Tuple(_) = value.kind {
+                    // Build it at the start of scratch first, since its
+                    // elements can read the variable, as in
+                    // `$t = ($t.1, $t.0)`.
+                    self.zero_scratch(layout.size);
+                    self.tuple(value, 0, &layout)?;
+                    self.b.set_span(span);
+                    self.copy_words(Reg::R7, 0, off, layout.size);
+                } else {
+                    self.zero_range(off, layout.size);
+                    self.tuple(value, off, &layout)?;
+                }
+            }
         }
         self.b.set_span(previous);
         Ok(())
+    }
+
+    // The layout of the tuple `expr` gives. A variable is laid out as wide
+    // as every tuple assigned to it, and a map as every tuple stored in
+    // it, which can be wider than the expression's own type.
+    fn tuple_layout(&self, expr: &TypedExpr) -> KeyLayout {
+        let ty = match &expr.kind {
+            TypedExprKind::Var(var) => self.var_types[*var],
+            TypedExprKind::MapRead { map, .. } => match self.maps[map.0].info.value {
+                MapValue::Tuple(elements) => Type::Tuple(elements),
+                other => unreachable!("{other:?} isn't a tuple"),
+            },
+            _ => expr.ty,
+        };
+        let Type::Tuple(elements) = ty else {
+            unreachable!("{ty:?} isn't a tuple")
+        };
+        KeyLayout::new(elements)
+    }
+
+    // Writes the tuple `value` into scratch at `off`, laid out by `layout`,
+    // which the caller zeroed. A tuple held elsewhere is copied element by
+    // element, since its strings can be shorter than the space's.
+    fn tuple(&mut self, value: &TypedExpr, off: i16, layout: &KeyLayout) -> Result<(), Diagnostic> {
+        self.b.set_span(value.span);
+        match &value.kind {
+            TypedExprKind::Tuple(items) => self.write_values(off, layout, items, value.span)?,
+            TypedExprKind::Var(var) => {
+                let from = self.tuple_layout(value);
+                self.copy_tuple(Reg::R7, self.vars[*var], &from, off, layout);
+            }
+            TypedExprKind::MapRead { map, keys } => {
+                // A missing key leaves the zeroed space: zeros and empty
+                // strings.
+                let from = self.tuple_layout(value);
+                let missing = self.b.label();
+                self.lookup_key(*map, keys, value.span)?;
+                self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
+                self.copy_tuple(Reg::R0, 0, &from, off, layout);
+                self.b.bind(missing);
+            }
+            other => unreachable!("{other:?} isn't a tuple"),
+        }
+        Ok(())
+    }
+
+    // Copies a tuple laid out by `from` at `src` + `src_off` into scratch
+    // at `off`, laid out by `to`. Strings are zero after their NUL, so
+    // whole words are copied, as many as both spaces have.
+    fn copy_tuple(&mut self, src: Reg, src_off: i16, from: &KeyLayout, off: i16, to: &KeyLayout) {
+        for (&(from_ty, from_off), &(to_ty, to_off)) in from.fields.iter().zip(&to.fields) {
+            let words = from_ty.size().min(to_ty.size());
+            for done in (0..words as i16).step_by(8) {
+                self.load_u64(Reg::R1, src, src_off + from_off as i16 + done);
+                self.store_u64(Reg::R7, off + to_off as i16 + done, Reg::R1);
+            }
+        }
+    }
+
+    // Copies `size` bytes, a multiple of 8, within scratch.
+    fn copy_words(&mut self, src: Reg, from: i16, off: i16, size: u32) {
+        for done in (0..size as i16).step_by(8) {
+            self.load_u64(Reg::R1, src, from + done);
+            self.store_u64(Reg::R7, off + done, Reg::R1);
+        }
+    }
+
+    // Element `index` of a tuple in a variable or a map: where it is, as a
+    // register and offset, after any lookup, and its type in that layout.
+    // For a map, r0 is the value's address, and `missing` is jumped to if
+    // the key isn't there.
+    fn element(
+        &mut self,
+        tuple: &TypedExpr,
+        index: usize,
+        missing: Label,
+    ) -> Result<(Reg, i16, Type), Diagnostic> {
+        let layout = self.tuple_layout(tuple);
+        let (ty, off) = layout.fields[index];
+        match &tuple.kind {
+            TypedExprKind::Var(var) => Ok((Reg::R7, self.vars[*var] + off as i16, ty)),
+            TypedExprKind::MapRead { map, keys } => {
+                self.lookup_key(*map, keys, tuple.span)?;
+                self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
+                Ok((Reg::R0, off as i16, ty))
+            }
+            other => unreachable!("{other:?} isn't a tuple held anywhere"),
+        }
     }
 
     // Evaluates `values` into scratch at `base` plus each field's offset.
@@ -2101,6 +2225,10 @@ impl Lower<'_> {
                         unreachable!("only buf() and ntop() make bytes")
                     };
                     self.bytes(from, off, len as u32)?;
+                    self.b.set_span(span);
+                }
+                Type::Tuple(elements) => {
+                    self.tuple(value, off, &KeyLayout::new(elements))?;
                     self.b.set_span(span);
                 }
             }
@@ -2271,6 +2399,18 @@ impl Lower<'_> {
                 let words = ((own as u32).next_multiple_of(8) as i32).min(len);
                 for done in (0..words as i16).step_by(8) {
                     self.load_u64(Reg::R1, Reg::R0, from as i16 + done);
+                    self.store_u64(Reg::R7, off + done, Reg::R1);
+                }
+                self.b.bind(missing);
+            }
+            TypedExprKind::Element { tuple, index } => {
+                // The caller zeroed the space, so a missing key leaves an
+                // empty string.
+                let missing = self.b.label();
+                let (src, from, ty) = self.element(tuple, *index, missing)?;
+                let words = (ty.size() as i32).min(len);
+                for done in (0..words as i16).step_by(8) {
+                    self.load_u64(Reg::R1, src, from + done);
                     self.store_u64(Reg::R7, off + done, Reg::R1);
                 }
                 self.b.bind(missing);
@@ -2491,6 +2631,14 @@ impl Lower<'_> {
                 self.b.bind(end);
             }
             TypedExprKind::Str(_) => unreachable!("a string isn't an integer"),
+            TypedExprKind::Tuple(_) => unreachable!("a tuple isn't an integer"),
+            TypedExprKind::Element { tuple, index } => {
+                // A missing key leaves 0 in r0.
+                let missing = self.b.label();
+                let (src, off, _) = self.element(tuple, *index, missing)?;
+                self.load_u64(Reg::R0, src, off);
+                self.b.bind(missing);
+            }
             TypedExprKind::Var(var) => self.b.emit(Insn::Load {
                 size: Size::U64,
                 dst: Reg::R0,

@@ -24,6 +24,10 @@
           "named": true
         },
         {
+          "type": "element_expression",
+          "named": true
+        },
+        {
           "type": "field_expression",
           "named": true
         },
@@ -53,6 +57,10 @@
         },
         {
           "type": "thread_variable",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -139,6 +147,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -168,6 +180,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -207,6 +223,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -236,6 +256,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -347,6 +371,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -376,6 +404,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -487,6 +519,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -516,6 +552,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -570,6 +610,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -599,6 +643,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -652,6 +700,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -681,6 +733,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -714,6 +770,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -743,6 +803,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -776,6 +840,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -805,6 +873,96 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
+            "named": true
+          },
+          {
+            "type": "unary_expression",
+            "named": true
+          },
+          {
+            "type": "variable",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "element_expression",
+    "named": true,
+    "fields": {
+      "index": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "integer",
+            "named": true
+          }
+        ]
+      },
+      "tuple": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "binary_expression",
+            "named": true
+          },
+          {
+            "type": "call_expression",
+            "named": true
+          },
+          {
+            "type": "cast_expression",
+            "named": true
+          },
+          {
+            "type": "conditional_expression",
+            "named": true
+          },
+          {
+            "type": "element_expression",
+            "named": true
+          },
+          {
+            "type": "field_expression",
+            "named": true
+          },
+          {
+            "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "index_expression",
+            "named": true
+          },
+          {
+            "type": "integer",
+            "named": true
+          },
+          {
+            "type": "map",
+            "named": true
+          },
+          {
+            "type": "parenthesized_expression",
+            "named": true
+          },
+          {
+            "type": "string",
+            "named": true
+          },
+          {
+            "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -844,6 +1002,10 @@
           "named": true
         },
         {
+          "type": "element_expression",
+          "named": true
+        },
+        {
           "type": "field_expression",
           "named": true
         },
@@ -873,6 +1035,10 @@
         },
         {
           "type": "thread_variable",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -921,6 +1087,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -950,6 +1120,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -989,6 +1163,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -1018,6 +1196,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -1077,6 +1259,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -1106,6 +1292,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -1139,6 +1329,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -1168,6 +1362,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -1231,6 +1429,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -1260,6 +1462,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -1309,6 +1515,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -1338,6 +1548,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -1372,6 +1586,10 @@
           "named": true
         },
         {
+          "type": "element_expression",
+          "named": true
+        },
+        {
           "type": "field_expression",
           "named": true
         },
@@ -1401,6 +1619,10 @@
         },
         {
           "type": "thread_variable",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -1444,6 +1666,10 @@
           "named": true
         },
         {
+          "type": "element_expression",
+          "named": true
+        },
+        {
           "type": "field_expression",
           "named": true
         },
@@ -1473,6 +1699,10 @@
         },
         {
           "type": "thread_variable",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -1665,6 +1895,10 @@
           "named": true
         },
         {
+          "type": "element_expression",
+          "named": true
+        },
+        {
           "type": "field_expression",
           "named": true
         },
@@ -1694,6 +1928,10 @@
         },
         {
           "type": "thread_variable",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
           "named": true
         },
         {
@@ -1732,6 +1970,10 @@
             "named": true
           },
           {
+            "type": "element_expression",
+            "named": true
+          },
+          {
             "type": "field_expression",
             "named": true
           },
@@ -1761,6 +2003,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
@@ -1925,6 +2171,81 @@
     }
   },
   {
+    "type": "tuple_expression",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "binary_expression",
+          "named": true
+        },
+        {
+          "type": "call_expression",
+          "named": true
+        },
+        {
+          "type": "cast_expression",
+          "named": true
+        },
+        {
+          "type": "conditional_expression",
+          "named": true
+        },
+        {
+          "type": "element_expression",
+          "named": true
+        },
+        {
+          "type": "field_expression",
+          "named": true
+        },
+        {
+          "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "index_expression",
+          "named": true
+        },
+        {
+          "type": "integer",
+          "named": true
+        },
+        {
+          "type": "map",
+          "named": true
+        },
+        {
+          "type": "parenthesized_expression",
+          "named": true
+        },
+        {
+          "type": "string",
+          "named": true
+        },
+        {
+          "type": "thread_variable",
+          "named": true
+        },
+        {
+          "type": "tuple_expression",
+          "named": true
+        },
+        {
+          "type": "unary_expression",
+          "named": true
+        },
+        {
+          "type": "variable",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "unary_expression",
     "named": true,
     "fields": {
@@ -1946,6 +2267,10 @@
           },
           {
             "type": "conditional_expression",
+            "named": true
+          },
+          {
+            "type": "element_expression",
             "named": true
           },
           {
@@ -1978,6 +2303,10 @@
           },
           {
             "type": "thread_variable",
+            "named": true
+          },
+          {
+            "type": "tuple_expression",
             "named": true
           },
           {
