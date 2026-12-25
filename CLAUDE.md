@@ -127,7 +127,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - `self->x` is the map `self->x[tid]`, made by the parser.
 - `has_key` runs in probes; `len` and `print(@m, N)` in userspace. `clear`, `zero` and `trunc` are one `TypedStmt::Clear` with a `Keep`; `zero` replaces values with `BPF_EXIST`, so nothing a probe deleted comes back. `normalize` divides in `Session::snapshot`, and the snapshot says so (`divided_by`). `printa` registers a format whose arguments are the key's types with the value's inserted at `value_at` (`%@`, else last), and sends each entry as a printf message.
 - Hash keys are read through `[u8; N]` dispatch, so keys are capped at `MAX_KEY_SIZE` = 128.
-- A map must be assigned above a `delete` of it, since the checker goes in order.
+- A `delete` may come above the map's first assignment. The checker goes in order, so the first pass passes over such a delete (`Checker::deferred`), and if there was one, a second pass checks the script again with the first pass's maps (`Checker::later`), which only `delete` looks at.
 
 ### Strings and formatted values
 
@@ -321,7 +321,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 ### Language
 - [ ] Loops with bounds known only at run time (verifier-checked bounded loops, 5.3+), and `break`.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
-- [ ] Lift "a map must be assigned above a `delete` of it" with a second checker pass, if it bites.
 - [ ] Indexes that aren't constants (a bounds check against the array's length, or a cap for pointers).
 
 ### Probes

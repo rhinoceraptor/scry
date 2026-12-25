@@ -1260,7 +1260,35 @@ pub fn check_with_params(
     target: &dyn Target,
     params: &[String],
 ) -> Result<Checked, Diagnostic> {
+    // A `delete()` above the map's first assignment can't be checked until
+    // the map is known, so the first pass passes over it. If there was one,
+    // a second pass checks it against the maps the first found.
+    let checked = check_pass(source, script, target, params, None)?;
+    if !checked.deferred {
+        return Ok(checked.checked);
+    }
+    let maps = checked.checked.script.maps;
+    Ok(check_pass(source, script, target, params, Some(&maps))?.checked)
+}
+
+// One pass of the checker, and whether it passed over a `delete()` of a map
+// it didn't know yet. `later` holds the maps the first pass found, for the
+// second.
+struct Pass {
+    checked: Checked,
+    deferred: bool,
+}
+
+fn check_pass(
+    source: &Source,
+    script: &ast::Script,
+    target: &dyn Target,
+    params: &[String],
+    later: Option<&[MapInfo]>,
+) -> Result<Pass, Diagnostic> {
     let mut checker = Checker {
+        later,
+        deferred: false,
         source,
         target,
         params,
@@ -1333,7 +1361,8 @@ pub fn check_with_params(
                 .unwrap_or(0)
         })
         .collect();
-    Ok(Checked {
+    let deferred = checker.deferred;
+    let checked = Checked {
         script: TypedScript {
             blocks,
             maps: checker.maps,
@@ -1363,7 +1392,8 @@ pub fn check_with_params(
                 .collect(),
         },
         warnings: checker.warnings,
-    })
+    };
+    Ok(Pass { checked, deferred })
 }
 
 // Replaces `probe` in a block with the name of its probe. A kernel block
@@ -1622,6 +1652,11 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
 
 struct Checker<'a> {
     source: &'a Source,
+    // In the second pass, the maps the first pass found, so a `delete()`
+    // above a map's first assignment can be checked.
+    later: Option<&'a [MapInfo]>,
+    // Whether the first pass passed over such a `delete()`.
+    deferred: bool,
     target: &'a dyn Target,
     maps: Vec<MapInfo>,
     formats: Vec<FormatInfo>,
@@ -2848,17 +2883,35 @@ impl Checker<'_> {
                 "`delete()` can only be used in probes so far",
             ));
         }
-        let Some(existing) = self.maps.iter().find(|m| &m.name == name) else {
-            return Err(Diagnostic::new(
-                Code::UnknownName,
-                arg.span,
-                format!("unknown map `{}`", map_name(name)),
-            )
-            .with_note(
-                "a map exists once a probe above assigns to it, as in `@name[key] = count()`",
-            ));
+        let value = match self.maps.iter().find(|m| &m.name == name) {
+            Some(existing) => existing.value,
+            // Assigned further down: the first pass leaves it for the
+            // second, which knows the map.
+            None if self.later.is_none() => {
+                self.deferred = true;
+                return Ok(TypedStmt::Delete {
+                    map: MapId(usize::MAX),
+                    keys: Vec::new(),
+                    span,
+                });
+            }
+            None => match self
+                .later
+                .unwrap_or_default()
+                .iter()
+                .find(|m| &m.name == name)
+            {
+                Some(later) => later.value,
+                None => {
+                    return Err(Diagnostic::new(
+                        Code::UnknownName,
+                        arg.span,
+                        format!("unknown map `{}`", map_name(name)),
+                    )
+                    .with_note("no probe assigns to it, as in `@name[key] = count()`"));
+                }
+            },
         };
-        let value = existing.value;
         let keys = keys
             .iter()
             .map(|key| self.expr(key))

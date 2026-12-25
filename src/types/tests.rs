@@ -2523,8 +2523,37 @@ fn checks_delete() {
     ));
     assert!(script.maps.iter().all(|m| m.deleted));
 
+    // A delete can come before the map's first assignment, in the same block
+    // or an earlier one, and its key is unified with the map's like any
+    // other use.
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ delete(@start[tid - 1]); }} {SYS_ENTER} {{ @start[tid] = nsecs; @n = count(); }}"
+    ));
+    let start = script
+        .maps
+        .iter()
+        .find(|m| m.name.as_deref() == Some("start"))
+        .unwrap();
+    assert!(start.deleted);
+    assert_eq!(start.key, vec![Type::I64]);
+    assert_eq!(start.value, MapValue::Value { signed: false });
+    let TypedStmt::Delete { map, keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!("{:?}", script.blocks[0].stmts)
+    };
+    assert_eq!(script.maps[map.0].name.as_deref(), Some("start"));
+    assert_eq!(keys.len(), 1);
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ delete(self->x); self->x = comm; }}"
+    ));
+    assert_eq!(script.maps[0].value, MapValue::Str { len: 16 });
+
     for (body, code, message) in [
         ("delete(@x[1])", Code::UnknownName, "unknown map `@x`"),
+        (
+            "delete(@x); @x[1] = count()",
+            Code::MapKeyMismatch,
+            "a different key",
+        ),
         (
             "@x[1] = count(); delete(@x)",
             Code::MapKeyMismatch,
