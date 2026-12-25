@@ -81,6 +81,23 @@ export def tests []: nothing -> list<record> {
                 let code = $"\(sleep 1; dd if=/dev/zero of=($file) bs=4k count=20 oflag=direct status=none; sync; rm -f ($file); sync\) & sudo ($ctx.vm_bin) run --json --duration 3s -e (vm quote $script); wait"
                 vm sh $ctx.vm $code | parse
             }
+            let functions = "/sys/kernel/tracing/available_filter_functions"
+            let is_module = (vm sh $ctx.vm $"sudo grep -q 'virtio_queue_rq.*\\[virtio_blk\\]' ($functions)").exit_code == 0
+            if not $is_module {
+                # Ubuntu builds virtio_blk into the kernel. tcp_diag is a
+                # module there, with BTF, and `ss -t` calls it for IPv4
+                # and IPv6.
+                let has_btf = (vm sh $ctx.vm "test -e /sys/kernel/btf/tcp_diag").exit_code == 0
+                if not $has_btf {
+                    expect skip "neither virtio_blk nor tcp_diag is a module with BTF on this VM"
+                }
+                let run = trace $ctx 'kprobe:tcp_diag_dump { @[func, args.r->sdiag_family] = count(); }' -c "ss -t"
+                ok $run
+                expect equal (keys $run "@" | sort) [[tcp_diag_dump 2] [tcp_diag_dump 10]] "calls by address family"
+                let check = on $ctx check --json -e 'fentry:tcp_diag_dump { @ = count(); }'
+                expect contains $check.stdout "is in kernel module `tcp_diag`"
+                return
+            }
             let has_btf = (vm sh $ctx.vm "test -e /sys/kernel/btf/virtio_blk").exit_code == 0
             if not $has_btf {
                 # Without the module's BTF it is still traced by name, but
@@ -113,8 +130,11 @@ export def tests []: nothing -> list<record> {
             # fewer arguments has a stale register there, so the syscall's
             # number is checked too.
             let read = if $ctx.vm.arch == "aarch64" { 63 } else { 0 }
+            # The dentry's inline name became a union in 6.14.
+            let has_iname = (on $ctx check --json -e 'kprobe:vfs_read { @[args.file->f_path.dentry->d_iname[0]] = count(); }').exit_code == 0
+            let inline = if $has_iname { "d_iname" } else { "d_shortname.string" }
             let script = $"tracepoint:raw_syscalls:sys_enter /args.args[2] == 777 && \(args.id == ($read) || args.id == ($read + 1)\)/ { @fd[args.args[0]] = count\(\); }
-                kprobe:vfs_read /args.count == 777/ { @name[args.file->f_path.dentry->d_iname[0], args.file->f_path.dentry->d_name.name[1]] = count\(\); }"
+                kprobe:vfs_read /args.count == 777/ { @name[args.file->f_path.dentry->($inline)[0], args.file->f_path.dentry->d_name.name[1]] = count\(\); }"
             let run = trace $ctx $script -c (dd 3)
             ok $run
             expect equal (entries $run "@fd" | each { |e| [$e.key.0 $e.count] }) [[0 3] [1 3]] "reads from fd 0 and writes to fd 1"
@@ -127,7 +147,8 @@ export def tests []: nothing -> list<record> {
             # A TCP socket with SO_RCVBUF set connects to a closed port.
             # sk_kern_sock is a 1-bit field, 0 for a user's socket.
             # sk_userlocks is 4 bits on 5.10 (a whole byte later), where
-            # SO_RCVBUF sets SOCK_RCVBUF_LOCK, 2.
+            # SO_RCVBUF sets SOCK_RCVBUF_LOCK, 2. Newer kernels add
+            # SOCK_CONNECT_BIND, 16, so only the low 4 bits are compared.
             let python = "import socket
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
@@ -135,7 +156,7 @@ try:
     s.connect(('127.0.0.1', 1))
 except OSError:
     pass"
-            let run = trace $ctx 'kprobe:tcp_connect { @[args.sk->sk_userlocks, args.sk->sk_kern_sock, args.sk->sk_no_check_tx] = count(); }' -c $"exec python3 -c (vm quote $python)"
+            let run = trace $ctx 'kprobe:tcp_connect { @[args.sk->sk_userlocks & 15, args.sk->sk_kern_sock, args.sk->sk_no_check_tx] = count(); }' -c $"exec python3 -c (vm quote $python)"
             ok $run
             expect equal (keys $run "@") [[2, 0, 0]] "the socket's lock bits"
         }}

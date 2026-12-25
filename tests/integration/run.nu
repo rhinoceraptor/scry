@@ -3,10 +3,10 @@
 # run on the VM, and remote mode, run from this machine over SSH the way a
 # user would. Every test checks that creeprs left nothing behind on the VM.
 #
-#   nu tests/integration/run.nu debian-13               all tests
-#   nu tests/integration/run.nu debian-13 pair          tests whose name has "pair"
-#   nu tests/integration/run.nu debian-13 --list        list them
-#   nu tests/integration/run.nu debian-13-arm64 --suite features
+#   nu tests/integration/run.nu ubuntu-26               all tests
+#   nu tests/integration/run.nu ubuntu-26 pair          tests whose name has "pair"
+#   nu tests/integration/run.nu ubuntu-26 --list        list them
+#   nu tests/integration/run.nu ubuntu-26-arm64 --suite features
 #
 # or `just itest VM [ARGS]`. Builds the static binaries it needs first,
 # unless given --no-build. Tests that change the VM record how to undo the
@@ -68,7 +68,7 @@ def settle [vm: record, wait: duration]: nothing -> list<string> {
 }
 
 def main [
-    vm_name: string = "debian-13"  # the VM: creeprs-VM_NAME
+    vm_name: string = "ubuntu-26"  # the VM: creeprs-VM_NAME
     ...filters: string             # run only tests whose name contains one of these
     --suite (-s): string           # run only this suite
     --list (-l)                    # list the tests and stop

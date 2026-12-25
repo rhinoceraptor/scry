@@ -1,9 +1,9 @@
 # Build, test and VM recipes. Run `just` to list them.
 #
 # The VM recipes take a VM name matching a file in lima/, for example
-# `just vm-run debian-11`. Never run privileged traces on the host.
+# `just vm-run ubuntu-26`. Never run privileged traces on the host.
 
-default_vm := "debian-13"
+default_vm := "ubuntu-26"
 
 default:
     @just --list
@@ -66,7 +66,7 @@ vm-info vm=default_vm:
 default_script := "tracepoint:raw_syscalls:sys_enter /pid != 0/ { @[comm] = count(); }"
 
 # Build the static binary, copy it into the VM and run a script there as root,
-# for example: just vm-run debian-11 10s 'tracepoint:sched:sched_switch { @[comm] = count(); }'
+# for example: just vm-run ubuntu-26 10s 'tracepoint:sched:sched_switch { @[comm] = count(); }'
 # The old copy is removed first: it is read-only, like everything in the nix
 # store, and scp (used when the VM has no rsync) can't overwrite it.
 vm-run vm=default_vm duration="5s" script=default_script *flags="": static
@@ -75,7 +75,7 @@ vm-run vm=default_vm duration="5s" script=default_script *flags="": static
     limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs run --duration {{duration}} {{flags}} -e {{quote(script)}}
 
 # Run a script from examples/ in the VM as root, for example:
-# just vm-example debian-13 opens 10s
+# just vm-example ubuntu-26 opens 10s
 vm-example vm=default_vm name="syscalls-by-process" duration="10s" *flags="": static
     limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs /tmp/creeprs-example.trace
     limactl copy result/bin/creeprs creeprs-{{vm}}:/tmp/creeprs
@@ -95,7 +95,7 @@ vm-test vm=default_vm *filters="":
 
 # Integration tests against the VM (tests/integration): the language and
 # probes run on the VM, and remote mode from here over SSH. For example
-# `just itest debian-13 pair`, or `just itest debian-13 --list`
+# `just itest ubuntu-26 pair`, or `just itest ubuntu-26 --list`
 [positional-arguments]
 itest vm=default_vm *args="":
     nu tests/integration/run.nu "$@"

@@ -10,7 +10,7 @@ creeprs check examples/block-io.trace   # compile only, attaches nothing
 
 From this repository, `just vm-example VM NAME DURATION` builds the static
 binary and runs an example as root in a Lima VM, for example
-`just vm-example debian-13 opens 10s`.
+`just vm-example ubuntu-26 opens 10s`.
 
 A run stops on Ctrl-C, on `exit()`, or after `--duration` if you give one, and maps
 are printed when it stops. Scripts that print each event stop after

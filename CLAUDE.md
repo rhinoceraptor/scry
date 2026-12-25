@@ -12,7 +12,7 @@ It ships as **one static binary with no runtime dependencies**: no LLVM, libbpf,
 
 The project has no name yet. The crate and binary are called `creeprs` for now, and this file uses `TOOL` where the name matters.
 
-**Status:** everything in "What it does" below works and is tested on x86_64 (kernels 5.10 and 6.12) and aarch64 (6.12). What's left is in the TODO list at the end.
+**Status:** everything in "What it does" below works. It was tested on x86_64 (kernels 5.10 and 6.12) and aarch64 (6.12) until the test VMs moved to Ubuntu 26.04 (7.0) on 2026-12-24; there is no VM on an older kernel now. What's left is in the TODO list at the end.
 
 ## Hard constraints
 
@@ -262,7 +262,7 @@ The dev shell's rustc has no musl target, so `cargo build --target ...-musl` won
 
 Build as a normal user and use `sudo` only to run the finished binary. Never run `sudo cargo`.
 
-**Test VMs** (`lima/`, no host mounts): `debian-13` (x86_64, 6.12), `debian-11` (x86_64, 5.10) and `debian-13-arm64` (6.12, emulated with qemu, slow). `just vm-create VM` and `just vm-start VM`. Don't touch other Lima VMs, such as `aarch64vm`.
+**Test VMs** (`lima/`, no host mounts): `ubuntu-26` (x86_64, Ubuntu 26.04, kernel 7.0) and `ubuntu-26-arm64` (the same, emulated with qemu, slow). `just vm-create VM` and `just vm-start VM`. Don't touch other Lima VMs, such as `aarch64vm`.
 
 ## Testing
 
@@ -271,7 +271,7 @@ Build as a normal user and use `sudo` only to run the finished binary. Never run
 - **Root tests:** `#[ignore]` tests in `runtime.rs` load programs into a real kernel. Run them with `just vm-test VM` on each VM.
 - **Integration tests:** `tests/integration` (nushell, `just itest VM`). The language, every probe kind and the commands run on the VM with `--json`, using workloads started by `-c`. Remote mode runs from the host over SSH (delivery fallbacks, root, disconnects, cleanup after `kill -9`). Every test checks nothing is left on the VM. See `tests/integration/README.md`. Write tests against an x86_64 VM first.
 
-A codegen change isn't finished until its output has passed the real verifier, on both x86_64 VMs at least. If you can't run privileged tests, say so and give me the exact command to run. Never claim that untested codegen works.
+A codegen change isn't finished until its output has passed the real verifier, on the x86_64 VM at least. If you can't run privileged tests, say so and give me the exact command to run. Never claim that untested codegen works.
 
 When the verifier rejects a program, read the full log and explain the cause before changing any code.
 
@@ -298,11 +298,10 @@ Kernel:
 - fentry needs 5.5 on x86_64 and 6.0 on arm64. ENOTSUPP (524) at load becomes a clear error.
 - User strings read at syscall entry can come back empty if the page isn't faulted in yet.
 - Process IDs are compared in the root PID namespace, so in a container self-exclusion and `-p` don't match.
-- Debian's dash forks even a lone command given to `sh -c`.
+- Debian's and Ubuntu's dash forks even a lone command given to `sh -c`.
 
 Test environment:
 - Lima's ssh config has a fixed `ControlPath` without the user, so `root@host` silently reuses the Lima user's master. Use `-o ControlPath=none`. (Ours uses `%C`.)
-- Debian 11's archive has moved, so bpftool can't be installed in that VM; the leftover check skips programs there.
 
 ## Reference projects
 
@@ -339,7 +338,7 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 
 ### Quality and release
 - [ ] CI: run `nix flake check` on every push, and the VM tests where a runner allows KVM.
-- [ ] Kernel matrix: VM tests over more kernels, including 5.8 itself (the oldest supported) and a 16 KiB page arm64 kernel.
+- [ ] Kernel matrix: VM tests over more kernels, including 5.8 itself (the oldest supported), a 5.x kernel again (the test VMs are all 7.0 now), and a 16 KiB page arm64 kernel.
 - [ ] Integration tests of remote mode on arm64, which need an arm64 machine to run from.
 - [ ] Fuzz the lexer, parser and checker: scripts may come from an AI agent, so they must never panic or hang.
 - [ ] Measure probe overhead (per event, per map update, per ring buffer record) to ground the busy-probe warnings and docs.

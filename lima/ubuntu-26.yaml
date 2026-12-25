@@ -1,0 +1,26 @@
+# Test VM on Ubuntu 26.04 LTS's kernel. No host mounts: like a real host, it
+# only gets the binary we copy in.
+minimumLimaVersion: 2.0.0
+base:
+- template:_images/ubuntu-26.04
+cpus: 2
+memory: 2GiB
+disk: 10GiB
+mounts: []
+containerd:
+  system: false
+  user: false
+# bpftool lets the integration tests check that no program is left loaded.
+# GNU coreutils replaces Ubuntu's default uutils, whose dd opens `if=` as a
+# new descriptor: the tests count on GNU dd reading fd 0.
+provision:
+- mode: system
+  script: |
+    #!/bin/sh
+    export DEBIAN_FRONTEND=noninteractive
+    if command -v bpftool >/dev/null && bpftool version >/dev/null 2>&1 && dd --version | grep -q GNU; then
+      exit 0
+    fi
+    apt-get update -q
+    apt-get install -y -q bpftool || apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)"
+    apt-get install -y -q --allow-remove-essential coreutils-from-gnu coreutils-from-uutils-

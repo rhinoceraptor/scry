@@ -6,18 +6,18 @@ behind on the VM: no process, no loaded program, no temp copy, nothing
 pinned.
 
 ```sh
-just itest debian-13                 # everything, stopping at the first failure
-just itest debian-13 -k              # everything, whatever fails
-just itest debian-13 pair stacks     # tests whose names contain "pair" or "stacks"
-just itest debian-13 --suite remote  # one suite
-just itest debian-13 --list          # list the tests
+just itest ubuntu-26                 # everything, stopping at the first failure
+just itest ubuntu-26 -k              # everything, whatever fails
+just itest ubuntu-26 pair stacks     # tests whose names contain "pair" or "stacks"
+just itest ubuntu-26 --suite remote  # one suite
+just itest ubuntu-26 --list          # list the tests
 ```
 
 `just itest` runs `nu tests/integration/run.nu`; `--no-build` skips the
 nix build of the static binaries.
 
 The VM must exist and be running (`just vm-create NAME`, `just vm-start
-NAME`). For a VM of another architecture, such as `debian-13-arm64`, the
+NAME`). For a VM of another architecture, such as `ubuntu-26-arm64`, the
 runner cross-builds the binary it copies in. The remote suite runs this
 machine's binary over SSH, and creeprs sends itself to the host, so most of
 it is skipped there; instead it checks that creeprs refuses a host of
