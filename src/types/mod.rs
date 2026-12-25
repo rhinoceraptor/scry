@@ -1574,7 +1574,7 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
         ));
     }
     let named = |name: String, func: Option<String>, mut block: TypedBlock| {
-        if name.len() >= PROBE_LEN {
+        if uses_probe && name.len() >= PROBE_LEN {
             return Err(Diagnostic::new(
                 Code::Unsupported,
                 block.span,
@@ -3644,6 +3644,19 @@ impl Checker<'_> {
         ptr: &ast::Expr,
         function: &str,
     ) -> Result<(TypedExpr, bool), Diagnostic> {
+        // Keep the address space of the pointer when copying a byte
+        // range that starts partway into a buffer.
+        if function == "buf"
+            && let ExprKind::Binary {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+            } = &ptr.kind
+        {
+            let (base, user) = self.pointer(lhs, function)?;
+            let offset = self.int_expr(rhs, "a byte offset")?;
+            return Ok((places::element_address(base, offset, 1, None), user));
+        }
         // A value with a kernel type, such as a kernel function's argument
         // or a member reached from one, is in kernel memory.
         if let Some(place) = self.kernel_place(ptr)? {

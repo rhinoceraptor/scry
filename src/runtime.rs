@@ -2184,23 +2184,127 @@ mod tests {
         ("write-stats", include_str!("../examples/write-stats.scry")),
     ];
 
+    macro_rules! tools {
+        ($($name:literal),* $(,)?) => {
+            &[$(($name, include_str!(concat!("../examples/tools/", $name, ".scry")))),*]
+        };
+    }
+
+    const TOOLS: &[(&str, &str)] = tools![
+        "bashreadline",
+        "biolatency",
+        "biolatency-kp",
+        "biosnoop",
+        "biostacks",
+        "bitesize",
+        "capable",
+        "cpuwalk",
+        "dcsnoop",
+        "execsnoop",
+        "gethostlatency",
+        "killsnoop",
+        "loads",
+        "mdflush",
+        "naptime",
+        "oomkill",
+        "opensnoop",
+        "pidpersec",
+        "runqlat",
+        "runqlen",
+        "setuids",
+        "ssllatency",
+        "sslsnoop",
+        "statsnoop",
+        "swapin",
+        "syncsnoop",
+        "syscount",
+        "tcpaccept",
+        "tcpconnect",
+        "tcpdrop",
+        "tcplife",
+        "tcpretrans",
+        "tcpsynbl",
+        "threadsnoop",
+        "undump",
+        "vfscount",
+        "vfsstat",
+        "writeback",
+        "xfsdist",
+    ];
+
     #[test]
     fn lists_and_parses_every_example() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        check_examples("examples", &EXAMPLES);
+        check_examples("examples/tools", TOOLS);
+    }
+
+    fn check_examples(dir: &str, examples: &[(&str, &str)]) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
         let mut on_disk: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .filter_map(|name| name.strip_suffix(".scry").map(str::to_string))
             .collect();
         on_disk.sort();
-        let listed: Vec<&str> = EXAMPLES.iter().map(|(name, _)| *name).collect();
-        assert_eq!(on_disk, listed, "add new examples to EXAMPLES");
-        for (name, text) in EXAMPLES {
+        let listed: Vec<&str> = examples.iter().map(|(name, _)| *name).collect();
+        assert_eq!(on_disk, listed, "update EXAMPLES or TOOLS");
+        for &(name, text) in examples {
             let source = Source::new(name, text).unwrap();
             if let Err(d) = parse(&source) {
                 panic!("{}", d.render(&source));
             }
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn tool_examples_attach() {
+        let functions = LocalTarget.kernel_functions().unwrap();
+        let mut failures = Vec::new();
+        for &(name, text) in TOOLS {
+            let required: &[&str] = match name {
+                "xfsdist" => &[
+                    "xfs_file_read_iter",
+                    "xfs_file_write_iter",
+                    "xfs_file_open",
+                    "xfs_file_fsync",
+                ],
+                "swapin" => &["swap_read_folio"],
+                "mdflush" => &["md_flush_request"],
+                "loads" => &["do_sysinfo"],
+                _ => &[],
+            };
+            if let Some(missing) = required
+                .iter()
+                .find(|&&f| !functions.iter().any(|n| n == f))
+            {
+                eprintln!("skipping {name}, no {missing}");
+                continue;
+            }
+            let libs: &[&str] = match name {
+                "ssllatency" | "sslsnoop" => &["libssl.so.3", "libcrypto.so.3"],
+                "threadsnoop" | "gethostlatency" => &["libc.so.6"],
+                "bashreadline" => &["bash"],
+                _ => &[],
+            };
+            if let Some(lib) = libs
+                .iter()
+                .find(|l| crate::symbols::find_binary(l).is_err())
+            {
+                eprintln!("skipping {name}, missing {lib}");
+                continue;
+            }
+            let source = Source::new(name, text).unwrap();
+            let result = parse(&source)
+                .and_then(|script| check(&source, &script, &LocalTarget))
+                .and_then(|checked| compile(&checked.script, 128, &[], None))
+                .map_err(|d| d.render(&source))
+                .and_then(|compiled| load(&compiled, 0).map_err(|e| format!("{e:#}")));
+            if let Err(err) = result {
+                failures.push(format!("{name} {err}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // Needs root. Loads and runs every example briefly.

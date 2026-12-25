@@ -4,11 +4,10 @@ kretprobe:unix_dgram_recvmsg, kretprobe:unix_stream_recvmsg { delete(@receiving[
 // The prefix uses a fixed size that fits the linear data. See ../../TODO.md#tool-examples.
 kprobe:skb_copy_datagram_iter /@receiving[tid] && args.offset >= 0 && args.len > 0/ {
     $linear = (s64)args.skb->len - args.skb->data_len - args.offset;
-    $data = (u64)args.skb->data + args.offset;
     if ($linear >= 16 && args.len >= 16) {
-        printf("%d %s bytes=%d prefix=%r\n", pid, comm, args.len, buf($data, 16));
+        printf("%d %s bytes=%d prefix=%r\n", pid, comm, args.len, buf(args.skb->data + args.offset, 16));
     } else if ($linear > 0) {
-        printf("%d %s bytes=%d prefix=%r\n", pid, comm, args.len, buf($data, 1));
+        printf("%d %s bytes=%d prefix=%r\n", pid, comm, args.len, buf(args.skb->data + args.offset, 1));
     }
 }
 END { clear(@receiving); }

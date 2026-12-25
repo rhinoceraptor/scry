@@ -115,7 +115,7 @@
                 fi
               done
               tree-sitter test
-              tree-sitter parse --quiet ${./examples}/*.scry
+              tree-sitter parse --quiet ${./examples}/*.scry ${./examples}/tools/*.scry
               touch $out
             '';
       });

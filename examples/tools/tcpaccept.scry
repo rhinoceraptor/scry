@@ -1,14 +1,13 @@
 kretprobe:inet_csk_accept /retval != 0/ {
-    $sock = (struct sock *)retval;
-    $port = $sock->__sk_common.skc_dport;
+    $port = ((struct sock *)retval)->__sk_common.skc_dport;
     $remote = (($port & 255) << 8) | ($port >> 8);
-    if ($sock->__sk_common.skc_family == 2) {
+    if (((struct sock *)retval)->__sk_common.skc_family == 2) {
         printf("%d %s %s:%d <- %s:%d\n", pid, comm,
-               ntop($sock->__sk_common.skc_rcv_saddr), $sock->__sk_common.skc_num,
-               ntop($sock->__sk_common.skc_daddr), $remote);
-    } else if ($sock->__sk_common.skc_family == 10) {
+               ntop(((struct sock *)retval)->__sk_common.skc_rcv_saddr), ((struct sock *)retval)->__sk_common.skc_num,
+               ntop(((struct sock *)retval)->__sk_common.skc_daddr), $remote);
+    } else if (((struct sock *)retval)->__sk_common.skc_family == 10) {
         printf("%d %s [%s]:%d <- [%s]:%d\n", pid, comm,
-               ntop($sock->__sk_common.skc_v6_rcv_saddr), $sock->__sk_common.skc_num,
-               ntop($sock->__sk_common.skc_v6_daddr), $remote);
+               ntop(((struct sock *)retval)->__sk_common.skc_v6_rcv_saddr), ((struct sock *)retval)->__sk_common.skc_num,
+               ntop(((struct sock *)retval)->__sk_common.skc_v6_daddr), $remote);
     }
 }

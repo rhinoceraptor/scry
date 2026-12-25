@@ -19,7 +19,7 @@ Wildcards like `vfs_*` can exceed the default probe limit.
 | biolatency | Issue to completion time by operation |
 | biolatency-kp | Block multiqueue latency by request pointer |
 | biosnoop | Issuer, device, sector, operation, bytes, error and microseconds |
-| biostacks | Issue stacks and latency by command as separate summaries |
+| biostacks | Completion latency by issuing command and kernel stack |
 | bitesize | Issued bytes by operation |
 | capable | Capability checks and their return codes |
 | cpuwalk | Non-idle samples by CPU |

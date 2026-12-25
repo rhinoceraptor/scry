@@ -1,6 +1,4 @@
-// Issue stacks and latency are grouped separately. See ../../TODO.md#tool-examples.
 pair disk[args.dev, args.sector] = tracepoint:block:block_rq_issue
-    with { task = comm } -> tracepoint:block:block_rq_complete
+    with { task = comm, stack = kstack } -> tracepoint:block:block_rq_complete
 
-tracepoint:block:block_rq_issue { @issues[comm, kstack] = count(); }
-disk:end { @us[disk.task] = hist(disk.ns / 1000); }
+disk:end { @us[disk.task, disk.stack] = hist(disk.ns / 1000); }

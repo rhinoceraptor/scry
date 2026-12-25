@@ -25,7 +25,7 @@ check:
 
 # Regenerate the tree-sitter grammar, run its tests and parse the examples
 tree-sitter:
-    cd editors/tree-sitter-scry && tree-sitter generate && tree-sitter test && tree-sitter parse --quiet ../../examples/*.scry
+    cd editors/tree-sitter-scry && tree-sitter generate && tree-sitter test && tree-sitter parse --quiet ../../examples/*.scry ../../examples/tools/*.scry
 
 static:
     nix build .#static

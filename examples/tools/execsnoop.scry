@@ -1,4 +1,7 @@
 BEGIN { printf("PID PPID COMM ARGV\n"); }
-tracepoint:syscalls:sys_enter_execve, tracepoint:syscalls:sys_enter_execveat {
+tracepoint:syscalls:sys_enter_execve {
+    printf("%d %d %s %s\n", pid, ppid, comm, join(args.argv));
+}
+tracepoint:syscalls:sys_enter_execveat {
     printf("%d %d %s %s\n", pid, ppid, comm, join(args.argv));
 }

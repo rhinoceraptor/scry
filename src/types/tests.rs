@@ -854,12 +854,11 @@ fn keeps_strings_in_pairs() {
     );
     assert_eq!(script.pairs[0].capture_types, [Type::Str { len: 16 }]);
     assert_eq!(script.maps[0].key, [Type::Str { len: 16 }]);
-    let err = check_err("pair x[tid] = kprobe:vfs_read with { s = kstack } -> kretprobe:vfs_read");
-    assert!(
-        err.message.contains("can't keep a kernel stack"),
-        "{}",
-        err.message
+    let script = check_ok(
+        "pair x[tid] = kprobe:vfs_read with { s = kstack } -> kretprobe:vfs_read
+        x:end { @[x.s] = hist(x.ns); }",
     );
+    assert_eq!(script.maps[0].key, [Type::Stack { user: false }]);
 }
 
 #[test]

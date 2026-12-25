@@ -288,12 +288,15 @@ impl Checker<'_> {
         for (name, expr) in &decl.captures {
             capture_btf.push(self.pointer_type(expr)?);
             let value = self.expr(expr)?;
-            if matches!(value.ty, Type::Stack { .. } | Type::Tuple(_)) {
+            if !matches!(
+                value.ty,
+                Type::Stack { .. } | Type::Str { .. } | Type::Int { .. }
+            ) {
                 return Err(Diagnostic::new(
                     Code::TypeMismatch,
                     expr.span,
                     format!(
-                        "`{name}` can't keep {}; pairs keep integers and strings",
+                        "`{name}` can't keep {}; pairs keep integers, strings and stacks",
                         value.ty.describe()
                     ),
                 ));
@@ -324,10 +327,7 @@ impl Checker<'_> {
         let types = std::iter::once(Type::U64).chain(self.pairs[pair].captures.clone());
         let names = std::iter::once("ns").chain(decl.captures.iter().map(|(n, _)| n.as_str()));
         for (name, ty) in names.zip(types) {
-            let size = match ty {
-                Type::Str { len } => (len as u32).next_multiple_of(8),
-                _ => 8,
-            };
+            let size = ty.size();
             self.vars.push(VarInfo {
                 set: true,
                 name: format!("{}.{name}", decl.name),

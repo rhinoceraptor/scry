@@ -553,7 +553,9 @@ pub fn compile_in(
     let uses_stacks = script
         .maps
         .iter()
-        .any(|m| m.key.iter().any(|t| matches!(t, Type::Stack { .. })));
+        .flat_map(|m| &m.key)
+        .chain(script.pairs.iter().flat_map(|p| &p.capture_types))
+        .any(|t| matches!(t, Type::Stack { .. }));
     let stacks = uses_stacks.then(|| {
         defs.push(MapDef {
             name: "stacks".to_string(),
@@ -1697,10 +1699,7 @@ impl Lower<'_> {
             Reg::R0
         };
         for (&var, &(ty, off)) in vars.iter().zip(&value.fields) {
-            let size = match ty {
-                Type::Str { len } => (len as u32).next_multiple_of(8),
-                _ => 8,
-            };
+            let size = ty.size();
             for word in (0..size).step_by(8) {
                 self.load_u64(Reg::R1, start, (off + word) as i16);
                 self.store_u64(Reg::R7, self.vars[var] + word as i16, Reg::R1);
@@ -2479,7 +2478,32 @@ impl Lower<'_> {
                 }
                 Type::Stack { user } => {
                     self.b.set_span(value.span);
-                    self.stack(user, off);
+                    // A kept stack belongs to the start, possibly in a
+                    // different process. Copy both the hash and any PID.
+                    match &value.kind {
+                        TypedExprKind::Builtin(_) => self.stack(user, off),
+                        TypedExprKind::Var(var) => {
+                            for word in (0..ty.size() as i16).step_by(8) {
+                                self.load_u64(Reg::R1, Reg::R7, self.vars[*var] + word);
+                                self.store_u64(Reg::R7, off + word, Reg::R1);
+                            }
+                        }
+                        TypedExprKind::OpenStart {
+                            pair,
+                            keys,
+                            part: StartPart::Kept(index),
+                        } => {
+                            let from = self.pairs[*pair].value.fields[index + 1].1 as i16;
+                            let missing = self.b.label();
+                            self.find_open_start(*pair, keys, value.span, missing)?;
+                            for word in (0..ty.size() as i16).step_by(8) {
+                                self.load_u64(Reg::R1, Reg::R0, from + word);
+                                self.store_u64(Reg::R7, off + word, Reg::R1);
+                            }
+                            self.b.bind(missing);
+                        }
+                        _ => unreachable!("only builtins and pair fields hold stacks"),
+                    }
                     self.b.set_span(span);
                 }
                 Type::Joined => {
@@ -3459,6 +3483,27 @@ mod tests {
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
             .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
+    }
+
+    #[test]
+    fn only_walks_kept_stacks_at_the_start() {
+        let compiled = compile_ok("pair nested io[tid] = tracepoint:a:start with { k = kstack, u = ustack } -> tracepoint:a:end
+            tracepoint:a:other { @[io[tid].u] = count(); }
+            io:end { @us[io.k, io.u] = hist(io.ns); }");
+        assert_eq!(compiled.pairs[0].value.size, 32);
+        let programs = &compiled.object.programs;
+        assert_eq!(
+            listing(&programs[0]).matches("call bpf_get_stack").count(),
+            2
+        );
+        for program in &programs[1..] {
+            assert!(!listing(program).contains("call bpf_get_stack"));
+        }
+        assert!(
+            compile_ok("pair io[tid] = tracepoint:a:start with { k = kstack } -> tracepoint:a:end")
+                .stacks
+                .is_some()
+        );
     }
 
     #[test]

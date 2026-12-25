@@ -340,7 +340,8 @@ refused in probes whose pointers are to user memory: `uprobe`, `uretprobe`,
 `uprobe` and `uretprobe` name a file and a function. The file is an
 absolute path, a program found in `PATH` (`bash`), or a library found in
 the dynamic linker's cache, `/etc/ld.so.cache`, or else in the usual
-library directories (`libc`). Functions come from the file's
+library directories (`libc`). A full library name such as `libssl.so.3`
+matches only that name, so another installed ABI cannot take its place. Functions come from the file's
 symbol tables, so a stripped program offers only the functions it exports;
 `scry probes 'uprobe:bash:*'` lists them.
 
@@ -446,7 +447,8 @@ kprobe:tcp_connect {
 ### Raw bytes
 
 `buf(ptr, n)` reads `n` bytes (at most 64) through a pointer, from user or
-kernel memory by the same rule as `str()`. `buf(x)` copies an array or
+kernel memory by the same rule as `str()`. Add a byte offset to a pointer
+as in `buf(args.skb->data + args.offset, 8)`. `buf(x)` copies an array or
 struct whole, such as a tracepoint's `u8` array or a kernel struct member,
 and `buf(x, n)` its first `n` bytes. Unlike a string, nothing is cut at a
 NUL. A buffer can be a map key or a `printf` `%r` argument, which shows
@@ -707,8 +709,9 @@ read:end {
 }
 ```
 
-A pair can keep up to 8 values: integers, pointers and strings, such as
-`with { path = str(args.filename) }`. A script can have up to 16 pairs. A pair can't start and end at the same
+A pair can keep up to 8 values: integers, pointers, strings and stacks.
+For example, `with { stack = kstack }` lets the end use the issuing stack
+as a map key. A kept `ustack` includes the issuing process ID. A script can have up to 16 pairs. A pair can't start and end at the same
 probe: the kernel doesn't order two programs on one probe.
 
 With wildcards on both sides, add `func` to the key, so each function's

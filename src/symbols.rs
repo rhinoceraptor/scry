@@ -346,6 +346,15 @@ fn read_ld_cache() -> Option<Vec<u8>> {
     Some(data)
 }
 
+// A SONAME selects exactly one ABI. Only a stem gets version expansion.
+fn library_matches(library: &str, name: &[u8]) -> bool {
+    if library.ends_with(".so") || library.contains(".so.") {
+        return name == library.as_bytes();
+    }
+    name.strip_prefix(library.as_bytes())
+        .is_some_and(|rest| rest == b".so" || rest.starts_with(b".so."))
+}
+
 /// The path of the library called `library`, such as `libc`, in the
 /// dynamic linker's cache: the entry for this architecture whose name is
 /// `library.so` or `library.so.N...`, the longest name if there are
@@ -386,10 +395,9 @@ fn ld_cache_lookup(cache: &[u8], library: &str) -> Option<PathBuf> {
         let (Some(name), Some(path)) = (string(word(entry + 4)?), string(word(entry + 8)?)) else {
             continue;
         };
-        let matches = name
-            .strip_prefix(library.as_bytes())
-            .is_some_and(|rest| rest == b".so" || rest.starts_with(b".so."));
-        if matches && best.is_none_or(|(longest, _)| name.len() > longest.len()) {
+        if library_matches(library, name)
+            && best.is_none_or(|(longest, _)| name.len() > longest.len())
+        {
             best = Some((name, path));
         }
     }
@@ -441,10 +449,10 @@ pub fn find_binary(name: &str) -> Result<PathBuf, String> {
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| {
-                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.strip_prefix(&library)
-                        .is_some_and(|rest| rest.starts_with(".so.") || rest == ".so")
-                })
+                use std::os::unix::ffi::OsStrExt;
+                p.file_name()
+                    .is_some_and(|n| library_matches(&library, n.as_bytes()))
+                    && p.is_file()
             })
             .collect();
         found.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
@@ -611,15 +619,22 @@ mod tests {
             (LD_CACHE_FLAGS, "libssl.so", "/opt/ssl/lib/libssl.so"),
             (other, "libc.so.6", "/other/libc.so.6"),
             (LD_CACHE_FLAGS, "libc.so.6", "/lib/libc.so.6"),
+            (LD_CACHE_FLAGS, "libssl.so.1.1", "/lib/libssl.so.1.1"),
             (LD_CACHE_FLAGS, "libcrypt.so.1", "/lib/libcrypt.so.1"),
         ];
         for old in [false, true] {
             let cache = ld_cache(&entries, old);
             let lookup = |name| ld_cache_lookup(&cache, name).map(|p| p.display().to_string());
+            assert_eq!(lookup("libssl").as_deref(), Some("/lib/libssl.so.1.1"));
             assert_eq!(
-                lookup("libssl").as_deref(),
+                lookup("libssl.so.3").as_deref(),
                 Some("/opt/ssl/lib/libssl.so.3")
             );
+            assert_eq!(
+                lookup("libssl.so").as_deref(),
+                Some("/opt/ssl/lib/libssl.so")
+            );
+            assert_eq!(lookup("libssl.so.1"), None);
             assert_eq!(lookup("libc").as_deref(), Some("/lib/libc.so.6"));
             assert_eq!(lookup("libcry"), None);
             assert_eq!(lookup("libz"), None);
