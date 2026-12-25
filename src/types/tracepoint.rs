@@ -32,9 +32,14 @@ pub enum FieldSource {
     /// Read from memory at `offset` past the context, rather than loaded
     /// from it: a trampoline's arguments.
     Slot,
-    /// In user memory, `disp` bytes from the address in the register at
-    /// `offset` in the context: a USDT argument.
-    UserMemory { disp: i32 },
+    /// In user memory at `base + index * scale + disp`, where `base` and
+    /// `index` are offsets of registers in the context, either of which
+    /// may be missing: a USDT argument.
+    UserMemory {
+        base: Option<u32>,
+        index: Option<(u32, u8)>,
+        disp: i32,
+    },
     /// A constant: a USDT argument the compiler knew.
     Constant(i64),
 }

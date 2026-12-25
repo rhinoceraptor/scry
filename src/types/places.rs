@@ -231,15 +231,24 @@ pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
                 Type::Int { signed },
             );
         }
-        FieldSource::UserMemory { disp } => {
+        FieldSource::UserMemory { base, index, disp } => {
             let (size, signed) = int();
-            let base = TypedExpr {
-                kind: TypedExprKind::Arg {
-                    offset: field.offset,
-                    size: 8,
-                },
+            let register = |offset| TypedExpr {
+                kind: TypedExprKind::Arg { offset, size: 8 },
                 ty: Type::U64,
                 span,
+            };
+            let base = match base {
+                Some(offset) => register(offset),
+                None => TypedExpr {
+                    kind: TypedExprKind::Int(0),
+                    ty: Type::U64,
+                    span,
+                },
+            };
+            let base = match index {
+                Some((index, scale)) => element_address(base, register(index), scale.into(), None),
+                None => base,
             };
             return (
                 TypedExprKind::Load {

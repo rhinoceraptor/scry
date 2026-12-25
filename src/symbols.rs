@@ -83,10 +83,23 @@ impl SymbolTable {
                 (s.address(), offset, size)
             })
             .collect();
+        // Symbols of any kind, for USDT operands that name variables: the
+        // file's own, or else those of its debug symbols, read only if
+        // needed.
+        let debug = std::cell::OnceCell::new();
+        let symbol = |name: &str| {
+            symbol_address(&file, name).or_else(|| {
+                debug
+                    .get_or_init(|| debug_file(&file))
+                    .as_deref()
+                    .and_then(|data| object::File::parse(data).ok())
+                    .and_then(|debug| symbol_address(&debug, name))
+            })
+        };
         Ok(SymbolTable {
             functions,
             segments,
-            usdt: crate::usdt::read(&file),
+            usdt: crate::usdt::read(&file, &symbol),
         })
     }
 
@@ -270,6 +283,36 @@ fn is_elf(path: &Path) -> bool {
         .and_then(|mut f| f.read_exact(&mut magic))
         .is_ok()
         && magic == *b"\x7fELF"
+}
+
+/// Where distributions put files' debug symbols, by build ID.
+const DEBUG_BUILD_ID_DIR: &str = "/usr/lib/debug/.build-id";
+
+// The address of the symbol called `name` in `file`'s symbol tables.
+fn symbol_address(file: &object::File, name: &str) -> Option<u64> {
+    file.symbols()
+        .chain(file.dynamic_symbols())
+        .find(|s| s.is_definition() && s.name() == Ok(name))
+        .map(|s| s.address())
+}
+
+// The separate file with `file`'s debug symbols, found by its build ID, if
+// it is installed. Its symbols have the same addresses.
+fn debug_file(file: &object::File) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let id = file.build_id().ok()??;
+    let (first, rest) = id.split_first()?;
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let path = Path::new(DEBUG_BUILD_ID_DIR)
+        .join(hex(&[*first]))
+        .join(format!("{}.debug", hex(rest)));
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_ELF_SIZE)
+        .read_to_end(&mut data)
+        .ok()?;
+    Some(data)
 }
 
 /// The dynamic linker's cache of libraries.

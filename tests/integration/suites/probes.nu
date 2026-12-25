@@ -299,6 +299,17 @@ except OSError:
             ok $run
             expect equal (entries $run "@") [{key: [-1 12345], count: 1}] "mallopt's arguments"
             expect that ((count $run "@any") >= 1) "a probe matching a wildcard fired"
+
+            # memory_mallopt_trim_threshold's second argument is
+            # `8@mp_(%rip)`: a static variable, which only libc's debug
+            # symbols name. Without them it is refused, saying so.
+            let script = 'usdt:libc:memory_mallopt_trim_threshold { @[args.arg1] = count(); }'
+            let run = trace $ctx $script -c $"exec python3 -c (vm quote $python)"
+            if $run.exit_code == 0 {
+                expect equal (entries $run "@") [{key: [12345], count: 1}] "mp_.trim_threshold"
+            } else {
+                expect contains ($run.errors | get 0.message) "debug symbols" "the error"
+            }
         }}
 
         {name: "profile and interval spellings", run: { |ctx|

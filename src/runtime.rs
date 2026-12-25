@@ -2925,6 +2925,84 @@ mod tests {
         );
     }
 
+    // A variable a USDT probe names relative to `%rip`, as compilers write
+    // a static one.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(no_mangle)]
+    #[used]
+    static SCRY_USDT_VARIABLE: [i64; 2] = [77, -2];
+
+    // A USDT probe `scry:operands` with arguments in a variable, found
+    // through the file's symbols, and at an indexed address.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn scry_usdt_operands(array: &[i32; 4], index: u64) {
+        // SAFETY: a nop, and data in a note section that isn't loaded.
+        unsafe {
+            std::arch::asm!(
+                "990: nop",
+                ".pushsection .note.stapsdt,\"\",@note",
+                ".balign 4",
+                ".4byte 992f-991f, 994f-993f, 3",
+                "991: .asciz \"stapsdt\"",
+                "992: .balign 4",
+                "993: .8byte 990b",
+                ".8byte 0",
+                ".8byte 0",
+                ".asciz \"scry\"",
+                ".asciz \"operands\"",
+                ".asciz \"-8@{v}(%rip) -4@8+{v}(%rip) -4@4({base},{index},4)\"",
+                "994: .balign 4",
+                ".popsection",
+                v = sym SCRY_USDT_VARIABLE,
+                base = in(reg) array,
+                index = in(reg) index,
+                options(att_syntax, nostack, readonly, preserves_flags),
+            );
+        }
+    }
+
+    // Needs root. USDT arguments in a variable relative to `%rip`, and at
+    // `disp(%base,%index,scale)`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn reads_usdt_variables_and_indexed_arguments() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let compiled = compile_with(
+            &format!(
+                "usdt:{exe}:scry:operands /pid == {pid}/ {{ @[args.arg0, args.arg1, args.arg2] = count(); }}"
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            wait_for_attach();
+            let array = std::hint::black_box([10, 20, 30, -40]);
+            for _ in 0..10 {
+                scry_usdt_operands(&array, std::hint::black_box(2));
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let entries: Vec<_> = maps[0]
+            .entries
+            .iter()
+            .map(|e| (e.key.clone(), e.value.magnitude()))
+            .collect();
+        assert_eq!(
+            entries,
+            [(vec![Value::Int(77), Value::Int(-2), Value::Int(-40)], 10)]
+        );
+    }
+
     // A USDT probe `scry:guarded` behind a semaphore, as `sys/sdt.h`
     // writes one: a u16 in `.probes`, named in the note, which the program
     // checks before reaching the probe.

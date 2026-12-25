@@ -1205,14 +1205,38 @@ pub fn usdt_field(index: usize, arg: &crate::usdt::Arg) -> Field {
     };
     let (offset, source, kind) = match arg.location {
         Ok(Location::Register(offset)) => (offset, FieldSource::Context, kind),
-        Ok(Location::Memory { base, offset }) => {
-            (base, FieldSource::UserMemory { disp: offset }, kind)
-        }
+        Ok(Location::Memory { base, offset }) => (
+            0,
+            FieldSource::UserMemory {
+                base: Some(base),
+                index: None,
+                disp: offset,
+            },
+            kind,
+        ),
+        Ok(Location::Indexed {
+            base,
+            index,
+            scale,
+            offset,
+        }) => (
+            0,
+            FieldSource::UserMemory {
+                base,
+                index: Some((index, scale)),
+                disp: offset,
+            },
+            kind,
+        ),
         Ok(Location::Constant(value)) => (0, FieldSource::Constant(value), kind),
-        Err(_) => (
+        Err(ref reason) => (
             0,
             FieldSource::Context,
-            FieldKind::Unsupported("USDT operands of this form"),
+            FieldKind::Unsupported(if reason.contains("isn't in the file's symbols") {
+                "USDT operands naming a variable that neither the file's symbols nor its debug symbols have"
+            } else {
+                "USDT operands of this form"
+            }),
         ),
     };
     Field {

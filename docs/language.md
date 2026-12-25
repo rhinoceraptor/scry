@@ -360,8 +360,12 @@ function that returns a 32-bit `int` needs a cast: `(int32)retval`. `str(args.ar
 `usdt` probes are declared in a program's `.note.stapsdt` notes, as
 `sys/sdt.h` writes them; `scry probes 'usdt:/path/to/program'` lists
 them. Their arguments, `args.arg0` and on, have the size and signedness the
-note gives, and are read from the registers or memory it names. A probe
-written into several places in the file attaches at each.
+note gives, and are read from the registers or memory it names. An
+argument in a variable, such as `8@mp_(%rip)`, is found through the file's
+symbols, or else its debug symbols in `/usr/lib/debug/.build-id`, if they
+are installed; without either, the argument can't be read, though the
+probe's others can. A probe written into several places in the file
+attaches at each.
 
 Some probes are guarded by a semaphore: a counter in the program that its
 code checks before preparing the probe's arguments, so a probe nobody
