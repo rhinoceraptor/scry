@@ -10,7 +10,7 @@ When two designs compete, prefer the one that is safer on a struggling productio
 
 It ships as **one static binary with no runtime dependencies**: no LLVM, libbpf, libclang, kernel headers or shared libraries.
 
-The project has no name yet. The crate and binary are called `creeprs` for now, and this file uses `TOOL` where the name matters.
+The tool is called **scry** (named 2026-12-24). The binary and library are `scry`; the Cargo package is `scrytrace`, since `scry` is taken on crates.io. Scripts use the `.scry` extension.
 
 **Status:** everything in "What it does" below works. It was tested on x86_64 (kernels 5.10 and 6.12) and aarch64 (6.12) until the test VMs moved to Ubuntu 26.04 (7.0) on 2026-12-24; there is no VM on an older kernel now. What's left is in the TODO list at the end.
 
@@ -100,7 +100,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - **`-c CMD`** is local only: `--host` refuses it and agents refuse a request carrying one (on a traced host it would run as root). The command is forked and held on a pipe until the probes are attached and `BEGIN` has run, then traced like `-p`. A plain command (no shell syntax) is exec'd directly. One with shell syntax runs under `sh -c`, and dash forks even a lone command, so only that shell is traced. One still running when the run stops gets SIGTERM, then SIGKILL after 1s.
 - **Self-exclusion:** `session::own_processes()` walks up from this process to the last `sshd*` ancestor, never past one whose parent is init. One tgid comparison per process at the top of every probe (`MAX_EXCLUDED` = 16), named in `Started.excluded`.
 - **Busy probes:** `types::busy` warns about known busy tracepoints and functions without a predicate.
-- `examples/*.trace` are listed in `EXAMPLES` in `runtime.rs` (a unit test checks it against the folder); the root test `every_example_runs` loads each.
+- `examples/*.scry` are listed in `EXAMPLES` in `runtime.rs` (a unit test checks it against the folder); the root test `every_example_runs` loads each.
 
 ### Probes
 
@@ -159,7 +159,7 @@ interval:s:5 { print(open(read)); }
 ## Remote mode
 
 ```
-TOOL run --host web1 -e '...'
+scry run --host web1 -e '...'
   1. ssh: check architecture, kernel, BTF and privileges
   2. ssh: start a bootstrap, stream this binary to it, exec it as `--agent`
   3. the agent compiles, loads and attaches; script in on stdin, messages out on stdout
@@ -183,7 +183,7 @@ TOOL run --host web1 -e '...'
 
 How it's built:
 - **Wire:** a `u32` little-endian length, then a postcard 2.0 value, capped at 4 MiB. `Hello` both ways, one `Request`, then `Reply::{Diagnostic, Plan, Message, Failed, Done}`. The local side escapes all text from the agent and clamps diagnostic spans to its own copy of the script.
-- **ssh:** `--ssh-command` is shell code run as `sh -c 'CMD "$@"'`. Our options (`-T`, `ConnectTimeout`, ControlMaster with `ControlPersist=10m`, `ServerAliveInterval=15`) are added only when its first word is `ssh`, and our ControlMaster only if `ssh -G` shows none. Sockets live in `$XDG_RUNTIME_DIR/creeprs` or `/tmp/creeprs-UID`, which must be ours and `0700`. Hosts starting with `-` are refused.
+- **ssh:** `--ssh-command` is shell code run as `sh -c 'CMD "$@"'`. Our options (`-T`, `ConnectTimeout`, ControlMaster with `ControlPersist=10m`, `ServerAliveInterval=15`) are added only when its first word is `ssh`, and our ControlMaster only if `ssh -G` shows none. Sockets live in `$XDG_RUNTIME_DIR/scry` or `/tmp/scry-UID`, which must be ours and `0700`. Hosts starting with `-` are refused.
 - **Preflight:** one `sh` script prints `key=value` lines (arch, kernel, uid, BTF, `sudo -n`, Python, `memfd_noexec`, a usable temp dir). It runs in the foreground so ssh can prompt, and opens the master the agent reuses.
 - **Bootstrap:** Python reads exactly N bytes into a memfd (`MFD_EXEC` when the sysctl exists) and execs it, else copies to a temp file; without Python, `sh` with `head -c`. Nothing more is sent until the agent's hello. `agent --remove PATH` deletes the copy at start. Remote scripts go in single quotes, so they must hold no `'` or `\`. A dynamically linked local build is refused.
 - **Stopping:** the local side blocks stop signals before starting any thread, then forwards the first as `Control::Stop` and gives up on the second. It sends `Control::Ping` every 5s. The agent stops after 30s without hearing anything (`StopReason::Disconnected`), and `_exit`s 10s later if still stuck.
@@ -208,8 +208,8 @@ How it's built:
 - **Never lose data silently.** Count failed map updates, dropped ring buffer events and unmatched pairs, and print those counts next to the results they affect.
 
 How it's built:
-- **Plan hash** (`approval`): SHA-256 over length-prefixed fields (a version tag, currently `creeprs plan v3`: script, arguments, every limit, `-p`, `-c`, `include_self`, the expanded probes, and the target's hostname, kernel release and machine), shown as 16 hex digits and computed on the target. `--approved` recomputes it and refuses with `plan-changed` before loading anything, without printing the new hash.
-- **Run log** (`runlog`): JSON Lines in `$XDG_STATE_HOME/creeprs/runs.jsonl` (else `~/.local/state/...`), directory `0700`, file `0600`, opened with `O_NOFOLLOW`, refused if owned by someone else. Only `run` is logged: a `start` line and an `end` line with the same `id`. If it can't be written, the run goes on with a notice.
+- **Plan hash** (`approval`): SHA-256 over length-prefixed fields (a version tag, currently `scry plan v3`: script, arguments, every limit, `-p`, `-c`, `include_self`, the expanded probes, and the target's hostname, kernel release and machine), shown as 16 hex digits and computed on the target. `--approved` recomputes it and refuses with `plan-changed` before loading anything, without printing the new hash.
+- **Run log** (`runlog`): JSON Lines in `$XDG_STATE_HOME/scry/runs.jsonl` (else `~/.local/state/...`), directory `0700`, file `0600`, opened with `O_NOFOLLOW`, refused if owned by someone else. Only `run` is logged: a `start` line and an `end` line with the same `id`. If it can't be written, the run goes on with a notice.
 
 ## eBPF rules for codegen
 
@@ -249,7 +249,7 @@ cargo build
 cargo test                  # must pass without root
 cargo clippy --all-targets -- -D warnings
 cargo fmt
-nix build .#static          # static musl release binary in result/bin/creeprs
+nix build .#static          # static musl release binary in result/bin/scry
 nix build .#static-aarch64  # cross-built for arm64 (from x86_64)
 nix flake check             # build + tests, clippy and fmt, as CI will run them
 just vm-test VM             # root tests in a Lima VM, for its architecture
@@ -345,7 +345,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] Measure probe overhead (per event, per map update, per ring buffer record) to ground the busy-probe warnings and docs.
 - [ ] Split the largest files: root tests out of `runtime.rs`, and `codegen/lower.rs` and `types/mod.rs` by feature.
 - [ ] Releases: a version in `--version` and the protocol hello, static binaries for both architectures with checksums.
-- [ ] Choose a name.
 
 ### Ideas that set it apart
 Don't build these yet, but avoid designs that rule them out:

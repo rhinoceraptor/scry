@@ -128,7 +128,7 @@ impl<'a> Output<'a> {
         }
     }
 
-    /// Lists the probes `creeprs probes` found. Names on `out`, one per line,
+    /// Lists the probes `scry probes` found. Names on `out`, one per line,
     /// with each argument indented below when they were asked for.
     pub fn probes(&mut self, probes: &[ProbeInfo]) -> io::Result<()> {
         if self.format == Format::Json {
@@ -328,7 +328,7 @@ impl<'a> Output<'a> {
                         .collect();
                     writeln!(
                         self.status,
-                        "Not tracing creeprs's own processes: {}. Use --include-self to trace them.",
+                        "Not tracing scry's own processes: {}. Use --include-self to trace them.",
                         list.join(", ")
                     )?;
                 }
@@ -1056,7 +1056,7 @@ mod tests {
             estimated_map_memory: 2048,
             excluded: vec![Process {
                 pid: 42,
-                name: b"creeprs".to_vec(),
+                name: b"scry".to_vec(),
             }],
             only: None,
         }
@@ -1193,7 +1193,7 @@ mod tests {
         assert_eq!(out, "@[bash]: 12\n@[sshd]: 340\n\n");
         assert_eq!(
             status,
-            "Not tracing creeprs's own processes: creeprs (42). Use --include-self to trace them.\n\
+            "Not tracing scry's own processes: scry (42). Use --include-self to trace them.\n\
              Attached 1 probe: tracepoint:raw_syscalls:sys_enter. Stopping after 30s.\n\
              Stopped after 4.2s (Ctrl-C).\n"
         );
@@ -1485,7 +1485,7 @@ mod tests {
                 "formats": ["%s: %d\n"],
                 "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864, "max_events": 10000, "max_probes": 100},
                 "estimated_map_memory": 2048,
-                "excluded": [{ "pid": 42, "name": "creeprs" }],
+                "excluded": [{ "pid": 42, "name": "scry" }],
                 "only_pid": null,
             })
         );

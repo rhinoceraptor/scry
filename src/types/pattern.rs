@@ -1,4 +1,4 @@
-//! Wildcard patterns for probe names, shared by `creeprs probes` and
+//! Wildcard patterns for probe names, shared by `scry probes` and
 //! wildcard probes in scripts.
 
 /// What to search for:

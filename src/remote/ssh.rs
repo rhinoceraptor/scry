@@ -99,7 +99,7 @@ impl Ssh {
         command
             .arg("-c")
             .arg(format!("{} \"$@\"", self.command))
-            .arg("creeprs-ssh")
+            .arg("scry-ssh")
             .args(&self.options)
             .args(&self.host)
             .arg(remote);
@@ -119,7 +119,7 @@ impl Ssh {
         command
             .arg("-c")
             .arg(format!("{} \"$@\"", self.command))
-            .arg("creeprs-ssh")
+            .arg("scry-ssh")
             .arg("-G")
             .args(&self.host)
             .stdin(Stdio::null())
@@ -144,15 +144,15 @@ fn control_master_configured(config: &str) -> bool {
 }
 
 // A directory for our ControlMaster sockets that only this user can use:
-// $XDG_RUNTIME_DIR/creeprs, or /tmp/creeprs-UID. A socket there lets anyone
+// $XDG_RUNTIME_DIR/scry, or /tmp/scry-UID. A socket there lets anyone
 // who can open it run commands on the host, so refuse a directory someone
 // else owns or can enter.
 fn control_dir() -> Result<PathBuf> {
     // SAFETY: getuid can't fail and takes no pointers.
     let uid = unsafe { libc::getuid() };
     let dir = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(runtime) if !runtime.is_empty() => PathBuf::from(runtime).join("creeprs"),
-        _ => PathBuf::from(format!("/tmp/creeprs-{uid}")),
+        Some(runtime) if !runtime.is_empty() => PathBuf::from(runtime).join("scry"),
+        _ => PathBuf::from(format!("/tmp/scry-{uid}")),
     };
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
@@ -191,7 +191,7 @@ mod tests {
             [
                 "-c",
                 "ssh -F '/a b' \"$@\"",
-                "creeprs-ssh",
+                "scry-ssh",
                 "-T",
                 "web1",
                 "echo hi"

@@ -1,5 +1,5 @@
 {
-  description = "creeprs: a bpftrace-like dynamic tracer for Linux";
+  description = "scry: a bpftrace-like dynamic tracer for Linux";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -12,10 +12,10 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-      creeprs =
+      scry =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
-          pname = "creeprs";
+          pname = "scry";
           version = "0.1.0";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
@@ -31,8 +31,8 @@
         let
           target = static.stdenv.hostPlatform.rust.rustcTarget;
         in
-        (creeprs static).overrideAttrs (old: {
-          pname = "creeprs-static-tests";
+        (scry static).overrideAttrs (old: {
+          pname = "scry-static-tests";
           nativeBuildInputs = old.nativeBuildInputs ++ [ buildPkgs.jq ];
           doCheck = false;
           buildPhase = ''
@@ -45,16 +45,16 @@
             runHook preInstall
             mkdir -p $out/bin
             cp "$(jq -r 'select(.profile.test == true) | .executable' build.json)" \
-              $out/bin/creeprs-tests
+              $out/bin/scry-tests
             runHook postInstall
           '';
         });
     in
     {
       packages = forAllSystems (pkgs: {
-        default = creeprs pkgs;
+        default = scry pkgs;
         # pkgsStatic builds against musl and links statically.
-        static = creeprs pkgs.pkgsStatic;
+        static = scry pkgs.pkgsStatic;
         # Run the privileged tests with `just vm-test`.
         static-tests = staticTests pkgs pkgs.pkgsStatic;
       }
@@ -65,22 +65,22 @@
           aarch64 = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
         in
         {
-          static-aarch64 = creeprs aarch64;
+          static-aarch64 = scry aarch64;
           static-tests-aarch64 = staticTests pkgs aarch64;
         }
       ));
 
       checks = forAllSystems (pkgs: {
-        build = creeprs pkgs;
-        clippy = (creeprs pkgs).overrideAttrs (old: {
-          pname = "creeprs-clippy";
+        build = scry pkgs;
+        clippy = (scry pkgs).overrideAttrs (old: {
+          pname = "scry-clippy";
           nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];
           buildPhase = "cargo clippy --all-targets --offline -- -D warnings";
           installPhase = "touch $out";
           doCheck = false;
         });
         fmt =
-          pkgs.runCommand "creeprs-fmt"
+          pkgs.runCommand "scry-fmt"
             {
               nativeBuildInputs = [
                 pkgs.cargo

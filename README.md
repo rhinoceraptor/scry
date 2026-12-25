@@ -1,23 +1,23 @@
-creeprs
--------
+scry
+----
 
 A bpftrace- and DTrace-like tracer for Linux, in one static binary.
 
-creeprs compiles a short awk-like script to eBPF itself, without LLVM,
+scry compiles a short awk-like script to eBPF itself, without LLVM,
 libbpf, kernel headers or anything else installed on the host. It is meant
 for an engineer in the middle of an incident: point it at a host over SSH,
 ask a question, get an answer, and leave nothing behind.
 
 ```sh
 # Which processes make the most system calls? (Ctrl-C to stop)
-sudo creeprs run -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
+sudo scry run -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
 
 # The same on another host, over SSH, for ten seconds
-creeprs run --host web1 --duration 10s \
+scry run --host web1 --duration 10s \
   -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
 
 # Who opens /etc/passwd?
-creeprs run --host web1 -e 'tracepoint:syscalls:sys_enter_openat
+scry run --host web1 -e 'tracepoint:syscalls:sys_enter_openat
   /str(args.filename) == "/etc/passwd"/ { printf("%d %s\n", pid, comm); }'
 ```
 
@@ -29,7 +29,7 @@ The project is young, and its name is a placeholder.
 |---|---|
 | `run` | Runs a script until Ctrl-C, `exit()`, `--duration` or another limit, then prints its maps |
 | `check` | Compiles a script against the host's kernel and shows what a run would do: probes, maps, limits, memory and a plan hash. Loads nothing |
-| `probes [PATTERN] [-v]` | Lists the host's tracepoints and kernel functions, such as `creeprs probes 'syscalls:*open*' -v` or `creeprs probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, `'uprobe:/opt/app/lib/lib*.so:*publish*'` those of every matching library, and `'usdt:/path/to/program'` its USDT probes |
+| `probes [PATTERN] [-v]` | Lists the host's tracepoints and kernel functions, such as `scry probes 'syscalls:*open*' -v` or `scry probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, `'uprobe:/opt/app/lib/lib*.so:*publish*'` those of every matching library, and `'usdt:/path/to/program'` its USDT probes |
 | `doctor` | Checks whether a host can be traced: kernel, privileges, tracefs, BTF, lockdown, and whether syscall entry probes run on every CPU |
 
 A script comes from `-e 'SCRIPT'`, a file, or stdin. Every command takes
@@ -47,22 +47,22 @@ object per line.
 
 ## Safety
 
-- **Observe only.** creeprs can't change what the system does: no signals,
+- **Observe only.** scry can't change what the system does: no signals,
   no changed return values, no writes to memory, no running commands. The
   one exception: for a USDT probe guarded by a semaphore, the kernel raises
-  the semaphore while the probe is attached, and creeprs warns when it does.
+  the semaphore while the probe is attached, and scry warns when it does.
 - **Always bounded.** Every run has caps on probes, map memory and printed
   events, shown by `check` and raised only on request. Probes that fire
   very often, such as `raw_syscalls:sys_enter`, get a warning when nothing
   filters them.
 - **Leaves nothing behind.** Nothing is installed or pinned. Probes detach
-  when creeprs exits, is killed, or loses its connection.
+  when scry exits, is killed, or loses its connection.
 - **Trace output is untrusted.** Control characters in traced strings are
   escaped, so they can't reach your terminal.
 - **Recorded.** Each run is logged on your machine: time, user, host, script,
   limits and outcome, but no trace output.
 
-Loading eBPF as root is still a production action. Get creeprs approved for
+Loading eBPF as root is still a production action. Get scry approved for
 use ahead of time, and follow your normal change process.
 
 ## Documentation
@@ -75,7 +75,7 @@ use ahead of time, and follow your normal change process.
 ## Building
 
 Development uses Nix. `nix develop` gives a shell with the tools, and
-`nix build .#static` builds the static release binary in `result/bin/creeprs`.
+`nix build .#static` builds the static release binary in `result/bin/scry`.
 `cargo test` runs without root. See `justfile` for the test VMs.
 
 ## License

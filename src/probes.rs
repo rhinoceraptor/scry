@@ -1,4 +1,4 @@
-//! Searching the probes a host has, for `creeprs probes`.
+//! Searching the probes a host has, for `scry probes`.
 
 use crate::protocol::{ProbeArg, ProbeInfo};
 use crate::types::FunctionProbe;

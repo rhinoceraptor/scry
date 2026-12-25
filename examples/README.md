@@ -1,11 +1,11 @@
 # Example scripts
 
-Each `.trace` file is a script for `creeprs run`. Loading eBPF needs root:
+Each `.scry` file is a script for `scry run`. Loading eBPF needs root:
 
 ```sh
-sudo creeprs run examples/opens.trace
-sudo creeprs run --duration 10s examples/read-sizes.trace
-creeprs check examples/block-io.trace   # compile only, attaches nothing
+sudo scry run examples/opens.scry
+sudo scry run --duration 10s examples/read-sizes.scry
+scry check examples/block-io.scry   # compile only, attaches nothing
 ```
 
 From this repository, `just vm-example VM NAME DURATION` builds the static
@@ -46,11 +46,11 @@ are printed when it stops. Scripts that print each event stop after
 
 A few things to know:
 
-- creeprs leaves itself out of what it traces, and over SSH the session that
-  started it too, so tracing a busy probe doesn't mostly show creeprs's own
+- scry leaves itself out of what it traces, and over SSH the session that
+  started it too, so tracing a busy probe doesn't mostly show scry's own
   output. It says which processes it left out; `--include-self` traces them.
 - A wildcard such as `tracepoint:syscalls:sys_enter_open*` attaches to every
-  match (`creeprs probes` shows what it matches). A script may attach to 100
+  match (`scry probes` shows what it matches). A script may attach to 100
   probes unless `--max-probes` allows more. Detaching takes the kernel a
   moment per probe, so a run with hundreds of them takes a while to stop.
 - `str()` of a user pointer read when a system call starts can come back

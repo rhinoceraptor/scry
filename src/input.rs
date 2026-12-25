@@ -34,7 +34,7 @@ pub fn read_script(input: ScriptInput<'_>) -> Result<Source> {
             if io::stdin().is_terminal() {
                 bail!(
                     "no script given: pass one with -e '...', as a file, or on stdin\n\
-                     for example: creeprs check -e 'tracepoint:raw_syscalls:sys_enter {{ @[comm] = count(); }}'"
+                     for example: scry check -e 'tracepoint:raw_syscalls:sys_enter {{ @[comm] = count(); }}'"
                 );
             }
             read_stdin()
@@ -78,7 +78,7 @@ mod tests {
 
     #[test]
     fn reads_files() {
-        let path = std::env::temp_dir().join(format!("creeprs-input-{}.bt", std::process::id()));
+        let path = std::env::temp_dir().join(format!("scry-input-{}.bt", std::process::id()));
         std::fs::write(&path, "BEGIN {}\n").unwrap();
         let source = read_script(ScriptInput::File(&path));
         std::fs::remove_file(&path).unwrap();

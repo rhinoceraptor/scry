@@ -1,7 +1,7 @@
 # The commands and limits, run on the VM: check, --approved, probes,
 # doctor, errors, every way a run stops, self-exclusion and escaping.
 
-use ../lib/creeprs.nu [trace on parse entries]
+use ../lib/scry.nu [trace on parse entries]
 use ../lib/vm.nu
 use ../lib/expect.nu
 
@@ -149,7 +149,7 @@ export def tests []: nothing -> list<record> {
             let started = { |run| $run.messages | where type == started | first }
             let run = trace $ctx $QUIET --flags [--duration "200ms"]
             let names = do $started $run | get excluded | get name
-            expect that ("creeprs" in $names and "sudo" in $names) $"creeprs and sudo are left out: ($names)"
+            expect that ("scry" in $names and "sudo" in $names) $"scry and sudo are left out: ($names)"
             let all = trace $ctx $QUIET --flags [--duration "200ms" --include-self]
             expect equal (do $started $all | get excluded) [] "left out with --include-self"
         }}

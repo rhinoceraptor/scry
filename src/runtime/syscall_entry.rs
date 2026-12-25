@@ -74,7 +74,7 @@ pub fn test() -> Result<Option<EntryCpus>> {
     let worker = {
         let cpus = cpus.clone();
         std::thread::Builder::new()
-            .name("creeprs-cpus".to_string())
+            .name("scry-cpus".to_string())
             .spawn(move || -> Result<()> {
                 // SAFETY: gettid takes no arguments.
                 let _ = tid_tx.send(unsafe { libc::gettid() });
@@ -157,7 +157,7 @@ fn pin_to(cpu: usize) -> Result<()> {
 // Calls openat on a path that doesn't exist, directly, since a libc's
 // open() may use another system call.
 fn open_missing() {
-    let path = c"/creeprs-syscall-entry-test/missing";
+    let path = c"/scry-syscall-entry-test/missing";
     // SAFETY: the path is a valid C string.
     let fd = unsafe {
         libc::syscall(

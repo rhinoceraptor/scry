@@ -1,7 +1,7 @@
 //! What differs between the architectures we support: where a kprobe finds
 //! a function's arguments and return value in `struct pt_regs`.
 //!
-//! creeprs compiles on the machine it traces, so the architecture is the one
+//! scry compiles on the machine it traces, so the architecture is the one
 //! this binary was built for.
 
 /// The byte offset in `struct pt_regs` of the register holding argument

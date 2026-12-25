@@ -7,9 +7,9 @@ export def quote [text: string]: nothing -> string {
     $"'($escaped)'"
 }
 
-# The VM `creeprs-NAME`, which must exist and be running.
+# The VM `scry-NAME`, which must exist and be running.
 export def find [name: string]: nothing -> record {
-    let full = $"creeprs-($name)"
+    let full = $"scry-($name)"
     let found = ^limactl list --json | lines | each { from json } | where name == $full
     if ($found | is-empty) {
         error make {msg: $"there is no Lima VM ($full): create it with `just vm-create ($name)`"}
@@ -58,7 +58,7 @@ export def copy [vm: record, from: path, to: string] {
 # Where the undo log lives on the VM: shell lines, run as root, that put
 # back what tests changed. It is on the VM, so a run that is killed halfway
 # is still undone by the next one.
-const UNDO = "/var/tmp/creeprs-test-undo"
+const UNDO = "/var/tmp/scry-test-undo"
 
 # Records how to undo a change, before making it.
 export def will-undo [vm: record, code: string] {
@@ -70,12 +70,12 @@ export def undo [vm: record] {
     out $vm $"if [ -e ($UNDO) ]; then tac ($UNDO) | sudo sh -x; sudo rm -f ($UNDO); fi 2>&1" | ignore
 }
 
-# What creeprs has left on the VM, one line each: a process, a temp copy, a
+# What scry has left on the VM, one line each: a process, a temp copy, a
 # loaded program of ours, or anything pinned.
 export def leftovers [vm: record]: nothing -> list<string> {
     let code = '
-        pgrep -a -x creeprs
-        ls -d /tmp/creeprs.* /var/tmp/creeprs.* /dev/shm/creeprs.* 2>/dev/null
+        pgrep -a -x scry
+        ls -d /tmp/scry.* /var/tmp/scry.* /dev/shm/scry.* 2>/dev/null
         if [ -x /usr/sbin/bpftool ]; then sudo /usr/sbin/bpftool prog show | grep -E "name p[0-9]+ "; else echo "(no bpftool, so programs are not checked)" >&2; fi
         sudo find /sys/fs/bpf -mindepth 1'
     sh $vm $code | get stdout | lines | where { |line| $line != "" }

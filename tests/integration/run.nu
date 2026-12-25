@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # Integration tests against a Lima test VM: the language and probe kinds,
 # run on the VM, and remote mode, run from this machine over SSH the way a
-# user would. Every test checks that creeprs left nothing behind on the VM.
+# user would. Every test checks that scry left nothing behind on the VM.
 #
 #   nu tests/integration/run.nu ubuntu-26               all tests
 #   nu tests/integration/run.nu ubuntu-26 pair          tests whose name has "pair"
@@ -14,7 +14,7 @@
 # right by the next one.
 
 use lib/vm.nu
-use lib/creeprs.nu
+use lib/scry.nu
 use suites/language.nu
 use suites/probes.nu
 use suites/commands.nu
@@ -40,7 +40,7 @@ def binary [arch: string, build: bool]: nothing -> path {
     } else if $arch == "aarch64" and $host_arch == "x86_64" {
         {package: "static-aarch64", link: "result-aarch64"}
     } else {
-        error make {msg: $"no build of creeprs for ($arch) on ($host_arch)"}
+        error make {msg: $"no build of scry for ($arch) on ($host_arch)"}
     }
     let package = $build_of.package
     let link = $ROOT | path join $build_of.link
@@ -48,14 +48,14 @@ def binary [arch: string, build: bool]: nothing -> path {
         print --stderr $"building .#($package)"
         ^nix build $"($ROOT)#($package)" --out-link $link
     }
-    let bin = $link | path join bin creeprs
+    let bin = $link | path join bin scry
     if not ($bin | path exists) {
         error make {msg: $"($bin) doesn't exist: build it with `nix build .#($package) -o ($link)`"}
     }
     $bin
 }
 
-# Waits up to `wait` for creeprs to be gone from the VM, then gives what is
+# Waits up to `wait` for scry to be gone from the VM, then gives what is
 # still there.
 def settle [vm: record, wait: duration]: nothing -> list<string> {
     let deadline = (date now) + $wait
@@ -68,7 +68,7 @@ def settle [vm: record, wait: duration]: nothing -> list<string> {
 }
 
 def main [
-    vm_name: string = "ubuntu-26"  # the VM: creeprs-VM_NAME
+    vm_name: string = "ubuntu-26"  # the VM: scry-VM_NAME
     ...filters: string             # run only tests whose name contains one of these
     --suite (-s): string           # run only this suite
     --list (-l)                    # list the tests and stop
@@ -87,13 +87,13 @@ def main [
 
     let target = vm find $vm_name
     let host_arch = ^uname -m | str trim
-    let work = mktemp --directory --tmpdir creeprs-itest.XXXXXX
+    let work = mktemp --directory --tmpdir scry-itest.XXXXXX
     # Keep these runs out of the user's own run log.
     $env.XDG_STATE_HOME = $work | path join state
     let ctx = {
         vm: $target
         bin: (binary $host_arch (not $no_build))
-        vm_bin: /tmp/creeprs
+        vm_bin: /tmp/scry
         same_arch: ($target.arch == $host_arch)
         work: $work
     }
@@ -102,7 +102,7 @@ def main [
     vm undo $target
     let before = settle $target 0sec
     if ($before | is-not-empty) {
-        error make --unspanned {msg: $"creeprs is already running on ($target.lima):\n($before | str join "\n")"}
+        error make --unspanned {msg: $"scry is already running on ($target.lima):\n($before | str join "\n")"}
     }
 
     print $"testing on ($target.lima) \(($target.arch)\)\n"

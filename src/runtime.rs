@@ -1076,7 +1076,7 @@ impl fmt::Display for VerifierRejected {
         write!(
             f,
             "the kernel's verifier rejected program {:?} ({})\n\
-             this is a bug in creeprs; please report it with this log:\n{}",
+             this is a bug in scry; please report it with this log:\n{}",
             self.program,
             self.error,
             self.log.trim_end()
@@ -1633,7 +1633,7 @@ mod tests {
         let opener = thread::spawn(|| {
             wait_for_attach();
             for _ in 0..50 {
-                let path = c"/creeprs-test/missing";
+                let path = c"/scry-test/missing";
                 // AT_FDCWD zero-extended, as glibc's callers pass it: only
                 // the low 32 bits of an `int` argument should count.
                 let fd = unsafe {
@@ -1657,9 +1657,9 @@ mod tests {
             .collect();
         let expected = vec![
             Value::Int(-100), // AT_FDCWD
-            Value::Str(b"/creeprs-test/missing".to_vec()),
+            Value::Str(b"/scry-test/missing".to_vec()),
             // Nine bytes including the NUL.
-            Value::Str(b"/creeprs-".to_vec()[..8].to_vec()),
+            Value::Str(b"/scry-test/missing"[..8].to_vec()),
         ];
         assert!(keys.contains(&&expected), "{keys:?}");
     }
@@ -1697,7 +1697,7 @@ mod tests {
         let opener = thread::spawn(|| {
             wait_for_attach();
             for _ in 0..50 {
-                let path = c"/creeprs-test/missing";
+                let path = c"/scry-test/missing";
                 unsafe {
                     libc::syscall(
                         libc::SYS_openat,
@@ -1711,8 +1711,8 @@ mod tests {
         });
         let messages = run_briefly(&compiled);
         opener.join().unwrap();
-        let path = Value::Str(b"/creeprs-test/missing".to_vec());
-        let short = Value::Str(b"/creeprs".to_vec());
+        let path = Value::Str(b"/scry-test/missing".to_vec());
+        let short = Value::Str(b"/scry-test/missing"[..8].to_vec());
         let keys: Vec<&Vec<Value>> = snapshots(&messages)[0]
             .entries
             .iter()
@@ -1819,7 +1819,7 @@ mod tests {
         let writer = thread::spawn(|| {
             wait_for_attach();
             // /tmp may be a tmpfs, so write somewhere on disk.
-            let path = "/var/tmp/creeprs-block-test";
+            let path = "/var/tmp/scry-block-test";
             for _ in 0..5 {
                 let status = std::process::Command::new("dd")
                     .args(["if=/dev/zero", &format!("of={path}"), "bs=64k", "count=8"])
@@ -1849,59 +1849,59 @@ mod tests {
     const EXAMPLES: [(&str, &str); 25] = [
         (
             "bash-commands",
-            include_str!("../examples/bash-commands.trace"),
+            include_str!("../examples/bash-commands.scry"),
         ),
-        ("block-io", include_str!("../examples/block-io.trace")),
+        ("block-io", include_str!("../examples/block-io.scry")),
         (
             "block-latency",
-            include_str!("../examples/block-latency.trace"),
+            include_str!("../examples/block-latency.scry"),
         ),
         (
             "context-switches",
-            include_str!("../examples/context-switches.trace"),
+            include_str!("../examples/context-switches.scry"),
         ),
-        ("cpu-stacks", include_str!("../examples/cpu-stacks.trace")),
-        ("execs", include_str!("../examples/execs.trace")),
+        ("cpu-stacks", include_str!("../examples/cpu-stacks.scry")),
+        ("execs", include_str!("../examples/execs.scry")),
         (
             "failed-opens",
-            include_str!("../examples/failed-opens.trace"),
+            include_str!("../examples/failed-opens.scry"),
         ),
-        ("files-read", include_str!("../examples/files-read.trace")),
+        ("files-read", include_str!("../examples/files-read.scry")),
         (
             "malloc-sizes",
-            include_str!("../examples/malloc-sizes.trace"),
+            include_str!("../examples/malloc-sizes.scry"),
         ),
-        ("open-calls", include_str!("../examples/open-calls.trace")),
+        ("open-calls", include_str!("../examples/open-calls.scry")),
         (
             "open-processes",
-            include_str!("../examples/open-processes.trace"),
+            include_str!("../examples/open-processes.scry"),
         ),
-        ("opens", include_str!("../examples/opens.trace")),
-        ("path-opened", include_str!("../examples/path-opened.trace")),
+        ("opens", include_str!("../examples/opens.scry")),
+        ("path-opened", include_str!("../examples/path-opened.scry")),
         (
             "process-lifecycle",
-            include_str!("../examples/process-lifecycle.trace"),
+            include_str!("../examples/process-lifecycle.scry"),
         ),
         (
             "read-latency",
-            include_str!("../examples/read-latency.trace"),
+            include_str!("../examples/read-latency.scry"),
         ),
-        ("read-pairs", include_str!("../examples/read-pairs.trace")),
-        ("read-sizes", include_str!("../examples/read-sizes.trace")),
-        ("signals", include_str!("../examples/signals.trace")),
+        ("read-pairs", include_str!("../examples/read-pairs.scry")),
+        ("read-sizes", include_str!("../examples/read-sizes.scry")),
+        ("signals", include_str!("../examples/signals.scry")),
         (
             "syscalls-by-process",
-            include_str!("../examples/syscalls-by-process.trace"),
+            include_str!("../examples/syscalls-by-process.scry"),
         ),
         (
             "syscalls-per-second",
-            include_str!("../examples/syscalls-per-second.trace"),
+            include_str!("../examples/syscalls-per-second.scry"),
         ),
-        ("tcp-sends", include_str!("../examples/tcp-sends.trace")),
-        ("tcp-states", include_str!("../examples/tcp-states.trace")),
-        ("variables", include_str!("../examples/variables.trace")),
-        ("vfs-calls", include_str!("../examples/vfs-calls.trace")),
-        ("write-stats", include_str!("../examples/write-stats.trace")),
+        ("tcp-sends", include_str!("../examples/tcp-sends.scry")),
+        ("tcp-states", include_str!("../examples/tcp-states.scry")),
+        ("variables", include_str!("../examples/variables.scry")),
+        ("vfs-calls", include_str!("../examples/vfs-calls.scry")),
+        ("write-stats", include_str!("../examples/write-stats.scry")),
     ];
 
     #[test]
@@ -1910,7 +1910,7 @@ mod tests {
         let mut on_disk: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter_map(|name| name.strip_suffix(".trace").map(str::to_string))
+            .filter_map(|name| name.strip_suffix(".scry").map(str::to_string))
             .collect();
         on_disk.sort();
         let listed: Vec<&str> = EXAMPLES.iter().map(|(name, _)| *name).collect();
@@ -1944,18 +1944,18 @@ mod tests {
     #[test]
     #[ignore]
     fn compares_strings_in_the_kernel() {
-        let path = "/creeprs-test/missing";
+        let path = "/scry-test/missing";
         let compiled = compile_with(
             &format!(
-                r#"tracepoint:syscalls:sys_enter_openat /comm == "creeprs-opener"/ {{
+                r#"tracepoint:syscalls:sys_enter_openat /comm == "scry-opener"/ {{
                      $p = str(args.filename);
                      @[$p == "{path}", str(args.filename) == "{path}",
-                       str(args.filename, 8) == "{path}", $p == "/creeprs-test/missin",
+                       str(args.filename, 8) == "{path}", $p == "/scry-test/missin",
                        $p != "{path}2", $p == str(args.filename), comm == $p,
                        "ab" == "ab", "ab" == "abc"] = count();
                      printf("%s %s\n", "literal", $p);
                  }}
-                 tracepoint:sched:sched_switch /args.prev_comm == "creeprs-opener"/ {{
+                 tracepoint:sched:sched_switch /args.prev_comm == "scry-opener"/ {{
                      @switched = count();
                  }}"#
             ),
@@ -1963,11 +1963,11 @@ mod tests {
             DEFAULT_MAP_ENTRIES,
         );
         let opener = thread::Builder::new()
-            .name("creeprs-opener".to_string())
+            .name("scry-opener".to_string())
             .spawn(move || {
                 wait_for_attach();
                 for _ in 0..50 {
-                    let path = c"/creeprs-test/missing";
+                    let path = c"/scry-test/missing";
                     unsafe {
                         libc::syscall(
                             libc::SYS_openat,
@@ -2478,7 +2478,7 @@ mod tests {
         let compiled = compile_with(
             &format!(
                 "kprobe:vfs_read /pid == {pid} && args.count == 333/ {{ @k[kstack] = count(); }}
-                 uprobe:{exe}:creeprs_uprobe_target /pid == {pid}/ {{ @u[ustack] = count(); }}"
+                 uprobe:{exe}:scry_uprobe_target /pid == {pid}/ {{ @u[ustack] = count(); }}"
             ),
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
@@ -2486,7 +2486,7 @@ mod tests {
         let worker = thread::spawn(|| {
             use std::io::Read;
             let target: extern "C" fn(u64, *const u8) -> u64 =
-                std::hint::black_box(creeprs_uprobe_target);
+                std::hint::black_box(scry_uprobe_target);
             let mut zero = std::fs::File::open("/dev/zero").unwrap();
             let mut buf = [0u8; 333];
             wait_for_attach();
@@ -2525,10 +2525,7 @@ mod tests {
             assert!(kernel.iter().any(|f| f.contains("sys_read")), "{kernel:?}");
         }
         for user in stacks("@u") {
-            assert!(
-                user[0].starts_with("creeprs_uprobe_target+0x0 ("),
-                "{user:?}"
-            );
+            assert!(user[0].starts_with("scry_uprobe_target+0x0 ("), "{user:?}");
             assert!(user[0].ends_with(&format!("({exe})")), "{user:?}");
         }
     }
@@ -2539,11 +2536,10 @@ mod tests {
     #[test]
     #[ignore]
     fn exiting_process_helper() {
-        if std::env::var_os("CREEPRS_EXITING_CHILD").is_none() {
+        if std::env::var_os("SCRY_EXITING_CHILD").is_none() {
             return;
         }
-        let target: extern "C" fn(u64, *const u8) -> u64 =
-            std::hint::black_box(creeprs_uprobe_target);
+        let target: extern "C" fn(u64, *const u8) -> u64 = std::hint::black_box(scry_uprobe_target);
         target(7, c"child".as_ptr().cast());
         thread::sleep(PROCESS_SCAN_INTERVAL + Duration::from_millis(500));
     }
@@ -2558,7 +2554,7 @@ mod tests {
         let path = exe.to_str().unwrap();
         let compiled = compile_with(
             &format!(
-                "uprobe:{path}:creeprs_uprobe_target /args.arg0 == 7/ {{ @[ustack] = count(); }}"
+                "uprobe:{path}:scry_uprobe_target /args.arg0 == 7/ {{ @[ustack] = count(); }}"
             ),
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
@@ -2571,7 +2567,7 @@ mod tests {
                     "--exact",
                     "runtime::tests::exiting_process_helper",
                 ])
-                .env("CREEPRS_EXITING_CHILD", "1")
+                .env("SCRY_EXITING_CHILD", "1")
                 .stdout(std::process::Stdio::null())
                 .status()
                 .unwrap();
@@ -2587,18 +2583,18 @@ mod tests {
             panic!("{messages:?}")
         };
         assert!(
-            frames[0].starts_with("creeprs_uprobe_target+0x0 ("),
+            frames[0].starts_with("scry_uprobe_target+0x0 ("),
             "{frames:?}"
         );
     }
 
-    // A USDT probe `creeprs:test` in this test binary, written the way
+    // A USDT probe `scry:test` in this test binary, written the way
     // `sys/sdt.h` writes one: a nop where the probe goes, and a note giving
     // its address and arguments. The third argument is in memory, through a
     // pointer in a register.
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn creeprs_usdt_site(a: u64, b: i32, c: &i64) {
+    fn scry_usdt_site(a: u64, b: i32, c: &i64) {
         // SAFETY: a nop, and data in a note section that isn't loaded.
         unsafe {
             std::arch::asm!(
@@ -2611,7 +2607,7 @@ mod tests {
                 "993: .8byte 990b",
                 ".8byte 0",
                 ".8byte 0",
-                ".asciz \"creeprs\"",
+                ".asciz \"scry\"",
                 ".asciz \"test\"",
                 ".asciz \"8@{a} -4@{b:e} -8@({c})\"",
                 "994: .balign 4",
@@ -2628,7 +2624,7 @@ mod tests {
     // `w1` and `[x2]`.
     #[cfg(target_arch = "aarch64")]
     #[inline(never)]
-    fn creeprs_usdt_site(a: u64, b: i32, c: &i64) {
+    fn scry_usdt_site(a: u64, b: i32, c: &i64) {
         // SAFETY: a nop, and data in a note section that isn't loaded.
         unsafe {
             std::arch::asm!(
@@ -2641,7 +2637,7 @@ mod tests {
                 "993: .8byte 990b",
                 ".8byte 0",
                 ".8byte 0",
-                ".asciz \"creeprs\"",
+                ".asciz \"scry\"",
                 ".asciz \"test\"",
                 ".asciz \"8@{a} -4@{b:w} -8@[{c}]\"",
                 "994: .balign 4",
@@ -2664,7 +2660,7 @@ mod tests {
         let exe = exe.to_str().unwrap();
         let compiled = compile_with(
             &format!(
-                "usdt:{exe}:creeprs:test /pid == {pid}/ {{ @[args.arg0, args.arg1, args.arg2] = count(); }}"
+                "usdt:{exe}:scry:test /pid == {pid}/ {{ @[args.arg0, args.arg1, args.arg2] = count(); }}"
             ),
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
@@ -2673,7 +2669,7 @@ mod tests {
             wait_for_attach();
             let value = std::hint::black_box(-1234i64);
             for _ in 0..10 {
-                creeprs_usdt_site(std::hint::black_box(5), std::hint::black_box(-3), &value);
+                scry_usdt_site(std::hint::black_box(5), std::hint::black_box(-3), &value);
             }
         });
         let mut messages = Vec::new();
@@ -2694,12 +2690,12 @@ mod tests {
         );
     }
 
-    // A USDT probe `creeprs:guarded` behind a semaphore, as `sys/sdt.h`
+    // A USDT probe `scry:guarded` behind a semaphore, as `sys/sdt.h`
     // writes one: a u16 in `.probes`, named in the note, which the program
     // checks before reaching the probe.
     #[unsafe(link_section = ".probes")]
     #[used]
-    static CREEPRS_SEMAPHORE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    static SCRY_SEMAPHORE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
     // How sys/sdt.h writes a register in a note: `%rdi` on x86_64, `x0` on
     // aarch64. Rust's x86 asm uses Intel syntax, which leaves out the `%`.
@@ -2717,7 +2713,7 @@ mod tests {
     }
 
     #[inline(never)]
-    fn creeprs_guarded_site(a: u64) {
+    fn scry_guarded_site(a: u64) {
         // SAFETY: a nop, and data in a note section that isn't loaded.
         unsafe {
             std::arch::asm!(
@@ -2730,13 +2726,13 @@ mod tests {
                 "993: .8byte 990b",
                 ".8byte 0",
                 ".8byte {semaphore}",
-                ".asciz \"creeprs\"",
+                ".asciz \"scry\"",
                 ".asciz \"guarded\"",
                 concat!(".asciz \"8@", usdt_register!(), "{a}\""),
                 "994: .balign 4",
                 ".popsection",
                 a = in(reg) a,
-                semaphore = sym CREEPRS_SEMAPHORE,
+                semaphore = sym SCRY_SEMAPHORE,
                 options(nostack, readonly, preserves_flags),
             );
         }
@@ -2753,19 +2749,19 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap();
         let compiled = compile_with(
-            &format!("usdt:{exe}:creeprs:guarded /pid == {pid}/ {{ @[args.arg0] = count(); }}"),
+            &format!("usdt:{exe}:scry:guarded /pid == {pid}/ {{ @[args.arg0] = count(); }}"),
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
         );
-        assert_eq!(CREEPRS_SEMAPHORE.load(Ordering::Relaxed), 0);
+        assert_eq!(SCRY_SEMAPHORE.load(Ordering::Relaxed), 0);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let fired = std::sync::Arc::new(AtomicU32::new(0));
         let worker = thread::spawn({
             let (stop, fired) = (stop.clone(), fired.clone());
             move || {
                 while !stop.load(Ordering::Relaxed) {
-                    if CREEPRS_SEMAPHORE.load(Ordering::Relaxed) > 0 {
-                        creeprs_guarded_site(std::hint::black_box(7));
+                    if SCRY_SEMAPHORE.load(Ordering::Relaxed) > 0 {
+                        scry_guarded_site(std::hint::black_box(7));
                         fired.fetch_add(1, Ordering::Relaxed);
                     }
                     thread::sleep(Duration::from_millis(1));
@@ -2780,7 +2776,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
         assert_eq!(
-            CREEPRS_SEMAPHORE.load(Ordering::Relaxed),
+            SCRY_SEMAPHORE.load(Ordering::Relaxed),
             0,
             "lowered on detach"
         );
@@ -2807,7 +2803,7 @@ mod tests {
     // What the uprobe test traces, in this test binary.
     #[inline(never)]
     #[unsafe(no_mangle)]
-    extern "C" fn creeprs_uprobe_target(n: u64, name: *const u8) -> u64 {
+    extern "C" fn scry_uprobe_target(n: u64, name: *const u8) -> u64 {
         std::hint::black_box(name);
         std::hint::black_box(n) * 2
     }
@@ -2822,15 +2818,15 @@ mod tests {
         let exe = exe.to_str().unwrap();
         let compiled = compile_with(
             &format!(
-                "uprobe:{exe}:creeprs_uprobe_target /pid == {pid}/ {{ @calls[args.arg0, str(args.arg1)] = count(); }}
-                 uretprobe:{exe}:creeprs_uprobe_* /pid == {pid}/ {{ @returns[retval] = count(); }}"
+                "uprobe:{exe}:scry_uprobe_target /pid == {pid}/ {{ @calls[args.arg0, str(args.arg1)] = count(); }}
+                 uretprobe:{exe}:scry_uprobe_* /pid == {pid}/ {{ @returns[retval] = count(); }}"
             ),
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
         );
         let worker = thread::spawn(|| {
             let target: extern "C" fn(u64, *const u8) -> u64 =
-                std::hint::black_box(creeprs_uprobe_target);
+                std::hint::black_box(scry_uprobe_target);
             wait_for_attach();
             for _ in 0..30 {
                 assert_eq!(target(21, c"hello uprobe".as_ptr().cast()), 42);
@@ -2872,7 +2868,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap();
         let script = format!(
-            "uprobe:{exe}:creeprs_uprobe_target {{ @buf[buf(args.arg1, 8)] = count(); }}
+            "uprobe:{exe}:scry_uprobe_target {{ @buf[buf(args.arg1, 8)] = count(); }}
              tracepoint:sock:inet_sock_set_state /args.newstate == 2/ {{
                  @v4[ntop(args.daddr)] = count(); @v6[ntop(args.daddr_v6)] = count();
              }}
@@ -2886,7 +2882,7 @@ mod tests {
         let worker = thread::spawn(|| {
             wait_for_attach();
             let target: extern "C" fn(u64, *const u8) -> u64 =
-                std::hint::black_box(creeprs_uprobe_target);
+                std::hint::black_box(scry_uprobe_target);
             target(1, b"ab\0cd\x01\xff!".as_ptr());
             // Port 1: nothing listens there, so each attempt is refused.
             for address in ["127.0.0.1:1", "[::1]:1"] {
@@ -2979,7 +2975,7 @@ mod tests {
     fn reads_kernel_struct_members() {
         use std::os::unix::fs::{FileExt, MetadataExt};
         let pid = std::process::id();
-        let name = format!("creeprs-struct-test-{pid}");
+        let name = format!("scry-struct-test-{pid}");
         let path = std::env::temp_dir().join(&name);
         std::fs::write(&path, b"hello").unwrap();
         let ino = std::fs::metadata(&path).unwrap().ino();

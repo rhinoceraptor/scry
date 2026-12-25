@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn holds_the_command_until_released() {
-        let dir = std::env::temp_dir().join(format!("creeprs-held-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scry-held-{}", std::process::id()));
         let _ = std::fs::remove_file(&dir);
         let mut held = HeldCommand::spawn(&format!("echo ran > {}", dir.display())).unwrap();
         std::thread::sleep(Duration::from_millis(100));

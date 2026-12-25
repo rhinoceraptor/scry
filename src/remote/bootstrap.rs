@@ -1,7 +1,7 @@
 //! Starting the agent on a host from this binary, streamed over SSH.
 //!
 //! The remote command reads exactly the binary's size from stdin and execs
-//! it as `creeprs agent`, whose stdin is then the rest of the stream. The
+//! it as `scry agent`, whose stdin is then the rest of the stream. The
 //! local side sends nothing more until the agent's hello, so nothing can be
 //! read by mistake.
 //!
@@ -27,25 +27,25 @@ def copy(src, dst, left):
         if not chunk:
             if left is None:
                 return
-            sys.exit("creeprs bootstrap: the binary was cut short")
+            sys.exit("scry bootstrap: the binary was cut short")
         view = memoryview(chunk)
         while view:
             view = view[os.write(dst, view):]
         if left is not None:
             left -= len(chunk)
 try:
-    fd = os.memfd_create("creeprs", flags)
+    fd = os.memfd_create("scry", flags)
 except OSError as err:
     fd, reason = None, str(err)
 if fd is not None:
     copy(0, fd, size)
     try:
-        os.execve(fd, ["creeprs", "agent"], os.environ)
+        os.execve(fd, ["scry", "agent"], os.environ)
     except OSError as err:
         reason = str(err)
 if fallback == "-":
-    sys.exit("creeprs bootstrap: running from memory failed (" + reason + "), and no temporary directory allows running files")
-path = tempfile.mkdtemp(prefix="creeprs.", dir=fallback) + "/creeprs"
+    sys.exit("scry bootstrap: running from memory failed (" + reason + "), and no temporary directory allows running files")
+path = tempfile.mkdtemp(prefix="scry.", dir=fallback) + "/scry"
 out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
 if fd is None:
     copy(0, out, size)
@@ -55,21 +55,21 @@ else:
     os.close(fd)
 os.close(out)
 sys.stderr.write("notice: running from memory failed (" + reason + "), so the agent runs from a file in " + fallback + ", deleted once it starts" + chr(10))
-os.execv(path, ["creeprs", "agent", "--remove", path])
+os.execv(path, ["scry", "agent", "--remove", path])
 "#;
 
 /// Runs from a file. Arguments: size, parent directory.
 const SH: &str = r#"
 set -e
-d=$(mktemp -d "$2/creeprs.XXXXXX")
-head -c "$1" > "$d/creeprs"
-if [ "$(wc -c < "$d/creeprs")" -ne "$1" ]; then
+d=$(mktemp -d "$2/scry.XXXXXX")
+head -c "$1" > "$d/scry"
+if [ "$(wc -c < "$d/scry")" -ne "$1" ]; then
   rm -rf "$d"
-  echo "creeprs bootstrap: the binary was cut short" >&2
+  echo "scry bootstrap: the binary was cut short" >&2
   exit 1
 fi
-chmod 700 "$d/creeprs"
-exec "$d/creeprs" agent --remove "$d/creeprs"
+chmod 700 "$d/scry"
+exec "$d/scry" agent --remove "$d/scry"
 "#;
 
 /// The remote command that starts an agent from `size` bytes on stdin.
@@ -101,7 +101,7 @@ pub fn this_binary() -> Result<Vec<u8>> {
     let binary = std::fs::read("/proc/self/exe").context("reading this binary failed")?;
     if has_interpreter(&binary) {
         bail!(
-            "this build of creeprs is dynamically linked, so it can't run on another host; use the static build (nix build .#static)"
+            "this build of scry is dynamically linked, so it can't run on another host; use the static build (nix build .#static)"
         );
     }
     Ok(binary)

@@ -1,6 +1,6 @@
-# The creeprs language
+# The scry language
 
-A creeprs script is a list of probe blocks. Each block names where to attach,
+A scry script is a list of probe blocks. Each block names where to attach,
 an optional predicate, and statements to run each time the probe fires:
 
 ```
@@ -10,7 +10,7 @@ tracepoint:syscalls:sys_enter_openat /pid != 1/ {
 ```
 
 The language is close to bpftrace's, but it is not compatible with it, and
-it covers less so far. This page describes what works today. `creeprs check`
+it covers less so far. This page describes what works today. `scry check`
 compiles a script without running it, and points at anything that isn't
 supported yet.
 
@@ -21,7 +21,7 @@ starting with `#!` is ignored, so scripts can be made executable.
 
 | Probe | Fires |
 |---|---|
-| `tracepoint:CATEGORY:NAME` | When the kernel passes that tracepoint. `creeprs probes` lists them |
+| `tracepoint:CATEGORY:NAME` | When the kernel passes that tracepoint. `scry probes` lists them |
 | `kprobe:FUNCTION` | When a kernel function is called |
 | `kretprobe:FUNCTION` | When a kernel function returns |
 | `fentry:FUNCTION`, `fexit:FUNCTION` | The same, through a BPF trampoline: cheaper, and `fexit` sees the arguments as well as the return value |
@@ -52,7 +52,7 @@ A block can mix kinds of probes, as in `kprobe:vfs_read,
 tracepoint:syscalls:sys_enter_read`. Its predicate and actions are checked
 against each probe, so `args.fd` works only if every probe has an `fd`.
 
-`BEGIN`, `END` and `interval` blocks run in creeprs itself rather than in
+`BEGIN`, `END` and `interval` blocks run in scry itself rather than in
 the kernel, so they can't read anything about a traced event: no `pid`,
 `comm` or `args` there.
 
@@ -190,17 +190,17 @@ aren't traced. `-c` works on this machine only, not with `--host`.
 them, which differs from the IDs inside a container. `ppid` and `curtask`
 need the kernel's BTF.
 
-`BEGIN`, `END` and `interval` blocks run in creeprs itself, not for a
+`BEGIN`, `END` and `interval` blocks run in scry itself, not for a
 traced task, so of the builtins they have only `probe`, `nsecs` and
 `elapsed`.
 
 ### Tracepoint arguments
 
-`args.NAME` reads a tracepoint's field. `creeprs probes -v 'CATEGORY:NAME'`
+`args.NAME` reads a tracepoint's field. `scry probes -v 'CATEGORY:NAME'`
 lists the fields and their types. Integer fields keep their size and
 signedness. `char` arrays, such as `args.comm`, are strings, and so are
 dynamic strings (`__data_loc char[]`), such as `sched_process_exec`'s
-`args.filename`: creeprs reads up to 64 bytes of them. Other arrays are
+`args.filename`: scry reads up to 64 bytes of them. Other arrays are
 indexed with a constant, as in `raw_syscalls:sys_enter`'s `args.args[1]`,
 or copied whole with `buf()`. A `char` array can be indexed too, giving the
 byte.
@@ -211,10 +211,10 @@ the same type in all of them.
 Some kernels lose `syscalls:sys_enter_*` events. Ubuntu's 7.0 kernels from
 7.0.0-38, and 7.1.6 and later, run probes on the entry of system calls whose
 events read user memory, such as `openat`, `write` and `execve`, on one CPU
-only. Before attaching such a probe, creeprs tests the kernel, by attaching
+only. Before attaching such a probe, scry tests the kernel, by attaching
 one to `sys_enter_openat` for a moment and calling `openat` on each CPU. If
 it misses calls, the run warns, before it starts and again after the
-results (`syscall-entry-cpus` in JSON). `creeprs doctor` runs the same test.
+results (`syscall-entry-cpus` in JSON). `scry doctor` runs the same test.
 On those kernels, `raw_syscalls:sys_enter` with a check of `args.id`,
 kprobes, and `sys_exit_*` tracepoints still see every call.
 
@@ -222,7 +222,7 @@ kprobes, and `sys_exit_*` tracepoints still see every call.
 
 Kernel function probes read their types from the kernel's BTF
 (`/sys/kernel/btf/vmlinux`), so `args` and `retval` are typed as the
-kernel declares them. `creeprs probes -v 'fexit:vfs_read'` lists them.
+kernel declares them. `scry probes -v 'fexit:vfs_read'` lists them.
 
 | Probe | `args.NAME` | `retval` |
 |---|---|---|
@@ -236,13 +236,13 @@ are reused by the time the function returns; `fexit` can.
 
 `fentry` and `fexit` need Linux 6.0 or later on aarch64. Each function they
 trace gets its own program, so a wildcard loads one program per match.
-`creeprs doctor` says whether they are available.
+`scry doctor` says whether they are available.
 
 Functions in kernel modules work with `kprobe` and `kretprobe`, named as
 any other function: `kprobe:nf_conntrack_in`. Their types come from the
 module's own BTF (`/sys/kernel/btf/MODULE`), which includes the module's
 structs, so a cast such as `(struct virtio_blk *)` works too. Wildcards and
-`creeprs probes` include the functions of modules with BTF. A module
+`scry probes` include the functions of modules with BTF. A module
 without BTF (a kernel built without `CONFIG_DEBUG_INFO_BTF_MODULES`) can
 still be traced by function name, without `args` or `retval`. `fentry` and
 `fexit` don't support module functions yet. A pair keeps a pointer to one
@@ -267,7 +267,7 @@ fentry:vfs_open {
   for now, and checked against an array's length.
 - Each pointer is read with `bpf_probe_read_kernel`, so a NULL pointer along
   the way gives 0 rather than an error.
-- Member offsets come from the traced host's own BTF, since creeprs compiles
+- Member offsets come from the traced host's own BTF, since scry compiles
   on that host.
 - Bitfields read as integers of their own width, signed if their type is.
 
@@ -291,34 +291,34 @@ refused in probes whose pointers are to user memory: `uprobe`, `uretprobe`,
 absolute path, a program found in `PATH` (`bash`), or a library found in
 the usual library directories (`libc`). Functions come from the file's
 symbol tables, so a stripped program offers only the functions it exports;
-`creeprs probes 'uprobe:bash:*'` lists them.
+`scry probes 'uprobe:bash:*'` lists them.
 
 An absolute path can have wildcards too, each matching within one part of
 the path: `uprobe:/opt/app/lib/lib*.so:*publish*` attaches to the matching
 functions in every matching library. Only ELF files count, so a `libc.so`
 that is a linker script is passed over, and a library and a symlink to it
 are one file. A pattern may match up to 256 files. `usdt` probes take such
-paths as well, and so does `creeprs probes`.
+paths as well, and so does `scry probes`.
 
-User programs have no types for creeprs to read, so their arguments are
+User programs have no types for scry to read, so their arguments are
 the registers that carry them: `args.arg0` to `args.arg5` (`arg7` on
 aarch64), as unsigned 64-bit values. `retval` is a signed 64-bit value, so a
 function that returns a 32-bit `int` needs a cast: `(int32)retval`. `str(args.arg0)` and
 `str(retval)` read user memory.
 
 `usdt` probes are declared in a program's `.note.stapsdt` notes, as
-`sys/sdt.h` writes them; `creeprs probes 'usdt:/path/to/program'` lists
+`sys/sdt.h` writes them; `scry probes 'usdt:/path/to/program'` lists
 them. Their arguments, `args.arg0` and on, have the size and signedness the
 note gives, and are read from the registers or memory it names. A probe
 written into several places in the file attaches at each.
 
 Some probes are guarded by a semaphore: a counter in the program that its
 code checks before preparing the probe's arguments, so a probe nobody
-traces costs nothing. For these, creeprs asks the kernel to raise the
+traces costs nothing. For these, scry asks the kernel to raise the
 semaphore while the probe is attached, as other tracers do. The kernel
 raises it in every process using the file, including ones started during
-the run, and lowers it when the probe detaches, also if creeprs is killed.
-That is the only way creeprs changes a traced process, and `check` and
+the run, and lowers it when the probe detaches, also if scry is killed.
+That is the only way scry changes a traced process, and `check` and
 `run` warn when it applies (`usdt-semaphore`).
 
 ### Stacks
@@ -337,7 +337,7 @@ stack that doesn't fit, or that the kernel couldn't walk, is printed as
 lost, with the reason. Frames are named on the traced host when the map is
 read: kernel frames from `/proc/kallsyms`, and user frames from the
 process's memory map and the symbols of its files, with Rust and C++ names
-demangled. While the run goes on, creeprs reads the memory map of each
+demangled. While the run goes on, scry reads the memory map of each
 process with a user stack about once a second, so a process that exits
 before the end still gets names. One that lives less than that shows
 addresses. User stacks are walked through frame pointers, so code built
@@ -370,7 +370,7 @@ tracepoint:sched:sched_process_exec /strncmp(comm, "python", 6) == 0/ { ... }
 
 ### Values shown as text
 
-Some values are integers in the kernel that creeprs shows as text: it turns
+Some values are integers in the kernel that scry shows as text: it turns
 them into text on the traced host, using that host's user names, clock and
 time zone. They can be map keys or `printf` `%s` arguments, but nothing
 else: no arithmetic, comparisons or variables.
@@ -438,8 +438,8 @@ Arguments after the script's file, or all of them after `-e SCRIPT`, are
 `$1`, `$2` and on:
 
 ```
-creeprs run -e 'tracepoint:syscalls:sys_enter_openat /pid == $1/ { @[str(args.filename)] = count(); }' 1234
-creeprs run opens-by.trace nginx
+scry run -e 'tracepoint:syscalls:sys_enter_openat /pid == $1/ { @[str(args.filename)] = count(); }' 1234
+scry run opens-by.scry nginx
 ```
 
 `$1` is the argument as an integer (decimal, or hex after `0x`, with an
@@ -447,7 +447,7 @@ optional `-`), and `str($1)` is the argument as a string. `$#` is the number
 of arguments. A script that uses an argument that wasn't given is refused
 rather than reading it as 0 or empty. Arguments are part of the plan that
 `check` hashes, so `--approved` refuses a run with different arguments.
-With a script piped on stdin, give `-` as the file: `creeprs run - 1234`.
+With a script piped on stdin, give `-` as the file: `scry run - 1234`.
 
 ## Scratch variables
 
@@ -532,7 +532,7 @@ kretprobe:vfs_read /self->start/ {
 
 Delete a thread variable once it has been used: a thread that never comes
 back leaves its value in the map, and a full map refuses new ones, which
-creeprs counts and reports.
+scry counts and reports.
 
 ### Looking in maps
 
@@ -630,7 +630,7 @@ probe: the kernel doesn't order two programs on one probe.
 
 With wildcards on both sides, add `func` to the key, so each function's
 start is matched with its own return rather than whichever returns first
-on that thread. creeprs warns when it is missing:
+on that thread. scry warns when it is missing:
 
 ```
 pair vfs[tid, func] = kprobe:vfs_* -> kretprobe:vfs_*
@@ -676,12 +676,12 @@ After the list it prints what the pair couldn't match so far, if
 anything. `check` lists each pair with its key, probes, kept values and
 handlers.
 
-Nothing is lost silently. When the run stops, creeprs prints, for each
+Nothing is lost silently. When the run stops, scry prints, for each
 pair, the starts still open, the ends with no start, the starts that came
 again before their end, and the starts the full map couldn't keep:
 
 - An end with no start is counted. Expect some when a run begins: calls
-  already in progress end without a start creeprs saw. Two ends for one
+  already in progress end without a start scry saw. Two ends for one
   start, on different CPUs, time it once, and the other counts as
   unmatched.
 - A key that starts again before it ends replaces the earlier start, and
@@ -710,12 +710,12 @@ again before their end, and the starts the full map couldn't keep:
 | `exit()` | Stops the run, as Ctrl-C would |
 
 `printf` events are sent from the kernel through a ring buffer and formatted
-by creeprs. If the buffer fills, events are lost and the count is printed. A
+by scry. If the buffer fills, events are lost and the count is printed. A
 run stops after `--max-events` (10,000) events, and each `print()` counts as
 one.
 
 In a kernel probe, `print()`, `printa()`, `clear()`, `zero()`, `trunc()` and `normalize()` are sent through the same ring
-buffer, and creeprs does them when it reads it, about every 100ms. So a
+buffer, and scry does them when it reads it, about every 100ms. So a
 `print()` can show updates made just after it, and a `clear()` empties what
 the map holds by then. Each print reads the whole map, so printing from a
 busy probe is slow: prefer an `interval` block.
@@ -735,8 +735,8 @@ Every run is bounded. The limits are shown by `check`, and can be raised:
 A script with no kernel probes, no intervals and no time limit stops right
 after `BEGIN`.
 
-## What creeprs never does
+## What scry never does
 
-creeprs only observes. It has no way to change what the system does: no
+scry only observes. It has no way to change what the system does: no
 `system()`, no sending signals, no changing return values or memory. It
 never pins BPF objects, so everything it loads goes away when it exits.

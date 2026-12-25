@@ -23,7 +23,7 @@ fi
 python3 -c "import os, sys; os.memfd_create; sys.exit(sys.version_info < (3, 8))" 2>/dev/null && echo python=yes
 [ -r /proc/sys/vm/memfd_noexec ] && echo "memfd_noexec=$(cat /proc/sys/vm/memfd_noexec)"
 for d in "${TMPDIR:-/tmp}" /tmp /var/tmp /dev/shm; do
-  t=$(mktemp -d "$d/creeprs-check.XXXXXX" 2>/dev/null) || continue
+  t=$(mktemp -d "$d/scry-check.XXXXXX" 2>/dev/null) || continue
   echo "#!/bin/sh" > "$t/x" && chmod 700 "$t/x" && "$t/x" 2>/dev/null && ok=yes || ok=
   rm -rf "$t"
   if [ -n "$ok" ]; then echo "execdir=$d"; break; fi

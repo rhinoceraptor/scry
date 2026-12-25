@@ -195,24 +195,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "creeprs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aya",
- "aya-obj",
- "clap",
- "cpp_demangle",
- "libc",
- "object",
- "postcard",
- "rustc-demangle",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "crypto-common"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -377,6 +359,24 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "scrytrace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aya",
+ "aya-obj",
+ "clap",
+ "cpp_demangle",
+ "libc",
+ "object",
+ "postcard",
+ "rustc-demangle",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "serde"

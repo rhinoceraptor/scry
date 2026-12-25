@@ -331,13 +331,13 @@ mod tests {
 
     #[inline(never)]
     #[unsafe(no_mangle)]
-    pub extern "C" fn creeprs_symbols_test_function(x: u64) -> u64 {
+    pub extern "C" fn scry_symbols_test_function(x: u64) -> u64 {
         std::hint::black_box(x) + 1
     }
 
     #[test]
     fn finds_files_matching_wildcards() {
-        let dir = std::env::temp_dir().join(format!("creeprs-find-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scry-find-{}", std::process::id()));
         let lib = dir.join("lib");
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::create_dir_all(dir.join("other")).unwrap();
@@ -380,11 +380,11 @@ mod tests {
 
     #[test]
     fn reads_our_own_functions() {
-        assert_eq!(creeprs_symbols_test_function(1), 2);
+        assert_eq!(scry_symbols_test_function(1), 2);
         let exe = std::env::current_exe().unwrap();
         let table = SymbolTable::read(&exe).unwrap();
         let function = table
-            .function("creeprs_symbols_test_function")
+            .function("scry_symbols_test_function")
             .expect("not found");
         assert!(function.size > 0);
         let offset = table.file_offset(function.address).unwrap();
@@ -394,7 +394,7 @@ mod tests {
             table
                 .function_at(function.address + 1)
                 .map(|f| f.name.as_str()),
-            Some("creeprs_symbols_test_function")
+            Some("scry_symbols_test_function")
         );
         let addresses: Vec<u64> = table.functions().iter().map(|f| f.address).collect();
         assert!(addresses.is_sorted());
@@ -407,8 +407,8 @@ mod tests {
             "std::rt::lang_start"
         );
         assert_eq!(
-            demangle("_RNvNtCs1234_7creeprs7runtime3run"),
-            "creeprs::runtime::run"
+            demangle("_RNvNtCs1234_4scry7runtime3run"),
+            "scry::runtime::run"
         );
         assert_eq!(demangle("_ZN3foo3barEi"), "foo::bar(int)");
         assert_eq!(demangle("readline"), "readline");
@@ -420,8 +420,8 @@ mod tests {
         let sh = find_binary("sh").unwrap();
         assert!(sh.is_absolute());
         assert!(find_binary("./sh").is_err());
-        assert!(find_binary("creeprs-no-such-program").is_err());
-        assert!(find_binary("/creeprs/no/such").is_err());
+        assert!(find_binary("scry-no-such-program").is_err());
+        assert!(find_binary("/scry/no/such").is_err());
     }
 
     #[test]

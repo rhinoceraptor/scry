@@ -208,7 +208,7 @@ impl Checker<'_> {
                     probe.span,
                     format!("no tracepoint on this host matches `{spec}`"),
                 )
-                .with_note("`creeprs probes` lists them"));
+                .with_note("`scry probes` lists them"));
             }
             for (category, name) in matches {
                 let lookup = self.target.tracepoint(&category, &name);
@@ -348,7 +348,7 @@ impl Checker<'_> {
                 format!("kernel function `{function}` doesn't exist on this host"),
             )
             .with_note(
-                "its BTF lists every function that can be traced; `creeprs probes` searches them",
+                "its BTF lists every function that can be traced; `scry probes` searches them",
             ));
         }
         self.kernel_function(function, ret, probe.span, attach)
@@ -461,7 +461,7 @@ impl Checker<'_> {
                 ),
             };
             return Err(Diagnostic::new(Code::ProbeNotFound, probe.span, message)
-            .with_note("its symbol table may have been stripped; `creeprs probes 'uprobe:PATH:*'` lists what it has"));
+            .with_note("its symbol table may have been stripped; `scry probes 'uprobe:PATH:*'` lists what it has"));
         }
         for (path, table, function) in matches {
             let Some(offset) = table.file_offset(function.address) else {
@@ -544,7 +544,7 @@ impl Checker<'_> {
             };
             return Err(
                 Diagnostic::new(Code::ProbeNotFound, probe.span, message).with_note(format!(
-                    "`creeprs probes 'usdt:{binary}'` lists the probes it has"
+                    "`scry probes 'usdt:{binary}'` lists the probes it has"
                 )),
             );
         }

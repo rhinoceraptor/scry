@@ -163,7 +163,7 @@ fn run(
             return Err(Failure::new(
                 "plan-changed",
                 format!(
-                    "this run doesn't match the approved plan {}: the script, limits, probes or host changed since it was checked; run `creeprs check` with the same arguments to see the plan now",
+                    "this run doesn't match the approved plan {}: the script, limits, probes or host changed since it was checked; run `scry check` with the same arguments to see the plan now",
                     approved.trim()
                 ),
             ));
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn leaves_out_the_ssh_session_but_not_the_listener() {
         let table = lookup(&[
-            (50, "creeprs", 40),
+            (50, "scry", 40),
             (40, "sudo", 30),
             (30, "sshd-session", 20),
             (20, "sshd-session", 10),
@@ -397,13 +397,9 @@ mod tests {
 
     #[test]
     fn leaves_out_only_itself_without_ssh() {
-        let table = lookup(&[
-            (50, "creeprs", 40),
-            (40, "zsh", 30),
-            (30, "tmux: server", 1),
-        ]);
+        let table = lookup(&[(50, "scry", 40), (40, "zsh", 30), (30, "tmux: server", 1)]);
         assert_eq!(pids(ancestry(50, &table)), [50]);
-        assert_eq!(pids(ancestry(50, &lookup(&[(50, "creeprs", 1)]))), [50]);
+        assert_eq!(pids(ancestry(50, &lookup(&[(50, "scry", 1)]))), [50]);
     }
 
     #[test]

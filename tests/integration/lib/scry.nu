@@ -1,4 +1,4 @@
-# Running creeprs for a test: on the VM itself, the way the feature tests
+# Running scry for a test: on the VM itself, the way the feature tests
 # do, or from this machine over SSH, the way a user would.
 #
 # Every test gets a context record:
@@ -6,19 +6,19 @@
 #   bin        the local binary, for runs over SSH
 #   vm_bin     where the VM's binary is, for runs on the VM
 #   same_arch  whether the local binary can run on the VM, which runs over
-#              SSH need: creeprs sends itself to the host
+#              SSH need: scry sends itself to the host
 #   work       a scratch directory for this run of the suite
 
 use vm.nu
 
 const HERE = path self .
 
-# Runs creeprs on the VM as root: `creeprs on $ctx check -e '...'`.
+# Runs scry on the VM as root: `scry on $ctx check -e '...'`.
 export def --wrapped on [ctx: record, ...args: string]: nothing -> record {
     vm cmd $ctx.vm sudo $ctx.vm_bin ...$args
 }
 
-# Runs creeprs from this machine against the VM over SSH. `subcommand` is
+# Runs scry from this machine against the VM over SSH. `subcommand` is
 # `run`, `check`, `doctor` or `probes`; the SSH options go right after it,
 # since what follows a script is its arguments.
 export def --wrapped remote [ctx: record, subcommand: string, ...args: string]: nothing -> record {
@@ -87,7 +87,7 @@ export def entry [run: record, map: string, key: list<any>]: nothing -> any {
 # Starts a local command in the background. Gives a job for `signal`,
 # `finish` and `child`.
 export def start [...command: string]: nothing -> record {
-    let dir = mktemp --directory --tmpdir creeprs-job.XXXXXX
+    let dir = mktemp --directory --tmpdir scry-job.XXXXXX
     ^sh ($HERE | path join background.sh) $dir ...$command
     {dir: $dir, pid: (open --raw ($dir | path join pid) | str trim | into int)}
 }

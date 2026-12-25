@@ -1,7 +1,7 @@
 //! The plan hash that ties a `run --approved HASH` to an earlier `check`.
 //!
 //! The hash covers what a run would do: the script, the limits, whether
-//! creeprs's own processes are traced, the probes the script expands to, and
+//! scry's own processes are traced, the probes the script expands to, and
 //! the host it runs on. Any change to these gives a different hash, so a run
 //! refuses to start if something changed by accident since the check.
 //!
@@ -39,7 +39,7 @@ impl PlanIdentity<'_> {
         let mut hasher = Fields(Sha256::new());
         // Bump the version whenever what goes in changes, so an old hash
         // never matches a plan it didn't cover.
-        hasher.field(b"creeprs plan v3");
+        hasher.field(b"scry plan v3");
         hasher.field(self.script.as_bytes());
         hasher.field(&(self.params.len() as u64).to_le_bytes());
         for param in self.params {

@@ -22,7 +22,7 @@ use crate::protocol::{Limits, StopReason};
 /// The JSON schema of each line.
 const SCHEMA: u32 = 1;
 
-/// Where the log goes: `$XDG_STATE_HOME/creeprs/runs.jsonl`, or under
+/// Where the log goes: `$XDG_STATE_HOME/scry/runs.jsonl`, or under
 /// `~/.local/state` without it. `None` if neither is set.
 pub fn default_path() -> Option<PathBuf> {
     let state = match std::env::var_os("XDG_STATE_HOME") {
@@ -32,7 +32,7 @@ pub fn default_path() -> Option<PathBuf> {
             Path::new(&home).join(".local/state")
         }
     };
-    Some(state.join("creeprs/runs.jsonl"))
+    Some(state.join("scry/runs.jsonl"))
 }
 
 /// What a run was asked to do.
@@ -225,8 +225,7 @@ mod tests {
     }
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("creeprs-runlog-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("scry-runlog-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }
@@ -255,7 +254,7 @@ mod tests {
     #[test]
     fn logs_the_start_and_end_of_each_run() {
         let dir = scratch_dir("log");
-        let path = dir.join("state/creeprs/runs.jsonl");
+        let path = dir.join("state/scry/runs.jsonl");
         let log = RunLog::start(&path, &start()).unwrap();
         log.finish(&Outcome::Finished(StopReason::Signal {
             name: "SIGINT".to_string(),

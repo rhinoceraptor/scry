@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn skips_comments_and_a_shebang() {
         assert_eq!(
-            lex("#!/usr/bin/env creeprs\na // one\n/* two\n */ b").unwrap(),
+            lex("#!/usr/bin/env scry\na // one\n/* two\n */ b").unwrap(),
             [ident("a"), ident("b")]
         );
         let err = lex_err("a /* never closed");

@@ -32,7 +32,7 @@ provision:
       apt-get install -y -q "linux-image-$kernel" "linux-modules-$kernel"
     fi
     default="GRUB_DEFAULT=\"Advanced options for Ubuntu>Ubuntu, with Linux $kernel\""
-    if [ "$(cat /etc/default/grub.d/99-creeprs-kernel.cfg 2>/dev/null)" != "$default" ]; then
-      echo "$default" > /etc/default/grub.d/99-creeprs-kernel.cfg
+    if [ "$(cat /etc/default/grub.d/99-scry-kernel.cfg 2>/dev/null)" != "$default" ]; then
+      echo "$default" > /etc/default/grub.d/99-scry-kernel.cfg
       update-grub
     fi

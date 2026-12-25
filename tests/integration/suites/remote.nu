@@ -1,17 +1,17 @@
-# Remote mode: creeprs on this machine against the VM over SSH, the way a
+# Remote mode: scry on this machine against the VM over SSH, the way a
 # user would run it. Covers delivery and its fallbacks, privileges, the run
 # log, and every way a run can end: Ctrl-C, kill -9, a lost or quiet
 # connection, a killed agent. The runner checks after each test that the VM
 # is left clean.
 
-use ../lib/creeprs.nu [remote ssh-args parse start signal child finish output wait-for]
+use ../lib/scry.nu [remote ssh-args parse start signal child finish output wait-for]
 use ../lib/vm.nu
 use ../lib/expect.nu
 
 const HERE = path self .
 const SCRIPT = 'tracepoint:sched:sched_switch { @[comm] = count(); }'
 
-# creeprs sends itself to the host, so it must be able to run there.
+# scry sends itself to the host, so it must be able to run there.
 def same-arch [ctx: record] {
     if not $ctx.same_arch {
         expect skip $"this machine is (^uname -m | str trim) and the VM ($ctx.vm.arch): runs over SSH need one architecture"
@@ -42,10 +42,10 @@ export def tests []: nothing -> list<record> {
         {name: "runs from memory", run: { |ctx|
             same-arch $ctx
             let job = start-run $ctx --duration "4s" -e $SCRIPT
-            let exe = vm out $ctx.vm 'sudo readlink /proc/$(pgrep -o -x creeprs)/exe' | str trim
+            let exe = vm out $ctx.vm 'sudo readlink /proc/$(pgrep -o -x scry)/exe' | str trim
             let result = finish $job
             expect ok $result
-            expect matches $exe '^/memfd:creeprs' "the agent's executable"
+            expect matches $exe '^/memfd:scry' "the agent's executable"
             says $result "Stopped after 4.0s"
             without $result "runs from a file"
         }}
@@ -71,7 +71,7 @@ export def tests []: nothing -> list<record> {
         {name: "seccomp blocks memfd_create", run: { |ctx|
             same-arch $ctx
             let ssh = $"($HERE | path join .. blocking-ssh.nu)"
-            let result = with-env {CREEPRS_TEST_BLOCK: memfd_create} {
+            let result = with-env {SCRY_TEST_BLOCK: memfd_create} {
                 ^$ctx.bin run --ssh-command $"nu ($ssh) -F ($ctx.vm.ssh_config)" --host $ctx.vm.host --duration "1s" -e $SCRIPT | complete
             }
             expect ok $result
@@ -81,7 +81,7 @@ export def tests []: nothing -> list<record> {
         {name: "seccomp blocks execveat", run: { |ctx|
             same-arch $ctx
             let ssh = $"($HERE | path join .. blocking-ssh.nu)"
-            let result = with-env {CREEPRS_TEST_BLOCK: execveat} {
+            let result = with-env {SCRY_TEST_BLOCK: execveat} {
                 ^$ctx.bin run --ssh-command $"nu ($ssh) -F ($ctx.vm.ssh_config)" --host $ctx.vm.host --duration "1s" -e $SCRIPT | complete
             }
             expect ok $result
@@ -109,8 +109,8 @@ export def tests []: nothing -> list<record> {
             # Root logs in with the Lima key for the moment.
             vm out $ctx.vm "sudo install -d -m 700 /root/.ssh" | ignore
             if (vm sh $ctx.vm "sudo test -e /root/.ssh/authorized_keys").exit_code == 0 {
-                vm out $ctx.vm "sudo cp -p /root/.ssh/authorized_keys /root/.ssh/authorized_keys.creeprs-test" | ignore
-                vm will-undo $ctx.vm "mv /root/.ssh/authorized_keys.creeprs-test /root/.ssh/authorized_keys"
+                vm out $ctx.vm "sudo cp -p /root/.ssh/authorized_keys /root/.ssh/authorized_keys.scry-test" | ignore
+                vm will-undo $ctx.vm "mv /root/.ssh/authorized_keys.scry-test /root/.ssh/authorized_keys"
             } else {
                 vm will-undo $ctx.vm "rm -f /root/.ssh/authorized_keys"
             }
@@ -161,7 +161,7 @@ export def tests []: nothing -> list<record> {
 
         {name: "the run log", run: { |ctx|
             same-arch $ctx
-            let log = $env.XDG_STATE_HOME | path join creeprs runs.jsonl
+            let log = $env.XDG_STATE_HOME | path join scry runs.jsonl
             rm --force $log
             let result = remote $ctx run --duration "1s" -e $SCRIPT
             expect ok $result
@@ -233,7 +233,7 @@ export def tests []: nothing -> list<record> {
         {name: "agent killed", run: { |ctx|
             same-arch $ctx
             let job = start-run $ctx -e $SCRIPT
-            vm out $ctx.vm "sudo pkill -9 -x creeprs" | ignore
+            vm out $ctx.vm "sudo pkill -9 -x scry" | ignore
             let result = finish $job
             expect failed $result
             says $result "the agent exited before it finished"

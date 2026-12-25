@@ -1,4 +1,4 @@
-//! `creeprs doctor`: whether this host can be traced, and what might get in
+//! `scry doctor`: whether this host can be traced, and what might get in
 //! the way. The `bpf` check creates two tiny maps and closes them at once,
 //! and the `syscall-entry` check attaches a probe on `sys_enter_openat` for
 //! a moment, filtered to a thread of our own.

@@ -40,34 +40,34 @@ static-tests-aarch64:
 # matches this machine, else -aarch64.
 _suffix vm:
     #!/bin/sh
-    arch=$(limactl list --format '{{{{.Arch}}' creeprs-{{vm}})
+    arch=$(limactl list --format '{{{{.Arch}}' scry-{{vm}})
     if [ "$arch" != "$(uname -m)" ]; then echo "-$arch"; fi
 
 # Create a test VM from lima/<vm>.yaml (doesn't boot it)
 # Creates and starts a VM. Its first boot installs the pinned kernel (see
 # lima/), so it boots again to run on it.
 vm-create vm=default_vm:
-    limactl create --tty=false --name=creeprs-{{vm}} lima/{{vm}}.yaml
-    limactl start --tty=false creeprs-{{vm}}
-    limactl stop creeprs-{{vm}}
-    limactl start --tty=false creeprs-{{vm}}
-    limactl shell creeprs-{{vm}} uname -r
+    limactl create --tty=false --name=scry-{{vm}} lima/{{vm}}.yaml
+    limactl start --tty=false scry-{{vm}}
+    limactl stop scry-{{vm}}
+    limactl start --tty=false scry-{{vm}}
+    limactl shell scry-{{vm}} uname -r
 
 vm-start vm=default_vm:
-    limactl start --tty=false creeprs-{{vm}}
+    limactl start --tty=false scry-{{vm}}
 
 vm-stop vm=default_vm:
-    limactl stop creeprs-{{vm}}
+    limactl stop scry-{{vm}}
 
 vm-delete vm=default_vm:
-    limactl delete --force creeprs-{{vm}}
+    limactl delete --force scry-{{vm}}
 
 vm-shell vm=default_vm:
-    limactl shell --workdir /tmp creeprs-{{vm}}
+    limactl shell --workdir /tmp scry-{{vm}}
 
 # Show the VM's kernel, architecture and whether it has BTF
 vm-info vm=default_vm:
-    limactl shell --workdir /tmp creeprs-{{vm}} sh -c 'uname -mr; ls -l /sys/kernel/btf/vmlinux'
+    limactl shell --workdir /tmp scry-{{vm}} sh -c 'uname -mr; ls -l /sys/kernel/btf/vmlinux'
 
 default_script := "tracepoint:raw_syscalls:sys_enter /pid != 0/ { @[comm] = count(); }"
 
@@ -76,17 +76,17 @@ default_script := "tracepoint:raw_syscalls:sys_enter /pid != 0/ { @[comm] = coun
 # The old copy is removed first: it is read-only, like everything in the nix
 # store, and scp (used when the VM has no rsync) can't overwrite it.
 vm-run vm=default_vm duration="5s" script=default_script *flags="": static
-    limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs
-    limactl copy result/bin/creeprs creeprs-{{vm}}:/tmp/creeprs
-    limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs run --duration {{duration}} {{flags}} -e {{quote(script)}}
+    limactl shell --workdir /tmp scry-{{vm}} rm -f /tmp/scry
+    limactl copy result/bin/scry scry-{{vm}}:/tmp/scry
+    limactl shell --workdir /tmp scry-{{vm}} sudo /tmp/scry run --duration {{duration}} {{flags}} -e {{quote(script)}}
 
 # Run a script from examples/ in the VM as root, for example:
 # just vm-example ubuntu-26 opens 10s
 vm-example vm=default_vm name="syscalls-by-process" duration="10s" *flags="": static
-    limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs /tmp/creeprs-example.trace
-    limactl copy result/bin/creeprs creeprs-{{vm}}:/tmp/creeprs
-    limactl copy examples/{{name}}.trace creeprs-{{vm}}:/tmp/creeprs-example.trace
-    limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs run --duration {{duration}} {{flags}} /tmp/creeprs-example.trace
+    limactl shell --workdir /tmp scry-{{vm}} rm -f /tmp/scry /tmp/scry-example.scry
+    limactl copy result/bin/scry scry-{{vm}}:/tmp/scry
+    limactl copy examples/{{name}}.scry scry-{{vm}}:/tmp/scry-example.scry
+    limactl shell --workdir /tmp scry-{{vm}} sudo /tmp/scry run --duration {{duration}} {{flags}} /tmp/scry-example.scry
 
 # Build the static test binary for the VM's architecture, copy it into the VM
 # and run the #[ignore] root tests
@@ -95,9 +95,9 @@ vm-test vm=default_vm *filters="":
     set -e
     suffix=$(just _suffix {{vm}})
     nix build .#static-tests$suffix -o result-tests$suffix
-    limactl shell --workdir /tmp creeprs-{{vm}} rm -f /tmp/creeprs-tests
-    limactl copy result-tests$suffix/bin/creeprs-tests creeprs-{{vm}}:/tmp/creeprs-tests
-    limactl shell --workdir /tmp creeprs-{{vm}} sudo /tmp/creeprs-tests --ignored --test-threads=1 {{filters}}
+    limactl shell --workdir /tmp scry-{{vm}} rm -f /tmp/scry-tests
+    limactl copy result-tests$suffix/bin/scry-tests scry-{{vm}}:/tmp/scry-tests
+    limactl shell --workdir /tmp scry-{{vm}} sudo /tmp/scry-tests --ignored --test-threads=1 {{filters}}
 
 # Integration tests against the VM (tests/integration): the language and
 # probes run on the VM, and remote mode from here over SSH. For example

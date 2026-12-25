@@ -48,14 +48,14 @@ export def matches [text: string, pattern: string, what: string = "the output"] 
 }
 
 # A run that exited 0.
-export def ok [result: record, what: string = "creeprs"] {
+export def ok [result: record, what: string = "scry"] {
     if $result.exit_code != 0 {
         fail $"($what) failed \(exit ($result.exit_code)\):\n($result.stdout)($result.stderr | indent)"
     }
 }
 
 # A run that failed.
-export def failed [result: record, what: string = "creeprs"] {
+export def failed [result: record, what: string = "scry"] {
     if $result.exit_code == 0 {
         fail $"($what) should have failed, but exited 0:\n($result.stdout)($result.stderr | indent)"
     }

@@ -1,7 +1,7 @@
 # Integration tests
 
-These run creeprs against the Lima test VMs in `lima/`, as root inside the
-VM, never on this machine. Each test also checks that creeprs left nothing
+These run scry against the Lima test VMs in `lima/`, as root inside the
+VM, never on this machine. Each test also checks that scry left nothing
 behind on the VM: no process, no loaded program, no temp copy, nothing
 pinned.
 
@@ -19,8 +19,8 @@ nix build of the static binaries.
 The VM must exist and be running (`just vm-create NAME`, `just vm-start
 NAME`). For a VM of another architecture, such as `ubuntu-26-arm64`, the
 runner cross-builds the binary it copies in. The remote suite runs this
-machine's binary over SSH, and creeprs sends itself to the host, so most of
-it is skipped there; instead it checks that creeprs refuses a host of
+machine's binary over SSH, and scry sends itself to the host, so most of
+it is skipped there; instead it checks that scry refuses a host of
 another architecture. The arm64 VM is emulated and slow: write and debug
 tests against an x86_64 VM first.
 
@@ -37,7 +37,7 @@ tests against an x86_64 VM first.
 
 A suite is a module in `suites/` whose `tests` command gives a list of
 `{name, run}` records, where `run` is a closure taking the context (see
-`lib/creeprs.nu`). A test fails by raising an error, which is what the
+`lib/scry.nu`). A test fails by raising an error, which is what the
 assertions in `lib/expect.nu` do, and is skipped by `expect skip REASON`.
 
 Most tests trace a workload started with `-c`, so only it is traced and

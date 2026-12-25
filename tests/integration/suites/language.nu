@@ -1,7 +1,7 @@
 # The language, run on the VM. Workloads run with `-c`, so only they are
 # traced and the counts are exact.
 
-use ../lib/creeprs.nu [trace entries entry]
+use ../lib/scry.nu [trace entries entry]
 use ../lib/expect.nu
 
 # Reads 777 bytes N times from /dev/zero: an unusual size, easy to pick out.

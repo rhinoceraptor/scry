@@ -407,7 +407,7 @@ mod tests {
     use super::*;
 
     fn fake_tracefs(test: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("creeprs-{test}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("scry-{test}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("events/raw_syscalls/sys_enter");
         fs::create_dir_all(&dir).unwrap();

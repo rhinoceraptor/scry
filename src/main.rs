@@ -6,14 +6,14 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
 
-use creeprs::codegen::lower::DEFAULT_MAP_ENTRIES;
-use creeprs::input::{ScriptInput, read_script};
-use creeprs::output::{Format, Output, escape_text};
-use creeprs::protocol::{Action, Limits, Message, Reply, Request, StopReason};
-use creeprs::runlog::{self, Outcome, RunLog, RunStart};
-use creeprs::runtime::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_PROBES};
-use creeprs::syntax::span::Source;
-use creeprs::{remote, session};
+use scry::codegen::lower::DEFAULT_MAP_ENTRIES;
+use scry::input::{ScriptInput, read_script};
+use scry::output::{Format, Output, escape_text};
+use scry::protocol::{Action, Limits, Message, Reply, Request, StopReason};
+use scry::runlog::{self, Outcome, RunLog, RunStart};
+use scry::runtime::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_PROBES};
+use scry::syntax::span::Source;
+use scry::{remote, session};
 
 /// A bpftrace-like tracer for Linux, in one static binary.
 #[derive(Parser)]
@@ -29,7 +29,7 @@ enum Command {
     Run(RunArgs),
     /// Check a script and show what it would trace. Loads and attaches nothing
     Check(CommonArgs),
-    /// List the probes a host has, such as `creeprs probes 'syscalls:*open*'`
+    /// List the probes a host has, such as `scry probes 'syscalls:*open*'`
     Probes(ProbesArgs),
     /// Check whether a host can be traced: kernel, privileges, tracefs, BTF.
     /// Attaches one test probe for a moment, which traces only itself
@@ -52,7 +52,7 @@ struct CommonArgs {
     /// Print one JSON object per line instead of text
     #[arg(long)]
     json: bool,
-    /// Trace creeprs's own processes too: itself and, over SSH, the session
+    /// Trace scry's own processes too: itself and, over SSH, the session
     /// that started it. They are left out by default, so the run doesn't
     /// trace its own output
     #[arg(long)]
@@ -81,7 +81,7 @@ struct RunArgs {
     #[command(flatten)]
     common: CommonArgs,
     /// Refuse to run unless the plan still has this hash, from an earlier
-    /// `creeprs check` with the same arguments: the same script, limits,
+    /// `scry check` with the same arguments: the same script, limits,
     /// probes and host. This catches accidental changes; anyone can copy a
     /// hash, so it doesn't prove that a person approved
     #[arg(long, value_name = "HASH")]
@@ -133,7 +133,7 @@ struct RemoteArgs {
     #[arg(long)]
     temp_file: bool,
     /// Run the script through an agent started by this shell command, such
-    /// as `sudo creeprs agent`. For testing the agent protocol
+    /// as `sudo scry agent`. For testing the agent protocol
     #[arg(long, value_name = "COMMAND", hide = true,
           conflicts_with_all = ["host", "ssh_command"])]
     agent_command: Option<String>,
@@ -281,13 +281,13 @@ fn main() -> ExitCode {
 fn agent(remove: Option<&std::path::Path>) -> ExitCode {
     let started = remote::agent::start(remove);
     if let Err(err) = &started {
-        eprintln!("creeprs agent: {err:#}");
+        eprintln!("scry agent: {err:#}");
         return ExitCode::FAILURE;
     }
     match remote::agent::serve(io::stdin(), io::stdout()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("creeprs agent: {err:#}");
+            eprintln!("scry agent: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -568,7 +568,7 @@ fn parse_size(text: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
-    use creeprs::runtime::DEFAULT_MAX_MAP_MEMORY;
+    use scry::runtime::DEFAULT_MAX_MAP_MEMORY;
 
     use super::*;
 
@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn defaults_match_the_library() {
-        let cli = Cli::try_parse_from(["creeprs", "check", "-e", "x"]).unwrap();
+        let cli = Cli::try_parse_from(["scry", "check", "-e", "x"]).unwrap();
         let Command::Check(args) = cli.command else {
             unreachable!()
         };

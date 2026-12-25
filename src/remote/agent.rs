@@ -36,12 +36,12 @@ use crate::protocol::{
 use crate::runtime::signals::{StopSignals, Thread};
 use crate::session;
 
-/// Sets the agent up before it serves: names the process `creeprs`, so it is
+/// Sets the agent up before it serves: names the process `scry`, so it is
 /// recognizable however it was started (a memfd runs with a number for a
 /// name), and deletes `remove`, the temp file it was started from, if any.
 pub fn start(remove: Option<&Path>) -> Result<()> {
     // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
-    unsafe { libc::prctl(libc::PR_SET_NAME, c"creeprs".as_ptr()) };
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"scry".as_ptr()) };
     let Some(path) = remove else {
         return Ok(());
     };
@@ -278,7 +278,7 @@ fn monitor(link: &Link, timeout: Duration, grace: Duration, give_up: impl FnOnce
         }
         notice(
             format!(
-                "creeprs agent: nothing heard from the local side for {}s, so stopping\n",
+                "scry agent: nothing heard from the local side for {}s, so stopping\n",
                 timeout.as_secs()
             )
             .as_bytes(),

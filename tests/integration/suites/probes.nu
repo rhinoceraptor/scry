@@ -2,7 +2,7 @@
 # functions (kprobe, kretprobe, fentry, fexit), user functions, profiling,
 # stacks and pairs. Also checks every example script against the VM.
 
-use ../lib/creeprs.nu [trace entries on parse]
+use ../lib/scry.nu [trace entries on parse]
 use ../lib/expect.nu
 use ../lib/vm.nu
 
@@ -76,7 +76,7 @@ export def tests []: nothing -> list<record> {
             # Disk writes that skip the page cache reach the virtio_blk
             # module at once. Its requests may come from another process,
             # so the whole VM is traced while dd runs.
-            let file = "/var/tmp/creeprs-module-test"
+            let file = "/var/tmp/scry-module-test"
             let traced = { |script|
                 let code = $"\(sleep 1; dd if=/dev/zero of=($file) bs=4k count=20 oflag=direct status=none; sync; rm -f ($file); sync\) & sudo ($ctx.vm_bin) run --json --duration 3s -e (vm quote $script); wait"
                 vm sh $ctx.vm $code | parse
@@ -270,7 +270,7 @@ except OSError:
         }}
 
         {name: "every example checks", run: { |ctx|
-            let failures = ls ($EXAMPLES | path join "*.trace" | into glob) | get name | each { |file|
+            let failures = ls ($EXAMPLES | path join "*.scry" | into glob) | get name | each { |file|
                 let result = on $ctx check --json -e (open --raw $file)
                 if $result.exit_code != 0 {
                     $"($file | path basename):\n($result.stdout)($result.stderr)"
