@@ -6,6 +6,8 @@ An experimental bpftrace- and DTrace-like tracer for Linux.
 scry compiles a short awk-like script to eBPF. It can run on the local machine as you
 would with DTrace or bpftrace, or over SSH on a remote machine.
 
+Its design constraints are safety but don't use it in production.
+
 ## Commands
 
 ### `scry run`
@@ -115,6 +117,16 @@ nothing was loaded or attached
 Lists the host's tracepoints and kernel functions, such as `scry probes 'syscalls:*open*' -v` or `scry probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, `'uprobe:/opt/app/lib/lib*.so:*publish*'` those of every matching library, and `'usdt:/path/to/program'` its USDT probes. A wildcard in the kind searches every kind it matches: `'k*probe:vfs_read'` lists kprobes and kretprobes 
 
 ```bash
+sudo scry probes "k*probe:zpl_open*"
+kprobe:zpl_open
+kretprobe:zpl_open
+
+sudo scry probes "k*probe:zpl_open*" -v
+kprobe:zpl_open
+    args.ip: pointer (struct inode *)
+    args.filp: pointer (struct file *)
+kretprobe:zpl_open
+    retval: int (int)
 ```
 
 ### `scry doctor`
@@ -147,20 +159,14 @@ Ready to trace.
 
 ## Safety
 
-- Observe only, scry can't change what the system does - no signals,
-  no changed return values, no writes to memory, no running commands. The
-  one exception is for a USDT probe guarded by a semaphore, the kernel raises
-  the semaphore while the probe is attached.
-- Always bounded, every run has a cap on probes, map memory and printed
-  events, shown by `check` and raised only on request. Probes that fire
-  very often, such as `raw_syscalls:sys_enter`, show a warning when nothing
-  filters them.
-- Leaves nothing behind. Nothing is installed or pinned. Probes detach
-  when scry exits, is killed, or loses its connection.
-- Trace output is untrusted, control characters in traced strings are
-  escaped, so they can't reach your terminal.
-- Recorded, each run is logged on your machine: time, user, host, script,
-  limits and outcome, but no trace output.
+- Observe only, scry can't change what the system does
+  - no signals, no changed return values, no writes to memory, no running commands.
+  - The one exception is for a USDT probe guarded by a semaphore, the kernel raises
+    the semaphore while the probe is attached.
+- Always bounded, every run has a cap on probes, map memory and printed events
+- Leaves nothing behind, scry remote executes via a memfd like a rootkit
+- Trace output is untrusted, control characters in traced strings are escaped
+- Recordings, each run is logged on your machine: time, user, host, script, limits and outcome, but no trace output.
 
 ## Documentation
 
