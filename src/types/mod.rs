@@ -2953,7 +2953,29 @@ impl Checker<'_> {
                 ));
             }
         };
-        let i = self.constant_index(index)?;
+        let i = match self.index(index)? {
+            places::Index::Constant(i) => i,
+            // Read through the context's address, since the verifier
+            // refuses a load from the context at an offset it can't see.
+            places::Index::Runtime(index) => {
+                let context = TypedExpr {
+                    kind: TypedExprKind::Context,
+                    ty: Type::U64,
+                    span,
+                };
+                let base = places::offset_by(context, found.offset);
+                let ptr = places::element_address(base, index, elem, Some(len));
+                return Ok((
+                    TypedExprKind::Load {
+                        ptr: Box::new(ptr),
+                        offset: 0,
+                        size: elem,
+                        user: false,
+                    },
+                    Type::Int { signed },
+                ));
+            }
+        };
         if i >= u64::from(len) {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,

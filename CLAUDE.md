@@ -106,7 +106,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 
 ### Probes
 
-- **Tracepoints:** `args` from tracefs `format` files. Integer arrays are `FieldKind::Array`, indexed (`ExprKind::Index`, constant only) or copied by `buf()`; BTF arrays and pointers index into a `KernelPlace`. Syscall tracepoints hold raw 8-byte registers, so width and signedness come from the C type. `char[N]` fields carry stale bytes after the NUL, so codegen masks them. `__data_loc` strings are the ctx pointer plus the masked low 16 bits, read with `bpf_probe_read_kernel_str`.
+- **Tracepoints:** `args` from tracefs `format` files. Integer arrays are `FieldKind::Array`, indexed (`ExprKind::Index`) or copied by `buf()`; BTF arrays and pointers index into a `KernelPlace`. A constant index is checked against the length and becomes an offset. Any other is `places::element_address`: base plus index times size, or 0 when the index isn't below an array's length, so the read gives 0. The verifier refuses an offset from the context it can't bound, and the check evaluates the index separately, so the index in the address is also masked to the length rounded up to a power of two. Tracepoint arrays are then read through `Context` with `Load`, since a direct ctx load needs a constant offset. Syscall tracepoints hold raw 8-byte registers, so width and signedness come from the C type. `char[N]` fields carry stale bytes after the NUL, so codegen masks them. `__data_loc` strings are the ctx pointer plus the masked low 16 bits, read with `bpf_probe_read_kernel_str`.
 - **Wildcards** (`*`, `?`) expand in the checker from `Target`. A field must be at the same offset with the same kind in every match. `probe` and `func` become string constants, splitting a block into one program per probe.
 - **kprobe/kretprobe:** arguments named from BTF, read from `pt_regs` (`arch`). Arguments on the stack are refused. Wildcards use BTF functions intersected with `available_filter_functions`.
 - **Module functions:** `available_filter_functions` says which module a function is in (`NAME [MODULE]`). The module's split BTF continues vmlinux's type IDs and strings, so a split `Btf` refers to its base (`&'static`, read once and leaked, like vmlinux's) rather than copying it. A block uses its module's BTF for every type; a block spanning two modules is checked a probe at a time, since their type IDs overlap. Pair captures of a module's own types become plain numbers. Without module BTF, the function attaches by name with no `args`. fentry/fexit on them is refused.
@@ -321,7 +321,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 ### Language
 - [ ] Loops with bounds known only at run time (verifier-checked bounded loops, 5.3+), and `break`.
 - [ ] Tuples: multi-value map values and `printf` of tuples, if aggregates alone prove limiting.
-- [ ] Indexes that aren't constants (a bounds check against the array's length, or a cap for pointers).
 
 ### Probes
 - [ ] fentry/fexit on kernel module functions (needs the module's BTF object fd at load, which aya doesn't pass).

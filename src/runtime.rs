@@ -3021,6 +3021,91 @@ mod tests {
         assert!(entry.value.magnitude() >= 50, "{entry:?}");
     }
 
+    // Needs root. Indexes worked out when the probe runs: a tracepoint's
+    // array, read through the context's address, a BTF array and a BTF
+    // pointer. An index past an array's end reads as 0.
+    #[test]
+    #[ignore]
+    fn indexes_with_values_known_at_run_time() {
+        use std::os::unix::fs::FileExt;
+        let pid = std::process::id();
+        let name = format!("scry-index-test-{pid}");
+        let path = std::env::temp_dir().join(&name);
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        let compiled = compile_with(
+            &format!(
+                "tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek}/ {{
+                    @tp[args.args[2], args.args[args.args[2]]] = count();
+                }}
+                kprobe:vfs_read /pid == {pid}/ {{
+                    $i = args.count;
+                    @k[$i, curtask->comm[$i], args.file->f_path.dentry->d_name.name[$i - 1]] = count();
+                }}",
+                lseek = libc::SYS_lseek,
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = {
+            let path = path.clone();
+            thread::Builder::new()
+                .name("scry-index".to_string())
+                .spawn(move || {
+                    let file = std::fs::File::open(&path).unwrap();
+                    let mut buf = [0u8; 40];
+                    wait_for_attach();
+                    for _ in 0..20 {
+                        // lseek(-1, 12345, whence) fails, but the tracepoint
+                        // sees the arguments: whence indexes them.
+                        for whence in [1u64, 2, 9, u64::MAX] {
+                            unsafe { libc::syscall(libc::SYS_lseek, -1i64, 12345u64, whence) };
+                        }
+                        file.read_exact_at(&mut buf[..3], 0).unwrap();
+                        file.read_exact_at(&mut buf[..40], 0).unwrap();
+                    }
+                })
+                .unwrap()
+        };
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let maps = snapshots(&messages);
+        let keys = |map: &str| -> Vec<Vec<Value>> {
+            let snapshot = maps.iter().find(|m| m.name == map).unwrap();
+            snapshot.entries.iter().map(|e| e.key.clone()).collect()
+        };
+        let tp = keys("@tp");
+        for (whence, value) in [(1, 12345), (2, 2), (9, 0), (u64::MAX, 0)] {
+            assert!(
+                tp.contains(&vec![Value::Uint(whence), Value::Uint(value)]),
+                "no entry for whence {whence} in {tp:?}"
+            );
+        }
+        let k = keys("@k");
+        // `char` is signed on some architectures and not others.
+        let byte = |value: &Value, want: u8| {
+            matches!(value, Value::Int(n) if *n == i64::from(want))
+                || matches!(value, Value::Uint(n) if *n == u64::from(want))
+        };
+        // comm[3] of "scry-index" is 'y', and the name's third byte 'r'.
+        // comm has 16 bytes, so comm[40] is past its end.
+        assert!(
+            k.iter().any(|key| key[0] == Value::Uint(3)
+                && byte(&key[1], b'y')
+                && key[2] == Value::Uint(u64::from(name.as_bytes()[2]))),
+            "{k:?}"
+        );
+        assert!(
+            k.iter()
+                .any(|key| key[0] == Value::Uint(40) && byte(&key[1], 0)),
+            "{k:?}"
+        );
+    }
+
     // Needs root. Run it in a VM with `just vm-test`.
     #[test]
     #[ignore]

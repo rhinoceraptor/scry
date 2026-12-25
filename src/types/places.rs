@@ -116,6 +116,73 @@ fn read_bits(
     (value.kind, Type::Int { signed })
 }
 
+// An index, known when checking or only when the probe runs.
+pub(super) enum Index {
+    Constant(u64),
+    Runtime(TypedExpr),
+}
+
+// The address of element `index`, of `size` bytes, in the array at `base`.
+// With the array's length, an index past its end, or negative, gives 0
+// instead, so reading the element gives 0 or an empty string. A pointer has
+// no length, and is indexed as C does.
+pub(super) fn element_address(
+    base: TypedExpr,
+    index: TypedExpr,
+    size: u32,
+    len: Option<u32>,
+) -> TypedExpr {
+    let span = index.span;
+    let int = |value: u64| TypedExpr {
+        kind: TypedExprKind::Int(value),
+        ty: Type::U64,
+        span,
+    };
+    let binary = |op, lhs: TypedExpr, rhs: TypedExpr| TypedExpr {
+        kind: TypedExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        ty: Type::U64,
+        span,
+    };
+    // Unsigned, so a negative index is past the end too.
+    let index = TypedExpr {
+        ty: Type::U64,
+        ..index
+    };
+    // The address is worked out from the index again, so the verifier can't
+    // tell it was checked: masked to the array's size, rounded up to a power
+    // of two, it can see it is small, which it needs for an offset from the
+    // context. The check decides what is read.
+    let masked = match len {
+        Some(len) => binary(
+            BinaryOp::BitAnd,
+            index.clone(),
+            int(u64::from(len).next_power_of_two() - 1),
+        ),
+        None => index.clone(),
+    };
+    let skip = match size {
+        1 => masked,
+        size => binary(BinaryOp::Mul, masked, int(size.into())),
+    };
+    let address = binary(BinaryOp::Add, base, skip);
+    let Some(len) = len else {
+        return address;
+    };
+    TypedExpr {
+        kind: TypedExprKind::Cond {
+            cond: Box::new(binary(BinaryOp::Lt, index, int(len.into()))),
+            then: Box::new(address),
+            otherwise: Box::new(int(0)),
+        },
+        ty: Type::U64,
+        span,
+    }
+}
+
 // `ptr + offset`, as an address.
 pub(super) fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
     if offset == 0 {
@@ -504,7 +571,8 @@ impl Checker<'_> {
         span: Span,
     ) -> Result<KernelPlace, Diagnostic> {
         use crate::btf::Kind;
-        let i = self.constant_index(index)?;
+        let index_span = index.span;
+        let index = self.index(index)?;
         let btf = self.btf(span)?;
         let ty = btf.resolve(place.ty);
         let (elem, len) = match btf.kind(ty) {
@@ -521,12 +589,12 @@ impl Checker<'_> {
                 ));
             }
         };
-        if let Some(len) = len
-            && i >= u64::from(len)
+        if let (Some(len), Index::Constant(i)) = (len, &index)
+            && *i >= u64::from(len)
         {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
-                index.span,
+                index_span,
                 format!(
                     "`{}` has {len} elements, so the index must be below {len}",
                     btf.describe(place.ty)
@@ -543,12 +611,6 @@ impl Checker<'_> {
                 ),
             )
         })?;
-        let skip = u32::try_from(i)
-            .ok()
-            .and_then(|i| i.checked_mul(size))
-            .ok_or_else(|| {
-                Diagnostic::new(Code::TypeMismatch, index.span, "this index is too large")
-            })?;
         let (ptr, offset) = match (len, place.place) {
             (None, place) => (KernelPlace { place, ty }.load(8, span), 0),
             (Some(_), Location::Memory { ptr, offset }) => (ptr, offset),
@@ -556,8 +618,26 @@ impl Checker<'_> {
                 unreachable!("arrays aren't passed in registers")
             }
         };
+        let i = match index {
+            Index::Constant(i) => i,
+            // Worked out when the probe runs: the element's address, which
+            // is 0 past an array's end, so reading it gives 0.
+            Index::Runtime(index) => {
+                let ptr = element_address(offset_by(ptr, offset), index, size, len);
+                return Ok(KernelPlace {
+                    place: Location::Memory { ptr, offset: 0 },
+                    ty: elem,
+                });
+            }
+        };
+        let skip = u32::try_from(i)
+            .ok()
+            .and_then(|i| i.checked_mul(size))
+            .ok_or_else(|| {
+                Diagnostic::new(Code::TypeMismatch, index_span, "this index is too large")
+            })?;
         let offset = offset.checked_add(skip).ok_or_else(|| {
-            Diagnostic::new(Code::TypeMismatch, index.span, "this index is too large")
+            Diagnostic::new(Code::TypeMismatch, index_span, "this index is too large")
         })?;
         Ok(KernelPlace {
             place: Location::Memory { ptr, offset },
@@ -565,15 +645,19 @@ impl Checker<'_> {
         })
     }
 
-    // An index, which must be a constant for now.
-    pub(super) fn constant_index(&mut self, index: &ast::Expr) -> Result<u64, Diagnostic> {
-        let typed = self.expr(index)?;
+    // An index: a constant, which must be from 0, or an integer worked out
+    // when the probe runs.
+    pub(super) fn index(&mut self, index: &ast::Expr) -> Result<Index, Diagnostic> {
+        let mut typed = self.int_expr(index, "an index")?;
+        if is_constant(&typed) {
+            typed.kind = TypedExprKind::Int(evaluate::evaluate(&typed, &[]));
+        }
         match typed.kind {
-            TypedExprKind::Int(i) if !(typed.ty.is_signed() && (i as i64) < 0) => Ok(i),
-            _ => Err(unsupported(
-                index.span,
-                "an index must be a constant number from 0, such as `[2]`",
-            )),
+            TypedExprKind::Int(i) if typed.ty.is_signed() && (i as i64) < 0 => Err(
+                Diagnostic::new(Code::TypeMismatch, index.span, "an index must be from 0"),
+            ),
+            TypedExprKind::Int(i) => Ok(Index::Constant(i)),
+            _ => Ok(Index::Runtime(typed)),
         }
     }
 

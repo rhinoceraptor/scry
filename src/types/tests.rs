@@ -3160,8 +3160,12 @@ fn indexes_arrays_and_pointers() {
             "is an array of 6",
         ),
         (
-            format!("{SYS_ENTER} {{ @[args.args[pid]] = count(); }}"),
-            "must be a constant",
+            format!("{SYS_ENTER} {{ @[args.args[-1]] = count(); }}"),
+            "must be from 0",
+        ),
+        (
+            format!("{SYS_ENTER} {{ @[args.args[comm]] = count(); }}"),
+            "an index",
         ),
         (
             format!("{SYS_ENTER} {{ @[args.id[0]] = count(); }}"),
@@ -3183,6 +3187,131 @@ fn indexes_arrays_and_pointers() {
         let err = check_err(&text);
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
+}
+
+#[test]
+fn indexes_with_values_known_at_run_time() {
+    use crate::syntax::ast::BinaryOp;
+    // A tracepoint's array is read through the context's address, with the
+    // index checked against its length: `args.args` is 6 `u64`s at 16.
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ $i = args.id; @[args.args[$i]] = count(); }}"
+    ));
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[1] else {
+        panic!()
+    };
+    let TypedExprKind::Load {
+        ptr,
+        offset: 0,
+        size: 8,
+        user: false,
+    } = &keys[0].kind
+    else {
+        panic!("{:?}", keys[0])
+    };
+    let TypedExprKind::Cond {
+        cond,
+        then,
+        otherwise,
+    } = &ptr.kind
+    else {
+        panic!("{ptr:?}")
+    };
+    let TypedExprKind::Binary {
+        op: BinaryOp::Lt,
+        rhs,
+        ..
+    } = &cond.kind
+    else {
+        panic!("{cond:?}")
+    };
+    assert_eq!(rhs.kind, TypedExprKind::Int(6));
+    assert_eq!(otherwise.kind, TypedExprKind::Int(0));
+    let TypedExprKind::Binary {
+        op: BinaryOp::Add,
+        lhs: base,
+        rhs: skip,
+    } = &then.kind
+    else {
+        panic!("{then:?}")
+    };
+    let TypedExprKind::Binary {
+        op: BinaryOp::Add,
+        lhs: context,
+        rhs: field,
+    } = &base.kind
+    else {
+        panic!("{base:?}")
+    };
+    assert_eq!(context.kind, TypedExprKind::Context);
+    assert_eq!(field.kind, TypedExprKind::Int(16));
+    // The index is masked to 8, the power of two above 6, then times 8.
+    let TypedExprKind::Binary {
+        op: BinaryOp::Mul,
+        lhs: masked,
+        rhs: size,
+    } = &skip.kind
+    else {
+        panic!("{skip:?}")
+    };
+    assert_eq!(size.kind, TypedExprKind::Int(8));
+    assert!(
+        matches!(&masked.kind, TypedExprKind::Binary { op: BinaryOp::BitAnd, rhs, .. } if rhs.kind == TypedExprKind::Int(7)),
+        "{masked:?}"
+    );
+
+    // A BTF array is checked against its length too, and its element's
+    // address is 0 past the end; a pointer is indexed without a check.
+    let script = check_ok(
+        "kprobe:vfs_read { $i = args.count; @[args.file->f_path.dentry->d_iname[$i], args.file->f_path.dentry->d_name.name[$i]] = count(); }",
+    );
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[1] else {
+        panic!()
+    };
+    let TypedExprKind::Load {
+        ptr,
+        offset: 0,
+        size: 1,
+        ..
+    } = &keys[0].kind
+    else {
+        panic!("{:?}", keys[0])
+    };
+    assert!(
+        matches!(&ptr.kind, TypedExprKind::Cond { cond, .. } if matches!(&cond.kind, TypedExprKind::Binary { op: BinaryOp::Lt, rhs, .. } if rhs.kind == TypedExprKind::Int(32))),
+        "{ptr:?}"
+    );
+    let TypedExprKind::Load {
+        ptr,
+        offset: 0,
+        size: 1,
+        ..
+    } = &keys[1].kind
+    else {
+        panic!("{:?}", keys[1])
+    };
+    let TypedExprKind::Binary {
+        op: BinaryOp::Add,
+        lhs,
+        rhs,
+    } = &ptr.kind
+    else {
+        panic!("{ptr:?}")
+    };
+    // The pointer d_name.name, and the index itself, since elements are
+    // bytes.
+    assert!(
+        matches!(
+            lhs.kind,
+            TypedExprKind::Load {
+                offset: 40,
+                size: 8,
+                ..
+            }
+        ),
+        "{lhs:?}"
+    );
+    assert!(matches!(rhs.kind, TypedExprKind::Var(0)), "{rhs:?}");
 }
 
 #[test]

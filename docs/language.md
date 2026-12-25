@@ -201,9 +201,11 @@ lists the fields and their types. Integer fields keep their size and
 signedness. `char` arrays, such as `args.comm`, are strings, and so are
 dynamic strings (`__data_loc char[]`), such as `sched_process_exec`'s
 `args.filename`: scry reads up to 64 bytes of them. Other arrays are
-indexed with a constant, as in `raw_syscalls:sys_enter`'s `args.args[1]`,
-or copied whole with `buf()`. A `char` array can be indexed too, giving the
-byte.
+indexed, as in `raw_syscalls:sys_enter`'s `args.args[1]`, or copied whole
+with `buf()`. A `char` array can be indexed too, giving the byte. A
+constant index is checked against the array's length; one worked out when
+the probe runs, such as `args.args[$i]`, reads as 0 when it is past the
+end.
 
 When a block has several tracepoints, a field must be at the same place with
 the same type in all of them.
@@ -263,8 +265,11 @@ fentry:vfs_open {
   addresses, which can be compared with 0 or passed to `str()`.
 - `char` arrays are strings.
 - `x[i]` reads element `i` of an array, or through a pointer as C does,
-  as in `args.file->f_path.dentry->d_name.name[0]`. The index is a constant
-  for now, and checked against an array's length.
+  as in `args.file->f_path.dentry->d_name.name[0]`. A constant index is
+  checked against an array's length. Any other integer works too, such as
+  `curtask->comm[$i]`: past an array's end it reads as 0, or as an empty
+  string for an array of strings. Through a pointer nothing is checked, as
+  in C, but a read that faults gives 0.
 - Each pointer is read with `bpf_probe_read_kernel`, so a NULL pointer along
   the way gives 0 rather than an error.
 - Member offsets come from the traced host's own BTF, since scry compiles
