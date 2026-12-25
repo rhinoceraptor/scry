@@ -178,6 +178,14 @@ except OSError:
             expect equal (keys $run "@ok") [[1]] "malloc returned memory"
         }}
 
+        {name: "uprobes on files matching a wildcard", run: { |ctx|
+            let run = trace $ctx 'uprobe:/usr/lib/*-linux-gnu/libc.so.?:malloc { @[probe] = count(); }' -c "ls /"
+            ok $run
+            let probes = keys $run "@" | each { |k| $k.0 }
+            expect equal ($probes | length) 1 $"one libc: ($probes)"
+            expect matches $probes.0 '^uprobe:/usr/lib/[a-z0-9_]+-linux-gnu/libc\.so\.6:malloc$' "the probe"
+        }}
+
         {name: "profile", run: { |ctx|
             let run = trace $ctx 'profile:hz:199 { @[comm] = count(); @cpus[cpu < 4096] = count(); }' -c $BUSY
             ok $run

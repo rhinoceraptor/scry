@@ -173,6 +173,10 @@ export def tests []: nothing -> list<record> {
             expect contains $fexit.stdout "retval"
             let user = on $ctx probes 'uprobe:libc:mallo*'
             expect contains $user.stdout "malloc"
+            let matching = on $ctx probes 'uprobe:/usr/lib/*-linux-gnu/libc.so*:mallo*'
+            expect ok $matching
+            expect contains $matching.stdout "-linux-gnu/libc.so.6:malloc"
+            expect lacks $matching.stdout "libc.so:" "the linker script libc.so"
         }}
 
         {name: "doctor finds the VM ready", run: { |ctx|

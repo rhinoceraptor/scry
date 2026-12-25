@@ -234,6 +234,30 @@ export def tests []: nothing -> list<record> {
             expect equal ($zero | get count) [1] "a user string kept in a thread variable"
         }}
 
+        {name: "probe groups and filters", run: { |ctx|
+            # Kernel functions and a syscall exit, rather than syscall
+            # entries, which some 7.0 kernels run on one CPU only.
+            let script = 'probes io = kprobe:vfs_read, kprobe:vfs_write
+            probes io_returns = kretprobe:vfs_read, kretprobe:vfs_write
+            filter sized = args.count == 777
+            filter from_dd = comm == "dd"
+            io /sized && from_dd/ { @calls[func] = count(); }
+
+            probes mixed = io, tracepoint:syscalls:sys_exit_read
+            mixed /from_dd/ { @kinds[probe] = count(); }
+
+            pair op[tid, func] = io /sized/ -> io_returns
+            filter whole = retval == 777
+            op:end /whole/ { @ops[func] = count(); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            let by_func = [{key: [vfs_read], count: 3} {key: [vfs_write], count: 3}]
+            expect equal (entries $run "@calls" | sort-by key) $by_func "a group with filters"
+            expect equal (entries $run "@ops" | sort-by key) $by_func "a pair of groups, filtered at the start and in the handler"
+            let kinds = entries $run "@kinds" | each { |e| $e.key.0 } | sort
+            expect equal $kinds [kprobe:vfs_read kprobe:vfs_write tracepoint:syscalls:sys_exit_read] "a group mixing kinds of probes"
+        }}
+
         {name: "thread variables", run: { |ctx|
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
             tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }'
