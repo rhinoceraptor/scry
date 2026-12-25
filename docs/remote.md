@@ -113,14 +113,14 @@ scry starts one more remote command and writes its own binary to it. That
 command runs under `sudo -n` (or `sudo -S`, as above) unless you logged in as root. The whole
 bootstrap runs under sudo, because sudo closes inherited file descriptors.
 
-**From memory**, when Python 3.8+ is there and `vm.memfd_noexec` isn't 2:
+From memory, when Python 3.8+ is there and `vm.memfd_noexec` isn't 2:
 
 1. Python reads exactly the binary's size from stdin into a memfd, an
    anonymous file in memory, named `scry`.
 2. It runs the memfd with `execve`. The process shows up as `scry agent`,
    and `/proc/PID/exe` reads `/memfd:scry (deleted)`.
 
-**From a temporary file**, when Python is missing, `vm.memfd_noexec` is 2,
+From a temporary file, when Python is missing, `vm.memfd_noexec` is 2,
 running from memory fails (for example, a security module refuses it), or
 you pass `--temp-file`:
 
@@ -185,12 +185,12 @@ temporary directory.
 
 scry doesn't hide. Expect these traces of a run on the host:
 
-- **sshd** logs the login, as for any SSH session.
-- **sudo** logs the command it ran: a `python3 -c` or `sh -c` command line
+- sshd logs the login, as for any SSH session.
+- sudo logs the command it ran: a `python3 -c` or `sh -c` command line
   holding the bootstrap script.
-- **The process list** shows `scry agent`, owned by root, for the length
+- The process list shows `scry agent`, owned by root, for the length
   of the run.
-- **Security tools** may flag a program run from memory, since malware uses
+- Security tools may flag a program run from memory, since malware uses
   the same technique. This is expected. Tell your security team about scry
   ahead of time, or use `--temp-file` on hosts where they'd rather see a file.
 

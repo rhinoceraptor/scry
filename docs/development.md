@@ -48,10 +48,10 @@ when a separate connection is needed. Scry uses `%C`.
 
 ## Testing
 
-- **Unit tests:** parser, type checker (with `FakeTarget` and fake BTF), instruction encoding, protocol, output.
-- **Snapshot tests:** script in, `llvm-objdump`-style disassembly out (`codegen/lower.rs`).
-- **Root tests:** `#[ignore]` tests in `runtime.rs` load programs into a real kernel. Run them with `just vm-test VM` on each VM.
-- **Integration tests:** `tests/integration` (nushell, `just itest VM`). The language, every probe kind and the commands run on the VM with `--json`, using workloads started by `-c`. Remote mode runs from the host over SSH (delivery fallbacks, root, disconnects, cleanup after `kill -9`). Every test checks nothing is left on the VM. See [the integration guide](../tests/integration/README.md). Write tests against an x86_64 VM first.
+- Unit tests: parser, type checker (with `FakeTarget` and fake BTF), instruction encoding, protocol, output.
+- Snapshot tests: script in, `llvm-objdump`-style disassembly out (`codegen/lower.rs`).
+- Root tests: `#[ignore]` tests in `runtime.rs` load programs into a real kernel. Run them with `just vm-test VM` on each VM.
+- Integration tests: `tests/integration` (nushell, `just itest VM`). The language, every probe kind and the commands run on the VM with `--json`, using workloads started by `-c`. Remote mode runs from the host over SSH (delivery fallbacks, root, disconnects, cleanup after `kill -9`). Every test checks nothing is left on the VM. See [the integration guide](../tests/integration/README.md). Write tests against an x86_64 VM first.
 
 A codegen change isn't finished until its output has passed the real verifier, on the x86_64 VM at least. If you can't run privileged tests, say so and provide the exact command to run. Never claim that untested codegen works.
 

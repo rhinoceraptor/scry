@@ -1,39 +1,139 @@
 scry
 ----
 
-A bpftrace- and DTrace-like tracer for Linux.
+An experimental bpftrace- and DTrace-like tracer for Linux.
 
 scry compiles a short awk-like script to eBPF. It can run on the local machine as you
 would with DTrace or bpftrace, or over SSH on a remote machine.
 
-It is meant for an engineer in the middle of an incident: point it at a host over SSH,
-ask a question, get an answer, and leave nothing behind.
+## Commands
 
-```sh
+### `scry run`
+Runs a script until Ctrl-C, `exit()`, `--duration` or another limit, then prints its maps 
+
+```bash
 # Which processes make the most system calls? (Ctrl-C to stop)
 sudo scry run -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
 
-# The same on another host, over SSH, for ten seconds
-scry run --host web1 --duration 10s \
-  -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
+# Trace latency for ZFS read, write, open, fsync on remote system
+sudo scry run --host user@192.168.1.2 -e '
+probeset zfs_call_enter = kprobe:zpl_iter_read,
+    kprobe:zpl_iter_write,
+    kprobe:zpl_open,
+    kprobe:zpl_fsync
 
-# Who opens /etc/passwd?
-scry run --host web1 -e 'tracepoint:syscalls:sys_enter_openat
-  /str(args.filename) == "/etc/passwd"/ { printf("%d %s\n", pid, comm); }'
+probeset zfs_call_exit = kretprobe:zpl_iter_read,
+    kretprobe:zpl_iter_write,
+    kretprobe:zpl_open,
+    kretprobe:zpl_fsync
+
+pair fs_call_latency[tid, func] = zfs_call_enter -> zfs_call_exit
+
+fs_call_latency:end {
+    @us[func] = hist(fs_call_latency.ns / 1000);
+}
+'
+notice: running on user@192.168.1.2
+[scry] sudo password for user@192.168.1.2:
+Not tracing scry's own processes: scry (888995), sudo (888867), sshd (888565), sshd (888467). Use --include-self to trace them.
+Attached 8 probes.
+^C
+Stopping the remote run...
+@us[zpl_fsync]:
+[2K, 4K)                1 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+
+@us[zpl_iter_write]:
+[8, 16)                 6 |@@@@@@@@@@@@@@@                         |
+[16, 32)               17 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[32, 64)                7 |@@@@@@@@@@@@@@@@@                       |
+[64, 128)               3 |@@@@@@@@                                |
+[128, 256)              1 |@@@                                     |
+
+@us[zpl_open]:
+[1]                    42 |@@                                      |
+[2, 4)               1506 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[4, 8)                 37 |@                                       |
+[8, 16)                 1 |@                                       |
+
+@us[zpl_iter_read]:
+[2, 4)                525 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[4, 8)                203 |@@@@@@@@@@@@@@@@                        |
+[8, 16)               261 |@@@@@@@@@@@@@@@@@@@@                    |
+[16, 32)              457 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@     |
+[32, 64)              107 |@@@@@@@@@                               |
+[64, 128)              31 |@@@                                     |
+[128, 256)             10 |@                                       |
+
+pair fs_call_latency: 124 ended without a start (calls already under way when tracing began end this way); 623 started again before ending, replacing the earlier start; 7 were still open when the run stopped
+Stopped after 6.6s (Ctrl-C).
 ```
 
-## Commands
+### `scry check`
+Compiles a script against the host's kernel and shows what a run would do: probes, maps, limits, memory and a plan hash 
 
-| Command | Does |
-|---|---|
-| `run` | Runs a script until Ctrl-C, `exit()`, `--duration` or another limit, then prints its maps |
-| `check` | Compiles a script against the host's kernel and shows what a run would do: probes, maps, limits, memory and a plan hash. Loads nothing |
-| `probes [PATTERN] [-v]` | Lists the host's tracepoints and kernel functions, such as `scry probes 'syscalls:*open*' -v` or `scry probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, `'uprobe:/opt/app/lib/lib*.so:*publish*'` those of every matching library, and `'usdt:/path/to/program'` its USDT probes |
-| `doctor` | Checks whether a host can be traced: kernel, privileges, tracefs, BTF, lockdown, and whether syscall entry probes run on every CPU |
+```bash
+sudo scry check -e '
+probeset zfs_call_enter = kprobe:zpl_iter_read,
+    kprobe:zpl_iter_write,
+    kprobe:zpl_open,
+    kprobe:zpl_fsync
 
-A script comes from `-e 'SCRIPT'`, a file, or stdin. Every command takes
-`--host HOST` to work on another machine over SSH, and `--json` for one JSON
-object per line.
+probeset zfs_call_exit = kretprobe:zpl_iter_read,
+    kretprobe:zpl_iter_write,
+    kretprobe:zpl_open,
+    kretprobe:zpl_fsync
+
+pair fs_call_latency[tid, func] = zfs_call_enter -> zfs_call_exit
+
+fs_call_latency:end {
+    @us[func] = hist(fs_call_latency.ns / 1000);
+}
+'
+[sudo] password for user:
+script "-e" is valid
+probes:
+  kprobe:zpl_iter_read
+  kprobe:zpl_iter_write
+  kprobe:zpl_open
+  kprobe:zpl_fsync
+  kretprobe:zpl_iter_read
+  kretprobe:zpl_iter_write
+  kretprobe:zpl_open
+  kretprobe:zpl_fsync
+maps:
+  @us[string[64]] = hist(int)
+pairs:
+  fs_call_latency[uint, string[64]] = kprobe:zpl_fsync and 3 more -> kretprobe:zpl_fsync and 3 more, 1 handler
+limits: no time limit, 100 probes, 10000 printf and print events, 4096 entries per map, 64 MiB of map memory
+estimated map memory: 2.1 MiB on 28 CPUs
+host: g16 (Linux 6.18.68, x86_64)
+plan hash: 889c0e3e72ba15af (run with --approved 889c0e3e72ba15af to refuse any change to this plan)
+nothing was loaded or attached
+```
+
+### `scry probes [PATTERN] [-v]`
+Lists the host's tracepoints and kernel functions, such as `scry probes 'syscalls:*open*' -v` or `scry probes 'fexit:vfs_read' -v`, with their arguments. `'uprobe:bash:*'` lists a program's functions, `'uprobe:/opt/app/lib/lib*.so:*publish*'` those of every matching library, and `'usdt:/path/to/program'` its USDT probes 
+
+```bash
+```
+
+### `scry doctor`
+Checks whether a host can be traced: kernel, privileges, tracefs, BTF, lockdown, and whether syscall entry probes run on every CPU 
+
+```bash
+sudo scry doctor
+ok       kernel        6.18.68
+ok       architecture  x86_64
+ok       privileges    running as root
+ok       tracefs       /sys/kernel/tracing/events
+ok       btf           /sys/kernel/btf/vmlinux
+ok       fentry        fentry and fexit probes are available
+ok       lockdown      none
+ok       memlock       not used for BPF memory since 5.11
+ok       bpf           created and closed a test map and ring buffer
+ok       syscall-entry a test probe on syscall entry tracepoints ran on all 28 CPUs
+Ready to trace.
+```
 
 ## Requirements
 
@@ -47,58 +147,31 @@ object per line.
 
 ## Safety
 
-- **Observe only.** scry can't change what the system does: no signals,
+- Observe only, scry can't change what the system does - no signals,
   no changed return values, no writes to memory, no running commands. The
-  one exception: for a USDT probe guarded by a semaphore, the kernel raises
-  the semaphore while the probe is attached, and scry warns when it does.
-- **Always bounded.** Every run has caps on probes, map memory and printed
+  one exception is for a USDT probe guarded by a semaphore, the kernel raises
+  the semaphore while the probe is attached.
+- Always bounded, every run has a cap on probes, map memory and printed
   events, shown by `check` and raised only on request. Probes that fire
-  very often, such as `raw_syscalls:sys_enter`, get a warning when nothing
+  very often, such as `raw_syscalls:sys_enter`, show a warning when nothing
   filters them.
-- **Leaves nothing behind.** Nothing is installed or pinned. Probes detach
+- Leaves nothing behind. Nothing is installed or pinned. Probes detach
   when scry exits, is killed, or loses its connection.
-- **Trace output is untrusted.** Control characters in traced strings are
+- Trace output is untrusted, control characters in traced strings are
   escaped, so they can't reach your terminal.
-- **Recorded.** Each run is logged on your machine: time, user, host, script,
+- Recorded, each run is logged on your machine: time, user, host, script,
   limits and outcome, but no trace output.
-
-Loading eBPF as root is still a production action. Get scry approved for
-use ahead of time, and follow your normal change process.
 
 ## Documentation
 
 - [The language](docs/language.md): probes, predicates, maps, pairs and actions
-- [Remote mode](docs/remote.md): exactly what happens on a host you trace
-  over SSH, and what it records
+- [Remote mode](docs/remote.md): what happens on a host you trace over SSH, and what it records
 - [Examples](examples/): scripts to start from
-
-## Editors
-
-`editors/vim` has syntax highlighting and filetype detection for Vim and
-Neovim, for `*.scry` files and scripts starting with `#!/usr/bin/env scry`.
-With vim-plug:
-
-```vim
-Plug 'rhinoceraptor/scry', { 'rtp': 'editors/vim' }
-```
-
-Or with Vim's own packages, from a checkout:
-
-```sh
-mkdir -p ~/.vim/pack/scry/start
-ln -s "$PWD/editors/vim" ~/.vim/pack/scry/start/scry
-```
-
-For Neovim, use `~/.local/share/nvim/site/pack/scry/start` instead.
-
-`editors/tree-sitter-scry` is a tree-sitter grammar with highlight and fold
-queries, for Neovim, Helix and other editors that use tree-sitter. Its
-[README](editors/tree-sitter-scry/README.md) says how to set it up.
 
 ## Building
 
-Development uses Nix. `nix develop` gives a shell with the tools, and
-`nix build .#static` builds the static release binary in `result/bin/scry`.
+`nix develop` gives you a shell with the tools, and `nix build .#static` builds
+the static release binary in `result/bin/scry`. There is also a `justfile` for you to use.
 `cargo test` runs without root. See the [development guide](docs/development.md)
 for test VMs, the [architecture guide](docs/architecture.md) for internals,
 and [TODO.md](TODO.md) for open work.

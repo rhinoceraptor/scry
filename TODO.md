@@ -21,6 +21,21 @@ scripts and arbitrary file reads are out of scope.
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.
 - [x] Prevent stale user stack names after exec, PID reuse or a change of mount namespace. [Stacks](src/runtime/stacks.rs) caches mappings by PID and symbol tables by path. Cover two processes with different binaries at the same path.
 
+## etc
+- [ ] Make this wildcard work: 
+```
+~/git/rust/scry main* ⇡
+nix-shell-env ❯ sudo ./result/bin/scry probes "kprobe:zpl_open*"
+kprobe:zpl_open
+
+~/git/rust/scry main* ⇡
+nix-shell-env ❯ sudo ./result/bin/scry probes "kretprobe:zpl_open*"
+kretprobe:zpl_open
+
+~/git/rust/scry main* ⇡
+nix-shell-env ❯ sudo ./result/bin/scry probes "k*probe:zpl_open*"
+No probes match.
+```
 ## Remote and hosts
 
 - [x] Hosts where sudo wants a password: ask on the terminal and answer sudo's prompt, before anything else is sent.
