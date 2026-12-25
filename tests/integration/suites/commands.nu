@@ -184,6 +184,10 @@ export def tests []: nothing -> list<record> {
             expect ok $result "doctor"
             let json = on $ctx doctor --json
             expect ok $json "doctor --json"
+            # The VMs' kernel is pinned to one that runs syscall entry
+            # probes on every CPU; this fails if a VM moved off it.
+            let entry = $json.stdout | lines | each { from json } | where { |c| $c.name? == "syscall-entry" } | first
+            expect equal $entry.status ok $"the syscall-entry check: ($entry.detail)"
         }}
 
         {name: "traced text is escaped", run: { |ctx|

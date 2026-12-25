@@ -13,14 +13,26 @@ containerd:
 # bpftool lets the integration tests check that no program is left loaded.
 # GNU coreutils replaces Ubuntu's default uutils, whose dd opens `if=` as a
 # new descriptor: the tests count on GNU dd reading fd 0.
+# The kernel is pinned to 7.0.0-34: from 7.0.0-38, Ubuntu's kernel runs BPF
+# programs on syscall entry tracepoints that read user memory on one CPU
+# only (see src/runtime/syscall_entry.rs). `just vm-create` boots twice, so
+# the second boot is on it.
 provision:
 - mode: system
   script: |
     #!/bin/sh
+    set -e
     export DEBIAN_FRONTEND=noninteractive
-    if command -v bpftool >/dev/null && bpftool version >/dev/null 2>&1 && dd --version | grep -q GNU; then
-      exit 0
+    kernel=7.0.0-34-generic
+    if ! command -v bpftool >/dev/null || ! bpftool version >/dev/null 2>&1 \
+        || ! dd --version | grep -q GNU || [ ! -e "/boot/vmlinuz-$kernel" ]; then
+      apt-get update -q
+      apt-get install -y -q bpftool || apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)"
+      apt-get install -y -q --allow-remove-essential coreutils-from-gnu coreutils-from-uutils-
+      apt-get install -y -q "linux-image-$kernel" "linux-modules-$kernel"
     fi
-    apt-get update -q
-    apt-get install -y -q bpftool || apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)"
-    apt-get install -y -q --allow-remove-essential coreutils-from-gnu coreutils-from-uutils-
+    default="GRUB_DEFAULT=\"Advanced options for Ubuntu>Ubuntu, with Linux $kernel\""
+    if [ "$(cat /etc/default/grub.d/99-creeprs-kernel.cfg 2>/dev/null)" != "$default" ]; then
+      echo "$default" > /etc/default/grub.d/99-creeprs-kernel.cfg
+      update-grub
+    fi

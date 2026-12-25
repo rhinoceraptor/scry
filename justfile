@@ -44,8 +44,14 @@ _suffix vm:
     if [ "$arch" != "$(uname -m)" ]; then echo "-$arch"; fi
 
 # Create a test VM from lima/<vm>.yaml (doesn't boot it)
+# Creates and starts a VM. Its first boot installs the pinned kernel (see
+# lima/), so it boots again to run on it.
 vm-create vm=default_vm:
     limactl create --tty=false --name=creeprs-{{vm}} lima/{{vm}}.yaml
+    limactl start --tty=false creeprs-{{vm}}
+    limactl stop creeprs-{{vm}}
+    limactl start --tty=false creeprs-{{vm}}
+    limactl shell creeprs-{{vm}} uname -r
 
 vm-start vm=default_vm:
     limactl start --tty=false creeprs-{{vm}}

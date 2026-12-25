@@ -262,7 +262,7 @@ The dev shell's rustc has no musl target, so `cargo build --target ...-musl` won
 
 Build as a normal user and use `sudo` only to run the finished binary. Never run `sudo cargo`.
 
-**Test VMs** (`lima/`, no host mounts): `ubuntu-26` (x86_64, Ubuntu 26.04, kernel 7.0) and `ubuntu-26-arm64` (the same, emulated with qemu, slow). `just vm-create VM` and `just vm-start VM`. Don't touch other Lima VMs, such as `aarch64vm`.
+**Test VMs** (`lima/`, no host mounts): `ubuntu-26` (x86_64, Ubuntu 26.04, kernel pinned to 7.0.0-34-generic, which doesn't lose syscall entry events) and `ubuntu-26-arm64` (the same, emulated with qemu, slow). `just vm-create VM` creates one and boots it twice, the second time on the pinned kernel; `just vm-start VM` starts it. Don't touch other Lima VMs, such as `aarch64vm`.
 
 ## Testing
 
