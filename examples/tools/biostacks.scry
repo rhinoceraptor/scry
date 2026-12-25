@@ -1,4 +1,4 @@
-// TODO: Carry kstack through the pair to group latency by issue stack.
+// Issue stacks and latency are grouped separately. See ../../TODO.md#tool-examples.
 pair disk[args.dev, args.sector] = tracepoint:block:block_rq_issue
     with { task = comm } -> tracepoint:block:block_rq_complete
 

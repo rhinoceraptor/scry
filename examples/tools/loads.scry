@@ -1,4 +1,4 @@
-// TODO: Read avenrun periodically once kernel globals are available.
+// Samples arrive only when do_sysinfo returns. See ../../TODO.md#tool-examples.
 fexit:do_sysinfo {
     $one = args.info->loads[0] * 100 / 65536;
     $five = args.info->loads[1] * 100 / 65536;

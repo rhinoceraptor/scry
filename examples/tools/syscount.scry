@@ -1,2 +1,2 @@
-// TODO: Resolve syscall IDs to names without attaching hundreds of probes.
+// Syscall numbers depend on the target ABI. See ../../TODO.md#tool-examples.
 tracepoint:raw_syscalls:sys_enter { @calls[args.id] = count(); }

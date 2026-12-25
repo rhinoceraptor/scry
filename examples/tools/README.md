@@ -58,4 +58,4 @@ Wildcards like `vfs_*` can exceed the default probe limit.
 The block tracepoints match device and sector. Flushes, repeated sectors and
 partial completions can produce ambiguous matches. Concurrent writebacks on
 one device can also overlap. Check the pair counters when interpreting results.
-The scripts with TODOs describe outstanding language support in [AGENTS.md](../../AGENTS.md).
+See [open tool tasks](../../TODO.md#tool-examples) for language gaps and coverage.

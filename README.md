@@ -98,7 +98,9 @@ queries, for Neovim, Helix and other editors that use tree-sitter. Its
 
 Development uses Nix. `nix develop` gives a shell with the tools, and
 `nix build .#static` builds the static release binary in `result/bin/scry`.
-`cargo test` runs without root. See `justfile` for the test VMs.
+`cargo test` runs without root. See the [development guide](docs/development.md)
+for test VMs, the [architecture guide](docs/architecture.md) for internals,
+and [TODO.md](TODO.md) for open work.
 
 ## License
 
