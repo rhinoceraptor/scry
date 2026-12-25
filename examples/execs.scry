@@ -1,7 +1,7 @@
 // Print each program as it is started with execve(2).
 
 BEGIN {
-    printf("PID     PARENT           PROGRAM\n");
+    printf("PID     COMM             PROGRAM\n");
 }
 
 tracepoint:syscalls:sys_enter_execve {

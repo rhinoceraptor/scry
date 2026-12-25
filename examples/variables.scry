@@ -1,13 +1,17 @@
-// Scratch variables: read sizes in KiB, and how far each read fell short
-// of what was asked for.
+// Scratch and thread variables: a histogram of how many KiB each read
+// returned, and how many bytes reads fell short of what they asked for.
+// The size asked for is kept per thread from the start of the call.
 
 tracepoint:syscalls:sys_enter_read {
-    $kib = args.count / 1024;
-    @asked_kib[comm] = sum($kib);
+    self->asked = args.count;
 }
 
-tracepoint:syscalls:sys_exit_read /args.ret >= 0/ {
-    $got = args.ret;
-    $got /= 1024;
-    @got_kib[comm] = sum($got);
+tracepoint:syscalls:sys_exit_read /has_key(self->asked)/ {
+    if (args.ret >= 0) {
+        $got = args.ret;
+        @short_bytes[comm] = sum(self->asked - $got);
+        $got /= 1024;
+        @got_kib[comm] = hist($got);
+    }
+    delete(self->asked);
 }

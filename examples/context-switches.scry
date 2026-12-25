@@ -1,9 +1,11 @@
 // Who gets switched off the CPU most often, every two seconds.
-// A task that blocks (prev_state != 0) gave up the CPU; one still runnable
-// (prev_state == 0) was preempted.
+// A task that blocks gave up the CPU; one still runnable was preempted.
+// prev_state is 0 for a task switched out on its way back to user space
+// (or one that yielded), and 256 (TASK_REPORT_MAX) for one preempted in the
+// kernel, which only preemptible kernels do.
 
 tracepoint:sched:sched_switch {
-    $preempted = args.prev_state == 0;
+    $preempted = args.prev_state == 0 || args.prev_state == 256;
     @switches[args.prev_comm, $preempted] = count();
 }
 

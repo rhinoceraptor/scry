@@ -1,5 +1,6 @@
 // Print every signal sent: by whom, to whom, and whether it was delivered.
-// result is 0 when delivered, 1 when ignored, 2 when already pending.
+// result is 0 when delivered, 1 when ignored, 2 when already pending, 3 when
+// the signal queue was full, and 4 when delivered without its details.
 
 tracepoint:signal:signal_generate {
     printf("%-16s %-7d sent signal %-2d to %-16s %-7d result %d\n",

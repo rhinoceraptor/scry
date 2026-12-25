@@ -35,7 +35,7 @@ are printed when it stops. Scripts that print each event stop after
 | `block-io` | Disk request sizes by process, and request kinds |
 | `tcp-states` | TCP state changes, and new outgoing connections |
 | `open-processes` | Opens per process, forgetting processes as they exit (`delete`) |
-| `variables` | Read sizes in KiB, using scratch variables and `/=` |
+| `variables` | Read sizes in KiB, and how far reads fall short of what they asked for (scratch and thread variables, `/=`) |
 | `files-read` | Bytes read, by process and file name (`fexit`, struct members) |
 | `tcp-sends` | TCP send sizes, and failed sends by error (`kprobe`, `kretprobe`) |
 | `vfs-calls` | Calls to each `vfs_*` kernel function (a kprobe wildcard) |
