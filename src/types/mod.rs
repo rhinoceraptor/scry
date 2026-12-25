@@ -903,6 +903,61 @@ pub fn is_builtin_name(name: &str) -> bool {
         )
 }
 
+/// Every function a script can call. Editors' syntax files are checked
+/// against this, and the builtins, probe kinds and keywords below.
+pub const FUNCTIONS: [&str; 26] = [
+    // Aggregates.
+    "count",
+    "sum",
+    "min",
+    "max",
+    "avg",
+    "stats",
+    "hist",
+    "lhist",
+    "llhist",
+    // Actions.
+    "printf",
+    "print",
+    "printa",
+    "clear",
+    "zero",
+    "trunc",
+    "normalize",
+    "delete",
+    "exit",
+    // Values.
+    "str",
+    "buf",
+    "ntop",
+    "join",
+    "strftime",
+    "strncmp",
+    "len",
+    "has_key",
+];
+
+/// Functions that only appear inside `print()`: `print(open(PAIR))`.
+pub const PAIR_FUNCTIONS: [&str; 1] = ["open"];
+
+/// The words the parser gives a meaning of its own.
+pub const KEYWORDS: [&str; 9] = [
+    "if", "else", "for", "in", "pair", "nested", "with", "probes", "filter",
+];
+
+/// The names `BUILTINS` holds, and those the checker resolves itself.
+pub fn builtin_names() -> impl Iterator<Item = &'static str> {
+    BUILTINS
+        .iter()
+        .map(|(name, ..)| *name)
+        .chain(["args", "retval", "curtask", "ppid"])
+}
+
+/// The probe kinds a script can use.
+pub fn probe_kinds() -> &'static [&'static str] {
+    &PROBE_KINDS
+}
+
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".
 const LATER_BUILTINS: [&str; 0] = [];
@@ -3804,7 +3859,8 @@ impl Checker<'_> {
                     Code::UnknownFunction,
                     expr.span,
                     format!("unknown function `{name}()`"),
-                ));
+                )
+                .with_note(format!("the functions are {}", FUNCTIONS.join(", "))));
             }
             ExprKind::Str(text) => {
                 if text.contains('\0') {

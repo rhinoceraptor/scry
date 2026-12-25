@@ -3365,3 +3365,60 @@ fn checks_join() {
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
 }
+
+#[test]
+fn knows_every_listed_function() {
+    // Called with one of these argument lists, each is checked, or refused
+    // for its arguments or its place, but never as unknown.
+    let args = ["", "1", "@m", "\"%d\\n\", @m", "@m, 2"];
+    for name in super::FUNCTIONS.iter().chain(&super::PAIR_FUNCTIONS) {
+        let known = args.iter().any(|args| {
+            ["@x = {}; @m = count();", "{}; @m = count();"]
+                .iter()
+                .any(|shape| {
+                    let call = format!("{name}({args})");
+                    let text = format!(
+                        "tracepoint:sched:sched_switch {{ {} }}",
+                        shape.replace("{}", &call)
+                    );
+                    let source = Source::new("-e", &text).unwrap();
+                    let script = parse(&source).unwrap();
+                    !matches!(check(&source, &script, &FakeTarget::new()),
+                    Err(err) if err.code == Code::UnknownFunction)
+                })
+        });
+        assert!(known, "`{name}()` is unknown to the checker");
+    }
+    let err = check_err("tracepoint:sched:sched_switch { @ = nope(); }");
+    assert_eq!(err.code, Code::UnknownFunction);
+}
+
+#[test]
+fn vim_syntax_knows_every_name() {
+    let syntax = include_str!("../../editors/vim/syntax/scry.vim");
+    let definitions: String = syntax
+        .lines()
+        .filter(|line| line.starts_with("syn "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let has_word = |word: &str| {
+        definitions.match_indices(word).any(|(at, _)| {
+            let before = definitions[..at].chars().next_back();
+            let after = definitions[at + word.len()..].chars().next();
+            !before.is_some_and(is_word) && !after.is_some_and(is_word)
+        })
+    };
+    let names = super::FUNCTIONS
+        .iter()
+        .chain(&super::PAIR_FUNCTIONS)
+        .chain(&super::KEYWORDS)
+        .chain(super::probe_kinds())
+        .copied()
+        .chain(super::builtin_names());
+    let missing: Vec<&str> = names.filter(|name| !has_word(name)).collect();
+    assert!(
+        missing.is_empty(),
+        "editors/vim/syntax/scry.vim lacks {missing:?}"
+    );
+}

@@ -72,6 +72,25 @@ use ahead of time, and follow your normal change process.
   over SSH, and what it records
 - [Examples](examples/): scripts to start from
 
+## Editors
+
+`editors/vim` has syntax highlighting and filetype detection for Vim and
+Neovim, for `*.scry` files and scripts starting with `#!/usr/bin/env scry`.
+With vim-plug:
+
+```vim
+Plug 'rhinoceraptor/scry', { 'rtp': 'editors/vim' }
+```
+
+Or with Vim's own packages, from a checkout:
+
+```sh
+mkdir -p ~/.vim/pack/scry/start
+ln -s "$PWD/editors/vim" ~/.vim/pack/scry/start/scry
+```
+
+For Neovim, use `~/.local/share/nvim/site/pack/scry/start` instead.
+
 ## Building
 
 Development uses Nix. `nix develop` gives a shell with the tools, and

@@ -63,6 +63,8 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 | `approval`, `runlog` | Plan hash for `--approved`; the local run log |
 | `probes`, `doctor` | The `probes` and `doctor` commands |
 
+Outside the crate, `editors/vim` holds Vim syntax highlighting, filetype detection and a filetype plugin. A unit test (`vim_syntax_knows_every_name`) checks its `syn` lines name every entry of `types::FUNCTIONS`, `PAIR_FUNCTIONS`, `KEYWORDS`, the builtins and the probe kinds, so add a new one there too. `.gitattributes` shows `*.scry` as Awk on GitHub until Linguist knows scry.
+
 ### Decisions and why
 
 - **Use `aya` (userspace) only.** `aya-ebpf` is compiled ahead of time by rustc and LLVM, so it can't compile user scripts at runtime.
@@ -336,6 +338,11 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] Kubernetes nodes, and hosts without `sshd`.
 - [ ] Shortcuts such as `gcp://`.
 - [ ] Remote `doctor` without root or `sudo -n`, to explain what's missing (the preflight refuses now).
+
+### Editors
+- [ ] A tree-sitter grammar (Neovim, Helix, Zed, Emacs), probably with an external scanner for probe names and predicates. It lives outside the product, so its C scanner doesn't break the no-C rule.
+- [ ] A TextMate grammar (VS Code, Sublime, `bat`, Shiki), and later GitHub Linguist, which needs the language in a few hundred repositories.
+- [ ] A language server: diagnostics as you type from the checker, and probe completion and argument types from the host's BTF and tracefs. Decide what it can check without root, and whether it belongs in the main binary.
 
 ### Quality and release
 - [ ] CI: run `nix flake check` on every push, and the VM tests where a runner allows KVM.
