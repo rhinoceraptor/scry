@@ -380,7 +380,8 @@ That is the only way scry changes a traced process, and `check` and
 ### Stacks
 
 `kstack` and `ustack` are the stacks of the task that hit the probe, up to
-127 frames. A stack can only be a map key:
+127 frames. Use them as map keys directly or capture them at the start
+of a [pair](#pairs) for use as keys at completion.
 
 ```
 profile:hz:99 /pid != 0/ {
@@ -453,6 +454,14 @@ kprobe:tcp_connect {
 }
 ```
 
+### User structures
+
+`user_field(args.rqtp, "__kernel_timespec", "tv_nsec")` reads an integer
+or enum field from a syscall or user probe pointer. The two literal names
+select a struct layout and member from target BTF. Use a layout that matches
+the process ABI. Reads use user memory only and return zero on a fault.
+Bitfields, pointers and composite members are unsupported.
+
 ### Raw bytes
 
 `buf(ptr, n)` reads `n` bytes (at most 64) through a pointer, from user or
@@ -463,6 +472,12 @@ and `buf(x, n)` its first `n` bytes. Unlike a string, nothing is cut at a
 NUL. A buffer can be a map key or a `printf` `%r` argument, which shows
 printable ASCII as it is and other bytes as `\xNN`. In `--json` output a
 buffer is `{"hex": "..."}`.
+
+`buf(ptr, length, max)` reads a runtime length up to a literal maximum
+of 1 to 64 bytes. Zero and negative lengths give an empty buffer.
+The same form works for arrays and structs if the maximum fits.
+Only the actual prefix is printed. As a map key its length distinguishes
+a short prefix from a longer one ending in NUL bytes.
 
 ```
 tracepoint:syscalls:sys_enter_write /args.count >= 8/ {

@@ -93,7 +93,8 @@ pub fn syscall_name(id: u64) -> Option<&'static str> {
     (!name.is_empty()).then_some(*name)
 }
 
-// Linux UAPI __NR_* numbers, checked against linux-raw-sys 0.12.1.
+// Linux UAPI __NR_* numbers from linux-raw-sys 0.12.1 through 469,
+// then the shared numbers in Linux 7.3 asm-generic/unistd.h.
 // Each row starts at the indicated syscall number.
 #[cfg(target_arch = "x86_64")]
 #[rustfmt::skip]
@@ -233,7 +234,7 @@ const NATIVE_SYSCALLS: [&str; 295] = [
 ];
 
 #[rustfmt::skip]
-const COMMON_SYSCALLS: [&str; 46] = [
+const COMMON_SYSCALLS: [&str; 49] = [
     /* 424 */ "pidfd_send_signal", "io_uring_setup", "io_uring_enter", "io_uring_register", "open_tree",
     /* 429 */ "move_mount", "fsopen", "fsconfig", "fsmount", "fspick",
     /* 434 */ "pidfd_open", "clone3", "close_range", "openat2", "pidfd_getfd",
@@ -243,7 +244,7 @@ const COMMON_SYSCALLS: [&str; 46] = [
     /* 454 */ "futex_wake", "futex_wait", "futex_requeue", "statmount", "listmount",
     /* 459 */ "lsm_get_self_attr", "lsm_set_self_attr", "lsm_list_modules", "mseal", "setxattrat",
     /* 464 */ "getxattrat", "listxattrat", "removexattrat", "open_tree_attr", "file_getattr",
-    /* 469 */ "file_setattr",
+    /* 469 */ "file_setattr", "listns", "rseq_slice_yield", "fchroot",
 ];
 
 #[test]

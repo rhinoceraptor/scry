@@ -578,6 +578,10 @@ pub fn decode_key(
                         .frame(word(offset + 8) as u32, word(offset))
                         .into_bytes(),
                 ),
+                Type::Prefix { max } => {
+                    let len = (word(offset) as usize).min(max);
+                    Value::Bytes(bytes[offset + 8..offset + 8 + len].to_vec())
+                }
                 Type::Bytes { len, address: true } => {
                     Value::Str(super::shown::address(&bytes[offset..offset + len]).into_bytes())
                 }
@@ -643,6 +647,17 @@ mod tests {
         assert_eq!(key(b"sh\0junk"), expected);
         expected[8..].copy_from_slice(b"too long");
         assert_eq!(key(b"too long by far"), expected);
+    }
+
+    #[test]
+    fn bounds_lengths_from_the_kernel() {
+        let layout = KeyLayout::new(&[Type::Prefix { max: 3 }, Type::U64]);
+        let mut bytes = vec![0xff; 24];
+        bytes[8..11].copy_from_slice(b"a\0b");
+        assert_eq!(
+            decode_key(&layout, &bytes, None, &Shown::default()),
+            [Value::Bytes(b"a\0b".to_vec()), Value::Uint(u64::MAX)]
+        );
     }
 
     #[test]

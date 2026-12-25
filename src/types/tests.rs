@@ -3935,3 +3935,53 @@ fn checks_names_and_allowlisted_loads() {
         check_err(script);
     }
 }
+
+#[test]
+fn reads_only_user_scalars_with_btf_layouts() {
+    let script =
+        check_ok(r#"uprobe:fake:main { @x = user_field(args.arg1, "timespec64", "tv_nsec"); }"#);
+    let TypedStmt::Update {
+        value: Some(value), ..
+    } = &script.blocks[0].stmts[0]
+    else {
+        panic!()
+    };
+    assert_eq!(value.ty, Type::I64);
+    assert!(matches!(
+        &value.kind,
+        TypedExprKind::Load {
+            user: true,
+            offset: 8,
+            size: 8,
+            ..
+        }
+    ));
+    for script in [
+        r#"kprobe:vfs_read { @x = user_field(args.file, "file", "f_flags"); }"#,
+        r#"uprobe:fake:main { @x = user_field(args.arg0, "file", "f_inode"); }"#,
+        r#"uprobe:fake:main { @x = user_field(args.arg0, "file", "f_mode"); }"#,
+        r#"uprobe:fake:main { @x = user_field(args.arg0, "file", "bad"); }"#,
+        r#"uprobe:fake:main { @x = user_field(args.arg0, "bad", "tv_sec"); }"#,
+    ] {
+        check_err(script);
+    }
+}
+
+#[test]
+fn checks_bounded_prefixes() {
+    let script = check_ok("uprobe:fake:main { @[buf(args.arg0, args.arg1, 11)] = count(); }");
+    assert_eq!(script.maps[0].key, [Type::Prefix { max: 11 }]);
+    assert_eq!(script.maps[0].key[0].size(), 24);
+    for args in [
+        "args.skaddr, pid, 65",
+        "args.skaddr, pid, 0",
+        "args.skaddr, pid, tid",
+        "args.saddr, pid, 5",
+        "args.saddr, comm, 2",
+        "args.skaddr, pid",
+    ] {
+        check_err(&format!(
+            "tracepoint:sock:inet_sock_set_state {{ @[buf({args})] = count(); }}"
+        ));
+    }
+}

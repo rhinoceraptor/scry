@@ -35,6 +35,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
         TypedExprKind::Str(_) => panic!("a string isn't an integer"),
         TypedExprKind::Tuple(_) => panic!("a tuple isn't an integer"),
         TypedExprKind::Builtin(_)
+        | TypedExprKind::ReadPrefix { .. }
         | TypedExprKind::ReadBytes(_)
         | TypedExprKind::MapRead { .. }
         | TypedExprKind::HasKey { .. }

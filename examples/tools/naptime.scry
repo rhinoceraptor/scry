@@ -1,8 +1,21 @@
-tracepoint:syscalls:sys_enter_*nanosleep { @start[tid] = nsecs; }
-tracepoint:syscalls:sys_exit_*nanosleep /has_key(@start[tid])/ {
-    printf("%d %s %s slept=%d us result=%d\n", pid, comm, probe,
-           (nsecs - @start[tid]) / 1000, args.ret);
-    delete(@start[tid]);
+// TIMER_ABSTIME (flags bit 0) makes the request a deadline on which_clock.
+tracepoint:syscalls:sys_enter_nanosleep {
+    @sleep[tid] = (nsecs, user_field(args.rqtp, "__kernel_timespec", "tv_sec"),
+                   user_field(args.rqtp, "__kernel_timespec", "tv_nsec"), 0, 0);
 }
-END { clear(@start); }
-// Elapsed time includes scheduling delays. See ../../TODO.md#tool-examples.
+tracepoint:syscalls:sys_enter_clock_nanosleep {
+    @sleep[tid] = (nsecs, user_field(args.rqtp, "__kernel_timespec", "tv_sec"),
+                   user_field(args.rqtp, "__kernel_timespec", "tv_nsec"), args.flags, args.which_clock);
+}
+tracepoint:syscalls:sys_exit_*nanosleep /has_key(@sleep[tid])/ {
+    $s = @sleep[tid];
+    delete(@sleep[tid]);
+    if ($s.3 & 1) {
+        printf("%d %s clock=%d deadline=%d.%09d s slept=%d us result=%d\n",
+               pid, comm, $s.4, $s.1, $s.2, (nsecs - $s.0) / 1000, args.ret);
+    } else {
+        printf("%d %s requested=%d.%09d s slept=%d us result=%d\n",
+               pid, comm, $s.1, $s.2, (nsecs - $s.0) / 1000, args.ret);
+    }
+}
+END { clear(@sleep); }

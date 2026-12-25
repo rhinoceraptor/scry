@@ -29,7 +29,7 @@ Wildcards like `vfs_*` can exceed the default probe limit.
 | killsnoop | kill syscall targets, signals and results |
 | loads | 1, 5 and 15 minute load averages every second |
 | mdflush | Software RAID flushes by process and disk |
-| naptime | Elapsed nanosleep times including interrupted calls |
+| naptime | Requested sleep or deadline and elapsed time, including interrupted calls |
 | oomkill | OOM trigger, selected task and memory context |
 | opensnoop | openat and openat2 paths and results |
 | pidpersec | Tasks created per second, including threads |
@@ -49,7 +49,7 @@ Wildcards like `vfs_*` can exceed the default probe limit.
 | tcpretrans | TCP retransmission endpoints and state |
 | tcpsynbl | Accept queue occupancy at SYN processing by backlog limit |
 | threadsnoop | pthread_create attempts and start functions on modern glibc |
-| undump | UNIX socket receive prefixes of 16 bytes, or one for shorter linear data |
+| undump | UNIX socket receive prefixes up to 16 bytes, limited to the requested linear data |
 | vfscount | Calls per matching VFS function |
 | vfsstat | Selected VFS call counts each second |
 | writeback | Writeback pages, reason number and duration by device |
@@ -58,4 +58,8 @@ Wildcards like `vfs_*` can exceed the default probe limit.
 The block tracepoints match device and sector. Flushes, repeated sectors and
 partial completions can produce ambiguous matches. Concurrent writebacks on
 one device can also overlap. Check the pair counters when interpreting results.
-See [open tool tasks](../../TODO.md#tool-examples) for language gaps and coverage.
+
+`syscount` assumes the native syscall ABI. `threadsnoop` falls back to
+addresses when a process exits before symbolization or lacks symbols.
+The [development guide](../../docs/development.md#language-and-editor-changes)
+describes the parser and VM checks.

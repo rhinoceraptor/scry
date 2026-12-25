@@ -95,7 +95,10 @@ fn unfit(kind: crate::format::Kind, ty: Type) -> Option<&'static str> {
     let (fits, wanted) = match kind {
         crate::format::Kind::Str => (text, "a string"),
         crate::format::Kind::Raw => (
-            matches!(ty, Type::Str { .. } | Type::Bytes { address: false, .. }),
+            matches!(
+                ty,
+                Type::Str { .. } | Type::Bytes { address: false, .. } | Type::Prefix { .. }
+            ),
             "a buffer from `buf()`",
         ),
         _ => (ty.is_int(), "an integer"),
@@ -539,6 +542,8 @@ pub enum Type {
     /// an IP address from `ntop()` of a 4- or 16-byte array when `address`,
     /// shown as text. It can be a map key or a `printf` argument.
     Bytes { len: usize, address: bool },
+    /// A runtime length followed by at most `max` bytes, zero-padded.
+    Prefix { max: usize },
     /// `(a, b, ...)`: integers and strings kept together, laid out one
     /// after another as a map key's parts are. The element types are
     /// interned by [`Type::tuple`], so that `Type` stays `Copy`.
@@ -605,7 +610,7 @@ impl Type {
             Type::Formatted(Formatted::Ipv4) | Type::Bytes { address: true, .. } => {
                 "ntop".to_string()
             }
-            Type::Bytes { address: false, .. } => "buf".to_string(),
+            Type::Bytes { address: false, .. } | Type::Prefix { .. } => "buf".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "strftime".to_string(),
             Type::Joined => "join".to_string(),
             Type::Tuple(elements) => {
@@ -637,8 +642,9 @@ impl Type {
         match self {
             Type::Int { .. } | Type::Stack { user: false } | Type::Formatted(_) => 8,
             Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
+            Type::Prefix { max } => 8 + (max as u32).next_multiple_of(8),
             Type::Str { len } | Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
-            // The stack's hash, then the process ID.
+            // A stack hash or address followed by the process ID.
             Type::Stack { user: true } | Type::UserSymbol => 16,
             Type::Tuple(elements) => elements.iter().map(|e| e.size()).sum(),
         }
@@ -680,6 +686,7 @@ impl Type {
             Type::Formatted(Formatted::Time { .. }) => "a formatted time".to_string(),
             Type::Joined => "joined strings".to_string(),
             Type::Bytes { address: true, .. } => "an IP address".to_string(),
+            Type::Prefix { max } => format!("a buffer of up to {max} bytes"),
             Type::Bytes { len, .. } => format!("a buffer of {len} bytes"),
             Type::Tuple(_) => format!("a tuple {}", self.name()),
         }
@@ -914,6 +921,12 @@ pub enum TypedExprKind {
     },
     /// Bytes copied whole, as many as the expression's [`Type::Bytes`] says.
     ReadBytes(BytesFrom),
+    /// A bounded copy of just the requested prefix.
+    ReadPrefix {
+        ptr: Box<TypedExpr>,
+        user: bool,
+        len: Box<TypedExpr>,
+    },
     /// A scratch variable, by its id in [`TypedBlock::vars`]. Its type is
     /// the one it was last set to.
     Var(usize),
@@ -1037,7 +1050,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 
 /// Every function a script can call. Editors' syntax files are checked
 /// against this, and the builtins, probe kinds and keywords below.
-pub const FUNCTIONS: [&str; 29] = [
+pub const FUNCTIONS: [&str; 30] = [
     // Aggregates.
     "count",
     "sum",
@@ -1062,6 +1075,7 @@ pub const FUNCTIONS: [&str; 29] = [
     "str",
     "buf",
     "ntop",
+    "user_field",
     "kglobal",
     "syscall",
     "usym",
@@ -1715,6 +1729,7 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
         | TypedExprKind::Load { ptr, .. }
         | TypedExprKind::Join { ptr, .. } => vec![&**ptr],
+        TypedExprKind::ReadPrefix { ptr, len, .. } => vec![&**ptr, &**len],
         TypedExprKind::Element { tuple, .. } => vec![&**tuple],
         TypedExprKind::MapRead { keys, .. }
         | TypedExprKind::HasKey { keys, .. }
@@ -1750,6 +1765,7 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. })
         | TypedExprKind::Load { ptr, .. }
         | TypedExprKind::Join { ptr, .. } => vec![&mut **ptr],
+        TypedExprKind::ReadPrefix { ptr, len, .. } => vec![&mut **ptr, &mut **len],
         TypedExprKind::Element { tuple, .. } => vec![&mut **tuple],
         TypedExprKind::MapRead { keys, .. }
         | TypedExprKind::HasKey { keys, .. }
@@ -2889,6 +2905,7 @@ impl Checker<'_> {
                 Type::Formatted(_)
                     | Type::UserSymbol
                     | Type::Joined
+                    | Type::Prefix { .. }
                     | Type::Bytes { .. }
                     | Type::Tuple(_)
             ) {
@@ -3535,14 +3552,19 @@ impl Checker<'_> {
     // `buf(x)` or `buf(x, n)` of an array or struct, or `buf(ptr, n)`:
     // bytes kept whole, NULs included.
     fn buf(&mut self, args: &[ast::Expr], span: Span) -> Result<(TypedExprKind, Type), Diagnostic> {
-        let (arg, len) = match args {
-            [arg] => (arg, None),
-            [arg, len] => (arg, Some(len)),
+        let (arg, len, requested) = match args {
+            [arg] => (arg, None, None),
+            [arg, len] => (arg, Some(len), None),
+            [arg, len, max] => (
+                arg,
+                Some(max),
+                Some(self.int_expr(len, "the buffer length")?),
+            ),
             _ => {
                 return Err(Diagnostic::new(
                     Code::WrongArgCount,
                     span,
-                    "`buf()` takes a pointer and a length, as in `buf(args.buf, 16)`, or an array",
+                    "use `buf(array)`, `buf(ptr, length)` or `buf(ptr, runtime_length, max)`",
                 ));
             }
         };
@@ -3561,6 +3583,27 @@ impl Checker<'_> {
             }
         };
         let bytes = |from, len| {
+            if let Some(requested) = requested {
+                let (ptr, user) = match from {
+                    BytesFrom::Memory { ptr, user } => (ptr, user),
+                    BytesFrom::Context { offset } => {
+                        let context = TypedExpr {
+                            kind: TypedExprKind::Context,
+                            ty: Type::U64,
+                            span,
+                        };
+                        (Box::new(places::offset_by(context, offset)), false)
+                    }
+                };
+                return Ok((
+                    TypedExprKind::ReadPrefix {
+                        ptr,
+                        user,
+                        len: Box::new(requested),
+                    },
+                    Type::Prefix { max: len },
+                ));
+            }
             Ok((
                 TypedExprKind::ReadBytes(from),
                 Type::Bytes {
@@ -3989,6 +4032,11 @@ impl Checker<'_> {
                 typed.span,
                 "`join()` can only be a `printf` `%s` argument",
             )),
+            Type::Prefix { .. } => Err(Diagnostic::new(
+                Code::TypeMismatch,
+                typed.span,
+                "a buffer can only be a map key or a `printf` `%r` argument",
+            )),
             Type::Bytes { address, .. } => Err(Diagnostic::new(
                 Code::TypeMismatch,
                 typed.span,
@@ -4175,6 +4223,9 @@ impl Checker<'_> {
                 [index] => self.tracepoint_element(base, index, expr.span)?,
                 _ => return Err(places::one_index(expr.span)),
             },
+            ExprKind::Call { name, args } if name == "user_field" => {
+                self.user_field(args, expr.span)?
+            }
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
             ExprKind::Call { name, args } if name == "strncmp" => self.strncmp(args, expr.span)?,

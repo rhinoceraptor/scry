@@ -62,6 +62,8 @@ See [lower.rs](../src/codegen/lower.rs) for offsets, record kinds and limits.
 - `usym()` keeps an address and tgid together for symbolization on the traced host. `syscall()` uses the native number table in `arch.rs`. Both send text using the existing string value.
 - `join()` is 16 fixed 64-byte slots joined in userspace; `printf` only.
 - `Type::Bytes { len, address }` is bytes copied whole, with nothing masked after a NUL (`TypedExprKind::ReadBytes`, from the tracepoint context or through a pointer). `buf()` makes raw ones (`Value::Bytes`, `%r`, `{"hex": ...}` in JSON); `ntop()` of a 4- or 16-byte array or struct makes addresses, shown as text on the traced host. Map keys and `printf` only.
+- `buf(ptr, length, max)` reserves a length word and a zeroed, aligned slot for `max` bytes. The helper reads the clamped length only. The decoder bounds the length again before slicing.
+- `user_field()` resolves a scalar offset and width from BTF and emits a user load, with the field's signedness.
 
 ## Stacks
 

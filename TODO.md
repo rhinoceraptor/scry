@@ -6,14 +6,14 @@ scripts and arbitrary file reads are out of scope.
 
 ## Tool examples
 
-- [x] Fix library lookup in `gethostlatency`, `threadsnoop`, `ssllatency` and `sslsnoop`. They pass versioned names like `libssl.so.3`, but [find_binary](src/symbols.rs) expects a stem like `libssl` or an absolute path. Preserve the intended ABI when multiple versions are installed.
-- [x] Cover [examples/tools](examples/tools/) in the Rust parser and tree-sitter checks. [EXAMPLES](src/runtime.rs), [just tree-sitter](justfile) and [the flake check](flake.nix) only cover top-level scripts. Check probe fields and attachment in Lima for tools whose kernel and library prerequisites are present.
+- [x] Match versioned library names exactly in `gethostlatency`, `threadsnoop`, `ssllatency` and `sslsnoop`.
+- [x] Parse [all tools](examples/tools/) in Rust and tree-sitter, and check fields and attachments in [Lima](docs/development.md#testing) where prerequisites are present.
 - [x] Carry stack keys across pairs so `biostacks` can group completion latency by the issuing stack.
 - [x] Support safe periodic reads of named kernel globals such as `avenrun` for `loads`.
-- [ ] Read typed user structures for the requested sleep time in `naptime`.
+- [x] Read typed user structures for the requested sleep time in `naptime`.
 - [x] Resolve syscall IDs by target ABI in `syscount`.
 - [x] Symbolize individual user addresses for the thread entry point in `threadsnoop`.
-- [ ] Support runtime lengths with a fixed upper bound in `buf()` for `undump`.
+- [x] Support runtime lengths with a fixed upper bound in `buf()` for `undump`.
 
 ## Probes and stacks
 

@@ -594,3 +594,45 @@ tracepoint:raw_syscalls:sys_enter { @[syscall(args.id)] = count(); }
         (call_expression
           (identifier)
           (argument_list))))))
+
+================================================================================
+Reading user fields and bounded buffers
+================================================================================
+
+tracepoint:syscalls:sys_enter_nanosleep {
+    $n = user_field(args.rqtp, "__kernel_timespec", "tv_nsec");
+    printf("%r", buf(args.rqtp, $n, 16));
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (block
+      (assignment
+        (variable)
+        (call_expression
+          (identifier)
+          (argument_list
+            (field_expression
+              (identifier)
+              (field_identifier))
+            (string
+              (string_content))
+            (string
+              (string_content)))))
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (string
+              (format_specifier))
+            (call_expression
+              (identifier)
+              (argument_list
+                (field_expression
+                  (identifier)
+                  (field_identifier))
+                (variable)
+                (integer)))))))))

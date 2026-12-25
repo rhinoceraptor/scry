@@ -1355,7 +1355,7 @@ fn written_value(found: Option<Value>, ty: Type, span: Span) -> TypedExprKind {
 fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Value {
     match expr.ty {
         Type::Formatted(how) => shown.show(how, evaluate(expr, vars)),
-        Type::Joined | Type::Bytes { .. } => {
+        Type::Joined | Type::Bytes { .. } | Type::Prefix { .. } => {
             unreachable!(
                 "the type checker keeps join(), buf() and ntop() of arrays out of userspace"
             )
@@ -2299,6 +2299,13 @@ mod tests {
                 eprintln!("skipping {name}, no {missing}");
                 continue;
             }
+            if name == "tcpdrop"
+                && let Lookup::Found(format) = LocalTarget.tracepoint("skb", "kfree_skb")
+                && !format.contains(" reason;")
+            {
+                eprintln!("skipping tcpdrop, kfree_skb lacks a drop reason");
+                continue;
+            }
             let libs: &[&str] = match name {
                 "ssllatency" | "sslsnoop" => &["libssl.so.3", "libcrypto.so.3"],
                 "threadsnoop" | "gethostlatency" => &["libc.so.6"],
@@ -2315,9 +2322,18 @@ mod tests {
             let source = Source::new(name, text).unwrap();
             let result = parse(&source)
                 .and_then(|script| check(&source, &script, &LocalTarget))
-                .and_then(|checked| compile(&checked.script, 128, &[], None))
+                .and_then(|checked| {
+                    // Allow a broad vfs_* expansion in this VM, with an explicit cap.
+                    crate::types::check_probe_limit(&checked.script, 256)?;
+                    compile(&checked.script, 128, &[], None)
+                })
                 .map_err(|d| d.render(&source))
-                .and_then(|compiled| load(&compiled, 0).map_err(|e| format!("{e:#}")));
+                .and_then(|compiled| {
+                    let cpus = nr_cpus().unwrap().get();
+                    check_map_memory(&compiled, &limits(Duration::from_secs(1)), cpus)
+                        .map_err(|e| e.to_string())?;
+                    load(&compiled, monotonic_ns()).map_err(|e| format!("{e:#}"))
+                });
             if let Err(err) = result {
                 failures.push(format!("{name} {err}"));
             }
@@ -2880,7 +2896,10 @@ mod tests {
         let compiled = compile_with(
             &format!(
                 "kprobe:vfs_read /pid == {pid} && args.count == 333/ {{ @k[kstack] = count(); }}
-                 uprobe:{exe}:scry_uprobe_target /pid == {pid}/ {{ @u[ustack] = count(); }}"
+                 uprobe:{exe}:scry_uprobe_target /pid == {pid}/ {{ @u[ustack] = count(); }}
+                 pair nested call[tid] = uprobe:{exe}:scry_uprobe_target /pid == {pid}/
+                     with {{ caller = ustack }} -> uretprobe:{exe}:scry_uprobe_target
+                 call:end {{ @kept[call.caller] = count(); }}"
             ),
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
@@ -2926,7 +2945,7 @@ mod tests {
             assert!(kernel[0].starts_with("vfs_read+"), "{kernel:?}");
             assert!(kernel.iter().any(|f| f.contains("sys_read")), "{kernel:?}");
         }
-        for user in stacks("@u") {
+        for user in stacks("@u").into_iter().chain(stacks("@kept")) {
             assert!(user[0].starts_with("scry_uprobe_target+0x0 ("), "{user:?}");
             assert!(user[0].ends_with(&format!("({exe})")), "{user:?}");
         }
@@ -3337,6 +3356,67 @@ mod tests {
         assert_eq!(entry("@returns"), (vec![Value::Int(42)], 30));
     }
 
+    #[test]
+    #[ignore]
+    fn reads_bounded_prefixes_and_user_fields() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let script = format!(
+            r#"
+            uprobe:{}:scry_uprobe_target /pid == {pid}/ {{
+                @prefix[buf(args.arg1, (s64)args.arg0, 5)] = count();
+                printf("%r", buf(args.arg1, (s64)args.arg0, 5));
+            }}
+            tracepoint:syscalls:sys_enter_nanosleep /pid == {pid}/ {{
+                printf("%d %d", user_field(args.rqtp, "__kernel_timespec", "tv_sec"),
+                    user_field(args.rqtp, "__kernel_timespec", "tv_nsec"));
+            }}"#,
+            exe.display()
+        );
+        let compiled = compile_with(&script, &LocalTarget, 128);
+        let worker = thread::spawn(|| {
+            wait_for_attach();
+            let target =
+                std::hint::black_box(scry_uprobe_target as extern "C" fn(u64, *const u8) -> u64);
+            for n in [99, 3, 2, 0, u64::MAX] {
+                target(n, b"ab\0cd!".as_ptr());
+            }
+            let request = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 1234567,
+            };
+            // SAFETY: the native timespec is readable, no remainder requested.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_nanosleep,
+                    &request,
+                    std::ptr::null_mut::<libc::timespec>(),
+                )
+            };
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        worker.join().unwrap();
+        let events = printfs(&messages);
+        for n in [5, 3, 2, 0] {
+            let key = [Value::Bytes(b"ab\0cd"[..n].to_vec())];
+            assert!(events.contains(&key.as_slice()), "{events:?}");
+            let entry = snapshots(&messages)[0]
+                .entries
+                .iter()
+                .find(|e| e.key == key)
+                .unwrap();
+            assert_eq!(entry.value.magnitude(), if n == 0 { 2 } else { 1 });
+        }
+        assert!(
+            events.contains(&&[Value::Int(0), Value::Int(1234567)][..]),
+            "{events:?}"
+        );
+    }
+
     // Needs root. buf() keeps bytes whole, NULs included, and ntop() shows
     // addresses from 4- and 16-byte arrays: a tracepoint's fields, and a
     // kernel struct reached through BTF. The connections go to closed
@@ -3351,6 +3431,7 @@ mod tests {
             "uprobe:{exe}:scry_uprobe_target {{ @buf[buf(args.arg1, 8)] = count(); }}
              tracepoint:sock:inet_sock_set_state /args.newstate == 2/ {{
                  @v4[ntop(args.daddr)] = count(); @v6[ntop(args.daddr_v6)] = count();
+                 @prefix[buf(args.daddr, args.newstate, 4)] = count();
              }}
              kprobe:tcp_connect {{ @btf[ntop(args.sk->__sk_common.skc_v6_daddr)] = count(); }}"
         );
@@ -3387,6 +3468,7 @@ mod tests {
         };
         let text = |s: &str| Value::Str(s.as_bytes().to_vec());
         assert_eq!(keys("@buf"), [Value::Bytes(b"ab\0cd\x01\xff!".to_vec())]);
+        assert!(keys("@prefix").contains(&Value::Bytes(vec![127, 0])));
         // An IPv6 socket's IPv4 field holds zeros.
         assert_eq!(keys("@v4"), [text("0.0.0.0"), text("127.0.0.1")]);
         // An IPv4 socket's IPv6 field holds its address mapped into IPv6.

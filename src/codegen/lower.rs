@@ -924,6 +924,7 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
         } => compare_depth(cond)
             .max(compare_depth(then))
             .max(compare_depth(otherwise)),
+        TypedExprKind::ReadPrefix { ptr, len, .. } => compare_depth(ptr).max(compare_depth(len)),
         TypedExprKind::ReadStr { ptr, .. }
         | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. }) => compare_depth(ptr),
         TypedExprKind::MapRead { keys, .. }
@@ -2333,7 +2334,7 @@ impl Lower<'_> {
                 self.b.set_span(span);
                 self.store_u64(Reg::R7, off, Reg::R0);
             }
-            Type::UserSymbol | Type::Joined | Type::Bytes { .. } => {
+            Type::UserSymbol | Type::Joined | Type::Bytes { .. } | Type::Prefix { .. } => {
                 unreachable!(
                     "the type checker keeps join(), buf() and ntop() of arrays out of variables"
                 )
@@ -2522,6 +2523,13 @@ impl Lower<'_> {
                     self.string(value, off, len as i32)?;
                     self.b.set_span(span);
                 }
+                Type::Prefix { max } => {
+                    let TypedExprKind::ReadPrefix { ptr, user, len } = &value.kind else {
+                        unreachable!("only buf() makes prefixes")
+                    };
+                    self.prefix(ptr, *user, len, max as i32, off)?;
+                    self.b.set_span(span);
+                }
                 Type::Bytes { len, .. } => {
                     let TypedExprKind::ReadBytes(from) = &value.kind else {
                         unreachable!("only buf() and ntop() make bytes")
@@ -2535,6 +2543,47 @@ impl Lower<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    // The caller zeroed the length and all padding. Pass the verifier-
+    // bounded length directly to the helper so even a short read ending at
+    // a page boundary never touches the next byte.
+    fn prefix(
+        &mut self,
+        ptr: &TypedExpr,
+        user: bool,
+        len: &TypedExpr,
+        max: i32,
+        off: i16,
+    ) -> Result<(), Diagnostic> {
+        let (bounded, done) = (self.b.label(), self.b.label());
+        self.expr(ptr)?;
+        let slot = self.push_temp(ptr.span)?;
+        self.store_u64(Reg::R10, slot, Reg::R0);
+        self.expr(len)?;
+        self.temps -= 1;
+        let empty = if len.ty.is_signed() {
+            JmpOp::Sle
+        } else {
+            JmpOp::Eq
+        };
+        self.b.jump_if(empty, Reg::R0, Operand::Imm(0), done);
+        self.b
+            .jump_if(JmpOp::Le, Reg::R0, Operand::Imm(max), bounded);
+        self.mov(Reg::R0, Operand::Imm(max));
+        self.b.bind(bounded);
+        self.store_u64(Reg::R7, off, Reg::R0);
+        self.mov(Reg::R2, Operand::Reg(Reg::R0));
+        self.load_u64(Reg::R3, Reg::R10, slot);
+        self.mov(Reg::R1, Operand::Reg(Reg::R7));
+        self.alu(AluOp::Add, Reg::R1, Operand::Imm(i32::from(off) + 8));
+        self.b.emit(Insn::Call(if user {
+            BpfHelperFunction::ProbeReadUser
+        } else {
+            BpfHelperFunction::ProbeReadKernel
+        }));
+        self.b.bind(done);
         Ok(())
     }
 
@@ -3118,6 +3167,7 @@ impl Lower<'_> {
             | TypedExprKind::CharArrayArg { .. }
             | TypedExprKind::DataLocArg { .. }
             | TypedExprKind::Join { .. }
+            | TypedExprKind::ReadPrefix { .. }
             | TypedExprKind::ReadBytes(_)
             | TypedExprKind::ReadStr { .. } => {
                 unreachable!("the type checker keeps strings out of integer expressions")

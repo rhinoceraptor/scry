@@ -479,6 +479,12 @@ impl Btf {
         }
     }
 
+    /// A concrete layout, even if the BTF has no pointer to this type.
+    pub fn struct_id(&self, name: &str) -> Option<TypeId> {
+        (1..self.len() as TypeId)
+            .find(|&id| matches!(self.kind(id), Kind::Struct(c) if self.name(c.name) == name))
+    }
+
     /// A pointer type to the struct called `name`, if the kernel's types
     /// have one.
     pub fn pointer_to_struct(&self, name: &str) -> Option<TypeId> {

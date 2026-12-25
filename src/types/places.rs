@@ -353,6 +353,74 @@ impl Checker<'_> {
         })
     }
 
+    // Only the layout comes from BTF. A user argument never becomes
+    // a kernel pointer. Only scalar fields are supported.
+    pub(super) fn user_field(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        use crate::btf::Kind;
+        let [arg, structure, field] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`user_field()` takes a user pointer, struct name and field name",
+            ));
+        };
+        let (ExprKind::Str(name), ExprKind::Str(member)) = (&structure.kind, &field.kind) else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                "the struct and field names must be string literals",
+            ));
+        };
+        let (ptr, user) = self.pointer(arg, "user_field")?;
+        if !user {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                arg.span,
+                "`user_field()` needs a pointer to user memory",
+            ));
+        }
+        let btf = self.btf(span)?;
+        let id = btf.struct_id(name).ok_or_else(|| {
+            Diagnostic::new(
+                Code::UnknownName,
+                structure.span,
+                format!("the kernel's types have no `struct {name}`"),
+            )
+        })?;
+        let found = btf.member(id, member).ok_or_else(|| {
+            Diagnostic::new(
+                Code::UnknownName,
+                field.span,
+                format!("`struct {name}` has no member `{member}`"),
+            )
+        })?;
+        match btf.kind(btf.resolve(found.ty)) {
+            Kind::Int { size, signed, .. } | Kind::Enum { size, signed, .. }
+                if matches!(size, 1 | 2 | 4 | 8)
+                    && found.bitfield_size == 0
+                    && found.bit_offset.is_multiple_of(8) =>
+            {
+                Ok((
+                    TypedExprKind::Load {
+                        ptr: Box::new(ptr),
+                        offset: found.bit_offset / 8,
+                        size: *size,
+                        user: true,
+                    },
+                    Type::Int { signed: *signed },
+                ))
+            }
+            _ => Err(unsupported(
+                field.span,
+                "`user_field()` reads whole integer and enum fields of 1, 2, 4 or 8 bytes",
+            )),
+        }
+    }
+
     // Where `expr` is, if it has a kernel type: `args.NAME` of a kernel
     // function, `retval`, or a member reached from one of them. `None` for
     // anything else, such as a tracepoint's argument.
