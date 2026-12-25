@@ -1,3 +1,9 @@
+// tcpconnect.scry
+// Trace TCP connect()s
+// This prints active connection attempts entering SYN_SENT
+// Adapted from tcpconnect.bt originally written by Dale Hamel:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/tcpconnect.bt
+
 tracepoint:sock:inet_sock_set_state /args.protocol == 6 && args.newstate == 2/ {
     if (args.family == 2) {
         printf("%d %s %s:%d -> %s:%d\n", pid, comm, ntop(args.saddr), args.sport, ntop(args.daddr), args.dport);

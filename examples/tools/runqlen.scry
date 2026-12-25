@@ -1,3 +1,9 @@
+// runqlen.scry
+// CPU scheduler run queue length as a histogram
+// This reports tasks waiting on sampled busy CPUs, with fair group scheduling
+// Adapted from runqlen.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/runqlen.bt
+
 profile:hz:99 /pid != 0/ {
     $running = curtask->se.cfs_rq->rq->nr_running;
     if ($running > 0) { @waiting = lhist($running - 1, 0, 100, 1); }

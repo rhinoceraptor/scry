@@ -1,1 +1,7 @@
+// swapin.scry
+// Show swapins by process
+// This counts swap_read_folio calls per process
+// Adapted from swapin.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/swapin.bt
+
 kprobe:swap_read_folio { @reads[pid, comm] = count(); }

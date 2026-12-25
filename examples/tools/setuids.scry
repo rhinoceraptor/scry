@@ -1,3 +1,9 @@
+// setuids.scry
+// Trace the setuid syscalls: privilege escalation
+// This prints UID changes requested and syscall results
+// Adapted from setuids.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/setuids.bt
+
 pair setuid[tid] = tracepoint:syscalls:sys_enter_setuid
     with { before = uid, uid = args.uid }
     -> tracepoint:syscalls:sys_exit_setuid

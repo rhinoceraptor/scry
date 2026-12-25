@@ -1,3 +1,9 @@
+// execsnoop.scry
+// Trace new processes via exec() syscalls
+// This prints execve and execveat attempts with parent PID and arguments
+// Adapted from execsnoop.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/execsnoop.bt
+
 BEGIN { printf("PID PPID COMM ARGV\n"); }
 tracepoint:syscalls:sys_enter_execve {
     printf("%d %d %s %s\n", pid, ppid, comm, join(args.argv));

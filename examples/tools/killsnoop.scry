@@ -1,3 +1,9 @@
+// killsnoop.scry
+// Trace signals issued by the kill() syscall
+// This prints kill syscall targets, signals and results
+// Adapted from killsnoop.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/killsnoop.bt
+
 pair sent[tid] = tracepoint:syscalls:sys_enter_kill
     with { target = args.pid, signal = args.sig } -> tracepoint:syscalls:sys_exit_kill
 

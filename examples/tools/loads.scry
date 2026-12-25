@@ -1,3 +1,9 @@
+// loads.scry
+// Prints load averages
+// This prints the 1, 5 and 15 minute load averages every second
+// Adapted from loads.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/loads.bt
+
 // avenrun holds the 1, 5 and 15 minute load averages in units of 1/2048.
 interval:s:1 {
     $one = (kglobal("avenrun", 0) * 100 + 1024) / 2048;

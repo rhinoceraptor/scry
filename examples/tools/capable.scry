@@ -1,3 +1,9 @@
+// capable.scry
+// Trace security capability checks (cap_capable())
+// This prints capability checks and their return codes
+// Adapted from capable.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/capable.bt
+
 fexit:cap_capable {
     printf("uid=%d pid=%d comm=%s cap=%d result=%d\n", uid, pid, comm, args.cap, (s32)retval);
 }

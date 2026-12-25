@@ -1,3 +1,9 @@
+// biolatency-kp.scry
+// Block I/O latency as a histogram
+// This reports block multiqueue latency, matching requests by pointer with kprobes
+// Adapted from biolatency-kp.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/biolatency-kp.bt
+
 pair request = kprobe:blk_mq_start_request[args.rq]
     -> kprobe:blk_mq_end_request[args.rq]
 

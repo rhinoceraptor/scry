@@ -1,3 +1,9 @@
+// bashreadline.scry
+// Print entered bash commands from all running shells
+// This prints the lines returned by Bash readline
+// Adapted from bashreadline.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/bashreadline.bt
+
 uretprobe:bash:readline /retval != 0/ {
     printf("%d %s\n", pid, str(retval, 200));
 }

@@ -1,3 +1,9 @@
+// tcpsynbl.scry
+// Show TCP SYN backlog as a histogram
+// This reports accept queue occupancy at SYN processing by backlog limit
+// Adapted from tcpsynbl.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/tcpsynbl.bt
+
 kprobe:tcp_v4_syn_recv_sock, kprobe:tcp_v6_syn_recv_sock {
     @backlog[args.sk->sk_max_ack_backlog] = hist(args.sk->sk_ack_backlog);
 }

@@ -1,3 +1,9 @@
+// dcsnoop.scry
+// Trace directory entry cache (dcache) lookups
+// This prints directory cache hits and misses through d_lookup
+// Adapted from dcsnoop.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/dcsnoop.bt
+
 pair lookup[tid] = kprobe:d_lookup with { name = str(args.name->name) }
     -> kretprobe:d_lookup
 

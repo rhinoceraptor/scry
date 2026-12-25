@@ -1,3 +1,9 @@
+// vfsstat.scry
+// Count some VFS calls, with per-second summaries
+// This prints selected VFS call counts each second
+// Adapted from vfsstat.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/vfsstat.bt
+
 kprobe:vfs_read, kprobe:vfs_write, kprobe:vfs_fsync, kprobe:vfs_open, kprobe:vfs_create {
     @calls[func] = count();
 }

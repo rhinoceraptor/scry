@@ -1,3 +1,9 @@
+// biostacks.scry
+// Show disk I/O latency with initialization stacks
+// This reports completion latency by issuing command and kernel stack
+// Adapted from biostacks.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/biostacks.bt
+
 pair disk[args.dev, args.sector] = tracepoint:block:block_rq_issue
     with { task = comm, stack = kstack } -> tracepoint:block:block_rq_complete
 

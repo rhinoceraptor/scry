@@ -1,3 +1,9 @@
+// ssllatency.scry
+// Trace SSL/TLS handshake for OpenSSL
+// This reports OpenSSL 3 handshake, read, write and public RSA sign/verify timing distributions
+// Adapted from ssllatency.bt originally written by Tao Xu:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/ssllatency.bt
+
 pair call0[tid] = uprobe:libssl.so.3:SSL_do_handshake
     -> uretprobe:libssl.so.3:SSL_do_handshake
 

@@ -1,4 +1,9 @@
-// Count process creation each second.
+// pidpersec.scry
+// Count new processes (via fork)
+// This counts tasks created each second, including threads
+// Adapted from pidpersec.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/pidpersec.bt
+
 tracepoint:sched:sched_process_fork {
     @forks = count();
 }

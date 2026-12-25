@@ -1,3 +1,9 @@
+// tcplife.scry
+// Trace TCP session lifespans with connection details
+// This prints established to closed time and byte counters
+// Adapted from tcplife.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/tcplife.bt
+
 tracepoint:sock:inet_sock_set_state /args.protocol == 6 && args.newstate == 1/ {
     @start[args.skaddr] = nsecs;
 }

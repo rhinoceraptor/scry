@@ -1,1 +1,7 @@
+// syscount.scry
+// Count system calls
+// This counts system calls by native syscall name
+// Adapted from syscount.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/syscount.bt
+
 tracepoint:raw_syscalls:sys_enter { @calls[syscall(args.id)] = count(); }

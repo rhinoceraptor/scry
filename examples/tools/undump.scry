@@ -1,3 +1,9 @@
+// undump.scry
+// Trace unix domain socket package receive
+// This prints UNIX socket receive prefixes up to 16 bytes, limited to the requested linear data
+// Adapted from undump.bt originally written by Rong Tao:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/undump.bt
+
 kprobe:unix_dgram_recvmsg, kprobe:unix_stream_recvmsg { @receiving[tid] = 1; }
 kretprobe:unix_dgram_recvmsg, kretprobe:unix_stream_recvmsg { delete(@receiving[tid]); }
 

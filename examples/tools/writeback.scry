@@ -1,3 +1,9 @@
+// writeback.scry
+// Trace file system writeback events with details
+// This reports writeback pages, reason number and duration by device
+// Adapted from writeback.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/writeback.bt
+
 pair flush[args.sb_dev] = tracepoint:writeback:writeback_start
     -> tracepoint:writeback:writeback_written
 

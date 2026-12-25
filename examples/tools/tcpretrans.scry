@@ -1,3 +1,9 @@
+// tcpretrans.scry
+// Trace or count TCP retransmits
+// This prints TCP retransmission endpoints and state
+// Adapted from tcpretrans.bt originally written by Dale Hamel:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/tcpretrans.bt
+
 tracepoint:tcp:tcp_retransmit_skb {
     if (args.family == 2) {
         printf("state=%d %s:%d -> %s:%d\n", args.state, ntop(args.saddr), args.sport, ntop(args.daddr), args.dport);

@@ -492,8 +492,17 @@ impl<'a> Output<'a> {
                 snapshot.name
             )?;
         }
-        for entry in &entries[hidden..] {
+        for (printed, entry) in entries[hidden..].iter().enumerate() {
             let name = entry_name(&snapshot.name, entry);
+            // A blank line between histograms keeps each key's buckets apart.
+            // The blank line after the map follows the last one.
+            let drawn = matches!(
+                entry.value,
+                Aggregate::Hist(_) | Aggregate::Lhist { .. } | Aggregate::Llhist { .. }
+            );
+            if drawn && printed > 0 {
+                writeln!(self.out)?;
+            }
             let value = match &entry.value {
                 Aggregate::Count(n) => n.to_string(),
                 Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) | Aggregate::Value(v) => {
@@ -1341,6 +1350,29 @@ mod tests {
         assert_eq!(
             out,
             "@[a]: 1\n@: 5 events were not counted because the map was full (raise --map-entries)\n\n"
+        );
+    }
+
+    #[test]
+    fn separates_histograms_with_one_blank_line() {
+        let hist = |name: &[u8], index, count| MapEntry {
+            key: comm(name),
+            value: Aggregate::Hist(vec![Bucket { index, count }]),
+        };
+        let map = Message::Map(MapSnapshot {
+            name: "@us".to_string(),
+            entries: vec![hist(b"a", 1, 2), hist(b"b", 2, 3)],
+            failed_updates: 0,
+            divided_by: None,
+        });
+        let (out, _) = render(Format::Human, &[map]);
+        let bar = "@".repeat(40);
+        assert_eq!(
+            out,
+            format!(
+                "@us[a]:\n[0]                     2 |{bar}|\n\n\
+                 @us[b]:\n[1]                     3 |{bar}|\n\n"
+            )
         );
     }
 

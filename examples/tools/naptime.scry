@@ -1,3 +1,9 @@
+// naptime.scry
+// Show voluntary sleep calls
+// This prints the requested sleep or deadline and elapsed time, including interrupted calls
+// Adapted from naptime.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/naptime.bt
+
 // TIMER_ABSTIME (flags bit 0) makes the request a deadline on which_clock.
 tracepoint:syscalls:sys_enter_nanosleep {
     @sleep[tid] = (nsecs, user_field(args.rqtp, "__kernel_timespec", "tv_sec"),

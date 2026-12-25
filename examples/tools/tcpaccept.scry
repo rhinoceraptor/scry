@@ -1,3 +1,9 @@
+// tcpaccept.scry
+// Trace TCP accept()s
+// This prints accepted socket endpoints and process
+// Adapted from tcpaccept.bt originally written by Dale Hamel:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/tcpaccept.bt
+
 kretprobe:inet_csk_accept /retval != 0/ {
     $port = ((struct sock *)retval)->__sk_common.skc_dport;
     $remote = (($port & 255) << 8) | ($port >> 8);

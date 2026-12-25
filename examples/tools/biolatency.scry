@@ -1,3 +1,9 @@
+// biolatency.scry
+// Block I/O latency as a histogram
+// This reports block I/O issue to completion time by operation
+// Adapted from biolatency.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/biolatency.bt
+
 pair io[args.dev, args.sector] = tracepoint:block:block_rq_issue
     with { rwbs = args.rwbs } -> tracepoint:block:block_rq_complete
 

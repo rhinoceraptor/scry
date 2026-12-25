@@ -1,3 +1,9 @@
+// biosnoop.scry
+// Block I/O tracing tool, showing per I/O latency
+// This prints each I/O's issuer, device, sector, operation, bytes, error and microseconds
+// Adapted from biosnoop.bt:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/biosnoop.bt
+
 pair disk[args.dev, args.sector] = tracepoint:block:block_rq_issue
     with { issuer = pid, task = comm, size = args.bytes, op = args.rwbs }
     -> tracepoint:block:block_rq_complete

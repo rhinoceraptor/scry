@@ -1,1 +1,7 @@
+// cpuwalk.scry
+// Sample which CPUs are executing processes
+// This counts non-idle samples by CPU
+// Adapted from cpuwalk.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/cpuwalk.bt
+
 profile:hz:99 /pid != 0/ { @samples[cpu] = count(); }

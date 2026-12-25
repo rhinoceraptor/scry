@@ -1,3 +1,9 @@
+// sslsnoop.scry
+// Trace SSL/TLS handshake for OpenSSL
+// This prints the same OpenSSL calls as ssllatency, with individual times and results
+// Adapted from sslsnoop.bt originally written by Tao Xu:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/sslsnoop.bt
+
 pair call0[tid] = uprobe:libssl.so.3:SSL_do_handshake
     -> uretprobe:libssl.so.3:SSL_do_handshake
 

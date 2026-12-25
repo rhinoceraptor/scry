@@ -1,3 +1,9 @@
+// runqlat.scry
+// CPU scheduler run queue latency as a histogram
+// This reports wakeup or runnable switch-out to dispatch, in microseconds
+// Adapted from runqlat.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/runqlat.bt
+
 tracepoint:sched:sched_wakeup, tracepoint:sched:sched_wakeup_new {
     @ready[args.pid] = nsecs;
 }

@@ -1,27 +1,22 @@
-pair call0[tid] = kprobe:zpl_iter_read
-    -> kretprobe:zpl_iter_read
+// zfsdist.scry
+// Summarize ZFS operation latency
+// This traces four common file system calls: read, write, open, and fsync
+// Adapted from xfsdist.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/xfsdist.bt
 
-call0:end {
-    @us[func] = hist(call0.ns / 1000);
+probes zfs_call_enter = kprobe:zpl_iter_read,
+    kprobe:zpl_iter_write,
+    kprobe:zpl_open,
+    kprobe:zpl_fsync
+
+probes zfs_call_exit = kretprobe:zpl_iter_read,
+    kretprobe:zpl_iter_write,
+    kretprobe:zpl_open,
+    kretprobe:zpl_fsync
+
+pair fs_call_latency[tid, func] = zfs_call_enter -> zfs_call_exit
+
+fs_call_latency:end {
+    @us[func] = hist(fs_call_latency.ns / 1000);
 }
 
-pair call1[tid] = kprobe:zpl_iter_write
-    -> kretprobe:zpl_iter_write
-
-call1:end {
-    @us[func] = hist(call1.ns / 1000);
-}
-
-pair call2[tid] = kprobe:zpl_open
-    -> kretprobe:zpl_open
-
-call2:end {
-    @us[func] = hist(call2.ns / 1000);
-}
-
-pair call3[tid] = kprobe:zpl_fsync
-    -> kretprobe:zpl_fsync
-
-call3:end {
-    @us[func] = hist(call3.ns / 1000);
-}

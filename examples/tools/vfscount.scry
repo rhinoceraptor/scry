@@ -1,4 +1,9 @@
-// Count calls to VFS functions, grouped by function name.
+// vfscount.scry
+// Count VFS calls ("vfs_*")
+// This counts calls per matching VFS function
+// Adapted from vfscount.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/vfscount.bt
+
 kprobe:vfs_* {
     @calls[probe] = count();
 }

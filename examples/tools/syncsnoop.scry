@@ -1,3 +1,9 @@
+// syncsnoop.scry
+// Trace sync() variety of syscalls
+// This prints file and filesystem synchronization calls
+// Adapted from syncsnoop.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/syncsnoop.bt
+
 tracepoint:syscalls:sys_enter_sync, tracepoint:syscalls:sys_enter_syncfs,
 tracepoint:syscalls:sys_enter_fsync, tracepoint:syscalls:sys_enter_fdatasync,
 tracepoint:syscalls:sys_enter_msync, tracepoint:syscalls:sys_enter_sync_file_range {

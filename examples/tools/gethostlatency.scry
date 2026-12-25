@@ -1,3 +1,9 @@
+// gethostlatency.scry
+// Trace getaddrinfo/gethostbyname[2] calls
+// This prints libc hostname resolution times
+// Adapted from gethostlatency.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/gethostlatency.bt
+
 uprobe:libc.so.6:getaddrinfo, uprobe:libc.so.6:gethostbyname, uprobe:libc.so.6:gethostbyname2 {
     @query[tid, func] = (nsecs, str(args.arg0));
 }

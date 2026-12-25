@@ -1,3 +1,9 @@
+// statsnoop.scry
+// Trace stat() syscalls
+// This prints newfstatat and statx paths and results
+// Adapted from statsnoop.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/statsnoop.bt
+
 tracepoint:syscalls:sys_enter_newfstatat, tracepoint:syscalls:sys_enter_statx {
     @path[tid] = str(args.filename);
 }

@@ -1,3 +1,9 @@
+// oomkill.scry
+// Trace OOM killer
+// This prints the OOM trigger, selected task and memory context
+// Adapted from oomkill.bt originally written by Brendan Gregg:
+// https://github.com/bpftrace/bpftrace/blob/master/tools/oomkill.bt
+
 kprobe:oom_kill_process {
     printf("trigger=%d %s selected=%d %s pages=%d\n", pid, comm,
            args.oc->chosen->pid, args.oc->chosen->comm, args.oc->totalpages);
