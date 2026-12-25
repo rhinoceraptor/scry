@@ -1,0 +1,500 @@
+================================================================================
+Probe block with a predicate
+================================================================================
+
+tracepoint:syscalls:sys_enter_openat /pid != 1/ { @opens[comm] = count(); }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (predicate
+      (binary_expression
+        (identifier)
+        (integer)))
+    (block
+      (assignment
+        (map
+          (map_name)
+          (key_list
+            (identifier)))
+        (call_expression
+          (identifier)
+          (argument_list))))))
+
+================================================================================
+Several probes and wildcards
+================================================================================
+
+kprobe:vfs_*, kprobe:foo.isra.0+0x10,
+  tracepoint:syscalls:sys_enter_open* { @[probe] = count() }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (probe)
+    (probe)
+    (block
+      (assignment
+        (map
+          (map_name)
+          (key_list
+            (identifier)))
+        (call_expression
+          (identifier)
+          (argument_list))))))
+
+================================================================================
+User probes with paths
+================================================================================
+
+uprobe:/bin/bash:readline, uretprobe:libc:malloc /pid/ { }
+uprobe:/usr/lib/*/libc.so.6:read* { }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (probe)
+    (predicate
+      (identifier))
+    (block))
+  (probe_block
+    (probe)
+    (block)))
+
+================================================================================
+BEGIN, END and interval
+================================================================================
+
+#!/usr/bin/env scry
+BEGIN { printf("start\n"); }
+interval:s:5 { print(@); clear(@); }
+END { exit(); }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (shebang)
+  (probe_block
+    (probe)
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (string
+              (string_content)
+              (escape_sequence)))))))
+  (probe_block
+    (probe)
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (map
+              (map_name)))))
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (map
+              (map_name)))))))
+  (probe_block
+    (probe)
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list))))))
+
+================================================================================
+Division in a predicate
+================================================================================
+
+kretprobe:vfs_read /retval / 2 > 10 / 3/ { @[retval / 4] = count(); }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (predicate
+      (binary_expression
+        (binary_expression
+          (identifier)
+          (integer))
+        (binary_expression
+          (integer)
+          (integer))))
+    (block
+      (assignment
+        (map
+          (map_name)
+          (key_list
+            (binary_expression
+              (identifier)
+              (integer))))
+        (call_expression
+          (identifier)
+          (argument_list))))))
+
+================================================================================
+Predicate end before a comment
+================================================================================
+
+kprobe:a /x / 2/ // why
+/* and */ { }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (predicate
+      (binary_expression
+        (identifier)
+        (integer)))
+    (comment)
+    (comment)
+    (block)))
+
+================================================================================
+Pairs
+================================================================================
+
+pair read[tid] = tracepoint:syscalls:sys_enter_read /pid != 1/ with { fd = args.fd, n = args.count; }
+    -> tracepoint:syscalls:sys_exit_read
+pair x = kprobe:a[arg0]->kretprobe:b[arg1]
+pair nested deep[tid] = kprobe:f -> kretprobe:f
+pair nested = kprobe:g -> kretprobe:g
+read:end /read.ns / 1000 > 5/ { @us = hist(read.ns / 1000); }
+END { print(open(read)); }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (pair_declaration
+    (identifier)
+    (key_list
+      (identifier))
+    (pair_start
+      (probe)
+      (predicate
+        (binary_expression
+          (identifier)
+          (integer)))
+      (captures
+        (capture
+          (field_identifier)
+          (field_expression
+            (identifier)
+            (field_identifier)))
+        (capture
+          (field_identifier)
+          (field_expression
+            (identifier)
+            (field_identifier)))))
+    (pair_end
+      (probe)))
+  (pair_declaration
+    (identifier)
+    (pair_start
+      (probe)
+      (key_list
+        (identifier)))
+    (pair_end
+      (probe)
+      (key_list
+        (identifier))))
+  (pair_declaration
+    (identifier)
+    (key_list
+      (identifier))
+    (pair_start
+      (probe))
+    (pair_end
+      (probe)))
+  (pair_declaration
+    (identifier)
+    (pair_start
+      (probe))
+    (pair_end
+      (probe)))
+  (probe_block
+    (probe)
+    (predicate
+      (binary_expression
+        (binary_expression
+          (field_expression
+            (identifier)
+            (field_identifier))
+          (integer))
+        (integer)))
+    (block
+      (assignment
+        (map
+          (map_name))
+        (call_expression
+          (identifier)
+          (argument_list
+            (binary_expression
+              (field_expression
+                (identifier)
+                (field_identifier))
+              (integer)))))))
+  (probe_block
+    (probe)
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (call_expression
+              (identifier)
+              (argument_list
+                (identifier)))))))))
+
+================================================================================
+Probe groups and filters
+================================================================================
+
+probes reads = tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_pread64
+filter pg = comm == "postgres"
+  && pid != 1
+filter big = args.count > 65536;
+reads /pg && big/ { @calls[probe] = count(); }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_group
+    (identifier)
+    (probe)
+    (probe))
+  (filter_declaration
+    (identifier)
+    (binary_expression
+      (binary_expression
+        (identifier)
+        (string
+          (string_content)))
+      (binary_expression
+        (identifier)
+        (integer))))
+  (filter_declaration
+    (identifier)
+    (binary_expression
+      (field_expression
+        (identifier)
+        (field_identifier))
+      (integer)))
+  (probe_block
+    (probe)
+    (predicate
+      (binary_expression
+        (identifier)
+        (identifier)))
+    (block
+      (assignment
+        (map
+          (map_name)
+          (key_list
+            (identifier)))
+        (call_expression
+          (identifier)
+          (argument_list))))))
+
+================================================================================
+Statements
+================================================================================
+
+kprobe:f {
+  $x = 1; $x += 2;
+  self->start = nsecs;
+  if (retval < 0) { @errors[comm] = count(); } else if (retval == 0) { } else { @b = sum(retval) }
+  for $i in 0..3 { @args[$i] = hist(args.args[$i]); }
+  delete(@m[pid, $1]);
+  $s = $# > 1 ? str($2) : "none";
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (block
+      (assignment
+        (variable)
+        (integer))
+      (assignment
+        (variable)
+        (integer))
+      (assignment
+        (thread_variable
+          (field_identifier))
+        (identifier))
+      (if_statement
+        (binary_expression
+          (identifier)
+          (integer))
+        (block
+          (assignment
+            (map
+              (map_name)
+              (key_list
+                (identifier)))
+            (call_expression
+              (identifier)
+              (argument_list))))
+        (if_statement
+          (binary_expression
+            (identifier)
+            (integer))
+          (block)
+          (block
+            (assignment
+              (map
+                (map_name))
+              (call_expression
+                (identifier)
+                (argument_list
+                  (identifier)))))))
+      (for_statement
+        (variable)
+        (integer)
+        (integer)
+        (block
+          (assignment
+            (map
+              (map_name)
+              (key_list
+                (variable)))
+            (call_expression
+              (identifier)
+              (argument_list
+                (index_expression
+                  (field_expression
+                    (identifier)
+                    (field_identifier))
+                  (variable)))))))
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (map
+              (map_name)
+              (key_list
+                (identifier)
+                (variable))))))
+      (assignment
+        (variable)
+        (conditional_expression
+          (binary_expression
+            (variable)
+            (integer))
+          (call_expression
+            (identifier)
+            (argument_list
+              (variable)))
+          (string
+            (string_content)))))))
+
+================================================================================
+Casts and fields
+================================================================================
+
+kprobe:f {
+  $a = (u32)args.x + 1;
+  $b = ((struct task_struct *)curtask)->real_parent->tgid;
+  $c = -~!(int64)$a;
+  $d = args.in + args.u8;
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (block
+      (assignment
+        (variable)
+        (binary_expression
+          (cast_expression
+            (integer_type)
+            (field_expression
+              (identifier)
+              (field_identifier)))
+          (integer)))
+      (assignment
+        (variable)
+        (field_expression
+          (field_expression
+            (parenthesized_expression
+              (cast_expression
+                (struct_pointer_type
+                  (identifier))
+                (identifier)))
+            (field_identifier))
+          (field_identifier)))
+      (assignment
+        (variable)
+        (unary_expression
+          (unary_expression
+            (unary_expression
+              (cast_expression
+                (integer_type)
+                (variable))))))
+      (assignment
+        (variable)
+        (binary_expression
+          (field_expression
+            (identifier)
+            (field_identifier))
+          (field_expression
+            (identifier)
+            (field_identifier)))))))
+
+================================================================================
+Strings and formats
+================================================================================
+
+BEGIN { printf("%-16s %5.2d %lld %% 50% \t\"q\" %@8d\n", comm, 1, 2, 3); }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (argument_list
+            (string
+              (format_specifier)
+              (string_content)
+              (format_specifier)
+              (string_content)
+              (format_specifier)
+              (string_content)
+              (format_specifier)
+              (string_content)
+              (string_content)
+              (string_content)
+              (escape_sequence)
+              (escape_sequence)
+              (string_content)
+              (escape_sequence)
+              (string_content)
+              (format_specifier)
+              (escape_sequence))
+            (identifier)
+            (integer)
+            (integer)
+            (integer)))))))

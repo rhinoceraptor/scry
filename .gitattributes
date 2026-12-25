@@ -1,3 +1,9 @@
 # GitHub's Linguist doesn't know scry yet, so borrow Awk's highlighting,
 # which is roughly the right shape: patterns, then actions in braces.
 *.scry linguist-language=Awk
+
+# The tree-sitter parser is generated from grammar.js.
+editors/tree-sitter-scry/src/parser.c linguist-generated
+editors/tree-sitter-scry/src/grammar.json linguist-generated
+editors/tree-sitter-scry/src/node-types.json linguist-generated
+editors/tree-sitter-scry/src/tree_sitter/** linguist-generated

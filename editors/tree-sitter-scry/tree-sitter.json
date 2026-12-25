@@ -1,0 +1,33 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "scry",
+      "camelcase": "Scry",
+      "title": "scry",
+      "scope": "source.scry",
+      "path": ".",
+      "file-types": ["scry"],
+      "highlights": "queries/highlights.scm",
+      "injection-regex": "^scry$"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MPL-2.0",
+    "description": "scry grammar for tree-sitter",
+    "links": {
+      "repository": "https://github.com/rhinoceraptor/scry"
+    }
+  },
+  "bindings": {
+    "c": false,
+    "go": false,
+    "java": false,
+    "node": false,
+    "python": false,
+    "rust": false,
+    "swift": false,
+    "zig": false
+  }
+}
