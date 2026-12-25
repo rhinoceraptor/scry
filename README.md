@@ -8,6 +8,8 @@ would with DTrace or bpftrace, or over SSH on a remote machine.
 
 Its design constraints are safety but don't use it in production.
 
+![scry timing ZFS reads on a remote host over SSH: it asks for the sudo password, attaches a kprobe and kretprobe pair, and prints a latency histogram after Ctrl-C](docs/demo.png)
+
 ## Commands
 
 ### `scry run`
