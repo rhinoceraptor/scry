@@ -57,6 +57,11 @@ struct CommonArgs {
     /// trace its own output
     #[arg(long)]
     include_self: bool,
+    /// Record user stacks by build ID and file offset, so the stacks of
+    /// processes that exit within a second still get names. Takes four
+    /// times the memory for stacks and a lookup for every frame
+    #[arg(long)]
+    build_ids: bool,
     /// Trace only this process: kernel probes return at once for any other.
     /// Its ID as the traced host's initial PID namespace sees it
     #[arg(short = 'p', long = "pid", value_name = "PID",
@@ -239,6 +244,7 @@ fn main() -> ExitCode {
                 script: None,
                 limits: LimitArgs::default_limits(),
                 include_self: false,
+                build_ids: false,
                 pid: None,
                 command: None,
                 approved: None,
@@ -252,6 +258,7 @@ fn main() -> ExitCode {
                 script: None,
                 limits: LimitArgs::default_limits(),
                 include_self: false,
+                build_ids: false,
                 pid: None,
                 command: None,
                 approved: None,
@@ -299,6 +306,7 @@ struct Invocation<'a> {
     script: Option<&'a ScriptArgs>,
     limits: Limits,
     include_self: bool,
+    build_ids: bool,
     pid: Option<u32>,
     command: Option<String>,
     approved: Option<String>,
@@ -312,6 +320,7 @@ impl Invocation<'_> {
             script: Some(&args.script),
             limits: args.limits.limits(),
             include_self: args.include_self,
+            build_ids: args.build_ids,
             pid: args.pid,
             command: args.command.clone(),
             approved: None,
@@ -338,6 +347,7 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
             .unwrap_or_default(),
         limits: invocation.limits.clone(),
         include_self: invocation.include_self,
+        build_ids: invocation.build_ids,
         pid: invocation.pid,
         command: invocation.command.clone(),
         approved: invocation.approved.clone(),

@@ -119,9 +119,10 @@ pub fn run_command(
         pair_maps.push(take_map(&mut ebpf, compiled, pair.map.0)?);
     }
     let stacks = match compiled.stacks {
-        Some(map) => Some(stacks::Stacks::new(aya::maps::HashMap::try_from(
+        Some(map) => Some(stacks::Stacks::new(
             take_map(&mut ebpf, compiled, map.0)?,
-        )?)),
+            compiled.build_ids,
+        )),
         None => None,
     };
     let mut ring = match compiled.ring {
@@ -4797,6 +4798,7 @@ mod tests {
                 exclude,
                 only,
                 Some(namespace),
+                false,
             )
             .unwrap();
             snapshots(&run_briefly(&compiled))

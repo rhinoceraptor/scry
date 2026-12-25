@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -452,6 +452,9 @@ pub struct Request {
     pub limits: Limits,
     /// Trace this tool's own processes too, which are left out by default.
     pub include_self: bool,
+    /// Record user stacks' frames by build ID and file offset, from
+    /// `--build-ids`, so they can be named after their process exits.
+    pub build_ids: bool,
     /// For a run: the plan hash from an earlier `check`. The run is refused
     /// unless its own plan hashes the same.
     pub approved: Option<String>,

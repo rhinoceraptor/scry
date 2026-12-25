@@ -38,6 +38,8 @@ pub struct SymbolTable {
     segments: Vec<(u64, u64, u64)>,
     /// Its USDT probes.
     usdt: Vec<crate::usdt::Probe>,
+    /// Its GNU build ID, if it has one.
+    pub build_id: Option<Vec<u8>>,
 }
 
 impl SymbolTable {
@@ -113,6 +115,7 @@ impl SymbolTable {
             functions,
             segments,
             usdt: crate::usdt::read(&file, &symbol),
+            build_id: file.build_id().ok().flatten().map(<[u8]>::to_vec),
         })
     }
 
@@ -150,6 +153,7 @@ impl SymbolTable {
                 probe("other", 0x401300, 0, "8@16(%rsp)"),
                 probe("guarded", 0x401400, 0x404000, ""),
             ],
+            build_id: None,
         }
     }
 
@@ -300,6 +304,96 @@ fn is_elf(path: &Path) -> bool {
 
 /// Where distributions put files' debug symbols, by build ID.
 const DEBUG_BUILD_ID_DIR: &str = "/usr/lib/debug/.build-id";
+
+/// The file of debug symbols for `build_id`, where distributions install
+/// it, if it is there.
+pub fn debug_path(build_id: &[u8]) -> Option<PathBuf> {
+    let (first, rest) = build_id.split_first()?;
+    let path = Path::new(DEBUG_BUILD_ID_DIR)
+        .join(hex(&[*first]))
+        .join(format!("{}.debug", hex(rest)));
+    path.exists().then_some(path)
+}
+
+/// Bytes in lowercase hexadecimal, as build IDs are written.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The most program headers, and bytes of notes, read to find a build ID.
+const MAX_PROGRAM_HEADERS: u64 = 64;
+const MAX_NOTES_SIZE: u64 = 64 << 10;
+
+/// The GNU build ID of the 64-bit little-endian ELF file at `path`, read
+/// from its notes alone, without the rest of the file.
+pub fn read_build_id(path: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(path).ok()?;
+    let read = |offset: u64, len: u64| -> Option<Vec<u8>> {
+        let mut buf = vec![0; usize::try_from(len).ok()?];
+        file.read_exact_at(&mut buf, offset).ok()?;
+        Some(buf)
+    };
+    let header = read(0, 64)?;
+    // ELFCLASS64 and ELFDATA2LSB, which both our architectures are.
+    if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+        return None;
+    }
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let (phoff, phentsize, phnum) = (
+        u64_at(&header, 32),
+        u64::from(u16_at(&header, 54)),
+        u64::from(u16_at(&header, 56)),
+    );
+    if phentsize < 56 || phnum > MAX_PROGRAM_HEADERS {
+        return None;
+    }
+    let headers = read(phoff, phentsize * phnum)?;
+    for ph in headers.chunks(phentsize as usize) {
+        // PT_NOTE, with p_offset at 8 and p_filesz at 32.
+        let (offset, size) = (u64_at(ph, 8), u64_at(ph, 32));
+        if u32_at(ph, 0) != 4 || size > MAX_NOTES_SIZE {
+            continue;
+        }
+        let notes = read(offset, size)?;
+        let mut at = 0;
+        while at + 12 <= notes.len() {
+            let (namesz, descsz, kind) = (
+                u32_at(&notes, at) as usize,
+                u32_at(&notes, at + 4) as usize,
+                u32_at(&notes, at + 8),
+            );
+            let name = at + 12;
+            let desc = name + namesz.next_multiple_of(4);
+            let end = desc + descsz.next_multiple_of(4);
+            if end > notes.len() {
+                break;
+            }
+            // NT_GNU_BUILD_ID
+            if kind == 3 && notes[name..name + namesz] == *b"GNU\0" {
+                return Some(notes[desc..desc + descsz].to_vec());
+            }
+            at = end;
+        }
+    }
+    None
+}
+
+/// Programs and libraries in the usual places: the directories of `PATH`
+/// and the library directories, one level deep. For finding a file by its
+/// build ID when no process still has it mapped.
+pub fn usual_binaries() -> impl Iterator<Item = PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    dirs.extend(LIBRARY_DIRS.iter().map(PathBuf::from));
+    dirs.dedup();
+    dirs.into_iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+}
 
 // The address of the symbol called `name` in `file`'s symbol tables.
 fn symbol_address(file: &object::File, name: &str) -> Option<u64> {
@@ -480,6 +574,46 @@ pub fn find_binary(name: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_build_ids_from_notes() {
+        // An ELF header, one PT_NOTE program header, and two notes: an ABI
+        // tag, then the build ID.
+        let mut elf = vec![0u8; 64];
+        elf[..8].copy_from_slice(b"\x7fELF\x02\x01\x01\x00");
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let note = |kind: u32, desc: &[u8]| {
+            let mut note = Vec::new();
+            note.extend(4u32.to_le_bytes());
+            note.extend((desc.len() as u32).to_le_bytes());
+            note.extend(kind.to_le_bytes());
+            note.extend(b"GNU\0");
+            note.extend(desc);
+            note
+        };
+        let build_id: Vec<u8> = (1..=20).collect();
+        let notes = [note(1, &[0; 16]), note(3, &build_id)].concat();
+        let mut ph = vec![0u8; 56];
+        ph[..4].copy_from_slice(&4u32.to_le_bytes());
+        ph[8..16].copy_from_slice(&120u64.to_le_bytes());
+        ph[32..40].copy_from_slice(&(notes.len() as u64).to_le_bytes());
+        elf.extend(ph);
+        elf.extend(&notes);
+        let dir = std::env::temp_dir().join(format!("scry-build-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("elf");
+        std::fs::write(&path, &elf).unwrap();
+        assert_eq!(read_build_id(&path), Some(build_id));
+        // Cut short, or not ELF, gives none.
+        std::fs::write(&path, &elf[..130]).unwrap();
+        assert_eq!(read_build_id(&path), None);
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        assert_eq!(read_build_id(&path), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(hex(&[0x0a, 0xff]), "0aff");
+    }
+
     use super::*;
 
     #[inline(never)]

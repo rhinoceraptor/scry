@@ -405,6 +405,17 @@ same path in two containers each get their own names. User stacks are
 walked through frame pointers, so code built without them gives short
 stacks.
 
+`--build-ids` names the stacks of processes too short-lived for that,
+such as each `ls` a script runs. The kernel then records each user frame
+as its file's build ID and an offset in it, and scry finds the file with
+that ID: one it has already read, the debug symbols in
+`/usr/lib/debug/.build-id`, or else one of the programs and libraries in
+`PATH` and the usual library directories. A frame in a file it can't find
+shows the offset and the build ID. It is off by default, since it takes
+four times the memory for stacks and a lookup for every frame of every
+stack. A frame the kernel couldn't get a build ID for, which can happen
+when the file isn't in the page cache, is named as without the flag.
+
 ### Kernel load averages
 
 In `interval`, `BEGIN` and `END`, `kglobal("avenrun", 0)` reads the one-minute

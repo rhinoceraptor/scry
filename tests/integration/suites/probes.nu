@@ -239,6 +239,20 @@ except OSError:
             expect that ($frames | any { |f| $f =~ 'malloc' }) $"a frame names malloc: ($frames | first 10)"
         }}
 
+        {name: "user stacks of short-lived processes, by build ID", run: { |ctx|
+            # ls is gone long before its memory map would be read, so only
+            # build IDs can name its frames.
+            let script = 'uprobe:libc:malloc { @[ustack] = count(); }'
+            let run = trace $ctx $script -c "ls /"
+            ok $run
+            let frames = frames $run "@"
+            expect that ($frames | all { |f| $f !~ 'malloc\+' }) $"without build IDs, no names: ($frames | first 5)"
+            let run = trace $ctx $script -c "ls /" --flags [--build-ids]
+            ok $run
+            let frames = frames $run "@"
+            expect that ($frames | any { |f| $f =~ '^malloc\+0x0 \(/.*libc' }) $"a frame names malloc: ($frames | first 10)"
+        }}
+
         {name: "user stacks from before an exec", run: { |ctx|
             # The shell opens /dev/null for 1.5s, long enough for its memory
             # map to be read, then becomes sleep, which outlives the run. Its

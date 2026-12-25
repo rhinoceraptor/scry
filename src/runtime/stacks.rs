@@ -16,12 +16,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use aya::maps::{HashMap as BpfHashMap, MapData};
+use aya::maps::Map;
 
-use crate::codegen::lower::MAX_STACK_DEPTH;
+use crate::codegen::lower::{BUILD_ID_FRAME_SIZE, MAX_STACK_DEPTH};
 
 use crate::protocol::Value;
 use crate::symbols::SymbolTable;
@@ -37,10 +37,22 @@ const MAX_REMEMBERED: usize = 1024;
 /// The most of `/proc/PID/stat` read. Real ones are a few hundred bytes.
 const MAX_STAT_SIZE: u64 = 4096;
 
+/// The most files whose build IDs are read, looking for one no process
+/// still maps.
+const MAX_SCANNED: usize = 20_000;
+
+/// A frame's `status` in a `struct bpf_stack_build_id`: past the end, or a
+/// file offset under a build ID. Otherwise it is an address, where the
+/// kernel couldn't read the build ID.
+const BUILD_ID_EMPTY: u32 = 0;
+const BUILD_ID_VALID: u32 = 1;
+
 /// Names stack frames, keeping what it reads for the next stack.
 pub struct Stacks {
     /// Each stack's frames, under the hash the program gave them.
-    map: BpfHashMap<MapData, u64, [u64; MAX_STACK_DEPTH as usize]>,
+    map: Map,
+    /// Whether user stacks are `bpf_stack_build_id` frames.
+    build_ids: bool,
     kernel: RefCell<Option<KernelSymbols>>,
     users: UserSymbols,
 }
@@ -88,12 +100,18 @@ pub(super) struct UserSymbols {
     // Memory maps read while processes were running, which outlive them.
     remembered: RefCell<HashMap<Image, Rc<Vec<Mapping>>>>,
     files: RefCell<HashMap<FileId, Option<SymbolTable>>>,
+    // The file with each build ID seen, or `None` if it wasn't found.
+    build_ids: RefCell<HashMap<Vec<u8>, Option<Found>>>,
+    // Build IDs of the files in the usual places, read the first time one
+    // can't be found otherwise.
+    scanned: RefCell<Option<HashMap<Vec<u8>, PathBuf>>>,
 }
 
 impl Stacks {
-    pub fn new(map: BpfHashMap<MapData, u64, [u64; MAX_STACK_DEPTH as usize]>) -> Stacks {
+    pub fn new(map: Map, build_ids: bool) -> Stacks {
         Stacks {
             map,
+            build_ids,
             kernel: RefCell::new(None),
             users: UserSymbols::default(),
         }
@@ -106,20 +124,39 @@ impl Stacks {
         if key >> 63 == 0 {
             return lost(lost_reason(key));
         }
-        let frames = match self.map.get(&key, 0) {
-            Ok(frames) => frames,
-            Err(aya::maps::MapError::KeyNotFound) => {
+        let frame_size = if self.build_ids {
+            BUILD_ID_FRAME_SIZE
+        } else {
+            8
+        };
+        let words = (MAX_STACK_DEPTH * frame_size / 8) as usize;
+        let words = match super::raw::get(&self.map, &key.to_le_bytes(), words) {
+            Ok(Some(words)) => words,
+            Ok(None) => {
                 return lost("the stack map was full; --map-entries makes it larger".to_string());
             }
-            Err(err) => return lost(format!("couldn't read it from the stack map: {err}")),
+            Err(err) => return lost(format!("couldn't read it from the stack map: {err:#}")),
         };
-        let ips: Vec<u64> = frames.iter().copied().take_while(|&ip| ip != 0).collect();
-        let frames = if let Some(image) = image {
-            ips.iter().map(|&ip| self.users.frame(image, ip)).collect()
-        } else {
-            let mut kernel = self.kernel.borrow_mut();
-            let symbols = kernel.get_or_insert_with(KernelSymbols::read);
-            ips.iter().map(|&ip| symbols.frame(ip)).collect()
+        // Kernel stacks, and user stacks without build IDs, are addresses.
+        let ips = || {
+            words
+                .iter()
+                .copied()
+                .take(MAX_STACK_DEPTH as usize)
+                .take_while(|&ip| ip != 0)
+        };
+        let frames = match image {
+            Some(image) if self.build_ids => words
+                .chunks(BUILD_ID_FRAME_SIZE as usize / 8)
+                .map_while(BuildIdFrame::parse)
+                .map(|frame| self.users.build_id_frame(image, &frame))
+                .collect(),
+            Some(image) => ips().map(|ip| self.users.frame(image, ip)).collect(),
+            None => {
+                let mut kernel = self.kernel.borrow_mut();
+                let symbols = kernel.get_or_insert_with(KernelSymbols::read);
+                ips().map(|ip| symbols.frame(ip)).collect()
+            }
         };
         Value::Stack { frames, lost: None }
     }
@@ -187,19 +224,67 @@ impl UserSymbols {
             return format!("{ip:#x} ({})", mapping.path);
         };
         let offset = ip - mapping.start + mapping.offset;
-        let named = self.with_table(image.pid, mapping, file, |table| {
-            let address = table.address_of_offset(offset)?;
-            let function = table.function_at(address)?;
-            Some(format!(
-                "{}+{:#x}",
-                crate::symbols::demangle(&function.name),
-                address - function.address
-            ))
-        });
+        let named = self.with_table(image.pid, mapping, file, |table| name_at(table, offset));
         match named.flatten() {
             Some(name) => format!("{name} ({})", mapping.path),
             None => format!("{ip:#x} ({})", mapping.path),
         }
+    }
+
+    // A frame recorded as a build ID and file offset, named from the file
+    // with that build ID, or as an address in the process's map when the
+    // kernel couldn't read the build ID.
+    fn build_id_frame(&self, image: Image, frame: &BuildIdFrame) -> String {
+        if frame.status != BUILD_ID_VALID {
+            return self.frame(image, frame.offset);
+        }
+        let Some((file, path)) = self.find_build_id(image, &frame.build_id) else {
+            return format!(
+                "{:#x} (build ID {})",
+                frame.offset,
+                crate::symbols::hex(&frame.build_id)
+            );
+        };
+        match self
+            .with_file(file, &path, |table| name_at(table, frame.offset))
+            .flatten()
+        {
+            Some(name) => format!("{name} ({path})"),
+            None => format!("{:#x} ({path})", frame.offset),
+        }
+    }
+
+    // The file with `build_id`: one already read, else one the process
+    // maps, else its debug symbols, else one in the usual places.
+    fn find_build_id(&self, image: Image, build_id: &[u8]) -> Option<Found> {
+        if let Some(found) = self.build_ids.borrow().get(build_id) {
+            return found.clone();
+        }
+        if let Some(mappings) = self.mappings(image) {
+            for mapping in mappings.iter() {
+                if let Some(file) = mapping.file {
+                    self.with_table(image.pid, mapping, file, |_| ());
+                }
+            }
+            if let Some(found) = self.build_ids.borrow().get(build_id) {
+                return found.clone();
+            }
+        }
+        let path = crate::symbols::debug_path(build_id).or_else(|| {
+            let mut scanned = self.scanned.borrow_mut();
+            let scanned = scanned.get_or_insert_with(scan_build_ids);
+            scanned.get(build_id).cloned()
+        });
+        let found = path.and_then(|path| {
+            let file = FileId::of(&std::fs::metadata(&path).ok()?);
+            let path = path.to_str()?.to_string();
+            let matches = self.with_file(file, &path, |t| t.build_id.as_deref() == Some(build_id));
+            matches?.then_some((file, path))
+        });
+        self.build_ids
+            .borrow_mut()
+            .insert(build_id.to_vec(), found.clone());
+        found
     }
 
     // Calls `f` with the symbols of the file `mapping` maps, reading them
@@ -211,16 +296,95 @@ impl UserSymbols {
         file: FileId,
         f: impl FnOnce(&SymbolTable) -> T,
     ) -> Option<T> {
+        self.cached(file, &mapping.path, || read_symbols(pid, mapping, file), f)
+    }
+
+    // The same for a file found by path, read only if it is still `file`.
+    fn with_file<T>(
+        &self,
+        file: FileId,
+        path: &str,
+        f: impl FnOnce(&SymbolTable) -> T,
+    ) -> Option<T> {
+        self.cached(file, path, || read_verified(Path::new(path), file), f)
+    }
+
+    // Calls `f` with the symbols of `file`, reading them with `read` the
+    // first time, and notes the file's build ID, with `path` to show.
+    fn cached<T>(
+        &self,
+        file: FileId,
+        path: &str,
+        read: impl FnOnce() -> Option<SymbolTable>,
+        f: impl FnOnce(&SymbolTable) -> T,
+    ) -> Option<T> {
         let mut files = self.files.borrow_mut();
         if files.len() >= MAX_CACHED && !files.contains_key(&file) {
             files.clear();
         }
-        files
-            .entry(file)
-            .or_insert_with(|| read_symbols(pid, mapping, file))
-            .as_ref()
-            .map(f)
+        let table = files.entry(file).or_insert_with(|| {
+            let table = read();
+            if let Some(build_id) = table.as_ref().and_then(|t| t.build_id.clone()) {
+                let mut build_ids = self.build_ids.borrow_mut();
+                if build_ids.len() < MAX_SCANNED {
+                    build_ids
+                        .entry(build_id)
+                        .or_insert_with(|| Some((file, path.to_string())));
+                }
+            }
+            table
+        });
+        table.as_ref().map(f)
     }
+}
+
+/// A file found by build ID, and the path to show for it.
+type Found = (FileId, String);
+
+/// A frame of a user stack recorded with `BPF_F_USER_BUILD_ID`.
+#[derive(Debug, PartialEq, Eq)]
+struct BuildIdFrame {
+    status: u32,
+    build_id: Vec<u8>,
+    /// The file offset, or for a frame without a build ID, the address.
+    offset: u64,
+}
+
+impl BuildIdFrame {
+    // From the four words of a `struct bpf_stack_build_id`, or `None` past
+    // the last frame.
+    fn parse(words: &[u64]) -> Option<BuildIdFrame> {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let status = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        (status != BUILD_ID_EMPTY).then(|| BuildIdFrame {
+            status,
+            build_id: bytes[4..24].to_vec(),
+            offset: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+        })
+    }
+}
+
+// The function at `offset` in the file `table` describes, and how far in.
+fn name_at(table: &SymbolTable, offset: u64) -> Option<String> {
+    let address = table.address_of_offset(offset)?;
+    let function = table.function_at(address)?;
+    Some(format!(
+        "{}+{:#x}",
+        crate::symbols::demangle(&function.name),
+        address - function.address
+    ))
+}
+
+// The build IDs of up to MAX_SCANNED files in the usual places, and where
+// each is. The first file with an ID is kept.
+fn scan_build_ids() -> HashMap<Vec<u8>, PathBuf> {
+    let mut found = HashMap::new();
+    for path in crate::symbols::usual_binaries().take(MAX_SCANNED) {
+        if let Some(build_id) = crate::symbols::read_build_id(&path) {
+            found.entry(build_id).or_insert(path);
+        }
+    }
+    found
 }
 
 // The symbols of the file `mapping` maps into process `pid`. The mapping's
@@ -246,12 +410,14 @@ fn read_symbols(pid: u32, mapping: &Mapping, file: FileId) -> Option<SymbolTable
         mapping.path.clone(),
     ]
     .iter()
-    .find_map(|path| {
-        let open = File::open(path).ok()?;
-        let metadata = open.metadata().ok()?;
-        (FileId::of(&metadata) == file).then_some(())?;
-        SymbolTable::read_open(open, Path::new(path)).ok()
-    })
+    .find_map(|path| read_verified(Path::new(path), file))
+}
+
+// The symbols of the file at `path`, if it is `file`.
+fn read_verified(path: &Path, file: FileId) -> Option<SymbolTable> {
+    let open = File::open(path).ok()?;
+    (FileId::of(&open.metadata().ok()?) == file).then_some(())?;
+    SymbolTable::read_open(open, path).ok()
 }
 
 fn lost(reason: String) -> Value {
@@ -522,6 +688,68 @@ mod tests {
             ..mapping(ours)
         };
         assert!(read_symbols(0, &deleted, ours).is_none());
+    }
+
+    #[test]
+    fn reads_build_id_frames() {
+        let mut bytes = Vec::new();
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0x11..0x25u8);
+        bytes.extend(0x1234u64.to_le_bytes());
+        let words: Vec<u64> = bytes
+            .chunks(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            BuildIdFrame::parse(&words),
+            Some(BuildIdFrame {
+                status: BUILD_ID_VALID,
+                build_id: (0x11..0x25).collect(),
+                offset: 0x1234,
+            })
+        );
+        assert_eq!(BuildIdFrame::parse(&[0; 4]), None);
+    }
+
+    #[test]
+    fn names_frames_by_build_id() {
+        // A file read for a process that has since exited.
+        let users = UserSymbols::default();
+        let build_id: Vec<u8> = (1..=20).collect();
+        let file = FileId {
+            major: 8,
+            minor: 1,
+            inode: 42,
+        };
+        let mut table = SymbolTable::fake(&[("handle", 0x401000)]);
+        table.build_id = Some(build_id.clone());
+        users.cached(file, "/usr/bin/app", || Some(table), |_| ());
+        let gone = Image {
+            pid: 0,
+            identity: 1,
+        };
+        let frame = |status, build_id: &[u8], offset| BuildIdFrame {
+            status,
+            build_id: build_id.to_vec(),
+            offset,
+        };
+        assert_eq!(
+            users.build_id_frame(gone, &frame(BUILD_ID_VALID, &build_id, 0x1008)),
+            "handle+0x8 (/usr/bin/app)"
+        );
+        // A build ID found nowhere is shown, with the offset.
+        let unknown = [0xab; 20];
+        assert_eq!(
+            users.build_id_frame(gone, &frame(BUILD_ID_VALID, &unknown, 0x10)),
+            format!("0x10 (build ID {})", "ab".repeat(20))
+        );
+        // Without a build ID, the address is looked up in the process's
+        // map, which is gone.
+        assert!(
+            users
+                .build_id_frame(gone, &frame(2, &[0; 20], 0x1000))
+                .contains("has exited")
+        );
     }
 
     #[test]

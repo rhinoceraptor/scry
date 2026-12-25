@@ -540,6 +540,7 @@ mod tests {
                 max_probes: 100,
             },
             include_self: false,
+            build_ids: false,
             approved: None,
         }
     }

@@ -8,9 +8,7 @@
 
 use crate::approval::{self, PlanIdentity};
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, PidNamespace, compile_in};
-use crate::protocol::{
-    Action, CheckStatus, Limits, MapMeta, PairMeta, Plan, Process, Reply, Request,
-};
+use crate::protocol::{Action, CheckStatus, MapMeta, PairMeta, Plan, Process, Reply, Request};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::parser::parse;
@@ -89,11 +87,8 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
     };
     let compiled = prepare(
         &source,
-        &request.params,
-        &request.limits,
-        request.include_self,
+        request,
         request.pid.or(command.as_ref().map(|c| c.pid())),
-        request.command.is_some(),
         emit,
     )?;
     match request.action {
@@ -107,16 +102,16 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
 }
 
 // Parses, checks and compiles, reporting warnings. A script error is
-// reported as a diagnostic, then as the failure.
+// reported as a diagnostic, then as the failure. `pid` is the one process
+// to trace, from `-p` or `-c`.
 fn prepare(
     source: &Source,
-    params: &[String],
-    limits: &Limits,
-    include_self: bool,
+    request: &Request,
     pid: Option<u32>,
-    filtered: bool,
     emit: &mut dyn FnMut(Reply),
 ) -> Result<Compiled, Failure> {
+    let (params, limits) = (&request.params, &request.limits);
+    let filtered = request.command.is_some();
     let script = parse(source).map_err(|d| script_error(d, emit))?;
     let checked = types::check_with_params(source, &script, &LocalTarget, params)
         .map_err(|d| script_error(d, emit))?;
@@ -131,13 +126,20 @@ fn prepare(
     types::check_probe_limit(&checked.script, limits.max_probes)
         .map_err(|d| script_error(d, emit))?;
     let map_entries = limits.map_entries;
-    let exclude = if include_self {
+    let exclude = if request.include_self {
         Vec::new()
     } else {
         own_processes()
     };
-    compile_in(&checked.script, map_entries, &exclude, pid, pid_namespace())
-        .map_err(|d| script_error(d, emit))
+    compile_in(
+        &checked.script,
+        map_entries,
+        &exclude,
+        pid,
+        pid_namespace(),
+        request.build_ids,
+    )
+    .map_err(|d| script_error(d, emit))
 }
 
 /// The inode of the root PID namespace (`PROC_PID_INIT_INO`).
@@ -325,6 +327,7 @@ fn read_process(pid: u32) -> Option<(Vec<u8>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Limits;
 
     fn request(action: Action, approved: Option<&str>) -> Request {
         Request {
@@ -342,6 +345,7 @@ mod tests {
                 max_probes: 100,
             },
             include_self: false,
+            build_ids: false,
             approved: approved.map(str::to_string),
         }
     }

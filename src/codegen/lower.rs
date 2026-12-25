@@ -105,6 +105,9 @@ pub struct Compiled {
     /// The map of stacks' frames, keyed by their hash, if a map's key holds
     /// a stack.
     pub stacks: Option<MapId>,
+    /// Whether user stacks hold `bpf_stack_build_id` frames, of
+    /// [`BUILD_ID_FRAME_SIZE`] bytes, rather than addresses.
+    pub build_ids: bool,
     /// A one-entry array holding the run's start in `bpf_ktime_get_ns`
     /// time, which the runtime writes before attaching, if a kernel probe
     /// uses `elapsed`.
@@ -369,17 +372,21 @@ pub fn compile(
     exclude: &[Process],
     only: Option<u32>,
 ) -> Result<Compiled, Diagnostic> {
-    compile_in(script, map_entries, exclude, only, None)
+    compile_in(script, map_entries, exclude, only, None, false)
 }
 
 /// Like [`compile`], with the process IDs in `exclude` and `only` from
-/// `namespace`, when that isn't the root PID namespace.
+/// `namespace`, when that isn't the root PID namespace. With `build_ids`,
+/// user stacks record each frame's file by build ID and offset, so a
+/// process that has exited can still be named, at four times the memory
+/// and a build ID lookup for every frame.
 pub fn compile_in(
     script: &TypedScript,
     map_entries: u32,
     exclude: &[Process],
     only: Option<u32>,
     namespace: Option<PidNamespace>,
+    build_ids: bool,
 ) -> Result<Compiled, Diagnostic> {
     assert!(map_entries > 0, "maps need at least one entry");
     assert!(
@@ -556,12 +563,21 @@ pub fn compile_in(
         .flat_map(|m| &m.key)
         .chain(script.pairs.iter().flat_map(|p| &p.capture_types))
         .any(|t| matches!(t, Type::Stack { .. }));
+    let build_ids = build_ids
+        && script
+            .maps
+            .iter()
+            .flat_map(|m| &m.key)
+            .chain(script.pairs.iter().flat_map(|p| &p.capture_types))
+            .any(|t| *t == Type::Stack { user: true });
+    // Kernel stacks use the start of a value sized for user stacks.
+    let stack_size = MAX_STACK_DEPTH * if build_ids { BUILD_ID_FRAME_SIZE } else { 8 };
     let stacks = uses_stacks.then(|| {
         defs.push(MapDef {
             name: "stacks".to_string(),
             kind: MapType::Hash,
             key_size: 8,
-            value_size: 8 * MAX_STACK_DEPTH,
+            value_size: stack_size,
             max_entries: map_entries,
         });
         MapId(defs.len() - 1)
@@ -624,7 +640,7 @@ pub fn compile_in(
     let stack_base = strings_base + compare_depth * COMPARE_AREA;
     // The key of a map read goes last, since reads happen while keys and
     // records are being built.
-    let lookup_base = stack_base + if uses_stacks { 8 * MAX_STACK_DEPTH } else { 0 };
+    let lookup_base = stack_base + if uses_stacks { stack_size } else { 0 };
     // Room for the key of any map a probe reads (only shared maps can be)
     // or looks in with has_key().
     // Also the key of any pair whose open starts a probe reads.
@@ -706,6 +722,7 @@ pub fn compile_in(
                 formats: &formats,
                 ring,
                 stacks,
+                build_ids,
                 image: script.image.as_ref(),
                 start,
                 stopped,
@@ -747,6 +764,7 @@ pub fn compile_in(
         time_formats: script.time_formats.clone(),
         ring,
         stacks,
+        build_ids,
         start,
         stopped,
         begin: userspace(BlockKind::Begin),
@@ -780,6 +798,14 @@ pub const MAX_STACK_DEPTH: u32 = 127;
 
 /// `bpf_get_stack` flag: the user stack rather than the kernel's.
 const BPF_F_USER_STACK: i32 = 1 << 8;
+
+/// `bpf_get_stack` flag, with [`BPF_F_USER_STACK`]: each frame as a
+/// `struct bpf_stack_build_id` rather than an address.
+const BPF_F_USER_BUILD_ID: i32 = 1 << 11;
+
+/// The size of a `struct bpf_stack_build_id`: a status, a 20-byte build ID,
+/// and a file offset or, failing that, an address.
+pub const BUILD_ID_FRAME_SIZE: u32 = 32;
 
 /// `bpf_map_update_elem` flag: only add a new key.
 const BPF_NOEXIST: i32 = 1;
@@ -952,6 +978,8 @@ struct Lower<'a> {
     formats: &'a [CompiledFormat],
     ring: Option<MapId>,
     stacks: Option<MapId>,
+    // Whether user stacks are read with BPF_F_USER_BUILD_ID.
+    build_ids: bool,
     // Identifies the program the process runs, stored after its ID.
     image: Option<&'a TypedExpr>,
     start: Option<MapId>,
@@ -3455,11 +3483,16 @@ impl Lower<'_> {
         self.mov(Reg::R1, Operand::Reg(Reg::R6));
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.alu(AluOp::Add, Reg::R2, Operand::Imm(self.stack_base.into()));
-        self.mov(Reg::R3, Operand::Imm(8 * MAX_STACK_DEPTH as i32));
-        self.mov(
-            Reg::R4,
-            Operand::Imm(if user { BPF_F_USER_STACK } else { 0 }),
-        );
+        let build_ids = user && self.build_ids;
+        let frame_size = if build_ids { BUILD_ID_FRAME_SIZE } else { 8 };
+        let words = (MAX_STACK_DEPTH * frame_size / 8) as i16;
+        self.mov(Reg::R3, Operand::Imm(8 * i32::from(words)));
+        let flags = match (user, build_ids) {
+            (false, _) => 0,
+            (true, false) => BPF_F_USER_STACK,
+            (true, true) => BPF_F_USER_STACK | BPF_F_USER_BUILD_ID,
+        };
+        self.mov(Reg::R4, Operand::Imm(flags));
         self.b.emit(Insn::Call(BpfHelperFunction::GetStack));
         self.b.jump_if(JmpOp::Slt, Reg::R0, Operand::Imm(0), failed);
 
@@ -3469,7 +3502,7 @@ impl Lower<'_> {
             dst: Reg::R4,
             imm: STACK_HASH_MULTIPLIER,
         });
-        for word in 0..MAX_STACK_DEPTH as i16 {
+        for word in 0..words {
             self.b.emit(Insn::Load {
                 size: Size::U64,
                 dst: Reg::R2,
@@ -3602,6 +3635,37 @@ mod tests {
         });
         // Over the upper half of the process ID after each.
         assert_eq!(stores(&script), 2);
+    }
+
+    #[test]
+    fn reads_user_stacks_by_build_id_when_asked() {
+        let text = "tracepoint:sched:sched_switch { @[kstack, ustack] = count(); }";
+        let source = Source::new("-e", text).unwrap();
+        let checked = parse(&source)
+            .and_then(|script| types::check(&source, &script, &EveryTracepoint))
+            .unwrap();
+        let compiled =
+            compile_in(&checked.script, DEFAULT_MAP_ENTRIES, &[], None, None, true).unwrap();
+        assert!(compiled.build_ids);
+        let def = &compiled.object.maps[compiled.stacks.unwrap().0];
+        assert_eq!(def.value_size, 32 * 127);
+        let listing = listing(&compiled.object.programs[0]);
+        // The kernel stack's size and flags, then the user stack's.
+        assert!(listing.contains("r3 = 1016\n"), "{listing}");
+        assert!(listing.contains("r3 = 4064\n"), "{listing}");
+        assert!(
+            listing.contains(&format!("r4 = {}\n", (1 << 8) | (1 << 11))),
+            "{listing}"
+        );
+
+        // Kernel stacks alone don't need it.
+        let source = Source::new("-e", "tracepoint:a:b { @[kstack] = count(); }").unwrap();
+        let checked = parse(&source)
+            .and_then(|script| types::check(&source, &script, &EveryTracepoint))
+            .unwrap();
+        let compiled =
+            compile_in(&checked.script, DEFAULT_MAP_ENTRIES, &[], None, None, true).unwrap();
+        assert!(!compiled.build_ids);
     }
 
     #[test]
