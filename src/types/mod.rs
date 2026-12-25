@@ -803,9 +803,13 @@ pub struct Counter {
     /// Whether the counter is compared with the end as a signed number.
     pub signed: bool,
     /// The most passes the loop runs: what is left of [`MAX_LOOP_PASSES`]
-    /// once the unrolled loops around it and in it are counted. A loop that
+    /// once the unrolled loops around it and in it are counted, or
+    /// [`MAX_LONG_LOOP_PASSES`] for a callback or in userspace. A loop that
     /// would run more stops there, and is counted.
     pub max_passes: u64,
+    /// Whether the body runs as a `bpf_loop` callback, verified once,
+    /// rather than as a loop the verifier follows pass by pass.
+    pub callback: bool,
 }
 
 /// What a [`TypedExprKind::OpenStart`] reads.
@@ -1871,6 +1875,11 @@ enum LoopCounter {
 /// gives up past 8192 of them.
 pub const MAX_LOOP_PASSES: u64 = 100;
 
+/// The most passes of a loop run through `bpf_loop`, whose body the
+/// verifier checks once, or of a loop in a `BEGIN`, `END` or `interval`
+/// block. Each pass costs time in the probe, for every event.
+pub const MAX_LONG_LOOP_PASSES: u64 = 10_000;
+
 struct VarInfo {
     name: String,
     // Whether it is set on every path to here. After an `if` that sets it
@@ -2085,8 +2094,24 @@ impl Checker<'_> {
         }
         let constant =
             |typed: &TypedExpr| is_constant(typed).then(|| evaluate::evaluate(typed, &[]) as i64);
-        if let (Some(first), Some(last)) = (constant(&first), constant(&last)) {
-            let passes = u64::try_from(last.saturating_sub(first)).unwrap_or(0);
+        // In userspace, and in the kernel with `bpf_loop`, a loop the
+        // verifier doesn't follow can run longer.
+        let userspace = self.context.in_userspace();
+        let callback = !userspace && self.target.has_bpf_loop();
+        let long = userspace || callback;
+        let constant_passes = match (constant(&first), constant(&last)) {
+            (Some(first), Some(last)) => Some((
+                first,
+                last,
+                u64::try_from(last.saturating_sub(first)).unwrap_or(0),
+            )),
+            _ => None,
+        };
+        // A constant loop too long to unroll runs as a loop where it can.
+        let unrollable = constant_passes.is_some_and(|(_, _, passes)| {
+            self.unrolled.saturating_mul(passes) <= MAX_LOOP_PASSES || !long || self.in_loop
+        });
+        if let Some((first, last, passes)) = constant_passes.filter(|_| unrollable) {
             if self.unrolled.saturating_mul(passes) > MAX_LOOP_PASSES {
                 return Err(Diagnostic::new(
                     Code::Unsupported,
@@ -2096,18 +2121,40 @@ impl Checker<'_> {
                         if self.unrolled > 1 { " for each pass of the loops around it" } else { "" }
                     ),
                 )
-                .with_note("the kernel's verifier must see every loop end, and it follows each pass"));
+                .with_note("the kernel's verifier must see every loop end, and it follows each pass")
+                .with_note(if long {
+                    "a loop inside a loop whose bounds aren't constants is unrolled".to_string()
+                } else {
+                    "Linux 5.17 and later run loops of up to 10000 passes, through `bpf_loop`".to_string()
+                }));
             }
             return self.unroll(var, first, last, body, span);
         }
+        if let Some((_, _, passes)) = constant_passes
+            && passes > MAX_LONG_LOOP_PASSES
+        {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                start.span.to(end.span),
+                format!(
+                    "this loop repeats its body {passes} times, but at most {MAX_LONG_LOOP_PASSES} are allowed"
+                ),
+            )
+            .with_note("each pass runs in the probe, for every event"));
+        }
         if self.in_loop {
+            let note = if long {
+                "only the outer loop can run as a loop; an inner one must be unrolled, so it needs constant bounds".to_string()
+            } else {
+                format!(
+                    "loops, nested ones multiplied, repeat a body at most {MAX_LOOP_PASSES} times, and this one could take them all"
+                )
+            };
             return Err(unsupported(
                 start.span.to(end.span),
                 "a loop inside a loop whose bounds aren't constants needs constant bounds",
             )
-            .with_note(format!(
-                "loops, nested ones multiplied, repeat a body at most {MAX_LOOP_PASSES} times, and this one could take them all"
-            )));
+            .with_note(note));
         }
         let signed = first.ty.is_signed() || last.ty.is_signed();
         let ty = Type::Int { signed };
@@ -2120,7 +2167,11 @@ impl Checker<'_> {
         let outer_deepest = std::mem::replace(&mut self.deepest, self.unrolled);
         let typed = self.stmts(&body.stmts);
         // What the loops around it and in it leave of the passes.
-        let max_passes = MAX_LOOP_PASSES / self.deepest.max(1);
+        let max_passes = if long {
+            MAX_LONG_LOOP_PASSES
+        } else {
+            MAX_LOOP_PASSES / self.deepest.max(1)
+        };
         self.deepest = outer_deepest;
         self.in_loop = false;
         self.counters.pop();
@@ -2137,6 +2188,7 @@ impl Checker<'_> {
                 end: last,
                 signed,
                 max_passes,
+                callback,
             }),
             body: typed,
             span,

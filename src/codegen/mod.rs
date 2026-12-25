@@ -23,6 +23,35 @@ pub struct Program {
     /// The script span each instruction came from, one per instruction.
     pub spans: Vec<Span>,
     pub attach: Vec<AttachPoint>,
+    /// Functions that `bpf_loop` calls, referred to by `Insn::LoadFunc`.
+    /// aya appends them after the program's own instructions, in order.
+    pub callbacks: Vec<Callback>,
+}
+
+/// A function the program passes to `bpf_loop`: `long f(u64 index, void
+/// *ctx)`, returning 0 to go on and 1 to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callback {
+    pub insns: Vec<Insn>,
+    /// The script span each instruction came from, one per instruction.
+    pub spans: Vec<Span>,
+}
+
+impl Program {
+    /// The instructions as the kernel sees them once aya has linked the
+    /// callbacks in after the program's own, with their spans.
+    pub fn linked(&self) -> impl Iterator<Item = (&Insn, &Span)> {
+        self.insns.iter().zip(&self.spans).chain(
+            self.callbacks
+                .iter()
+                .flat_map(|c| c.insns.iter().zip(&c.spans)),
+        )
+    }
+
+    /// The name of callback number `index`'s symbol.
+    pub fn callback_name(&self, index: usize) -> String {
+        format!("{}_loop{index}", self.name)
+    }
 }
 
 impl Object {
@@ -181,6 +210,7 @@ pub fn count_object() -> Object {
                 name: "sys_enter".to_string(),
                 span: Span::new(0, 0),
             }],
+            callbacks: Vec::new(),
         }],
         maps,
     }

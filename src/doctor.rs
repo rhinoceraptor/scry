@@ -41,7 +41,8 @@ fn check(name: &str, status: CheckStatus, detail: impl Into<String>) -> DoctorCh
     }
 }
 
-fn kernel_release() -> String {
+/// The running kernel's release, as `uname -r` gives it, or empty.
+pub fn kernel_release() -> String {
     // SAFETY: uname fills in the struct, which is plain arrays.
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut uts) } != 0 {

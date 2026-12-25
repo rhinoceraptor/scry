@@ -18,13 +18,18 @@ export def find [name: string]: nothing -> record {
     if $vm.status != "Running" {
         error make {msg: $"($full) is ($vm.status | str lowercase): start it with `just vm-start ($name)`"}
     }
-    {
+    let found = {
         name: $name
         lima: $full
         arch: $vm.arch
         host: $"lima-($full)"
         ssh_config: ($vm.dir | path join ssh.config)
     }
+    # The kernel's version, and whether it has `bpf_loop` (5.17), which
+    # lets loops run longer.
+    let version = out $found "uname -r" | split row '.'
+    let kernel = [($version.0 | into int) ($version.1 | into int)]
+    $found | insert kernel $kernel | insert bpf_loop ($kernel.0 > 5 or ($kernel.0 == 5 and $kernel.1 >= 17))
 }
 
 # Runs shell code on the VM as the Lima user, over SSH (Lima's config keeps

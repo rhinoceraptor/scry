@@ -1,10 +1,12 @@
 //! Builds an in-memory ELF object from a codegen [`Object`], laid out the way
 //! `aya::Ebpf::load` expects: a `license` section, a `maps` section of legacy
 //! map definitions, and each program in its own `tracepoint/NAME` section.
+//! Callbacks for `bpf_loop` go in `.text`, and then BTF describes every
+//! function, as the kernel requires of a program that passes a callback.
 
 use std::ffi::CStr;
 
-use object::write::{Object as ElfObject, Relocation, Symbol, SymbolSection};
+use object::write::{Object as ElfObject, Relocation, SectionId, Symbol, SymbolId, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind,
     SymbolScope,
@@ -68,60 +70,226 @@ pub fn build_object(object: &Object) -> Result<Vec<u8>, object::write::Error> {
         }
     }
 
+    // Every program's callbacks, one after another in `.text`, each with a
+    // symbol: (offset in `.text`, symbol), by program.
+    let has_callbacks = object.programs.iter().any(|p| !p.callbacks.is_empty());
+    let mut callback_symbols: Vec<Vec<(u64, SymbolId)>> = Vec::new();
+    let text =
+        has_callbacks.then(|| elf.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text));
     for program in &object.programs {
-        let mut text = Vec::new();
-        for insn in &program.insns {
-            insn.encode(&mut text);
+        let mut symbols = Vec::new();
+        for (index, callback) in program.callbacks.iter().enumerate() {
+            let text = text.expect("made above for callbacks");
+            let mut bytes = Vec::new();
+            for insn in &callback.insns {
+                insn.encode(&mut bytes);
+            }
+            let offset = elf.append_section_data(text, &bytes, INSN_SIZE as u64);
+            let symbol = elf.add_symbol(Symbol {
+                name: program.callback_name(index).into_bytes(),
+                value: offset,
+                size: bytes.len() as u64,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(text),
+                flags: SymbolFlags::None,
+            });
+            symbols.push((offset, symbol));
         }
-        let text_section = elf.add_section(
-            Vec::new(),
-            section_name(program).into_bytes(),
-            SectionKind::Text,
-        );
-        elf.append_section_data(text_section, &text, INSN_SIZE as u64);
+        callback_symbols.push(symbols);
+    }
+
+    let mut section_names = Vec::new();
+    for (program, callbacks) in object.programs.iter().zip(&callback_symbols) {
+        let mut bytes = Vec::new();
+        for insn in &program.insns {
+            insn.encode(&mut bytes);
+        }
+        let name = section_name(program);
+        let section = elf.add_section(Vec::new(), name.clone().into_bytes(), SectionKind::Text);
+        section_names.push(name);
+        elf.append_section_data(section, &bytes, INSN_SIZE as u64);
         elf.add_symbol(Symbol {
             name: program.name.clone().into_bytes(),
             value: 0,
-            size: text.len() as u64,
+            size: bytes.len() as u64,
             kind: SymbolKind::Text,
             scope: SymbolScope::Dynamic,
             weak: false,
-            section: SymbolSection::Section(text_section),
+            section: SymbolSection::Section(section),
             flags: SymbolFlags::None,
         });
-
-        // Each `LoadMap` gets a relocation pointing at its map's symbol. aya
-        // replaces it with the map's fd at load time. Relocation offsets count
-        // 8-byte slots, and `LoadMap` takes up two of them, so track the slot
-        // rather than the instruction index. The addend must stay 0, because
-        // object stores REL addends in the instruction bytes.
-        let mut slot = 0;
-        for insn in &program.insns {
-            if let Insn::LoadMap { map, .. } = insn {
-                let Some(&symbol) = map_symbols.get(map.0) else {
-                    panic!(
-                        "program {:?} refers to {map:?}, but there are only {} maps",
-                        program.name,
-                        object.maps.len(),
-                    );
-                };
-                elf.add_relocation(
-                    text_section,
-                    Relocation {
-                        offset: (slot * INSN_SIZE) as u64,
-                        symbol,
-                        addend: 0,
-                        flags: RelocationFlags::Elf {
-                            r_type: object::elf::R_BPF_64_64,
-                        },
-                    },
-                )?;
-            }
-            slot += insn.slots();
+        let callback = |func: usize| callbacks[func].1;
+        relocate(
+            &mut elf,
+            section,
+            0,
+            &program.insns,
+            &map_symbols,
+            &callback,
+        )?;
+        for (callback, &(offset, _)) in program.callbacks.iter().zip(callbacks) {
+            let text = text.expect("made above for callbacks");
+            relocate(
+                &mut elf,
+                text,
+                offset,
+                &callback.insns,
+                &map_symbols,
+                &|_| unreachable!("a callback has no callbacks"),
+            )?;
         }
     }
 
+    if has_callbacks {
+        let (btf, btf_ext) = function_btf(&section_names, &callback_symbols);
+        let section = elf.add_section(Vec::new(), b".BTF".to_vec(), SectionKind::Metadata);
+        elf.append_section_data(section, &btf, 4);
+        let section = elf.add_section(Vec::new(), b".BTF.ext".to_vec(), SectionKind::Metadata);
+        elf.append_section_data(section, &btf_ext, 4);
+    }
+
     elf.write()
+}
+
+// Adds a relocation for each `LoadMap`, pointing at its map's symbol, and
+// each `LoadFunc`, pointing at its callback's, to `insns`, which start at
+// `start` in `section`. aya puts the map's fd in, or links the callback in.
+// Relocation offsets count 8-byte slots, and both take up two of them, so
+// track the slot rather than the instruction index. The addend must stay
+// 0, because object stores REL addends in the instruction bytes.
+fn relocate(
+    elf: &mut ElfObject,
+    section: SectionId,
+    start: u64,
+    insns: &[Insn],
+    map_symbols: &[SymbolId],
+    callback: &dyn Fn(usize) -> SymbolId,
+) -> Result<(), object::write::Error> {
+    let mut slot = 0;
+    for insn in insns {
+        let symbol = match insn {
+            Insn::LoadMap { map, .. } => Some(*map_symbols.get(map.0).unwrap_or_else(|| {
+                panic!(
+                    "an instruction refers to {map:?}, but there are only {} maps",
+                    map_symbols.len(),
+                )
+            })),
+            Insn::LoadFunc { func, .. } => Some(callback(*func)),
+            _ => None,
+        };
+        if let Some(symbol) = symbol {
+            elf.add_relocation(
+                section,
+                Relocation {
+                    offset: start + (slot * INSN_SIZE) as u64,
+                    symbol,
+                    addend: 0,
+                    flags: RelocationFlags::Elf {
+                        r_type: object::elf::R_BPF_64_64,
+                    },
+                },
+            )?;
+        }
+        slot += insn.slots();
+    }
+    Ok(())
+}
+
+const BTF_MAGIC: u16 = 0xeb9f;
+const BTF_KIND_INT: u32 = 1;
+const BTF_KIND_PTR: u32 = 2;
+const BTF_KIND_FUNC: u32 = 12;
+const BTF_KIND_FUNC_PROTO: u32 = 13;
+const BTF_INT_SIGNED: u32 = 1 << 24;
+const BTF_FUNC_STATIC: u32 = 0;
+// The type IDs `function_btf` gives the programs and the callbacks.
+const BTF_PROGRAM: u32 = 6;
+const BTF_CALLBACK: u32 = 4;
+
+// The BTF the kernel needs to accept a callback: a type for every function,
+// in `.BTF`, and in `.BTF.ext` which function starts where. All programs
+// share one type, `long scry_program(void *ctx)`, and all callbacks
+// another, `long scry_loop(long index, void *ctx)`. Both are static, as
+// the kernel requires of a callback.
+fn function_btf(
+    section_names: &[String],
+    callback_symbols: &[Vec<(u64, SymbolId)>],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut strings = vec![0u8];
+    let mut string = |text: &str| {
+        let offset = strings.len() as u32;
+        strings.extend(text.as_bytes());
+        strings.push(0);
+        offset
+    };
+    let mut types = Vec::new();
+    let mut words = |values: &[u32]| values.iter().for_each(|v| types.extend(v.to_le_bytes()));
+    let info = |kind: u32, vlen: u32| (kind << 24) | vlen;
+    // 1: long. 2: void *.
+    words(&[
+        string("long"),
+        info(BTF_KIND_INT, 0),
+        8,
+        BTF_INT_SIGNED | 64,
+    ]);
+    words(&[0, info(BTF_KIND_PTR, 0), 0]);
+    // 3, 4: the callbacks' prototype and function.
+    let (index, ctx) = (string("index"), string("ctx"));
+    words(&[0, info(BTF_KIND_FUNC_PROTO, 2), 1, index, 1, ctx, 2]);
+    words(&[string("scry_loop"), info(BTF_KIND_FUNC, BTF_FUNC_STATIC), 3]);
+    // 5, 6: the programs'.
+    words(&[0, info(BTF_KIND_FUNC_PROTO, 1), 1, ctx, 2]);
+    words(&[
+        string("scry_program"),
+        info(BTF_KIND_FUNC, BTF_FUNC_STATIC),
+        5,
+    ]);
+
+    // func_info: a record size, then for each section its name, how many
+    // records, and each record's byte offset and type.
+    let mut func_info = Vec::new();
+    let mut put = |value: u32| func_info.extend(value.to_le_bytes());
+    put(8);
+    for name in section_names {
+        put(string(name));
+        put(1);
+        put(0);
+        put(BTF_PROGRAM);
+    }
+    let callbacks: Vec<u64> = callback_symbols.iter().flatten().map(|&(o, _)| o).collect();
+    put(string(".text"));
+    put(callbacks.len() as u32);
+    for offset in callbacks {
+        put(offset as u32);
+        put(BTF_CALLBACK);
+    }
+
+    let mut btf = Vec::new();
+    btf.extend(BTF_MAGIC.to_le_bytes());
+    btf.extend([1, 0]);
+    for value in [
+        24,
+        0,
+        types.len() as u32,
+        types.len() as u32,
+        strings.len() as u32,
+    ] {
+        btf.extend(value.to_le_bytes());
+    }
+    btf.extend(&types);
+    btf.extend(&strings);
+
+    let mut ext = Vec::new();
+    ext.extend(BTF_MAGIC.to_le_bytes());
+    ext.extend([1, 0]);
+    let len = func_info.len() as u32;
+    for value in [32, 0, len, len, 0, len, 0] {
+        ext.extend(value.to_le_bytes());
+    }
+    ext.extend(&func_info);
+    (btf, ext)
 }
 
 /// Encodes `map` as a legacy `struct bpf_map_def`: seven little-endian `u32`
@@ -293,5 +461,60 @@ mod tests {
             let function = &obj.functions[&obj.programs[name].function_key()];
             assert_eq!(function.instructions[slot].imm, 7, "{name}");
         }
+    }
+
+    #[test]
+    fn links_callbacks_in_with_their_btf() {
+        use crate::codegen::Callback;
+        use crate::codegen::insn::{AluOp, Operand, Reg};
+        use crate::syntax::span::Span;
+        let mut object = count_object();
+        let program = &mut object.programs[0];
+        let callback = vec![
+            Insn::Alu64 {
+                op: AluOp::Mov,
+                dst: Reg::R0,
+                src: Operand::Imm(0),
+            },
+            Insn::Exit,
+        ];
+        program.callbacks.push(Callback {
+            spans: vec![Span::new(0, 0); callback.len()],
+            insns: callback.clone(),
+        });
+        let at = program.insns.len() - 1;
+        program.insns.insert(
+            at,
+            Insn::LoadFunc {
+                dst: Reg::R2,
+                func: 0,
+            },
+        );
+        program.spans.insert(at, Span::new(0, 0));
+        let own: usize = program.insns.iter().map(|i| i.slots()).sum();
+
+        let mut obj = aya_obj::Object::parse(&build_object(&object).unwrap()).unwrap();
+        let text: HashSet<usize> = obj.functions.keys().map(|(section, _)| *section).collect();
+        let map = obj.maps["counts"].clone();
+        obj.relocate_maps([("counts", 7, &map)].into_iter(), &text)
+            .unwrap();
+        obj.relocate_calls(&text).unwrap();
+
+        let function = &obj.functions[&obj.programs["count_events"].function_key()];
+        assert_eq!(function.instructions.len(), own + callback.len());
+        let slot = own - 3;
+        let load = function.instructions[slot];
+        assert_eq!(load.code, 0x18);
+        assert_eq!(load.src_reg(), 4, "BPF_PSEUDO_FUNC");
+        // The offset counts from the instruction after the ld_imm64.
+        assert_eq!(load.imm as usize, own - slot - 1);
+        // One func_info record for the program and one for its callback.
+        let records: Vec<(u32, u32)> = function
+            .func_info
+            .func_info
+            .iter()
+            .map(|r| (r.insn_off, r.type_id))
+            .collect();
+        assert_eq!(records, [(0, BTF_PROGRAM), (own as u32, BTF_CALLBACK)]);
     }
 }

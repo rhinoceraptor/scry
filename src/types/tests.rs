@@ -7,6 +7,7 @@ use crate::syntax::parser::parse;
 struct FakeTarget {
     tracepoints: Vec<(&'static str, &'static str)>,
     unknown: bool,
+    bpf_loop: bool,
     lookups: RefCell<Vec<String>>,
     btf: &'static crate::btf::Btf,
     modules: Vec<(&'static str, &'static crate::btf::Btf)>,
@@ -174,6 +175,7 @@ impl FakeTarget {
                 ("sock", "inet_sock_set_state"),
             ],
             unknown: false,
+            bpf_loop: false,
             lookups: RefCell::new(Vec::new()),
             btf: Box::leak(Box::new(fake_btf())),
             modules: Vec::new(),
@@ -224,6 +226,10 @@ fn fake_format(name: &str) -> &'static str {
 }
 
 impl Target for FakeTarget {
+    fn has_bpf_loop(&self) -> bool {
+        self.bpf_loop
+    }
+
     fn tracepoint(&self, category: &str, name: &str) -> Lookup {
         self.lookups.borrow_mut().push(format!("{category}:{name}"));
         if self.unknown {
@@ -3161,11 +3167,11 @@ fn unrolls_for_loops() {
     for (text, message) in [
         ("BEGIN { for $i in 0..\"x\" { } }", "an integer"),
         (
-            "BEGIN { for $i in 0..101 { printf(\"x\"); } }",
+            "tracepoint:raw_syscalls:sys_enter { for $i in 0..101 { printf(\"x\"); } }",
             "at most 100",
         ),
         (
-            "BEGIN { for $i in 0..20 { for $j in 0..20 { printf(\"x\"); } } }",
+            "tracepoint:raw_syscalls:sys_enter { for $i in 0..20 { for $j in 0..20 { printf(\"x\"); } } }",
             "for each pass of the loops around it",
         ),
         ("BEGIN { for $i in 0..2 { $i = 1; } }", "can't be set"),
@@ -3228,7 +3234,7 @@ fn runs_loops_with_bounds_known_at_run_time() {
 
     // Unrolled loops around it or in it take their share of the passes.
     let script = check_ok(
-        "BEGIN { for $j in 0..4 { for $i in 0..nsecs { for $k in 0..5 { printf(\"x\"); } } } }",
+        "tracepoint:raw_syscalls:sys_enter { for $j in 0..4 { for $i in 0..nsecs { for $k in 0..5 { printf(\"x\"); } } } }",
     );
     let stmts = &script.blocks[0].stmts;
     assert_eq!(stmts.len(), 4);
@@ -3246,6 +3252,79 @@ fn runs_loops_with_bounds_known_at_run_time() {
     // The body may run no times, so what it sets isn't set after it.
     let err = check_err("BEGIN { for $i in 0..nsecs { $x = 1; } printf(\"%d\", $x); }");
     assert_eq!(err.code, Code::UnsetVariable);
+}
+
+#[test]
+fn runs_long_loops_through_bpf_loop_or_in_userspace() {
+    let with_loop = FakeTarget {
+        bpf_loop: true,
+        ..FakeTarget::new()
+    };
+    let counter = |text: &str, target: &FakeTarget| -> Counter {
+        let checked = check_with(text, target).unwrap_or_else(|d| panic!("{text}: {d:?}"));
+        match &checked.script.blocks[0].stmts[0] {
+            TypedStmt::Loop {
+                counter: Some(counter),
+                ..
+            } => counter.clone(),
+            other => panic!("{text}: {other:?}"),
+        }
+    };
+    // With `bpf_loop`, a probe's loop is a callback of up to 10000 passes,
+    // whatever is unrolled in it, and a constant loop too long to unroll
+    // runs as one.
+    for text in [
+        format!("{SYS_ENTER} {{ for $i in 0..args.id {{ @[$i] = count(); }} }}"),
+        format!(
+            "{SYS_ENTER} {{ for $i in 0..args.id {{ for $j in 0..50 {{ @[$j] = count(); }} }} }}"
+        ),
+        format!("{SYS_ENTER} {{ for $i in 0..5000 {{ @[$i] = count(); }} }}"),
+    ] {
+        let counter = counter(&text, &with_loop);
+        assert!(counter.callback, "{text}");
+        assert_eq!(counter.max_passes, MAX_LONG_LOOP_PASSES, "{text}");
+    }
+    // Short constant loops are still unrolled.
+    let checked = check_with(
+        &format!("{SYS_ENTER} {{ for $i in 0..3 {{ @[$i] = count(); }} }}"),
+        &with_loop,
+    )
+    .unwrap();
+    assert_eq!(checked.script.blocks[0].stmts.len(), 3);
+    // In userspace, loops run long without `bpf_loop`.
+    let counter = counter(
+        "BEGIN { for $i in 0..5000 { printf(\"x\"); } }",
+        &FakeTarget::new(),
+    );
+    assert!(!counter.callback);
+    assert_eq!(counter.max_passes, MAX_LONG_LOOP_PASSES);
+    // But not past the cap, and an inner loop still needs to be unrolled.
+    for (text, message) in [
+        (
+            format!("{SYS_ENTER} {{ for $i in 0..10001 {{ }} }}"),
+            "at most 10000",
+        ),
+        (
+            "BEGIN { for $i in 0..10001 { } }".to_string(),
+            "at most 10000",
+        ),
+        (
+            format!(
+                "{SYS_ENTER} {{ for $i in 0..args.id {{ for $j in 0..200 {{ @[$j] = count(); }} }} }}"
+            ),
+            "at most 100",
+        ),
+    ] {
+        let err = check_with(&text, &with_loop).expect_err(&text);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    // Without it, the note says which kernels run longer loops.
+    let err = check_err(&format!("{SYS_ENTER} {{ for $i in 0..101 {{ }} }}"));
+    assert!(
+        err.notes.iter().any(|n| n.contains("5.17")),
+        "{:?}",
+        err.notes
+    );
 }
 
 #[test]

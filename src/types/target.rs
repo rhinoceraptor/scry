@@ -61,6 +61,13 @@ pub trait Target {
     /// The kernel module a function is in, if it isn't in the kernel
     /// itself. A module's name is made of ASCII letters, digits, `_` and
     /// `-`.
+    /// Whether the kernel has the `bpf_loop` helper (Linux 5.17), so a
+    /// loop's body can be verified once, as a callback, and run many
+    /// times. Without it, loops are bounded by what the verifier follows.
+    fn has_bpf_loop(&self) -> bool {
+        false
+    }
+
     fn function_module(&self, _function: &str) -> Option<String> {
         None
     }
@@ -108,6 +115,13 @@ pub const TRACEFS_EVENTS: [&str; 2] = [
 impl Target for LocalTarget {
     fn tracepoint(&self, category: &str, name: &str) -> Lookup {
         tracepoint_in(TRACEFS_EVENTS.iter().map(PathBuf::from), category, name)
+    }
+
+    // By the kernel's version. A distribution kernel with the helper
+    // backported is taken to lack it, which only means shorter loops.
+    fn has_bpf_loop(&self) -> bool {
+        crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
+            .is_some_and(|version| version >= (5, 17))
     }
 
     fn btf(&self) -> Result<&Btf, String> {

@@ -1174,7 +1174,7 @@ fn failing_span(program: &Program, log: &str) -> Option<Span> {
         .filter_map(|line| line.split_once(": (")?.0.trim().parse().ok())
         .next_back()?;
     let mut start = 0;
-    for (insn, span) in program.insns.iter().zip(&program.spans) {
+    for (insn, span) in program.linked() {
         if (start..start + insn.slots()).contains(&slot) {
             return Some(*span);
         }
@@ -1351,6 +1351,7 @@ mod tests {
                 Span::new(6, 7),
             ],
             attach: Vec::new(),
+            callbacks: Vec::new(),
         };
         let log = "0: R1=ctx() R10=fp0\n\
                    0: (b7) r0 = 0                ; R0_w=0\n\
@@ -1654,6 +1655,50 @@ mod tests {
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert!(printfs(&messages).is_empty(), "code after exit() ran");
         assert!(snapshots(&messages)[0].entries[0].value.magnitude() > 0);
+    }
+
+    // Needs root. exit() and an unrolled loop in a loop whose bounds aren't
+    // constants, which is a `bpf_loop` callback from 5.17.
+    #[test]
+    #[ignore]
+    fn exit_stops_a_loop() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                r#"tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek}/ {{
+                    for $i in 0..args.args[2] {{
+                        for $j in 0..3 {{ @inner[$j] = count(); }}
+                        if ($i == 7) {{ printf("%d\n", $i); exit(); }}
+                    }}
+                    @after = count();
+                }}"#,
+                lseek = libc::SYS_lseek,
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            wait_for_attach();
+            unsafe { libc::syscall(libc::SYS_lseek, -1i64, 0u64, 30u64) };
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_secs(20)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let (reason, _, _) = finished(&messages);
+        assert_eq!(*reason, StopReason::Exit);
+        assert_eq!(printfs(&messages), [[Value::Int(7)].as_slice()]);
+        let maps = snapshots(&messages);
+        let inner = maps.iter().find(|m| m.name == "@inner").unwrap();
+        assert_eq!(inner.entries.len(), 3);
+        assert!(inner.entries.iter().all(|e| e.value.magnitude() == 8));
+        let after = maps.iter().find(|m| m.name == "@after");
+        assert!(
+            after.is_none_or(|m| m.entries.is_empty()),
+            "code after exit() ran"
+        );
     }
 
     // Needs root. The run stops after printing exactly `max_events`.
@@ -3339,11 +3384,22 @@ mod tests {
     #[ignore = "needs root"]
     fn runs_loops_in_the_kernel() {
         let pid = std::process::id();
+        // Through `bpf_loop` from 5.17, else followed by the verifier.
+        let callback = LocalTarget.has_bpf_loop();
+        let most = if callback { 10_000 } else { 100 };
+        let long = if callback {
+            "for $k in 0..1000 { @long = count(); }"
+        } else {
+            ""
+        };
         let compiled = compile_with(
             &format!(
                 r#"BEGIN {{
                     for $i in 0..nsecs {{ if ($i == 2) {{ break; }} printf("%d\n", $i); }}
                     for $j in 0..nsecs {{ }}
+                }}
+                tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek} && args.args[2] == 5/ {{
+                    {long}
                 }}
                 tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek}/ {{
                     $n = args.args[2];
@@ -3363,7 +3419,7 @@ mod tests {
         );
         let worker = thread::spawn(|| {
             wait_for_attach();
-            for whence in [2u64, 5, 5000] {
+            for whence in [2u64, 5, 50_000] {
                 unsafe { libc::syscall(libc::SYS_lseek, -1i64, 12345u64, whence) };
             }
         });
@@ -3386,7 +3442,7 @@ mod tests {
                 .map(|e| (e.key.clone(), e.value.magnitude()))
                 .collect()
         };
-        // 2 passes; 4, up to the break; and the most, 100.
+        // 2 passes; 4, up to the break; and the most.
         let mut passes = entries("@passes");
         passes.sort();
         assert_eq!(
@@ -3394,9 +3450,12 @@ mod tests {
             [
                 (vec![Value::Uint(2)], 2),
                 (vec![Value::Uint(5)], 4),
-                (vec![Value::Uint(5000)], 100),
+                (vec![Value::Uint(50_000)], most),
             ]
         );
+        if callback {
+            assert_eq!(entries("@long"), [(vec![], 1000)]);
+        }
         let args = entries("@arg");
         assert!(
             args.contains(&(vec![Value::Uint(5), Value::Int(1)], 12345)),
@@ -3410,7 +3469,7 @@ mod tests {
         let found = entries("@found");
         assert_eq!(found.len(), 3, "{found:?}");
         assert!(found.iter().all(|(_, j)| *j == 1), "{found:?}");
-        // The kernel's loop to 5000, and BEGIN's to nsecs.
+        // The kernel's loop to 50000, and BEGIN's to nsecs.
         let cut = messages.iter().find_map(|m| match m {
             Message::Finished { cut_loops, .. } => Some(*cut_loops),
             _ => None,

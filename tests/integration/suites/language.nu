@@ -441,9 +441,10 @@ export def tests []: nothing -> list<record> {
 
         {name: "loops with bounds known at run time, and break", run: { |ctx|
             # 777 / 100 = 7 passes, cut to 5 by `break`; 777 passes, cut at
-            # the most allowed, 100, and counted; and comm's length found
-            # by a loop with a `break`. In END, a loop over a value read
-            # from a map, and one more cut.
+            # the most allowed, 100, and counted, or all of them through
+            # `bpf_loop`; and comm's length found by a loop with a `break`.
+            # In END, a loop over a value read from a map, and one that
+            # runs 3000 passes, which userspace allows.
             let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
                 $n = args.count / 100;
                 for $i in 0..$n { @passes = count(); if ($i == 4) { break; } }
@@ -460,10 +461,55 @@ export def tests []: nothing -> list<record> {
             let run = trace $ctx $script -c (dd 3)
             ok $run
             expect equal (value $run "@passes").count 15 "passes up to the break"
-            expect equal (value $run "@long").count 300 "passes up to the most allowed"
+            let long = if $ctx.vm.bpf_loop { 777 } else { 100 }
+            expect equal (value $run "@long").count (3 * $long) "passes up to the most allowed"
             expect equal (value $run "@len") {key: [2], count: 3} "comm's length"
             expect equal $run.printed ["0\n" "1\n" "2\n"] "a loop in END"
-            expect equal $run.finished.cut_loops 4 "loops stopped at the most passes"
+            let cut = if $ctx.vm.bpf_loop { 0 } else { 3 }
+            expect equal $run.finished.cut_loops $cut "loops stopped at the most passes"
+        }}
+
+        {name: "long loops, through bpf_loop", run: { |ctx|
+            if not $ctx.vm.bpf_loop {
+                expect skip $"($ctx.vm.kernel | str join '.') has no bpf_loop"
+            }
+            # A constant loop too long to unroll; one over read()'s count,
+            # with an unrolled loop, a break and a variable read in it.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                for $i in 0..1000 { @constant = count(); }
+                for $j in 0..args.count {
+                    @long = count();
+                    for $k in 0..3 { @inner[$k] = sum($j); }
+                    if ($j == 100) { break; }
+                }
+            }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (value $run "@constant").count 3000 "a constant loop of 1000 passes"
+            expect equal (value $run "@long").count 303 "passes up to a break"
+            let sum = 3 * (100 * 101 / 2)
+            expect equal (entries $run "@inner" | get sum) [$sum $sum $sum] "an unrolled loop in one"
+            expect equal $run.finished.cut_loops 0 "no loop stopped at the most passes"
+
+            # Cut at 10000 passes for a read of 77777 bytes.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 77777/ {
+                for $j in 0..args.count { @long = count(); }
+            }'
+            let run = trace $ctx $script -c "dd if=/dev/zero of=/dev/null bs=77777 count=2 status=none"
+            ok $run
+            expect equal (value $run "@long").count 20000 "passes up to the most"
+            expect equal $run.finished.cut_loops 2 "loops stopped at the most passes"
+
+            # exit() from a loop.
+
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                for $i in 0..args.count { if ($i == 500) { printf("%d\n", $i); exit(); } }
+                @after = count();
+            }'
+            let run = trace $ctx $script -c (dd 3)
+            expect equal $run.finished.reason "exit" "exit() in the loop"
+            expect equal $run.printed ["500\n"] "printed before exit()"
+            expect equal ($run.maps | get --optional "@after" | default []) [] "nothing after exit()"
         }}
 
         {name: "indexes known at run time", run: { |ctx|

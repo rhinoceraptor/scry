@@ -13,7 +13,7 @@
 //!   map never loses data silently.
 
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
-use super::{MapDef, MapType, Object, Program};
+use super::{Callback, MapDef, MapType, Object, Program};
 use crate::ir::{Builder, Label};
 use crate::protocol::Process;
 use crate::syntax::ast::{BinaryOp, UnaryOp};
@@ -676,6 +676,7 @@ pub fn compile(
                 only,
                 temps: 0,
                 breaks: Vec::new(),
+                callbacks: Vec::new(),
                 cut_loops_index: cut_loops_index(maps.len(), pairs.len()),
             }
             .block(index, block)
@@ -929,6 +930,8 @@ struct Lower<'a> {
     // The errors map index that counts loops stopped after their most
     // passes.
     cut_loops_index: u32,
+    // The functions `bpf_loop` calls, lowered so far.
+    callbacks: Vec<Callback>,
 }
 
 impl Lower<'_> {
@@ -1180,6 +1183,9 @@ impl Lower<'_> {
         exit: Label,
         span: Span,
     ) -> Result<(), Diagnostic> {
+        if counter.callback {
+            return self.callback_loop(counter, body, exit, span);
+        }
         let previous = self.b.set_span(span);
         self.set_var(counter.var, &counter.start, span)?;
         self.set_var(counter.end_var, &counter.end, span)?;
@@ -1225,6 +1231,178 @@ impl Lower<'_> {
         self.b.bind(end);
         self.temps -= 1;
         self.b.set_span(previous);
+        Ok(())
+    }
+
+    // A loop run through `bpf_loop`: the body is a callback, which the
+    // verifier checks once however many passes it runs. The program passes
+    // it two stack slots: the context, and a flag the callback sets to say
+    // why it stopped early, 1 for `break` and 2 for `exit()`. The counter
+    // and the end are scratch variables, which the callback reaches through
+    // r7, as the program does.
+    fn callback_loop(
+        &mut self,
+        counter: &Counter,
+        body: &[TypedStmt],
+        exit: Label,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        const STOP_BREAK: i32 = 1;
+        const STOP_EXIT: i32 = 2;
+        let previous = self.b.set_span(span);
+        self.set_var(counter.var, &counter.start, span)?;
+        self.set_var(counter.end_var, &counter.end, span)?;
+        self.b.set_span(span);
+        let (var, end_var) = (self.vars[counter.var], self.vars[counter.end_var]);
+        let wanted = self.push_temp(span)?;
+        let stop = self.push_temp(span)?;
+        let context = self.push_temp(span)?;
+        let done = self.b.label();
+
+        // How many passes: none if the counter starts at or past the end,
+        // else the difference, up to the most allowed.
+        self.load_u64(Reg::R1, Reg::R7, var);
+        self.load_u64(Reg::R2, Reg::R7, end_var);
+        let at_end = if counter.signed {
+            JmpOp::Sge
+        } else {
+            JmpOp::Ge
+        };
+        self.b.jump_if(at_end, Reg::R1, Operand::Reg(Reg::R2), done);
+        self.alu(AluOp::Sub, Reg::R2, Operand::Reg(Reg::R1));
+        self.store_u64(Reg::R10, wanted, Reg::R2);
+        let fits = self.b.label();
+        self.b.jump_if(
+            JmpOp::Le,
+            Reg::R2,
+            Operand::Imm(counter.max_passes as i32),
+            fits,
+        );
+        self.mov(Reg::R2, Operand::Imm(counter.max_passes as i32));
+        self.b.bind(fits);
+        self.mov(Reg::R1, Operand::Reg(Reg::R2));
+
+        let func = self.callbacks.len();
+        let has_exit = all_stmts(body)
+            .iter()
+            .any(|s| matches!(s, TypedStmt::Exit { .. }));
+        let callback = self.lower_callback(counter, body, span, STOP_BREAK, STOP_EXIT)?;
+        self.callbacks.push(callback);
+
+        self.b.emit(Insn::LoadFunc { dst: Reg::R2, func });
+        self.store_u64(Reg::R10, context, Reg::R6);
+        self.b.emit(Insn::StoreImm {
+            size: Size::U64,
+            dst: Reg::R10,
+            off: stop,
+            imm: 0,
+        });
+        self.mov(Reg::R3, Operand::Reg(Reg::R10));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(context.into()));
+        self.mov(Reg::R4, Operand::Imm(0));
+        self.b.emit(Insn::Call(BpfHelperFunction::Loop));
+
+        self.load_u64(Reg::R1, Reg::R10, stop);
+        if has_exit {
+            self.b
+                .jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(STOP_EXIT), exit);
+        }
+        // A loop that stopped early wasn't cut short.
+        self.b.jump_if(JmpOp::Ne, Reg::R1, Operand::Imm(0), done);
+        self.load_u64(Reg::R1, Reg::R10, wanted);
+        self.b.jump_if(
+            JmpOp::Le,
+            Reg::R1,
+            Operand::Imm(counter.max_passes as i32),
+            done,
+        );
+        self.count_error(self.cut_loops_index);
+        self.b.bind(done);
+        self.temps -= 3;
+        self.b.set_span(previous);
+        Ok(())
+    }
+
+    // The callback for `callback_loop`: `long f(u64 index, void *ctx)`, with
+    // `ctx` pointing at the program's context slot, then its stop flag. It
+    // returns 0 to go on and 1 to stop.
+    fn lower_callback(
+        &mut self,
+        counter: &Counter,
+        body: &[TypedStmt],
+        span: Span,
+        stop_break: i32,
+        stop_exit: i32,
+    ) -> Result<Callback, Diagnostic> {
+        let program = std::mem::replace(&mut self.b, Builder::new(span));
+        let temps = std::mem::replace(&mut self.temps, 0);
+        let breaks = std::mem::take(&mut self.breaks);
+        let lowered = self.callback_body(counter, body, span, stop_break, stop_exit);
+        self.breaks = breaks;
+        self.temps = temps;
+        let callback = std::mem::replace(&mut self.b, program);
+        lowered?;
+        let lowered = callback.finish()?;
+        Ok(Callback {
+            insns: lowered.insns,
+            spans: lowered.spans,
+        })
+    }
+
+    fn callback_body(
+        &mut self,
+        counter: &Counter,
+        body: &[TypedStmt],
+        span: Span,
+        stop_break: i32,
+        stop_exit: i32,
+    ) -> Result<(), Diagnostic> {
+        let slots = self.push_temp(span)?;
+        self.store_u64(Reg::R10, slots, Reg::R2);
+        self.load_u64(Reg::R6, Reg::R2, 0);
+        let failed = self.b.label();
+        self.lookup_array(self.scratch, 0);
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), failed);
+        self.mov(Reg::R7, Operand::Reg(Reg::R0));
+
+        let (broke, exited) = (self.b.label(), self.b.label());
+        self.breaks.push((broke, false));
+        let ended = self.stmts(body, exited)?;
+        let (_, used_break) = self.breaks.pop().expect("pushed above");
+        let has_exit = all_stmts(body)
+            .iter()
+            .any(|s| matches!(s, TypedStmt::Exit { .. }));
+        self.b.set_span(span);
+        // A body that always leaves never comes back for another pass, and
+        // the kernel refuses code that can't be reached.
+        if !ended {
+            let var = self.vars[counter.var];
+            self.load_u64(Reg::R0, Reg::R7, var);
+            self.alu(AluOp::Add, Reg::R0, Operand::Imm(1));
+            self.store_u64(Reg::R7, var, Reg::R0);
+            self.mov(Reg::R0, Operand::Imm(0));
+            self.b.emit(Insn::Exit);
+        }
+        for (used, label, why) in [
+            (used_break, broke, stop_break),
+            (has_exit, exited, stop_exit),
+        ] {
+            if used {
+                self.b.bind(label);
+                self.load_u64(Reg::R1, Reg::R10, slots);
+                self.b.emit(Insn::StoreImm {
+                    size: Size::U64,
+                    dst: Reg::R1,
+                    off: 8,
+                    imm: why,
+                });
+                self.mov(Reg::R0, Operand::Imm(1));
+                self.b.emit(Insn::Exit);
+            }
+        }
+        self.b.bind(failed);
+        self.mov(Reg::R0, Operand::Imm(1));
+        self.b.emit(Insn::Exit);
         Ok(())
     }
 
@@ -1481,6 +1659,7 @@ impl Lower<'_> {
             insns: lowered.insns,
             spans: lowered.spans,
             attach: block.attach.clone(),
+            callbacks: self.callbacks,
         })
     }
 
@@ -3208,15 +3387,64 @@ mod tests {
     }
 
     // The program's disassembly, one numbered line per instruction, with
-    // slot numbers as in the verifier log.
+    // slot numbers as in the verifier log, callbacks included.
     fn listing(program: &Program) -> String {
         let mut out = String::new();
         let mut slot = 0;
-        for insn in &program.insns {
+        for (insn, _) in program.linked() {
             out.push_str(&format!("{slot:>3}: {insn}\n"));
             slot += insn.slots();
         }
         out
+    }
+
+    // `EveryTracepoint` on a kernel with `bpf_loop`.
+    struct WithBpfLoop;
+
+    impl crate::types::target::Target for WithBpfLoop {
+        fn tracepoint(&self, category: &str, name: &str) -> crate::types::target::Lookup {
+            EveryTracepoint.tracepoint(category, name)
+        }
+
+        fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
+            EveryTracepoint.tracepoints()
+        }
+
+        fn has_bpf_loop(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn runs_long_loops_as_callbacks() {
+        let text =
+            "tracepoint:a:b { for $i in 0..args.a { @n = count(); if ($i == 3) { break; } } }";
+        let source = Source::new("-e", text).unwrap();
+        let checked = types::check(&source, &parse(&source).unwrap(), &WithBpfLoop).unwrap();
+        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap();
+        let program = &compiled.object.programs[0];
+        assert_eq!(program.callbacks.len(), 1);
+        let listing = listing(program);
+        assert!(listing.contains("r2 = callback#0 ll"), "{listing}");
+        assert!(listing.contains("call bpf_loop"), "{listing}");
+        // The callback gets the context and scratch back, and returns 1 for
+        // `break`, after setting the flag in the program's stack.
+        let callback = &program.callbacks[0];
+        let lines: Vec<String> = callback.insns.iter().map(|i| i.to_string()).collect();
+        assert_eq!(
+            lines[..3],
+            [
+                "*(u64 *)(r10 - 32) = r2",
+                "r6 = *(u64 *)(r2 + 0)",
+                "*(u32 *)(r10 - 8) = 0",
+            ],
+            "{listing}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "*(u64 *)(r1 + 8) = 1"),
+            "{listing}"
+        );
+        assert_eq!(callback.insns.last(), Some(&Insn::Exit));
     }
 
     #[test]

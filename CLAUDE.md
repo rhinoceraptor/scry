@@ -78,9 +78,10 @@ Outside the crate, `editors/vim` holds Vim syntax highlighting, filetype detecti
 
 ### Other decisions
 
-- **Loops share one budget of passes:** loops, nested ones multiplied, run a body at most `MAX_LOOP_PASSES` = 100 times. The verifier follows each pass of a real loop, and keeps every branch it hasn't taken yet on a stack it caps at 8192 entries (`The sequence of 8193 jumps is too complex`), so a cap of 1000 passes left room for only about 8 branches per pass. Unrolled passes count against the same stack, hence one budget for both.
+- **Loops share one budget of passes:** in probes on kernels without `bpf_loop`, loops, nested ones multiplied, run a body at most `MAX_LOOP_PASSES` = 100 times. The verifier follows each pass of a real loop, and keeps every branch it hasn't taken yet on a stack it caps at 8192 entries (`The sequence of 8193 jumps is too complex`), so a cap of 1000 passes left room for only about 8 branches per pass. Unrolled passes count against the same stack, hence one budget for both.
   - With constant bounds, `for $i in A..B` is unrolled in the checker: the body is checked once per value with `$i` a constant and flattened into the statement list, or more than 100 passes are refused.
   - Otherwise it is `TypedStmt::Loop` with a `Counter`: `$i` and the end are hidden scratch variables, the bounds are evaluated once, and the loop stops after `max_passes`, which is 100 divided by the unrolled passes around and inside it (`Checker::deepest`). A loop stopped there is counted in `errors` (kernel) or `Session::cut_loops` (userspace) and reported as `Finished.cut_loops`. A loop like that can't contain another one. Codegen keeps the pass count in a stack slot, where the verifier knows its value, since scratch values are unknown to it; the slot is dead after the loop, so states after it still prune.
+  - **Long loops** (`MAX_LONG_LOOP_PASSES` = 10,000 passes, not divided by unrolled loops): in userspace blocks, and in probes when `Target::has_bpf_loop()` (kernel release 5.17 or later, by `uname`; a backport goes unnoticed, which only means shorter loops). There a `Counter` loop has `callback` set, and so does a constant loop of more than 100 passes, which isn't unrolled. Codegen lowers the body into a `Callback` (its own `Builder`, temps from `r10-32` again) and calls `bpf_loop(n, callback, &slots, 0)`, `n` clamped to the cap. The slots on the program's stack hold ctx, then a stop flag: the callback reloads ctx into `r6` and scratch into `r7`, and on `break` or `exit()` sets the flag to 1 or 2 and returns 1, so the program jumps to its own exit for 2. The counter is incremented in the callback. An inner loop must still be unrolled, within 100 passes. Older kernels keep the verifier-followed loop.
   - `break` jumps to the end of the innermost loop. An unrolled loop whose passes contain a `break` stays a `TypedStmt::Loop` with no counter, for the jump to have an end. A variable set in a loop with a `break`, or with bounds that aren't constants, isn't set after it.
 - **Probe groups and filters are expanded by the parser:** `probes NAME = ...` becomes its probes wherever the name is used as a probe, and `filter NAME = expr` becomes its expression (with the declaration's spans) in predicates, so the checker and codegen never see them. They and pairs share one namespace, declared above use. A filter's expression ends where the next item starts, so the parser rewinds the lexer to read that token again as a probe. A block mixing kinds of probes is checked once per kind.
 - **Hand-written parser**, no parser crates. The parser drives the lexer: `next_token()` for ordinary tokens, `probe_spec()` only where a probe can start, so probe names need no lexer modes. A predicate's closing `/` is the one followed by `{`. Nesting is capped at 64.
@@ -231,7 +232,7 @@ How it's built:
 - Carry source spans through the IR so verifier errors can point to a script line.
 
 Conventions in `codegen/lower.rs`:
-- One program per block (`p0`, `p1`, ...), sharing maps `m0..`, `errors`, `scratch`, `start` (run start time for `elapsed`), `stacks`, `pairN` and the ring buffer.
+- One program per block (`p0`, `p1`, ...), with its `bpf_loop` callbacks (`pN_loopM`) in `.text`, sharing maps `m0..`, `errors`, `scratch`, `start` (run start time for `elapsed`), `stacks`, `pairN` and the ring buffer.
 - `r6` holds ctx, `r7` points to scratch, and `r8`/`r9` are used by nested pairs. The update slot is 16 bytes at `r10-24`; expression temps start at `r10-32` (`expression-too-complex` past that).
 - Scratch holds the key/record area, the lookup area, pair state, then variables (at most `MAX_VAR_BYTES` = 4 KiB per block).
 - `errors` holds one failed-update counter per map, then lost ring buffer events, then pair counters (`PAIR_COUNTERS` per pair), then loops stopped at their most passes.
@@ -298,6 +299,7 @@ aya 0.16.0, aya-obj 0.6.0, object 0.40.0:
 - aya raises `RLIMIT_MEMLOCK` to unlimited on EPERM before 5.11. We raise it first by what the run needs (`runtime/memlock.rs`), so it stays bounded unless that isn't enough.
 - aya's typed maps need key sizes known at compile time, so the runtime dispatches on key size. Pair maps and maps of strings, with varying value sizes, use raw `bpf(2)` (`runtime/raw.rs`).
 - aya-obj's BTF internals are crate-private, hence our own `btf`.
+- Callbacks: an `ld_imm64` with an `R_BPF_64_64` relocation to a `Text` symbol in `.text` makes aya-obj link that function after the program's instructions and set `BPF_PSEUDO_FUNC` with the relative offset (`Insn::LoadFunc`). The kernel requires BTF func_info for a program passing a callback ("missing btf func_info"), and a static FUNC for the callback, so with callbacks `elf.rs` writes a minimal `.BTF` (`long`, `void *`, one FUNC for programs and one for callbacks) and a `.BTF.ext` with func_info for every program section and `.text`; aya-obj refuses to link a function whose func_info presence differs from the program's (`FunctionInfoMismatch`). Without callbacks no BTF is written.
 
 Kernel:
 - Some stable kernels (Ubuntu's 7.0 from 7.0.0-38, 7.1.6 on) carry a bad backport of "tracing: perf: Fix stale head for perf syscall tracing": BPF programs on `syscalls:sys_enter_*` events that read user memory (those with a `__data_loc ... __NAME_val` field, such as openat, write, execve, but not read or close) run on CPU 0 only. `runtime/syscall_entry.rs` tests for it, attaching a probe on `sys_enter_openat` filtered to its own thread and calling `openat` on each allowed CPU; `run` does this before attaching a script with such a tracepoint and sends `Message::Warning` (`syscall-entry-cpus`), which output repeats after the results, and `doctor` reports it. The test VMs pin 7.0.0-34.
@@ -321,9 +323,6 @@ Test environment:
 ## TODO
 
 Pick from this list rather than doing it in order. Leave out anything that only exists for compatibility. Never, by design (observe only): `system()`, `signal()`, `override()`, `cat()` of arbitrary files, DTrace destructive actions (`-w`).
-
-### Language
-- [ ] Loops of more than 100 passes, through `bpf_loop` (5.17, which verifies the body once as a callback; needs BPF-to-BPF calls, and a fallback for older kernels).
 
 ### Probes
 - [ ] fentry/fexit on kernel module functions (needs the module's BTF object fd at load, which aya doesn't pass).

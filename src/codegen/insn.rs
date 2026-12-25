@@ -64,6 +64,9 @@ pub enum BpfHelperFunction {
     ProbeReadUserStr = 114,
     ProbeReadKernelStr = 115,
     RingbufOutput = 130,
+    /// Runs a callback up to a given number of times (Linux 5.17). Only
+    /// emitted where the target has it, for long loops.
+    Loop = 181,
 }
 
 impl BpfHelperFunction {
@@ -86,6 +89,7 @@ impl BpfHelperFunction {
             BpfHelperFunction::ProbeReadUserStr => "bpf_probe_read_user_str",
             BpfHelperFunction::ProbeReadKernelStr => "bpf_probe_read_kernel_str",
             BpfHelperFunction::RingbufOutput => "bpf_ringbuf_output",
+            BpfHelperFunction::Loop => "bpf_loop",
         }
     }
 }
@@ -170,6 +174,11 @@ pub enum Insn {
     /// Pseudo-instruction for `ld_imm64`. We emit `src_reg` = 0 and both immediate slots of 0, aya
     /// sets `BPF_PSEUDO_MAP_FD` and the fd at load time.
     LoadMap { dst: Reg, map: MapId },
+    /// Loads the address of the program's callback number `func` into
+    /// `dst`, for `bpf_loop`. Pseudo-instruction for `ld_imm64`: the ELF
+    /// builder adds a relocation to the callback's symbol, and aya links the
+    /// callback in and sets `BPF_PSEUDO_FUNC` and the offset.
+    LoadFunc { dst: Reg, func: usize },
     /// Jump `off` slots, counted from the instruction after the jump.
     Ja { off: i16 },
     /// Jump `off` slots if `dst op src`, counted from the instruction after the jump.
@@ -359,7 +368,7 @@ impl Insn {
     /// counts to find each `LoadMap`'s byte offset for its relocation.
     pub fn slots(&self) -> usize {
         match self {
-            Insn::LoadMap { .. } | Insn::LoadImm64 { .. } => 2,
+            Insn::LoadMap { .. } | Insn::LoadFunc { .. } | Insn::LoadImm64 { .. } => 2,
             _ => 1,
         }
     }
@@ -408,7 +417,7 @@ impl Insn {
                 let code = BPF_ST | BPF_MEM | size.opcode_bits();
                 out.extend(raw(code, dst, Reg::R0, off, imm));
             }
-            Insn::LoadMap { dst, map: _ } => {
+            Insn::LoadMap { dst, map: _ } | Insn::LoadFunc { dst, func: _ } => {
                 // aya sets the map fd at load time, which is why map is ignored here and both
                 // immediates are 0.
                 let code = BPF_LD | BPF_IMM | Size::U64.opcode_bits();
@@ -483,6 +492,7 @@ impl fmt::Display for Insn {
                 imm,
             } => write!(f, "*({} *){} = {imm}", size.name(), addr(dst, off)),
             Insn::LoadMap { dst, map } => write!(f, "{dst} = map#{} ll", map.0),
+            Insn::LoadFunc { dst, func } => write!(f, "{dst} = callback#{func} ll"),
             Insn::Ja { off } => write!(f, "goto {}", target(off)),
             Insn::Jmp { op, dst, src, off } => {
                 write!(f, "if {dst} {} {src} goto {}", op.symbol(), target(off))
@@ -736,6 +746,7 @@ mod tests {
         assert_eq!(call(BpfHelperFunction::ProbeReadUserStr), 114);
         assert_eq!(call(BpfHelperFunction::ProbeReadKernelStr), 115);
         assert_eq!(call(BpfHelperFunction::RingbufOutput), 130);
+        assert_eq!(call(BpfHelperFunction::Loop), 181);
     }
 
     #[test]

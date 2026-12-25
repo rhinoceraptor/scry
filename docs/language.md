@@ -95,20 +95,26 @@ tracepoint:raw_syscalls:sys_enter /args.id == 0/ {
 ```
 
 `START` and `END` are evaluated once, before the first pass, and `$i`
-can't be set. The kernel's verifier must see that every loop ends, and it
-follows each pass, so loops, nested ones multiplied, run a body at most 100
-times:
+can't be set. The kernel's verifier must see that every loop ends. On
+Linux 5.17 and later, and in `BEGIN`, `END` and `interval` blocks, a loop
+runs a body at most 10,000 times. On older kernels the verifier follows
+each pass, so loops, nested ones multiplied, run a body at most 100 times:
 
 - When `START` and `END` are constants, such as numbers or script
-  arguments, each pass is generated as code of its own, with `$i` a
-  constant in it. A loop that would run more than 100 passes, counting the
-  loops around it, is refused.
-- Otherwise the loop runs as a loop, and `$i` is a variable. It stops
-  after 100 passes, or fewer when constant loops around it or inside it
-  repeat too: inside `for $j in 0..4`, a loop runs at most 25 passes. A
-  loop stopped before its end is counted, and the count is printed when the
-  run stops (`cut_loops` in JSON). A loop can't be inside another whose
-  bounds aren't constants.
+  arguments, and the loop has at most 100 passes, counting the loops
+  around it, each pass is generated as code of its own, with `$i` a
+  constant in it. On older kernels a longer one is refused.
+- Otherwise the loop runs as a loop, and `$i` is a variable. On 5.17 and
+  later the kernel's `bpf_loop` runs it, and the verifier checks its body
+  once. It stops after 10,000 passes, or on older kernels after 100, or
+  fewer when constant loops around it or inside it repeat too: inside
+  `for $j in 0..4`, a loop runs at most 25 passes. A loop stopped before
+  its end is counted, and the count is printed when the run stops
+  (`cut_loops` in JSON). A loop can't be inside another that runs as a
+  loop, unless it can be generated pass by pass.
+
+Each pass runs in the probe, every time the probe fires, so a long loop on
+a busy probe slows the traced system down.
 
 ```
 // The length of each process's name: a constant loop with `break`.
