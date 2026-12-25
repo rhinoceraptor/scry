@@ -439,7 +439,7 @@ fn deliver(request: &Request, remote: &RemoteArgs, presenter: &mut Presenter) ->
     if let Some(command) = &remote.agent_command {
         let mut shell = std::process::Command::new("/bin/sh");
         shell.arg("-c").arg(command);
-        remote::agent::call(shell, &[], request, &mut |reply| presenter.reply(reply))?;
+        remote::agent::call(shell, None, request, &mut |reply| presenter.reply(reply))?;
     } else if remote.host.is_some() || remote.ssh_command.is_some() {
         let connection = remote::connect(&remote::Options {
             host: remote.host.clone(),
@@ -464,7 +464,7 @@ fn deliver(request: &Request, remote: &RemoteArgs, presenter: &mut Presenter) ->
         }
         remote::agent::call(
             connection.command,
-            &connection.binary,
+            Some(&connection.bootstrap),
             request,
             &mut |reply| presenter.reply(reply),
         )?;

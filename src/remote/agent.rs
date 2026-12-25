@@ -18,7 +18,8 @@
 //! [`LINK_GRACE`] after that, stuck sending results nobody receives, it
 //! exits, which detaches everything just as `kill -9` would.
 
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -35,6 +36,9 @@ use crate::protocol::{
 };
 use crate::runtime::signals::{StopSignals, Thread};
 use crate::session;
+
+use super::Bootstrap;
+use super::sudo::{self, Answerer};
 
 /// Sets the agent up before it serves: names the process `scry`, so it is
 /// recognizable however it was started (a memfd runs with a number for a
@@ -295,16 +299,18 @@ fn monitor(link: &Link, timeout: Duration, grace: Duration, give_up: impl FnOnce
     }
 }
 
-/// Starts an agent with `command`, sends it `preamble` (the binary, for a
-/// bootstrap) and then `request`, and passes each reply to `on_reply`. Text in the replies has its control characters escaped,
-/// since the agent's host may not be trustworthy.
+/// Starts an agent with `command` and sends it `request`, and passes each
+/// reply to `on_reply`. With `bootstrap`, the command is a bootstrap: once
+/// it is ready, answering sudo's password prompt meanwhile if asked to, it
+/// is sent the binary first. Text in the replies has its control characters
+/// escaped, since the agent's host may not be trustworthy.
 ///
 /// The agent runs in its own process group, so a Ctrl-C in this terminal
 /// reaches only us. The first Ctrl-C (or SIGTERM or SIGHUP) asks the agent
 /// to stop and send its results; a second one exits without waiting.
 pub fn call(
     mut command: Command,
-    preamble: &[u8],
+    bootstrap: Option<&Bootstrap>,
     request: &Request,
     on_reply: &mut dyn FnMut(Reply),
 ) -> Result<()> {
@@ -318,17 +324,37 @@ pub fn call(
     // inherit it too, and a thread without them blocked would take them.
     let mut child = command.spawn().context("starting the agent failed")?;
     let signals = StopSignals::block().context("blocking signals failed")?;
-    relay_stderr(child.stderr.take().expect("stderr is piped"));
     let mut stdin = child.stdin.take();
-    if let Some(input) = &mut stdin {
-        // The agent doesn't talk until it has started, so if this fails,
-        // the conversation below reports why.
-        let _ = input.write_all(preamble).and_then(|()| input.flush());
-    }
+    let (answerer, answering) = match bootstrap {
+        Some(bootstrap) if bootstrap.sudo_password => {
+            let input = stdin.as_ref().expect("stdin is piped");
+            let (answerer, handle) = sudo::answerer(input, child.id(), &bootstrap.target)
+                .context("preparing to answer sudo failed")?;
+            (Some(answerer), Some(handle))
+        }
+        _ => (None, None),
+    };
+    relay_stderr(child.stderr.take().expect("stderr is piped"), answerer);
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
 
     let mut stopper = None;
     let mut converse = || -> Result<()> {
+        if let Some(bootstrap) = bootstrap {
+            let ready = super::bootstrap::wait_ready(&mut stdout);
+            if let Some(handle) = &answering {
+                handle.finish();
+                if let Some(failure) = handle.failure() {
+                    bail!(failure);
+                }
+            }
+            ready?;
+            let input = stdin.as_mut().expect("stdin is piped");
+            // The agent doesn't talk until it has started, so if this
+            // fails, reading its hello reports why.
+            let _ = input
+                .write_all(&bootstrap.binary)
+                .and_then(|()| input.flush());
+        }
         let hello: Hello = read_frame(&mut stdout)?
             .ok_or_else(|| anyhow!("the agent exited before it started talking"))?;
         ensure!(
@@ -355,6 +381,10 @@ pub fn call(
         }
     };
     let result = converse();
+    // Our copy of its stdin must close too, for it to see the end.
+    if let Some(handle) = &answering {
+        handle.finish();
+    }
     // Closing its stdin tells the agent we're gone, if it is still running.
     if let Some(stopper) = stopper {
         stopper.finish();
@@ -418,21 +448,60 @@ impl Stopper {
 }
 
 // Copies the agent's stderr (and ssh's) to ours a line at a time, with
-// control characters escaped: the host may not be trustworthy.
-fn relay_stderr(stderr: impl Read + Send + 'static) {
+// control characters escaped: the host may not be trustworthy. With an
+// answerer, it also answers sudo's password prompt, which ends no line.
+fn relay_stderr(stderr: impl Read + AsRawFd + Send + 'static, mut answerer: Option<Answerer>) {
     thread::spawn(move || {
+        let fd = stderr.as_raw_fd();
         let mut lines = BufReader::new(stderr);
-        let mut line = Vec::new();
-        while let Ok(n) = std::io::BufRead::read_until(&mut lines, b'\n', &mut line) {
-            if n == 0 {
+        let mut partial = Vec::new();
+        loop {
+            let answering = answerer.as_ref().is_some_and(Answerer::active);
+            let waiting = answering && !partial.is_empty() && lines.buffer().is_empty();
+            if waiting && !readable(fd, sudo::QUESTION_WAIT) {
+                if answerer.as_mut().is_some_and(|a| a.look(&partial, true)) {
+                    partial.clear();
+                }
+                continue;
+            }
+            let Ok(buffer) = lines.fill_buf() else { break };
+            if buffer.is_empty() {
                 break;
             }
-            let text = String::from_utf8_lossy(&line);
-            let text = escape_text(text.trim_end_matches('\n')).replace('\n', "\\n");
+            let (taken, ended) = match buffer.iter().position(|&b| b == b'\n') {
+                Some(at) => (at + 1, true),
+                None => (buffer.len(), false),
+            };
+            partial.extend_from_slice(&buffer[..taken]);
+            lines.consume(taken);
+            if ended && answerer.as_mut().is_some_and(|a| a.drop_line(&partial)) {
+                partial.clear();
+            } else if ended {
+                let text = String::from_utf8_lossy(&partial);
+                let text = escape_text(text.trim_end_matches('\n')).replace('\n', "\\n");
+                notice(format!("{text}\n").as_bytes());
+                partial.clear();
+            } else if answerer.as_mut().is_some_and(|a| a.look(&partial, false)) {
+                partial.clear();
+            }
+        }
+        if !partial.is_empty() {
+            let text = escape_text(&String::from_utf8_lossy(&partial));
             notice(format!("{text}\n").as_bytes());
-            line.clear();
         }
     });
+}
+
+// Whether `fd` has something to read within `timeout`.
+fn readable(fd: i32, timeout: Duration) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: one pollfd, which outlives the call.
+    unsafe { libc::poll(&mut poll, 1, millis) != 0 }
 }
 
 // Writes to stderr without taking its lock, which the main thread holds

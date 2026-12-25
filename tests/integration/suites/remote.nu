@@ -37,6 +37,31 @@ def without [result: record, ...texts: string] {
     }
 }
 
+const SUDO_USER = "scrypw"
+const SUDO_PASSWORD = "scry-test-password"
+
+# Adds a user who logs in with the Lima key, but whose sudo wants a password.
+def sudo-user [ctx: record] {
+    vm will-undo $ctx.vm $"pkill -KILL -u ($SUDO_USER); userdel -f -r ($SUDO_USER); rm -f /etc/sudoers.d/scry-test"
+    vm out $ctx.vm $"sudo useradd -m -s /bin/sh ($SUDO_USER) && echo ($SUDO_USER):($SUDO_PASSWORD) | sudo chpasswd" | ignore
+    vm out $ctx.vm $"echo '($SUDO_USER) ALL=\(ALL\) ALL' | sudo tee /etc/sudoers.d/scry-test > /dev/null" | ignore
+    let key = open --raw ($env.HOME | path join .lima _config user.pub) | str trim
+    let ssh_dir = $"/home/($SUDO_USER)/.ssh"
+    vm out $ctx.vm $"sudo install -d -m 700 -o ($SUDO_USER) ($ssh_dir) && echo (vm quote $key) | sudo tee ($ssh_dir)/authorized_keys > /dev/null && sudo chown ($SUDO_USER) ($ssh_dir)/authorized_keys" | ignore
+}
+
+# Runs a script as the sudo user in a terminal of its own, typing each of
+# `typed` a few seconds in, when sudo should be asking.
+def run-typing [ctx: record, typed: list<string>]: nothing -> record {
+    # Lima's ControlPath has no user in it, so without ControlPath=none
+    # this would reuse the Lima user's master connection.
+    let scry = [$ctx.bin run --ssh-command $"ssh -F ($ctx.vm.ssh_config) -o ControlPath=none" --host $"($SUDO_USER)@($ctx.vm.host)" --duration "1s" -e $SCRIPT]
+        | each { |arg| vm quote $arg } | str join " "
+    let lines = $typed | each { |line| vm quote $line } | str join " "
+    let code = $"\(sleep 5; printf '%s\\n' ($lines)\) | script -qefc (vm quote $scry) /dev/null"
+    ^sh -c $code | complete
+}
+
 export def tests []: nothing -> list<record> {
     [
         {name: "runs from memory", run: { |ctx|
@@ -124,6 +149,35 @@ export def tests []: nothing -> list<record> {
             says $result "Stopped after 1.0s"
             # Without sudo, it isn't among the processes left out.
             without $result "sudo ("
+        }}
+
+        {name: "asks for the sudo password", run: { |ctx|
+            same-arch $ctx
+            sudo-user $ctx
+            let result = run-typing $ctx [$SUDO_PASSWORD]
+            vm undo $ctx.vm
+            expect ok $result
+            says $result $"sudo password for ($SUDO_USER)@" "Stopped after 1.0s"
+            without $result $SUDO_PASSWORD
+        }}
+
+        {name: "refuses a wrong sudo password", run: { |ctx|
+            same-arch $ctx
+            sudo-user $ctx
+            let result = run-typing $ctx [wrong wrong wrong]
+            vm undo $ctx.vm
+            expect failed $result
+            says $result "sudo password for"
+            without $result "Attached"
+        }}
+
+        {name: "won't ask for a sudo password without a terminal", run: { |ctx|
+            same-arch $ctx
+            sudo-user $ctx
+            let result = ^setsid -w $ctx.bin run --ssh-command $"ssh -F ($ctx.vm.ssh_config) -o ControlPath=none" --host $"($SUDO_USER)@($ctx.vm.host)" --duration "1s" -e $SCRIPT | complete
+            vm undo $ctx.vm
+            expect failed $result
+            says $result "no terminal to ask for it on"
         }}
 
         {name: "check over SSH loads nothing", run: { |ctx|

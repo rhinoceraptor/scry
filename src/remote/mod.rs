@@ -10,6 +10,7 @@ pub mod agent;
 pub mod bootstrap;
 pub mod preflight;
 pub mod ssh;
+pub mod sudo;
 
 use std::process::{Command, Stdio};
 
@@ -28,12 +29,21 @@ pub struct Options {
 
 /// A host checked and ready to start an agent on.
 pub struct Connection {
-    /// Starts the agent. It reads [`Connection::binary`] from stdin first.
+    /// Starts the agent. It reads [`Bootstrap::binary`] from stdin first.
     pub command: Command,
-    pub binary: Vec<u8>,
+    pub bootstrap: Bootstrap,
     /// Things to tell the user, such as why a temp file is used.
     pub notices: Vec<String>,
     /// What to call the host in messages.
+    pub target: String,
+}
+
+/// What starting an agent from this binary needs, besides the command.
+pub struct Bootstrap {
+    pub binary: Vec<u8>,
+    /// Whether to answer sudo's password prompt, asking on the terminal.
+    pub sudo_password: bool,
+    /// What to call the host in the prompt.
     pub target: String,
 }
 
@@ -61,13 +71,24 @@ pub fn connect(options: &Options) -> Result<Connection> {
     let report = preflight::Report::parse(&String::from_utf8_lossy(&output.stdout));
     let plan = preflight::plan(&report, std::env::consts::ARCH, options.force_temp_file)
         .with_context(|| format!("can't trace {}", ssh.target()))?;
+    let sudo_password = plan.become_root == preflight::Become::SudoPassword;
+    if sudo_password && !sudo::can_ask() {
+        bail!(
+            "can't trace {}: tracing needs root on the host, and sudo there wants a password, but there's no terminal to ask for it on; log in as root, or allow sudo without a password",
+            ssh.target()
+        );
+    }
     let mut command = ssh.command(&bootstrap::command(&plan, binary.len()));
     // `call` sets up the pipes; this keeps a stray terminal read from
     // stopping us.
     command.stdin(Stdio::null());
     Ok(Connection {
         command,
-        binary,
+        bootstrap: Bootstrap {
+            binary,
+            sudo_password,
+            target: ssh.target().to_string(),
+        },
         notices: plan.notices,
         target: ssh.target().to_string(),
     })

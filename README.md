@@ -41,7 +41,8 @@ object per line.
   (`/sys/kernel/btf/vmlinux`) to read kernel functions' arguments. `fentry`
   and `fexit` probes need 6.0 or later on aarch64.
 - Root, or `CAP_BPF` and `CAP_PERFMON`, on the traced host. Over SSH: a root
-  login, or `sudo` that works without a password.
+  login, or `sudo` (scry asks for its password on your terminal if it
+  wants one).
 - For remote runs, the same architecture on both ends.
 
 ## Safety

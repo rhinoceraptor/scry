@@ -23,12 +23,13 @@ scripts and arbitrary file reads are out of scope.
 
 ## Remote and hosts
 
+- [x] Hosts where sudo wants a password: ask on the terminal and answer sudo's prompt, before anything else is sent.
 - [ ] Handle large map snapshots and verbose probe listings without exceeding the [4 MiB frame limit](src/protocol/wire.rs). The [agent](src/remote/agent.rs) writes a whole reply per frame. Bound queued bytes as well as reply count and cover slow readers.
 - [ ] Several hosts at once.
 - [ ] Sending to a different architecture (would need both builds, perhaps embedded or fetched).
 - [ ] Kubernetes nodes, and hosts without `sshd`.
 - [ ] Shortcuts such as `gcp://`.
-- [ ] Remote `doctor` without root or `sudo -n`, to explain what's missing (the preflight refuses now).
+- [ ] Remote `doctor` without root or any sudo, to explain what's missing (the preflight refuses now).
 
 ## Editors
 

@@ -1,9 +1,11 @@
 //! Starting the agent on a host from this binary, streamed over SSH.
 //!
-//! The remote command reads exactly the binary's size from stdin and execs
-//! it as `scry agent`, whose stdin is then the rest of the stream. The
-//! local side sends nothing more until the agent's hello, so nothing can be
-//! read by mistake.
+//! The remote command first prints [`READY`] on stdout, once it runs as
+//! root, and only then is the binary sent. Until then, sudo may be reading a
+//! password from the same stream (see [`sudo`](super::sudo)). The command
+//! reads exactly the binary's size and execs it as `scry agent`, whose stdin
+//! is then the rest of the stream. The local side sends nothing more until
+//! the agent's hello, so nothing can be read by mistake.
 //!
 //! - With Python, the binary goes in a memfd and runs from memory. If the
 //!   exec fails anyway, as when a security module forbids it, Python writes
@@ -12,15 +14,23 @@
 //!
 //! The agent deletes a file copy of itself as soon as it starts.
 
+use std::io::{BufRead, Read};
+
 use anyhow::{Context, Result, bail};
 
-use super::preflight::{Delivery, Plan, is_plain_path};
+use super::preflight::{Become, Delivery, Plan, is_plain_path};
+use crate::output::escape_text;
+
+/// The line the bootstrap prints before it reads the binary.
+pub const READY: &str = "scry-ready";
 
 /// Runs from a memfd. Arguments: size, memfd flags, fallback directory or
 /// `-`. Passed in single quotes, so it must not contain `'` or `\`.
 const PYTHON: &str = r#"
 import os, sys, tempfile
 size, flags, fallback = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+sys.stdout.write("scry-ready" + chr(10))
+sys.stdout.flush()
 def copy(src, dst, left):
     while left is None or left > 0:
         chunk = os.read(src, 1 << 20 if left is None else min(left, 1 << 20))
@@ -61,6 +71,7 @@ os.execv(path, ["scry", "agent", "--remove", path])
 /// Runs from a file. Arguments: size, parent directory.
 const SH: &str = r#"
 set -e
+echo scry-ready
 d=$(mktemp -d "$2/scry.XXXXXX")
 head -c "$1" > "$d/scry"
 if [ "$(wc -c < "$d/scry")" -ne "$1" ]; then
@@ -74,7 +85,11 @@ exec "$d/scry" agent --remove "$d/scry"
 
 /// The remote command that starts an agent from `size` bytes on stdin.
 pub fn command(plan: &Plan, size: usize) -> String {
-    let sudo = if plan.sudo { "sudo -n " } else { "" };
+    let sudo = match plan.become_root {
+        Become::AlreadyRoot => String::new(),
+        Become::Sudo => "sudo -n ".to_string(),
+        Become::SudoPassword => format!("sudo -S -p '{}' ", super::sudo::PROMPT),
+    };
     match &plan.delivery {
         Delivery::Memfd {
             flags,
@@ -88,6 +103,25 @@ pub fn command(plan: &Plan, size: usize) -> String {
         }
         Delivery::TempFile { dir } => format!("{sudo}sh -c '{SH}' sh {size} {dir}"),
     }
+}
+
+/// Waits for the bootstrap's [`READY`] line on its stdout.
+pub fn wait_ready(stdout: &mut impl BufRead) -> Result<()> {
+    let mut line = Vec::new();
+    stdout
+        .take(256)
+        .read_until(b'\n', &mut line)
+        .context("reading from the host failed")?;
+    if line.is_empty() {
+        bail!("the host stopped before the agent could start");
+    }
+    if line != format!("{READY}\n").as_bytes() {
+        bail!(
+            "the host printed {:?} before the agent started; check that the login shell's startup files print nothing",
+            escape_text(String::from_utf8_lossy(&line).trim_end())
+        );
+    }
+    Ok(())
 }
 
 /// The preflight script as a remote command.
@@ -149,14 +183,14 @@ mod tests {
 
     #[test]
     fn builds_remote_commands() {
-        let plan = |sudo, delivery| Plan {
-            sudo,
+        let plan = |become_root, delivery| Plan {
+            become_root,
             delivery,
             notices: Vec::new(),
         };
         let memfd = command(
             &plan(
-                true,
+                Become::Sudo,
                 Delivery::Memfd {
                     flags: 17,
                     fallback_dir: Some("/var/tmp".to_string()),
@@ -168,7 +202,7 @@ mod tests {
         assert!(memfd.ends_with("' 1234 17 /var/tmp"), "{memfd}");
         let file = command(
             &plan(
-                false,
+                Become::AlreadyRoot,
                 Delivery::TempFile {
                     dir: "/tmp".to_string(),
                 },
@@ -177,6 +211,31 @@ mod tests {
         );
         assert!(file.starts_with("sh -c '"), "{file}");
         assert!(file.ends_with("' sh 1234 /tmp"), "{file}");
+        let password = command(
+            &plan(
+                Become::SudoPassword,
+                Delivery::TempFile {
+                    dir: "/tmp".to_string(),
+                },
+            ),
+            1,
+        );
+        let prompt = super::super::sudo::PROMPT;
+        assert!(
+            password.starts_with(&format!("sudo -S -p '{prompt}' sh -c '")),
+            "{password}"
+        );
+    }
+
+    #[test]
+    fn scripts_say_when_they_are_ready() {
+        for script in [PYTHON, SH] {
+            assert!(script.contains(READY));
+        }
+        assert!(wait_ready(&mut &b"scry-ready\n\x7fELF"[..]).is_ok());
+        let junk = wait_ready(&mut &b"Welcome!\n"[..]).unwrap_err();
+        assert!(junk.to_string().contains("Welcome!"), "{junk}");
+        assert!(wait_ready(&mut &b""[..]).is_err());
     }
 
     #[test]

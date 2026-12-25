@@ -25,8 +25,10 @@ On the host:
 
 - Linux 5.8 or later, on the same architecture as your machine (x86_64 or
   aarch64). scry checks this before sending anything.
-- An SSH login that is root, or that can run `sudo -n` without a password.
-  scry never asks for a password, and fails clearly if sudo wants one.
+- An SSH login that is root, or that can use `sudo`. If sudo wants a
+  password, scry asks for it on your terminal (see "Sudo passwords"
+  below). Without a terminal, as when a script or an AI agent runs scry,
+  sudo must work without a password.
 - `/sys/kernel/btf/vmlinux` for kernel function probes. Tracepoints work
   without it.
 - Optional: Python 3.8 or later, so the copy can run from memory. Without it,
@@ -68,7 +70,7 @@ If your ssh config sets a fixed `ControlPath` with no user in it, a run as
 
 One short `sh` script runs as your SSH user, without sudo. It prints
 `key=value` lines: the architecture, kernel release, user ID, whether BTF is
-there, whether `sudo -n` works, whether Python 3.8+ is there, the
+there, whether sudo is there and works without a password, whether Python 3.8+ is there, the
 `vm.memfd_noexec` setting, and the first temporary directory where a file can
 be run (it tries `$TMPDIR`, `/tmp`, `/var/tmp` and `/dev/shm`, since some are
 mounted `noexec`). To test a directory it creates a `scry-check.XXXXXX`
@@ -77,10 +79,38 @@ directory there, runs an empty script in it and removes it.
 From that, scry refuses a host with another architecture, an older
 kernel, or no way to become root, and chooses how to start the copy.
 
+### Sudo passwords
+
+If `sudo -n` fails there, the next step runs under `sudo -S -p MARKER`
+instead, which makes sudo read the password from the SSH session's input
+and print a marker when it wants it. When the marker appears, scry asks
+on your terminal:
+
+```
+[scry] sudo password for jack@truenas:
+```
+
+Nothing is shown as you type. Ctrl-C cancels. A wrong password is asked
+again, as sudo itself allows, usually three times.
+
+- The password goes to sudo only, over the SSH connection. scry sends it
+  only when sudo asks, and only before the copy starts: the copy first
+  prints a line as root, which can only happen once sudo is done, and
+  scry sends the binary only after that line, so nothing else can be read
+  as the password, and nothing that asks later gets it.
+- It isn't stored, logged, put in the environment or on a command line,
+  and the memory holding it is cleared once it has been sent.
+- scry answers only sudo's password prompt. If the host asks anything else
+  while sudo starts, such as for a one-time code, scry stops and says what
+  was asked.
+- sudo asks every run: it remembers a password per terminal or parent
+  process, and each run starts afresh. Allow sudo without a password, or log in as root with a
+  key, to skip the prompt.
+
 ### 2. Sending the binary
 
 scry starts one more remote command and writes its own binary to it. That
-command runs under `sudo -n` unless you logged in as root. The whole
+command runs under `sudo -n` (or `sudo -S`, as above) unless you logged in as root. The whole
 bootstrap runs under sudo, because sudo closes inherited file descriptors.
 
 **From memory**, when Python 3.8+ is there and `vm.memfd_noexec` isn't 2:

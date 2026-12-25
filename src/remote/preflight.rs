@@ -18,7 +18,9 @@ echo "kernel=$(uname -r)"
 echo "uid=$(id -u)"
 [ -r /sys/kernel/btf/vmlinux ] && echo btf=yes
 if [ "$(id -u)" != 0 ]; then
-  if sudo -n true 2>/dev/null; then echo sudo=yes; else echo sudo=no; fi
+  if ! command -v sudo >/dev/null 2>&1; then echo sudo=missing
+  elif sudo -n true 2>/dev/null; then echo sudo=yes
+  else echo sudo=password; fi
 fi
 python3 -c "import os, sys; os.memfd_create; sys.exit(sys.version_info < (3, 8))" 2>/dev/null && echo python=yes
 [ -r /proc/sys/vm/memfd_noexec ] && echo "memfd_noexec=$(cat /proc/sys/vm/memfd_noexec)"
@@ -40,8 +42,8 @@ pub struct Report {
     pub arch: String,
     pub kernel: String,
     pub root: bool,
-    /// Whether `sudo -n` works. Only asked when not root.
-    pub sudo: bool,
+    /// Whether sudo works without a password. Only asked when not root.
+    pub sudo: SudoCheck,
     pub btf: bool,
     /// Whether Python 3.8+ with `os.memfd_create` is there.
     pub python: bool,
@@ -62,7 +64,14 @@ impl Report {
                 "arch" => report.arch = value.to_string(),
                 "kernel" => report.kernel = value.to_string(),
                 "uid" => report.root = value == "0",
-                "sudo" => report.sudo = value == "yes",
+                "sudo" => {
+                    report.sudo = match value {
+                        "yes" => SudoCheck::Works,
+                        "password" => SudoCheck::Password,
+                        "missing" => SudoCheck::Missing,
+                        _ => SudoCheck::NotAsked,
+                    }
+                }
                 "btf" => report.btf = value == "yes",
                 "python" => report.python = value == "yes",
                 "memfd_noexec" => report.memfd_noexec = value.parse().ok(),
@@ -73,6 +82,32 @@ impl Report {
         }
         report
     }
+}
+
+/// What the preflight found out about sudo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SudoCheck {
+    /// Already root, so not asked.
+    #[default]
+    NotAsked,
+    /// `sudo -n` works.
+    Works,
+    /// sudo is there, but `sudo -n` fails. It may want a password, or the
+    /// user may not be allowed to use it, which sudo only says after asking.
+    Password,
+    /// There is no sudo.
+    Missing,
+}
+
+/// How the agent becomes root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Become {
+    /// The SSH user is root.
+    AlreadyRoot,
+    /// With `sudo -n`.
+    Sudo,
+    /// With `sudo -S`, answering its password prompt.
+    SudoPassword,
 }
 
 /// How to start the agent.
@@ -92,8 +127,8 @@ pub enum Delivery {
 /// What to do on the host, decided from a [`Report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    /// Whether to run the agent under `sudo -n`.
-    pub sudo: bool,
+    /// How the agent becomes root.
+    pub become_root: Become,
     pub delivery: Delivery,
     /// Things the user should know, such as why the temp file is used.
     pub notices: Vec<String>,
@@ -124,11 +159,14 @@ pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<
             MIN_KERNEL.1
         ),
     }
-    if !report.root && !report.sudo {
-        bail!(
-            "tracing needs root on the host, and `sudo -n` doesn't work there (it may want a password, which is never asked for)"
-        );
-    }
+    let become_root = match (report.root, report.sudo) {
+        (true, _) => Become::AlreadyRoot,
+        (false, SudoCheck::Works) => Become::Sudo,
+        (false, SudoCheck::Password) => Become::SudoPassword,
+        (false, SudoCheck::Missing | SudoCheck::NotAsked) => bail!(
+            "tracing needs root on the host, and it has no sudo; log in as root with --host root@HOST"
+        ),
+    };
     let mut notices = Vec::new();
     if !report.btf {
         notices.push(
@@ -168,7 +206,7 @@ pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<
         }
     };
     Ok(Plan {
-        sudo: !report.root,
+        become_root,
         delivery,
         notices,
     })
@@ -209,7 +247,8 @@ mod tests {
     fn parses_a_report() {
         let report = report();
         assert_eq!(report.arch, "x86_64");
-        assert!(!report.root && report.sudo && report.btf && report.python);
+        assert!(!report.root && report.btf && report.python);
+        assert_eq!(report.sudo, SudoCheck::Works);
         assert_eq!(report.memfd_noexec, Some(0));
         assert_eq!(report.exec_dir.as_deref(), Some("/var/tmp"));
         let odd = Report::parse("execdir=/tmp/a b\nexecdir=/x;y\n");
@@ -219,7 +258,7 @@ mod tests {
     #[test]
     fn prefers_the_memfd() {
         let plan = plan(&report(), "x86_64", false).unwrap();
-        assert!(plan.sudo);
+        assert_eq!(plan.become_root, Become::Sudo);
         assert_eq!(
             plan.delivery,
             Delivery::Memfd {
@@ -262,12 +301,27 @@ mod tests {
         };
         assert!(refused(|r| r.arch = "aarch64".to_string()).contains("architecture"));
         assert!(refused(|r| r.kernel = "5.4.0-100-generic".to_string()).contains("5.8"));
-        assert!(refused(|r| r.sudo = false).contains("sudo -n"));
+        assert!(refused(|r| r.sudo = SudoCheck::Missing).contains("no sudo"));
         assert!(refused(|r| r.arch = String::new()).contains("didn't answer"));
         let mut root = report();
         root.root = true;
-        root.sudo = false;
-        assert!(!plan(&root, "x86_64", false).unwrap().sudo);
+        root.sudo = SudoCheck::NotAsked;
+        assert_eq!(
+            plan(&root, "x86_64", false).unwrap().become_root,
+            Become::AlreadyRoot
+        );
+    }
+
+    #[test]
+    fn answers_sudo_password_prompts_when_it_must() {
+        let mut report = report();
+        report.sudo = SudoCheck::Password;
+        let plan = plan(&report, "x86_64", false).unwrap();
+        assert_eq!(plan.become_root, Become::SudoPassword);
+        assert_eq!(
+            Report::parse("uid=1000\nsudo=missing\n").sudo,
+            SudoCheck::Missing
+        );
     }
 
     #[test]
