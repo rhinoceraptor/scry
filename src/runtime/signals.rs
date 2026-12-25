@@ -6,7 +6,7 @@
 //! per thread, so this must be set up on the thread that waits, before it
 //! starts any threads that shouldn't receive these signals.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -86,16 +86,24 @@ impl Drop for StopSignals {
 /// Starts a new line after the `^C` that a terminal echoes for Ctrl-C, so
 /// the results don't begin on the same line. Only SIGINT is echoed, and
 /// only by a terminal, so nothing is written to a pipe or a file.
+///
+/// It writes to the file descriptor directly, without taking the stream's
+/// lock: in a remote run it is called from another thread while the main
+/// thread holds that lock to print, and taking it there deadlocked, so
+/// Ctrl-C was lost and the pings stopped.
 pub fn end_echoed_line(signal: libc::c_int) {
     if signal != libc::SIGINT {
         return;
     }
-    if io::stderr().is_terminal() {
-        let _ = io::stderr().write_all(b"\n");
+    let fd = if io::stderr().is_terminal() {
+        libc::STDERR_FILENO
     } else if io::stdout().is_terminal() {
-        let mut stdout = io::stdout().lock();
-        let _ = stdout.write_all(b"\n").and_then(|()| stdout.flush());
-    }
+        libc::STDOUT_FILENO
+    } else {
+        return;
+    };
+    // SAFETY: one byte from a static, to a descriptor that stays open.
+    unsafe { libc::write(fd, b"\n".as_ptr().cast(), 1) };
 }
 
 /// A thread that can be sent a signal from another thread, by its kernel

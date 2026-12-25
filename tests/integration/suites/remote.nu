@@ -251,6 +251,18 @@ export def tests []: nothing -> list<record> {
             says $result "(Ctrl-C)"
         }}
 
+        {name: "Ctrl-C in a terminal", run: { |ctx|
+            same-arch $ctx
+            # Typed in a terminal, unlike the signal above. With stderr a
+            # terminal, the newline after the echoed ^C once took a lock the
+            # printing thread held, so the stop and the pings never went out.
+            let scry = [$ctx.bin run ...(ssh-args $ctx) -e $SCRIPT] | each { |arg| vm quote $arg } | str join " "
+            let code = $"\(sleep 5; printf '\\003'\) | timeout 25 script -qefc (vm quote $scry) /dev/null"
+            let result = ^sh -c $code | complete
+            expect ok $result
+            says $result "Stopping the remote run" "(Ctrl-C)"
+        }}
+
         {name: "kill -9 of the local side", run: { |ctx|
             same-arch $ctx
             let job = start-run $ctx -e $SCRIPT
