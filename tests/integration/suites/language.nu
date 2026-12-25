@@ -407,5 +407,181 @@ export def tests []: nothing -> list<record> {
             expect equal (entries $run "@who" | get key) [[root]] "username as a key"
             expect matches ($run.printed | first) '^\d{4}-\d\d-\d\d\|192\.168\.1\.1\n$' "strftime() and ntop() in printf"
         }}
+
+        {name: "tuples", run: { |ctx|
+            # A variable widened by a later assignment, a tuple that reads
+            # its own variable, a map of tuples whose string widens, a
+            # thread variable holding one, and reads of them in END,
+            # including a key that isn't there.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                $t = (args.fd, comm);
+                $t = ($t.0 + 1, $t.1);
+                @last[tid] = $t;
+                @pair = ("short", -1);
+                @pair = ("a longer string", -2);
+                @s[1] = comm;
+                self->t = (args.count, "kept");
+                printf("%s %d %s|%10s|\n", $t, $t.0, $t.1, (7, "x"));
+            }
+            tracepoint:syscalls:sys_exit_read /self->t.0 == 777/ { @back[self->t.1] = count(); delete(self->t); }
+            END {
+                $e = @pair;
+                printf("%s %d %s %s\n", $e, $e.1, @pair.0, @last[0]);
+                printa("%s\n", @pair);
+                printa("%d %s\n", @s);
+            }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            let line = "(1, dd) 1 dd|    (7, x)|\n"
+            expect equal $run.printed [$line $line $line "(a longer string, -2) -2 a longer string (0, )\n" "(a longer string, -2)\n" "1 dd\n"]
+            expect equal (entries $run "@last" | get value) [[1 dd]] "a map of tuples, as JSON arrays"
+            expect equal (value $run "@pair").value ["a longer string" -2] "a keyless map of tuples"
+            expect equal (value $run "@back") {key: [kept], count: 3} "a tuple in a thread variable"
+        }}
+
+        {name: "loops with bounds known at run time, and break", run: { |ctx|
+            # 777 / 100 = 7 passes, cut to 5 by `break`; 777 passes, cut at
+            # the most allowed, 100, and counted; and comm's length found
+            # by a loop with a `break`. In END, a loop over a value read
+            # from a map, and one more cut.
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                $n = args.count / 100;
+                for $i in 0..$n { @passes = count(); if ($i == 4) { break; } }
+                for $j in 0..args.count { @long = count(); }
+                $len = 0;
+                for $k in 0..16 { if (curtask->comm[$k] == 0) { break; } $len += 1; }
+                @len[$len] = count();
+            }
+            END {
+                $m = @passes / 5;
+                for $i in 0..$m { printf("%d\n", $i); }
+                for $j in 0..$m * 1000 { }
+            }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (value $run "@passes").count 15 "passes up to the break"
+            expect equal (value $run "@long").count 300 "passes up to the most allowed"
+            expect equal (value $run "@len") {key: [2], count: 3} "comm's length"
+            expect equal $run.printed ["0\n" "1\n" "2\n"] "a loop in END"
+            expect equal $run.finished.cut_loops 4 "loops stopped at the most passes"
+        }}
+
+        {name: "indexes known at run time", run: { |ctx|
+            # read(0, buf, 777): fd + 2 indexes the count. Past an array's
+            # end reads 0.
+            let read = if $ctx.vm.arch == "aarch64" { 63 } else { 0 }
+            let script = $"tracepoint:raw_syscalls:sys_enter /args.id == ($read) && args.args[2] == 777/ {
+                $i = args.args[0] + 2;
+                @count = max\(args.args[$i]\);
+                @past[args.args[$i + 10]] = count\(\);
+                @comm[curtask->comm[args.args[0]], curtask->comm[args.args[0] + 100]] = count\(\);
+            }"
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (value $run "@count").max 777 "args.args[fd + 2]"
+            expect equal (value $run "@past") {key: [0], count: 3} "an index past the end"
+            # 'd' from comm[0], and 0 past its end.
+            expect equal (value $run "@comm") {key: [100 0], count: 3} "curtask->comm[i]"
+        }}
+
+        {name: "tracepoint char arrays", run: { |ctx|
+            # sleep blocks, so it switches out with its name in prev_comm.
+            let script = 'tracepoint:sched:sched_switch /args.prev_pid == pid/ {
+                $i = (args.prev_pid & 0) + 1;
+                @c[args.prev_comm, args.prev_comm[0], args.prev_comm[$i], args.prev_comm[$i + 100]] = count();
+            }'
+            let run = trace $ctx $script -c "sleep 0.2"
+            ok $run
+            # "sleep": 's' and 'l', and 0 past the end. The process can also
+            # switch out before it execs, under its earlier name.
+            let keys = entries $run "@c" | get key | where { |k| $k.0 == sleep }
+            expect equal $keys [[sleep 115 108 0]] "a char[16] field and its bytes"
+        }}
+
+        {name: "delete above the first assignment", run: { |ctx|
+            # dd reads, then writes: each write deletes what its read kept.
+            let script = 'tracepoint:syscalls:sys_enter_write /args.count == 777/ { delete(@pending[tid]); @deleted = count(); }
+            tracepoint:syscalls:sys_enter_read /args.count == 777/ { @pending[tid] = args.count; }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (value $run "@deleted").count 3 "deletes"
+            expect equal ($run.maps | get --optional "@pending" | default []) [] "@pending after deleting"
+        }}
+
+        {name: "comments, else if and compound assignments", run: { |ctx|
+            let script = "#!/usr/bin/env scry
+// A comment on its own line.
+/* A block comment,
+   over two lines. */
+tracepoint:syscalls:sys_enter_read /args.count == 777/ { // to the end of the line
+    $x = 100; $x -= 1; $x *= 3; $x /= 2; $x %= 100;
+    @x = max($x);
+    if (args.fd == 5) { @which = max(1); } else if (args.fd == 0) { @which = max(2); } else { @which = max(3); }
+}"
+            let run = trace $ctx $script -c (dd 1)
+            ok $run
+            # (100 - 1) * 3 / 2 % 100
+            expect equal (value $run "@x").max 48 "-=, *=, /= and %="
+            expect equal (value $run "@which").max 2 "else if"
+        }}
+
+        {name: "operators", run: { |ctx|
+            # The same operations in a kernel probe and in BEGIN, which
+            # scry evaluates itself: 777 is 0x309.
+            let ops = '~N, !N, !0, (0 - N) >> 4, N >> 4, N & 0xf, N | 0x1000, N ^ 0x309, N << 2, 0 - N < 1, 0xffffffffffffffff > N, N > 700 && N < 1000, N < 700 || N > 1000, N != 777'
+            let format = '"%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n"'
+            let script = $"tracepoint:syscalls:sys_enter_read /args.count == 777/ { printf\(($format), ($ops | str replace --all N 'args.count')\); }
+            BEGIN { printf\(($format), ($ops | str replace --all N '(u64)777')\); }"
+            let run = trace $ctx $script -c (dd 1)
+            ok $run
+            let line = "-778 0 1 -49 48 9 4873 0 3108 1 1 1 0 0\n"
+            expect equal $run.printed [$line $line] "in BEGIN, then in the kernel"
+        }}
+
+        {name: "printf conversions and flags", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                printf("[%x] [%X] [%#x] [%o] [%#o] [%u] [%i] [%+d] [% d]\n", args.count, args.count, args.count, 8, 8, 0 - 1, 42, 5, 5);
+                printf("[%5d] [%-5d|] [%05d] [%c] [%.3s] [%-6s|] [%6s] [%p] [%%]\n", 42, 42, 42, 65, "abcdef", comm, comm, 4096);
+            }'
+            let run = trace $ctx $script -c (dd 1)
+            ok $run
+            expect equal $run.printed [
+                "[309] [309] [0x309] [10] [010] [18446744073709551615] [42] [+5] [ 5]\n"
+                "[   42] [42   |] [00042] [A] [abc] [dd    |] [    dd] [0x1000] [%]\n"
+            ]
+        }}
+
+        {name: "str() with a length, and buf() of arrays", run: { |ctx|
+            let read = if $ctx.vm.arch == "aarch64" { 63 } else { 0 }
+            let script = $"tracepoint:syscalls:sys_enter_openat /str\(args.filename\) == \"/etc/hostname\"/ {
+                @short[str\(args.filename, 5\)] = count\(\);
+                @comm[buf\(curtask->comm, 4\)] = count\(\);
+            }
+            tracepoint:raw_syscalls:sys_enter /args.id == ($read) && args.args[2] == 777/ { @args[buf\(args.args\)] = count\(\); }"
+            let run = trace $ctx $script -c "cat /etc/hostname"
+            ok $run
+            expect equal (value $run "@short").key ["/etc"] "the first 4 bytes and a NUL"
+            expect equal (value $run "@comm").key [{hex: "63617400"}] "a kernel array's first bytes: cat"
+            let run = trace $ctx $script -c (dd 1)
+            ok $run
+            # Six 8-byte arguments: the count is the third.
+            let hex = (value $run "@args").key.0.hex
+            expect equal ($hex | str length) 96 "the whole array"
+            expect equal ($hex | str substring 32..47) "0903000000000000" "the count, 777, little-endian"
+        }}
+
+        {name: "several probes in a block, and userspace builtins", run: { |ctx|
+            let script = 'tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_write /args.count == 777/ { @[probe] = count(); }
+            BEGIN { printf("%s %d %d\n", probe, nsecs > 0, elapsed < 1000000000); }
+            interval:200ms { printf("%s %d\n", probe, elapsed >= 200000000); exit(); }
+            END { printf("%s\n", probe); }'
+            let run = trace $ctx $script -c "sleep 5"
+            ok $run
+            expect equal $run.printed ["BEGIN 1 1\n" "interval:200ms 1\n" "END\n"]
+            expect equal $run.finished.reason exit
+            let run = trace $ctx 'tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_write /args.count == 777/ { @[probe] = count(); }' -c (dd 2)
+            ok $run
+            expect equal (entries $run "@" | sort-by key) [{key: [tracepoint:syscalls:sys_enter_read], count: 2} {key: [tracepoint:syscalls:sys_enter_write], count: 2}] "a block on two probes"
+        }}
     ]
 }

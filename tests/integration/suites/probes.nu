@@ -269,6 +269,85 @@ except OSError:
             expect equal (entries $run "@bytes" | get max) [777] "a nested pair's latest start"
         }}
 
+        {name: "usdt", run: { |ctx|
+            # Ubuntu's libc declares USDT probes. mallopt() passes its
+            # arguments to libc:memory_mallopt: a signed int and an int.
+            let found = on $ctx probes 'usdt:libc:memory_mallopt'
+            if $found.exit_code != 0 or not ($found.stdout | str contains "memory_mallopt") {
+                expect skip "this VM's libc has no USDT probes"
+            }
+            let python = "import ctypes; ctypes.CDLL(None).mallopt(-1, 12345)"
+            let script = 'usdt:libc:memory_mallopt { @[args.arg0, args.arg1] = count(); }
+            usdt:libc:memory_mallopt_* { @any = count(); }'
+            let run = trace $ctx $script -c $"exec python3 -c (vm quote $python)"
+            ok $run
+            expect equal (entries $run "@") [{key: [-1 12345], count: 1}] "mallopt's arguments"
+            expect that ((count $run "@any") >= 1) "a probe matching a wildcard fired"
+        }}
+
+        {name: "profile and interval spellings", run: { |ctx|
+            let script = 'profile:ms:5 { @ms = count(); } profile:99hz { @hz = count(); }
+            interval:s:1 { printf("s\n"); } interval:1s { printf("1s\n"); }'
+            let run = trace $ctx $script -c $BUSY
+            ok $run
+            expect that ((count $run "@ms") > 0) "profile:ms:5 sampled the busy shell"
+            expect that ((count $run "@hz") > 0) "profile:99hz sampled it"
+        }}
+
+        {name: "ntop of IPv4 and IPv6 addresses", run: { |ctx|
+            # TCP connections to closed ports on 127.0.0.1 and ::1.
+            let python = "import socket
+for family, address in [(socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')]:
+    try:
+        socket.socket(family).connect((address, 1))
+    except OSError:
+        pass"
+            let script = 'kprobe:tcp_connect /args.sk->__sk_common.skc_family == 2/ { @v4[ntop(args.sk->__sk_common.skc_daddr)] = count(); }
+            kprobe:tcp_connect /args.sk->__sk_common.skc_family == 10/ { @v6[ntop(args.sk->__sk_common.skc_v6_daddr)] = count(); }'
+            let run = trace $ctx $script -c $"exec python3 -c (vm quote $python)"
+            ok $run
+            expect equal (entries $run "@v4") [{key: [127.0.0.1], count: 1}] "an IPv4 address"
+            expect equal (entries $run "@v6") [{key: ["::1"], count: 1}] "an IPv6 address from a 16-byte struct"
+        }}
+
+        {name: "pairs with a key on each side, and several handlers", run: { |ctx|
+            # Each of dd's reads of 777 bytes ends at its write of them,
+            # matched by the byte count on each side.
+            let script = 'pair rw = tracepoint:syscalls:sys_enter_read[args.count] /args.count == 777/ with { fd = args.fd } -> tracepoint:syscalls:sys_enter_write[args.count]
+            rw:end { @all = count(); }
+            rw:end /rw.fd == 0 && args.fd == 1/ { @from_stdin = count(); }
+            rw:end /rw.fd != 0/ { @never = count(); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (count $run "@all") 3 "every handler without a predicate"
+            expect equal (count $run "@from_stdin") 3 "a handler with a predicate on both sides' values"
+            expect equal ($run.maps | get --optional "@never") null "a handler whose predicate never holds"
+        }}
+
+        {name: "pairs keep pointers to follow", run: { |ctx|
+            let script = 'pair f[tid] = kprobe:vfs_read /args.count == 777/ with { file = args.file } -> kretprobe:vfs_read
+            f:end { @name[str(f.file->f_path.dentry->d_name.name)] = count(); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (entries $run "@name") [{key: [zero], count: 3}] "the kept file's name"
+        }}
+
+        {name: "pairs count restarts and unmatched ends", run: { |ctx|
+            # Three reads start the pair and only exit_group ends it: two
+            # restarts. Every read's exit ends the other pair, which only
+            # 777-byte reads start, so the loader's reads are unmatched.
+            let script = 'pair once[tid] = tracepoint:syscalls:sys_enter_read /args.count == 777/ -> tracepoint:syscalls:sys_enter_exit_group
+            once:end { @ended = count(); }
+            pair each[tid] = tracepoint:syscalls:sys_enter_read /args.count == 777/ -> tracepoint:syscalls:sys_exit_read
+            each:end { @matched = count(); }'
+            let run = trace $ctx $script -c (dd 3)
+            ok $run
+            expect equal (count $run "@ended") 1 "the last start ended"
+            expect equal ($run.pairs.once.restarted) 2 "starts replaced before their end"
+            expect equal (count $run "@matched") 3 "matched reads"
+            expect that ($run.pairs.each.unmatched >= 1) $"reads with no start: ($run.pairs.each)"
+        }}
+
         {name: "every example checks", run: { |ctx|
             let failures = ls ($EXAMPLES | path join "*.scry" | into glob) | get name | each { |file|
                 let result = on $ctx check --json -e (open --raw $file)

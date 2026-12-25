@@ -17,7 +17,9 @@ just itest ubuntu-26 --list          # list the tests
 nix build of the static binaries.
 
 The VM must exist and be running (`just vm-create NAME`, `just vm-start
-NAME`). For a VM of another architecture, such as `ubuntu-26-arm64`, the
+NAME`): `ubuntu-22` (kernel 5.15), `ubuntu-24` (6.8), `ubuntu-26` (7.0) or
+`ubuntu-26-arm64`. Run one VM at a time, stopping the others
+(`just vm-stop NAME`). For a VM of another architecture, such as `ubuntu-26-arm64`, the
 runner cross-builds the binary it copies in. The remote suite runs this
 machine's binary over SSH, and scry sends itself to the host, so most of
 it is skipped there; instead it checks that scry refuses a host of
@@ -28,8 +30,8 @@ tests against an x86_64 VM first.
 
 | Suite | What it covers | How it runs |
 |---|---|---|
-| `language` | aggregates, map values, conditionals, strings, builtins, `BEGIN`/`END`/`interval`, casts, formatting | on the VM, `--json` |
-| `probes` | tracepoints, kprobes, fentry/fexit, uprobes, profile, stacks, pairs, every example | on the VM, `--json` |
+| `language` | aggregates, map values, tuples, conditionals, loops, operators, strings, indexes, builtins, comments, `BEGIN`/`END`/`interval`, casts, `printf` formatting | on the VM, `--json` |
+| `probes` | tracepoints, kprobes, fentry/fexit, uprobes, USDT, profile, stacks, `ntop()`, pairs (keys on each side, handlers, kept pointers, losses), every example | on the VM, `--json` |
 | `commands` | `check`, `--approved`, `probes`, `doctor`, errors, limits, how runs stop, `-c`, `-p`, self-exclusion, escaping | on the VM |
 | `remote` | delivery and its fallbacks, root, the run log, Ctrl-C, `kill -9`, lost and quiet links | from here over SSH |
 
