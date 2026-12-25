@@ -103,6 +103,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 - Every command works with `--host` and `--json`.
 - How a run stops (`StopReason`): time limit, nothing to trace, signal, `exit()`, event limit, lost link, or the `-c` command exiting.
 - **`-p PID`:** one `tgid != pid` exit at the top of every probe. Busy-probe warnings are skipped.
+- **PID namespaces:** when `/proc/self/ns/pid` isn't the root namespace (inode `0xEFFFFFFC`), as in a container, `-p`, `-c` and self-exclusion PIDs are that namespace's. The prelude then gets the tgid with `bpf_get_ns_current_pid_tgid(dev, ino)` (5.7) instead, which fails for a task whose active namespace is another one (even a child): such a task is never excluded and never matches `-p`. `pid` and the other builtins stay root-namespace IDs.
 - **`-c CMD`** is local only: `--host` refuses it and agents refuse a request carrying one (on a traced host it would run as root). The command is forked and held on a pipe until the probes are attached and `BEGIN` has run, then traced like `-p`. A plain command (no shell syntax) is exec'd directly. One with shell syntax runs under `sh -c`, and dash forks even a lone command, so only that shell is traced. One still running when the run stops gets SIGTERM, then SIGKILL after 1s.
 - **Self-exclusion:** `session::own_processes()` walks up from this process to the last `sshd*` ancestor, never past one whose parent is init. One tgid comparison per process at the top of every probe (`MAX_EXCLUDED` = 16), named in `Started.excluded`.
 - **Busy probes:** `types::busy` warns about known busy tracepoints and functions without a predicate.
@@ -307,7 +308,6 @@ Kernel:
 - Tracepoint links are tied to file descriptors, so they detach when the process exits.
 - fentry needs 5.5 on x86_64 and 6.0 on arm64. ENOTSUPP (524) at load becomes a clear error.
 - User strings read at syscall entry can come back empty if the page isn't faulted in yet.
-- Process IDs are compared in the root PID namespace, so in a container self-exclusion and `-p` don't match.
 - Debian's and Ubuntu's dash forks even a lone command given to `sh -c`.
 
 Test environment:
@@ -330,7 +330,6 @@ Pick from this list rather than doing it in order. Leave out anything that only 
 - [ ] Library lookup through `ld.so.cache` for uprobes.
 - [ ] Names for user stacks of processes that exit within a second: `BPF_F_USER_BUILD_ID` and lookup by build ID.
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.
-- [ ] Self-exclusion and `-p` inside containers: translate PIDs to the root namespace.
 
 ### Remote and hosts
 - [ ] Several hosts at once.

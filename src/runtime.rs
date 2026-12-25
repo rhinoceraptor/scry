@@ -4399,6 +4399,57 @@ mod tests {
         assert_eq!(keys, [vec![Value::Uint(ours.into())]]);
     }
 
+    // Needs root. Process IDs looked up in a PID namespace, as in a
+    // container: here the root one, which the lookup works in too, and a
+    // made-up one, which no process is in.
+    #[test]
+    #[ignore]
+    fn compares_process_ids_in_a_namespace() {
+        use crate::codegen::lower::{PidNamespace, compile_in};
+        use std::os::unix::fs::MetadataExt;
+        let script = "tracepoint:raw_syscalls:sys_enter { @[pid] = count(); }";
+        let source = Source::new("-e", script).unwrap();
+        let checked = check(&source, &parse(&source).unwrap(), &LocalTarget).unwrap();
+        let ns = std::fs::metadata("/proc/self/ns/pid").unwrap();
+        let root = PidNamespace {
+            dev: ns.dev(),
+            ino: ns.ino(),
+        };
+        let elsewhere = PidNamespace {
+            dev: ns.dev(),
+            ino: 1,
+        };
+        let ours = std::process::id();
+        let us = Process {
+            pid: ours,
+            name: b"tests".to_vec(),
+        };
+        let pids = |exclude: &[Process], only: Option<u32>, namespace| -> Vec<u64> {
+            let compiled = compile_in(
+                &checked.script,
+                DEFAULT_MAP_ENTRIES,
+                exclude,
+                only,
+                Some(namespace),
+            )
+            .unwrap();
+            snapshots(&run_briefly(&compiled))
+                .iter()
+                .flat_map(|snapshot| &snapshot.entries)
+                .map(|e| match e.key[..] {
+                    [Value::Uint(pid)] => pid,
+                    ref other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(pids(&[], Some(ours), root), [ours as u64]);
+        assert!(!pids(std::slice::from_ref(&us), None, root).contains(&(ours as u64)));
+        // Outside the namespace, nothing is the process to trace, and
+        // nothing is left out.
+        assert!(pids(&[], Some(ours), elsewhere).is_empty());
+        assert!(pids(std::slice::from_ref(&us), None, elsewhere).contains(&(ours as u64)));
+    }
+
     // Needs root. Every operator, builtin and key shape, and two blocks
     // sharing a map, so the verifier sees all the code we can generate.
     #[test]

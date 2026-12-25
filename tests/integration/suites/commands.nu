@@ -18,6 +18,12 @@ def --wrapped warning-codes [ctx: record, ...args: string]: nothing -> list<stri
     on $ctx check --json ...$args | get stdout | lines | each { from json } | where type == warning | get code
 }
 
+# `scry run --json` on the VM in a PID namespace of its own, as in a
+# container.
+def --wrapped in-namespace [ctx: record, ...args: string]: nothing -> record {
+    vm cmd $ctx.vm sudo unshare --pid --fork --mount-proc $ctx.vm_bin run --json ...$args | parse
+}
+
 # A failed run's error, with its code.
 def refused [run: record]: nothing -> record {
     expect failed $run "the run"
@@ -166,6 +172,18 @@ export def tests []: nothing -> list<record> {
             expect that ("scry" in $names and "sudo" in $names) $"scry and sudo are left out: ($names)"
             let all = trace $ctx $QUIET --flags [--duration "200ms" --include-self]
             expect equal (do $started $all | get excluded) [] "left out with --include-self"
+        }}
+
+        {name: "-c and self-exclusion in a PID namespace", run: { |ctx|
+            # As in a container: scry's process IDs aren't the ones probes
+            # see, so they are looked up in its namespace.
+            let run = in-namespace $ctx -c "dd if=/dev/zero of=/dev/null bs=777 count=5 status=none" -e 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { @n = count(); }'
+            expect ok $run
+            expect equal (entries $run "@n").0.count 5 "dd's reads"
+            let run = in-namespace $ctx --duration "300ms" -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
+            expect ok $run
+            let names = entries $run "@" | get key | flatten
+            expect that ("scry" not-in $names) $"scry is left out: ($names | str join ', ')"
         }}
 
         {name: "warns about busy probes", run: { |ctx|

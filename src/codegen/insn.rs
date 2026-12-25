@@ -59,6 +59,7 @@ pub enum BpfHelperFunction {
     GetCurrentTask = 35,
     GetStack = 67,
     GetCurrentCgroupId = 80,
+    GetNsCurrentPidTgid = 120,
     ProbeReadUser = 112,
     ProbeReadKernel = 113,
     ProbeReadUserStr = 114,
@@ -84,6 +85,7 @@ impl BpfHelperFunction {
             BpfHelperFunction::GetCurrentPidTgid => "bpf_get_current_pid_tgid",
             BpfHelperFunction::GetCurrentComm => "bpf_get_current_comm",
             BpfHelperFunction::GetStack => "bpf_get_stack",
+            BpfHelperFunction::GetNsCurrentPidTgid => "bpf_get_ns_current_pid_tgid",
             BpfHelperFunction::ProbeReadUser => "bpf_probe_read_user",
             BpfHelperFunction::ProbeReadKernel => "bpf_probe_read_kernel",
             BpfHelperFunction::ProbeReadUserStr => "bpf_probe_read_user_str",
@@ -741,6 +743,7 @@ mod tests {
         assert_eq!(call(BpfHelperFunction::GetCurrentTask), 35);
         assert_eq!(call(BpfHelperFunction::GetCurrentCgroupId), 80);
         assert_eq!(call(BpfHelperFunction::GetStack), 67);
+        assert_eq!(call(BpfHelperFunction::GetNsCurrentPidTgid), 120);
         assert_eq!(call(BpfHelperFunction::ProbeReadUser), 112);
         assert_eq!(call(BpfHelperFunction::ProbeReadKernel), 113);
         assert_eq!(call(BpfHelperFunction::ProbeReadUserStr), 114);

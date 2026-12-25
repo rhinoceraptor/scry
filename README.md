@@ -1,11 +1,10 @@
 scry
 ----
 
-A bpftrace- and DTrace-like tracer for Linux, in one static binary.
+A bpftrace- and DTrace-like tracer for Linux.
 
-scry compiles a short awk-like script to eBPF itself, without LLVM,
-libbpf, kernel headers or anything else installed on the host. It is meant
-for an engineer in the middle of an incident: point it at a host over SSH,
+scry compiles a short awk-like script to eBPF.
+It is meant for an engineer in the middle of an incident: point it at a host over SSH,
 ask a question, get an answer, and leave nothing behind.
 
 ```sh
@@ -20,8 +19,6 @@ scry run --host web1 --duration 10s \
 scry run --host web1 -e 'tracepoint:syscalls:sys_enter_openat
   /str(args.filename) == "/etc/passwd"/ { printf("%d %s\n", pid, comm); }'
 ```
-
-The project is young, and its name is a placeholder.
 
 ## Commands
 

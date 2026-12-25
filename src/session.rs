@@ -7,7 +7,7 @@
 //! back over SSH.
 
 use crate::approval::{self, PlanIdentity};
-use crate::codegen::lower::{Compiled, MAX_EXCLUDED, compile};
+use crate::codegen::lower::{Compiled, MAX_EXCLUDED, PidNamespace, compile_in};
 use crate::protocol::{
     Action, CheckStatus, Limits, MapMeta, PairMeta, Plan, Process, Reply, Request,
 };
@@ -136,7 +136,23 @@ fn prepare(
     } else {
         own_processes()
     };
-    compile(&checked.script, map_entries, &exclude, pid).map_err(|d| script_error(d, emit))
+    compile_in(&checked.script, map_entries, &exclude, pid, pid_namespace())
+        .map_err(|d| script_error(d, emit))
+}
+
+/// The inode of the root PID namespace (`PROC_PID_INIT_INO`).
+const ROOT_PID_NAMESPACE: u64 = 0xEFFF_FFFC;
+
+/// This process's PID namespace, if it isn't the root one, as in a
+/// container. Its process IDs, which `-p`, `-c` and self-exclusion use, are
+/// then not the ones probes see, so the probes look them up there.
+fn pid_namespace() -> Option<PidNamespace> {
+    use std::os::unix::fs::MetadataExt;
+    let ns = std::fs::metadata("/proc/self/ns/pid").ok()?;
+    (ns.ino() != ROOT_PID_NAMESPACE).then(|| PidNamespace {
+        dev: ns.dev(),
+        ino: ns.ino(),
+    })
 }
 
 fn script_error(diagnostic: Diagnostic, emit: &mut dyn FnMut(Reply)) -> Failure {

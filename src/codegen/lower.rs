@@ -356,11 +356,30 @@ pub const MAX_EXCLUDED: usize = 16;
 /// Compiles `script` into an [`Object`] ready for the ELF builder. Each keyed
 /// map holds up to `map_entries` entries. Probes do nothing in the processes
 /// listed in `exclude` (by kernel tgid, the userspace process ID).
+/// A PID namespace, as `stat` of `/proc/self/ns/pid` gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PidNamespace {
+    pub dev: u64,
+    pub ino: u64,
+}
+
 pub fn compile(
     script: &TypedScript,
     map_entries: u32,
     exclude: &[Process],
     only: Option<u32>,
+) -> Result<Compiled, Diagnostic> {
+    compile_in(script, map_entries, exclude, only, None)
+}
+
+/// Like [`compile`], with the process IDs in `exclude` and `only` from
+/// `namespace`, when that isn't the root PID namespace.
+pub fn compile_in(
+    script: &TypedScript,
+    map_entries: u32,
+    exclude: &[Process],
+    only: Option<u32>,
+    namespace: Option<PidNamespace>,
 ) -> Result<Compiled, Diagnostic> {
     assert!(map_entries > 0, "maps need at least one entry");
     assert!(
@@ -696,6 +715,7 @@ pub fn compile(
                 scratch,
                 exclude: &excluded_pids,
                 only,
+                namespace,
                 temps: 0,
                 breaks: Vec::new(),
                 callbacks: Vec::new(),
@@ -946,6 +966,8 @@ struct Lower<'a> {
     exclude: &'a [u32],
     // The one process to trace, if `-p` named one.
     only: Option<u32>,
+    // The PID namespace `exclude` and `only` are in, if not the root one.
+    namespace: Option<PidNamespace>,
     // Temporary stack slots in use.
     temps: usize,
     // Where each loop around the code being lowered ends, for `break`, and
@@ -974,9 +996,41 @@ impl Lower<'_> {
         // Leave out excluded processes before anything else. Process IDs are
         // at most 2^22, so they fit an immediate.
         if !self.exclude.is_empty() || self.only.is_some() {
-            self.b
-                .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
-            self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            let outside = self.b.label();
+            let compared = self.b.label();
+            match self.namespace {
+                None => {
+                    self.b
+                        .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
+                    self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+                }
+                // The process's ID in that namespace, which fails for one
+                // that isn't in it: never left out, and never the one
+                // process to trace.
+                Some(namespace) => {
+                    self.b.emit(Insn::LoadImm64 {
+                        dst: Reg::R1,
+                        imm: namespace.dev,
+                    });
+                    self.b.emit(Insn::LoadImm64 {
+                        dst: Reg::R2,
+                        imm: namespace.ino,
+                    });
+                    self.mov(Reg::R3, Operand::Reg(Reg::R10));
+                    self.alu(AluOp::Add, Reg::R3, Operand::Imm(UPDATE.into()));
+                    self.mov(Reg::R4, Operand::Imm(8));
+                    self.b
+                        .emit(Insn::Call(BpfHelperFunction::GetNsCurrentPidTgid));
+                    self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), outside);
+                    // struct bpf_pidns_info { u32 pid; u32 tgid; }
+                    self.b.emit(Insn::Load {
+                        size: Size::U32,
+                        dst: Reg::R0,
+                        src: Reg::R10,
+                        off: UPDATE + 4,
+                    });
+                }
+            }
             for &pid in self.exclude {
                 let pid = i32::try_from(pid).expect("process IDs are under 2^22");
                 self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(pid), exit);
@@ -985,6 +1039,14 @@ impl Lower<'_> {
                 let pid = i32::try_from(pid).expect("process IDs are under 2^22");
                 self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(pid), exit);
             }
+            if self.namespace.is_some() {
+                self.b.jump(compared);
+                self.b.bind(outside);
+                if self.only.is_some() {
+                    self.b.jump(exit);
+                }
+            }
+            self.b.bind(compared);
         }
 
         let maps = self.maps;

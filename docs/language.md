@@ -230,7 +230,10 @@ aren't traced. `-c` works on this machine only, not with `--host`.
 
 `pid`, `tid` and `ppid` are as the kernel's initial PID namespace sees
 them, which differs from the IDs inside a container. `ppid` and `curtask`
-need the kernel's BTF.
+need the kernel's BTF. When scry itself runs in a container, `-p` takes
+an ID as the container sees it, and only processes in the container's
+PID namespace can match it (not those of a container nested in it);
+`-c` and leaving out scry's own processes work the same way.
 
 `BEGIN`, `END` and `interval` blocks run in scry itself, not for a
 traced task, so of the builtins they have only `probe`, `nsecs` and
