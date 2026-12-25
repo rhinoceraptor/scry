@@ -163,6 +163,9 @@ pub enum AttachPoint {
     Function {
         function: String,
         probe: FunctionProbe,
+        /// The kernel module the function is in, if it isn't in the
+        /// kernel itself and the module has BTF.
+        module: Option<String>,
         span: Span,
     },
     /// `usdt:BINARY:PROVIDER:NAME`: one site of a USDT probe, at `offset`

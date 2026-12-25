@@ -359,6 +359,7 @@ fn types_kernel_function_arguments() {
         [AttachPoint::Function {
             function: "vfs_read".to_string(),
             probe: FunctionProbe::Kprobe,
+            module: None,
             span: Span::new(0, 15)
         }]
     );
@@ -3704,12 +3705,15 @@ fn reads_module_functions_types() {
     let err = check_with("kprobe:*_conn_in { @[args.ct->count] = count(); }", &target)
         .expect_err("nf_conn has no count");
     assert!(err.message.contains("count"), "{}", err.message);
-    let err = check_with("fentry:nf_conn_in { @ = count(); }", &target).unwrap_err();
-    assert!(
-        err.message.contains("in kernel module `nf_fake`"),
-        "{}",
-        err.message
-    );
+    // A trampoline on a module function knows its module, to load it with
+    // the module's BTF.
+    let script = check_with("fentry:nf_conn_in { @[args.dir] = count(); }", &target)
+        .unwrap_or_else(|d| panic!("{}", d.message))
+        .script;
+    assert!(matches!(
+        &script.blocks[0].attach[..],
+        [AttachPoint::Function { module: Some(m), .. }] if m == "nf_fake"
+    ));
     assert!(check_with("kprobe:missing_fn { @ = count(); }", &target).is_err());
 }
 

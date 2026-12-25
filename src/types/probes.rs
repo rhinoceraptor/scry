@@ -658,9 +658,10 @@ impl Checker<'_> {
         if duplicate {
             return Ok(());
         }
-        let point = AttachPoint::Function {
+        let mut point = AttachPoint::Function {
             function: function.to_string(),
             probe: kind,
+            module: None,
             span,
         };
         let mut module = None;
@@ -684,18 +685,23 @@ impl Checker<'_> {
             Err(reason) => (Err(reason.clone()), Err(reason.clone())),
             Ok((btf, sig)) => function_fields(btf, function, sig, kind),
         };
-        if let Some(module) = &module
+        if let AttachPoint::Function { module: m, .. } = &mut point {
+            m.clone_from(&module);
+        }
+        // A trampoline is loaded with its function's BTF.
+        if module.is_none()
             && matches!(kind, FunctionProbe::Fentry | FunctionProbe::Fexit)
+            && let Some(module) = self.target.function_module(function)
         {
             return Err(unsupported(
                 span,
                 format!(
-                    "`{function}` is in kernel module `{module}`, and {} on module functions isn't supported yet",
+                    "`{function}` is in kernel module `{module}`, which has no BTF, and {} needs it",
                     kind.name()
                 ),
             )
             .with_note(format!(
-                "a {} sees the same arguments",
+                "a {} works without it, with no `args`",
                 if kind == FunctionProbe::Fentry { "kprobe" } else { "kretprobe" }
             )));
         }

@@ -512,6 +512,12 @@ impl Btf {
         })
     }
 
+    /// The type ID of the function called `name`, if this BTF describes it
+    /// itself.
+    pub fn function_id(&self, name: &str) -> Option<TypeId> {
+        self.function_index().get(name).copied()
+    }
+
     /// A function's parameters and return type, if this BTF describes it
     /// itself.
     pub fn function(&self, name: &str) -> Option<Signature> {

@@ -143,7 +143,8 @@ pub fn build_object(object: &Object) -> Result<Vec<u8>, object::write::Error> {
     }
 
     if has_callbacks {
-        let (btf, btf_ext) = function_btf(&section_names, &callback_symbols);
+        let offsets: Vec<u64> = callback_symbols.iter().flatten().map(|&(o, _)| o).collect();
+        let (btf, btf_ext) = function_btf(&section_names, &offsets);
         let section = elf.add_section(Vec::new(), b".BTF".to_vec(), SectionKind::Metadata);
         elf.append_section_data(section, &btf, 4);
         let section = elf.add_section(Vec::new(), b".BTF.ext".to_vec(), SectionKind::Metadata);
@@ -205,18 +206,15 @@ const BTF_KIND_FUNC_PROTO: u32 = 13;
 const BTF_INT_SIGNED: u32 = 1 << 24;
 const BTF_FUNC_STATIC: u32 = 0;
 // The type IDs `function_btf` gives the programs and the callbacks.
-const BTF_PROGRAM: u32 = 6;
-const BTF_CALLBACK: u32 = 4;
+pub(crate) const BTF_PROGRAM: u32 = 6;
+pub(crate) const BTF_CALLBACK: u32 = 4;
 
 // The BTF the kernel needs to accept a callback: a type for every function,
 // in `.BTF`, and in `.BTF.ext` which function starts where. All programs
 // share one type, `long scry_program(void *ctx)`, and all callbacks
 // another, `long scry_loop(long index, void *ctx)`. Both are static, as
 // the kernel requires of a callback.
-fn function_btf(
-    section_names: &[String],
-    callback_symbols: &[Vec<(u64, SymbolId)>],
-) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn function_btf(section_names: &[String], callbacks: &[u64]) -> (Vec<u8>, Vec<u8>) {
     let mut strings = vec![0u8];
     let mut string = |text: &str| {
         let offset = strings.len() as u32;
@@ -258,10 +256,9 @@ fn function_btf(
         put(0);
         put(BTF_PROGRAM);
     }
-    let callbacks: Vec<u64> = callback_symbols.iter().flatten().map(|&(o, _)| o).collect();
     put(string(".text"));
     put(callbacks.len() as u32);
-    for offset in callbacks {
+    for &offset in callbacks {
         put(offset as u32);
         put(BTF_CALLBACK);
     }

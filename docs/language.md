@@ -291,8 +291,8 @@ module's own BTF (`/sys/kernel/btf/MODULE`), which includes the module's
 structs, so a cast such as `(struct virtio_blk *)` works too. Wildcards and
 `scry probes` include the functions of modules with BTF. A module
 without BTF (a kernel built without `CONFIG_DEBUG_INFO_BTF_MODULES`) can
-still be traced by function name, without `args` or `retval`. `fentry` and
-`fexit` don't support module functions yet. A pair keeps a pointer to one
+still be traced by function name, without `args` or `retval`; `fentry` and
+`fexit` work on module functions only when the module has BTF. A pair keeps a pointer to one
 of a module's own structs as a plain number.
 
 ### Kernel structs

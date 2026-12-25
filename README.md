@@ -3,7 +3,9 @@ scry
 
 A bpftrace- and DTrace-like tracer for Linux.
 
-scry compiles a short awk-like script to eBPF.
+scry compiles a short awk-like script to eBPF. It can run on the local machine as you
+would with DTrace or bpftrace, or over SSH on a remote machine.
+
 It is meant for an engineer in the middle of an incident: point it at a host over SSH,
 ask a question, get an answer, and leave nothing behind.
 

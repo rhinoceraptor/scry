@@ -94,8 +94,19 @@ export def tests []: nothing -> list<record> {
                 let run = trace $ctx 'kprobe:tcp_diag_dump { @[func, args.r->sdiag_family] = count(); }' -c "ss -t"
                 ok $run
                 expect equal (keys $run "@" | sort) [[tcp_diag_dump 2] [tcp_diag_dump 10]] "calls by address family"
-                let check = on $ctx check --json -e 'fentry:tcp_diag_dump { @ = count(); }'
-                expect contains $check.stdout "is in kernel module `tcp_diag`"
+                # Trampolines, loaded with the module's BTF, and a loop
+                # whose bounds come from an argument, which is a
+                # bpf_loop callback where the kernel has it.
+                let script = 'fentry:tcp_diag_dump { @[args.r->sdiag_family] = count(); for $i in 0..args.r->sdiag_family { @passes = count(); } }
+                    fexit:tcp_diag_dump { @exits = count(); }'
+                let run = trace $ctx $script -c "ss -t"
+                ok $run
+                expect equal (keys $run "@" | sort) [[2] [10]] "fentry: calls by address family"
+                # A pass per call for each of its family's number.
+                let calls = entries $run "@"
+                let passes = $calls | each { |e| $e.key.0 * $e.count } | math sum
+                expect equal (count $run "@passes") $passes "passes of the loop"
+                expect equal (count $run "@exits") ($calls | get count | math sum) "fexit: returns"
                 return
             }
             let has_btf = (vm sh $ctx.vm "test -e /sys/kernel/btf/virtio_blk").exit_code == 0
@@ -120,8 +131,9 @@ export def tests []: nothing -> list<record> {
             let cpus = (vm sh $ctx.vm nproc).stdout | str trim | into int
             let vqs = keys $run "@vqs" | each { |k| $k.0 }
             expect that ($vqs | all { |n| $n >= 1 and $n <= $cpus }) $"a queue count from 1 to ($cpus): ($vqs)"
-            let check = on $ctx check --json -e 'fentry:virtio_queue_rq { @ = count(); }'
-            expect contains $check.stdout "is in kernel module `virtio_blk`"
+            let run = do $traced 'fentry:virtio_queue_rq { @ = count(); }'
+            ok $run
+            expect that ((count $run "@") > 0) "fentry: calls were counted"
         }}
 
         {name: "array and pointer indexes", run: { |ctx|

@@ -12,10 +12,11 @@ mod shown;
 pub mod signals;
 mod stacks;
 pub mod syscall_entry;
+mod trampoline;
 use crate::codegen::lower::PairCounter;
 use crate::protocol::PairStats;
 
-use crate::types::{Builtin, TypedExprKind};
+use crate::types::{Builtin, FunctionProbe, TypedExprKind};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -953,8 +954,9 @@ pub fn check_map_memory(
 /// Loaded programs, attached until this is dropped or the process exits.
 pub struct Loaded {
     pub ebpf: Ebpf,
-    /// Uprobes we opened ourselves, for USDT probes with a semaphore. Each
-    /// is removed, and its semaphore lowered, when its descriptor closes.
+    /// What we attached ourselves: uprobes for USDT probes with a
+    /// semaphore, each removed, and its semaphore lowered, when its
+    /// descriptor closes; and links of trampolines on module functions.
     pub uprobes: Vec<std::os::fd::OwnedFd>,
 }
 
@@ -978,6 +980,49 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
     let mut kernel_btf = None;
     let mut uprobes = Vec::new();
     for program in &compiled.object.programs {
+        // A trampoline on a module function is loaded with the module's BTF,
+        // which aya can't do.
+        if let [
+            AttachPoint::Function {
+                function,
+                probe: probe @ (FunctionProbe::Fentry | FunctionProbe::Fexit),
+                module: Some(module),
+                ..
+            },
+        ] = program.attach.as_slice()
+        {
+            use crate::types::target::{LocalTarget, Target};
+            let btf_id = LocalTarget
+                .module_btf(module)
+                .map_err(anyhow::Error::msg)?
+                .function_id(function)
+                .with_context(|| {
+                    format!("module `{module}`'s BTF doesn't describe `{function}`")
+                })?;
+            let map_fd = |index: usize| {
+                let name = &compiled.object.maps[index].name;
+                trampoline::map_fd(
+                    ebpf.map(name)
+                        .with_context(|| format!("map {name:?} is missing from the object"))?,
+                )
+            };
+            let exit = *probe == FunctionProbe::Fexit;
+            match trampoline::attach(program, exit, module, btf_id, &map_fd)
+                .with_context(|| format!("attaching to {} failed", program.attach[0].name()))?
+            {
+                Ok(link) => uprobes.push(link),
+                Err(refused) => {
+                    return Err(VerifierRejected {
+                        program: program.name.clone(),
+                        span: failing_span(program, &refused.log),
+                        error: refused.error.to_string(),
+                        log: refused.log,
+                    }
+                    .into());
+                }
+            }
+            continue;
+        }
         // A trampoline is loaded for the one function it attaches to.
         let function = match program.attach.as_slice() {
             [
