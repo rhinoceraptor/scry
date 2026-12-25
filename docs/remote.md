@@ -123,8 +123,10 @@ script, its name and the limits) and sends back replies.
   Otherwise a busy probe would mostly show creeprs's own output. The run says
   which processes it left out. `--include-self` traces them too.
 
-`check`, `probes` and `doctor` send the agent the same way, but it loads and
-attaches nothing. creeprs says so when it starts.
+`check`, `probes` and `doctor` send the agent the same way, but `check` and
+`probes` load and attach nothing. `doctor` attaches one probe for a moment,
+on `syscalls:sys_enter_openat`, filtered to a thread of its own, to test the
+kernel (see "Tracepoint arguments" in `language.md`). creeprs says so when it starts.
 
 ## How a run ends
 

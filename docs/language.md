@@ -208,6 +208,16 @@ byte.
 When a block has several tracepoints, a field must be at the same place with
 the same type in all of them.
 
+Some kernels lose `syscalls:sys_enter_*` events. Ubuntu's 7.0 kernels from
+7.0.0-38, and 7.1.6 and later, run probes on the entry of system calls whose
+events read user memory, such as `openat`, `write` and `execve`, on one CPU
+only. Before attaching such a probe, creeprs tests the kernel, by attaching
+one to `sys_enter_openat` for a moment and calling `openat` on each CPU. If
+it misses calls, the run warns, before it starts and again after the
+results (`syscall-entry-cpus` in JSON). `creeprs doctor` runs the same test.
+On those kernels, `raw_syscalls:sys_enter` with a check of `args.id`,
+kprobes, and `sys_exit_*` tracepoints still see every call.
+
 ### Kernel functions
 
 Kernel function probes read their types from the kernel's BTF

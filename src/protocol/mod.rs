@@ -16,10 +16,14 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
+    /// Something found before the run that makes its results incomplete,
+    /// such as a kernel that loses events. `code` is stable, like a
+    /// diagnostic's.
+    Warning { code: String, message: String },
     /// Every probe is attached and counting has begun.
     Started {
         version: u32,

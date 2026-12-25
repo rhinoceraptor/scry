@@ -32,7 +32,7 @@ enum Command {
     /// List the probes a host has, such as `creeprs probes 'syscalls:*open*'`
     Probes(ProbesArgs),
     /// Check whether a host can be traced: kernel, privileges, tracefs, BTF.
-    /// Loads and attaches nothing
+    /// Attaches one test probe for a moment, which traces only itself
     Doctor(DoctorArgs),
     /// Serve one request from stdin as the agent of a remote run
     #[command(hide = true)]
@@ -446,7 +446,7 @@ fn deliver(request: &Request, remote: &RemoteArgs, presenter: &mut Presenter) ->
                 "searching on {target}: this binary is sent there to read its probes, but nothing is loaded or attached"
             ),
             Action::Doctor => format!(
-                "checking {target}: this binary is sent there to look, but nothing is loaded or attached"
+                "checking {target}: this binary is sent there to look, and attaches one test probe for a moment, which traces only itself"
             ),
         })?;
         for notice in &connection.notices {

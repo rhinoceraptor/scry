@@ -43,6 +43,8 @@ pub struct Output<'a> {
     // From `Message::Started`, to format `printf` events and explain limits.
     formats: Vec<Option<format::Format>>,
     max_events: u64,
+    // `Message::Warning`s, said again after the results they affect.
+    warnings: Vec<String>,
 }
 
 impl<'a> Output<'a> {
@@ -53,6 +55,7 @@ impl<'a> Output<'a> {
             status,
             formats: Vec::new(),
             max_events: 0,
+            warnings: Vec::new(),
         }
     }
 
@@ -390,6 +393,10 @@ impl<'a> Output<'a> {
                     parts.join("; ")
                 )
             }
+            Message::Warning { message, .. } => {
+                self.warnings.push(message.clone());
+                writeln!(self.status, "warning: {}.", escape_text(message))
+            }
             Message::Detaching { probes } => writeln!(
                 self.status,
                 "Detaching {probes} probes; the kernel takes a moment for each."
@@ -412,6 +419,13 @@ impl<'a> Output<'a> {
                         self.status,
                         "Lost {lost_events} events because the ring buffer was full. \
                          Print less, or filter with a predicate."
+                    )?;
+                }
+                for warning in &self.warnings {
+                    writeln!(
+                        self.status,
+                        "warning: the results above may be incomplete: {}.",
+                        escape_text(warning)
                     )?;
                 }
                 let why = match reason {
@@ -562,6 +576,11 @@ impl Output<'_> {
                 "format": format,
                 "text": self.render_printf(*format, args),
                 "args": args.iter().map(json_value).collect::<Vec<_>>(),
+            }),
+            Message::Warning { code, message } => json!({
+                "type": "warning",
+                "code": code,
+                "message": message,
             }),
             Message::Detaching { probes } => json!({
                 "type": "detaching",

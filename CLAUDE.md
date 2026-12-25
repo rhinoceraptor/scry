@@ -56,7 +56,7 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 | `elf` | In-memory ELF object for aya |
 | `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
 | `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `raw` (maps with values of varying size, through `bpf(2)`), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`. Emits messages, never prints |
-| `protocol/` | Versioned messages (`VERSION` 9); `wire`: postcard frames for remote mode |
+| `protocol/` | Versioned messages (`VERSION` 10); `wire`: postcard frames for remote mode |
 | `output` | Human text or JSON Lines from messages; escapes traced text |
 | `session` | Runs one `Request` (run, check, probes, doctor) for both local runs and the agent |
 | `remote/` | `ssh` (command line, ControlMaster), `preflight`, `bootstrap` (memfd or temp file), `agent` (both ends of the link) |
@@ -93,7 +93,7 @@ The user-facing language is documented in `docs/language.md`, remote mode in `do
 ### Commands and limits
 
 - `run` and `check` share `--duration` (no default), `--map-entries` (4096), `--max-map-memory` (64M), `--max-events` (10,000), `--max-probes` (100, at most 100,000), `-p PID`, `-c CMD`, `--include-self`, `--json` and script arguments.
-- `check` compiles against the target and prints the plan (probes, pairs, maps, estimated map memory, limits, target, hash), loading nothing. `probes [PATTERN] [-v]` lists tracepoints, kernel functions, uprobe functions and USDT probes, with argument types. `doctor` checks kernel version, architecture, privileges, tracefs, BTF, lockdown, memlock, fentry support, and creates a map and a ring buffer through raw `bpf(2)`.
+- `check` compiles against the target and prints the plan (probes, pairs, maps, estimated map memory, limits, target, hash), loading nothing. `probes [PATTERN] [-v]` lists tracepoints, kernel functions, uprobe functions and USDT probes, with argument types. `doctor` checks kernel version, architecture, privileges, tracefs, BTF, lockdown, memlock, fentry support, creates a map and a ring buffer through raw `bpf(2)`, and runs the syscall entry test below.
 - Every command works with `--host` and `--json`.
 - How a run stops (`StopReason`): time limit, nothing to trace, signal, `exit()`, event limit, lost link, or the `-c` command exiting.
 - **`-p PID`:** one `tgid != pid` exit at the top of every probe. Busy-probe warnings are skipped.
@@ -293,6 +293,7 @@ aya 0.16.0, aya-obj 0.6.0, object 0.40.0:
 - aya-obj's BTF internals are crate-private, hence our own `btf`.
 
 Kernel:
+- Some stable kernels (Ubuntu's 7.0 from 7.0.0-38, 7.1.6 on) carry a bad backport of "tracing: perf: Fix stale head for perf syscall tracing": BPF programs on `syscalls:sys_enter_*` events that read user memory (those with a `__data_loc ... __NAME_val` field, such as openat, write, execve, but not read or close) run on CPU 0 only. `runtime/syscall_entry.rs` tests for it, attaching a probe on `sys_enter_openat` filtered to its own thread and calling `openat` on each allowed CPU; `run` does this before attaching a script with such a tracepoint and sends `Message::Warning` (`syscall-entry-cpus`), which output repeats after the results, and `doctor` reports it. The test VMs pin 7.0.0-34.
 - Per-CPU hash elements are reused after `delete`. Kernels before "bpf: Zero-fill re-used per-cpu map element" (5.10, backported to some stable kernels) leave other CPUs' old values, so counts after a delete can be too high. `doctor` warns on 5.8 and 5.9.
 - Tracepoint links are tied to file descriptors, so they detach when the process exits.
 - fentry needs 5.5 on x86_64 and 6.0 on arm64. ENOTSUPP (524) at load becomes a clear error.

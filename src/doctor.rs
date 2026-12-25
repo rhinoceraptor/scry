@@ -1,6 +1,7 @@
 //! `creeprs doctor`: whether this host can be traced, and what might get in
-//! the way. Nothing is loaded or attached; the `bpf` check creates two tiny
-//! maps and closes them at once.
+//! the way. The `bpf` check creates two tiny maps and closes them at once,
+//! and the `syscall-entry` check attaches a probe on `sys_enter_openat` for
+//! a moment, filtered to a thread of our own.
 
 use std::fs;
 use std::io;
@@ -28,6 +29,7 @@ pub fn diagnose() -> Vec<DoctorCheck> {
         lockdown(),
         memlock(version),
         bpf(),
+        syscall_entry(),
     ]
 }
 
@@ -277,6 +279,27 @@ fn bpf() -> DoctorCheck {
     )
 }
 
+fn syscall_entry() -> DoctorCheck {
+    let name = "syscall-entry";
+    match crate::runtime::syscall_entry::test() {
+        Ok(None) => check(name, CheckStatus::Ok, "only one CPU to test"),
+        Ok(Some(cpus)) if cpus.complete() => check(
+            name,
+            CheckStatus::Ok,
+            format!(
+                "a test probe on syscall entry tracepoints ran on all {} CPUs",
+                cpus.tested.len()
+            ),
+        ),
+        Ok(Some(cpus)) => check(name, CheckStatus::Warning, cpus.describe()),
+        Err(err) => check(
+            name,
+            CheckStatus::Warning,
+            format!("couldn't test whether syscall entry tracepoints run on every CPU: {err:#}"),
+        ),
+    }
+}
+
 // Creates a map with bpf(2) and closes it at once.
 fn create_map(map_type: u32, key_size: u32, value_size: u32, max_entries: u32) -> io::Result<()> {
     // The start of `union bpf_attr` for BPF_MAP_CREATE. The rest must be zero.
@@ -334,7 +357,8 @@ mod tests {
                 "fentry",
                 "lockdown",
                 "memlock",
-                "bpf"
+                "bpf",
+                "syscall-entry"
             ]
         );
     }

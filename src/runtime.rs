@@ -11,6 +11,7 @@ mod refcount;
 mod shown;
 pub mod signals;
 mod stacks;
+pub mod syscall_entry;
 use crate::codegen::lower::PairCounter;
 use crate::protocol::PairStats;
 
@@ -86,6 +87,18 @@ pub fn run_command(
     // Block the stop signals before loading, so a Ctrl-C from here on is
     // handled by us and never kills the process halfway through.
     let signals = StopSignals::block().context("blocking signals failed")?;
+
+    // Some kernels lose syscall entry events on all CPUs but one. Test for
+    // it before attaching anything of the script's.
+    if attaches_syscall_entry(compiled)
+        && let Ok(Some(cpus)) = syscall_entry::test()
+        && !cpus.complete()
+    {
+        emit(Message::Warning {
+            code: syscall_entry::WARNING_CODE.to_string(),
+            message: cpus.describe(),
+        });
+    }
 
     // When the run started, in `bpf_ktime_get_ns` time, for `elapsed`.
     let start_ns = monotonic_ns();
@@ -1090,6 +1103,41 @@ fn failing_span(program: &Program, log: &str) -> Option<Span> {
     None
 }
 
+// Whether the script attaches to a `syscalls:sys_enter_*` tracepoint of a
+// system call whose event reads user memory, which the kernels in
+// `syscall_entry` lose. Those events have a field holding what they read,
+// such as `__data_loc char[] __filename_val`. A format we can't read counts.
+fn attaches_syscall_entry(compiled: &Compiled) -> bool {
+    use crate::types::target::{LocalTarget, Lookup, Target};
+    compiled
+        .object
+        .programs
+        .iter()
+        .flat_map(|p| &p.attach)
+        .any(|a| match a {
+            AttachPoint::Tracepoint { category, name, .. }
+                if category == "syscalls" && name.starts_with("sys_enter_") =>
+            {
+                match LocalTarget.tracepoint(category, name) {
+                    Lookup::Found(format) => reads_user_memory(&format),
+                    Lookup::Missing | Lookup::Unknown(_) => true,
+                }
+            }
+            _ => false,
+        })
+}
+
+// Whether a syscall event's format has a field for user memory it read.
+fn reads_user_memory(format: &str) -> bool {
+    format.lines().any(|line| {
+        line.trim_start().starts_with("field:__data_loc")
+            && line
+                .split(';')
+                .next()
+                .is_some_and(|field| field.trim_end().ends_with("_val"))
+    })
+}
+
 fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
     let name = &compiled.object.maps[index].name;
     ebpf.take_map(name)
@@ -1525,6 +1573,7 @@ mod tests {
         let kinds: Vec<String> = messages
             .iter()
             .map(|m| match m {
+                Message::Warning { code, .. } => format!("warning {code}"),
                 Message::Started { .. } => "started".to_string(),
                 Message::Detaching { .. } => "detaching".to_string(),
                 Message::Printf { format, .. } => format!("printf {format}"),
@@ -1617,6 +1666,17 @@ mod tests {
 
     // Needs root. Computes with scratch variables, and copies string
     // variables into keys and printf records.
+    #[test]
+    fn finds_syscall_events_that_read_user_memory() {
+        let openat = "\tfield:int __syscall_nr;\toffset:8;\tsize:4;\tsigned:1;
+\tfield:const char * filename;\toffset:24;\tsize:8;\tsigned:0;
+\tfield:__data_loc char[] __filename_val;\toffset:48;\tsize:4;\tsigned:0;";
+        assert!(reads_user_memory(openat));
+        let close = "\tfield:int __syscall_nr;\toffset:8;\tsize:4;\tsigned:1;
+\tfield:unsigned int fd;\toffset:16;\tsize:8;\tsigned:0;";
+        assert!(!reads_user_memory(close));
+    }
+
     #[test]
     #[ignore]
     fn uses_scratch_variables_in_the_kernel() {
