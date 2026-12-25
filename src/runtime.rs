@@ -2249,6 +2249,7 @@ mod tests {
         "vfsstat",
         "writeback",
         "xfsdist",
+        "zfsdist",
     ];
 
     #[test]
@@ -2288,6 +2289,7 @@ mod tests {
                     "xfs_file_open",
                     "xfs_file_fsync",
                 ],
+                "zfsdist" => &["zpl_iter_read", "zpl_iter_write", "zpl_open", "zpl_fsync"],
                 "swapin" => &["swap_read_folio"],
                 "mdflush" => &["md_flush_request"],
                 _ => &[],

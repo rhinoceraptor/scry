@@ -54,6 +54,7 @@ Wildcards like `vfs_*` can exceed the default probe limit.
 | vfsstat | Selected VFS call counts each second |
 | writeback | Writeback pages, reason number and duration by device |
 | xfsdist | XFS read, write, open and fsync latency |
+| zfsdist | ZFS (OpenZFS ZPL) read, write, open and fsync latency |
 
 The block tracepoints match device and sector. Flushes, repeated sectors and
 partial completions can produce ambiguous matches. Concurrent writebacks on

@@ -12,7 +12,7 @@ One Rust crate, package `scrytrace`, binary and library `scry`.
 - Target Linux 5.8+ with BTF on x86_64 and aarch64. Keep architecture details in `src/arch.rs`. Don't assume 4 KiB pages.
 - Treat trace output as untrusted. Escape it, never use it to approve runs, and report data loss. Keep diagnostic codes stable and bump `protocol::VERSION` for protocol changes.
 - Record decisions by topic in the relevant doc. Update [TODO.md](TODO.md) as work is completed.
-- Commit at sensible stopping points with a short summary. Keep commits to 500 lines of code or fewer, excluding tests and lock files.
+- Commit at sensible stopping points with a short summary. Keep commits to 500 lines of code or fewer, excluding tests and lock files. Keep the commit message to one, short line. No commit body or attribution line.
 
 ## Hard constraints
 
