@@ -18,6 +18,7 @@ const MAX_PASSWD_BYTES: u64 = 4 << 20;
 
 #[derive(Debug, Default)]
 pub struct Shown {
+    pub(super) symbols: super::stacks::UserSymbols,
     time_formats: Vec<String>,
     /// Added to a `CLOCK_MONOTONIC` time, such as `nsecs`, gives nanoseconds
     /// since the Unix epoch.
@@ -29,6 +30,7 @@ pub struct Shown {
 impl Shown {
     pub fn new(time_formats: Vec<String>) -> Shown {
         Shown {
+            symbols: Default::default(),
             time_formats,
             wall_offset: i128::from(clock_ns(libc::CLOCK_REALTIME))
                 - i128::from(clock_ns(libc::CLOCK_MONOTONIC)),
@@ -40,6 +42,9 @@ impl Shown {
     /// down, shows as the number.
     pub fn show(&self, how: Formatted, value: u64) -> Value {
         let text = match how {
+            Formatted::Syscall => crate::arch::syscall_name(value)
+                .map(str::to_owned)
+                .unwrap_or_else(|| (value as i64).to_string()),
             Formatted::User => {
                 let uid = value as u32;
                 match self.users.get_or_init(read_users).get(&uid) {

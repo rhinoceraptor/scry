@@ -399,6 +399,13 @@ before the end still gets names. One that lives less than that shows
 addresses. User stacks are walked through frame pointers, so code built
 without them gives short stacks.
 
+### Kernel load averages
+
+In `interval`, `BEGIN` and `END`, `kglobal("avenrun", 0)` reads the one-minute
+load average in units of 1/2048. The literal indices 1 and 2 select five
+and fifteen minutes. Each block execution takes one snapshot through Linux
+`sysinfo`. Only this named array is available. See [loads](../examples/tools/loads.scry).
+
 ### `str()`
 
 `str(ptr)` reads a NUL-terminated string from a pointer argument, up to 64
@@ -434,6 +441,8 @@ else: no arithmetic, comparisons or variables.
 | Value | Shows |
 |---|---|
 | `username` | The user's name, or the ID if it has none |
+| `syscall(id)` | Native syscall name on the traced host, or the number if unknown. Compat processes can use different numbers. |
+| `usym(ptr)` | User function, offset and file in the process that hit the probe. Uses the same symbols as user stacks and falls back to the address. |
 | `ntop(x)` | An address as the kernel keeps it, in network byte order: an IPv4 integer such as `sk->__sk_common.skc_daddr` as `10.1.2.3`, or a 4- or 16-byte array or struct, such as a tracepoint's `args.daddr_v6` or `sk->__sk_common.skc_v6_daddr`, as `10.1.2.3` or `2001:db8::1` |
 | `strftime(format, t)` | A time from `nsecs`, formatted with `%Y %y %m %d %e %H %M %S %j %a %A %b %B %p %z %Z %F %T %D %R %s %%`, and `%f` for microseconds. Only in `printf`: as a map key it would make an entry per event |
 

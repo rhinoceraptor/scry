@@ -27,7 +27,7 @@ Wildcards like `vfs_*` can exceed the default probe limit.
 | execsnoop | execve and execveat attempts with parent PID and arguments |
 | gethostlatency | libc hostname resolution times |
 | killsnoop | kill syscall targets, signals and results |
-| loads | 1, 5 and 15 minute averages when do_sysinfo returns, if probeable |
+| loads | 1, 5 and 15 minute load averages every second |
 | mdflush | Software RAID flushes by process and disk |
 | naptime | Elapsed nanosleep times including interrupted calls |
 | oomkill | OOM trigger, selected task and memory context |
@@ -41,14 +41,14 @@ Wildcards like `vfs_*` can exceed the default probe limit.
 | statsnoop | newfstatat and statx paths and results |
 | swapin | swap_read_folio calls per process |
 | syncsnoop | File and filesystem synchronization calls |
-| syscount | Counts by syscall number |
+| syscount | Counts by native syscall name |
 | tcpaccept | Accepted socket endpoints and process |
 | tcpconnect | Active connection attempts entering SYN_SENT |
 | tcpdrop | Drops with a TCP socket, grouped by reason and kernel stack |
 | tcplife | Established to closed time and byte counters |
 | tcpretrans | TCP retransmission endpoints and state |
 | tcpsynbl | Accept queue occupancy at SYN processing by backlog limit |
-| threadsnoop | pthread_create attempts and start addresses on modern glibc |
+| threadsnoop | pthread_create attempts and start functions on modern glibc |
 | undump | UNIX socket receive prefixes of 16 bytes, or one for shorter linear data |
 | vfscount | Calls per matching VFS function |
 | vfsstat | Selected VFS call counts each second |

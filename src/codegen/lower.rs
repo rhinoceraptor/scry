@@ -2333,7 +2333,7 @@ impl Lower<'_> {
                 self.b.set_span(span);
                 self.store_u64(Reg::R7, off, Reg::R0);
             }
-            Type::Joined | Type::Bytes { .. } => {
+            Type::UserSymbol | Type::Joined | Type::Bytes { .. } => {
                 unreachable!(
                     "the type checker keeps join(), buf() and ntop() of arrays out of variables"
                 )
@@ -2475,6 +2475,11 @@ impl Lower<'_> {
                     self.expr(value)?;
                     self.b.set_span(span);
                     self.store_u64(Reg::R7, off, Reg::R0);
+                }
+                Type::UserSymbol => {
+                    self.expr(value)?;
+                    self.store_u64(Reg::R7, off, Reg::R0);
+                    self.store_pid(off + 8);
                 }
                 Type::Stack { user } => {
                     self.b.set_span(value.span);
@@ -2960,6 +2965,7 @@ impl Lower<'_> {
             TypedExprKind::StrNcmp { lhs, rhs, len } => {
                 self.compare_strings(false, lhs, rhs, Some(*len), expr.span)?
             }
+            TypedExprKind::Avenrun(_) => unreachable!("kglobal() is only in userspace blocks"),
             TypedExprKind::MapLen { .. } => unreachable!("len() is only in userspace blocks"),
             TypedExprKind::Builtin(Builtin::Nsecs) => {
                 self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
@@ -3450,12 +3456,15 @@ impl Lower<'_> {
 
         self.b.bind(done);
         if user {
-            // The process ID, since its memory map names the frames.
-            self.b
-                .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
-            self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
-            self.store_u64(Reg::R7, off + 8, Reg::R0);
+            self.store_pid(off + 8);
         }
+    }
+
+    fn store_pid(&mut self, off: i16) {
+        self.b
+            .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
+        self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+        self.store_u64(Reg::R7, off, Reg::R0);
     }
 
     fn store_u64(&mut self, dst: Reg, off: i16, src: Reg) {

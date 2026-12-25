@@ -539,3 +539,58 @@ BEGIN { $t = (1, "a"); printf("%s %d\n", $t, $t.0 + (2)); }
                 (integer))
               (parenthesized_expression
                 (integer)))))))))
+
+================================================================================
+Tool functions
+================================================================================
+
+interval:s:1 { $one = kglobal("avenrun", 0); }
+uprobe:libc.so.6:pthread_create { @[usym(args.arg2)] = count(); }
+tracepoint:raw_syscalls:sys_enter { @[syscall(args.id)] = count(); }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (probe_block
+    (probe)
+    (block
+      (assignment
+        (variable)
+        (call_expression
+          (identifier)
+          (argument_list
+            (string
+              (string_content))
+            (integer))))))
+  (probe_block
+    (probe)
+    (block
+      (assignment
+        (map
+          (map_name)
+          (key_list
+            (call_expression
+              (identifier)
+              (argument_list
+                (field_expression
+                  (identifier)
+                  (field_identifier))))))
+        (call_expression
+          (identifier)
+          (argument_list)))))
+  (probe_block
+    (probe)
+    (block
+      (assignment
+        (map
+          (map_name)
+          (key_list
+            (call_expression
+              (identifier)
+              (argument_list
+                (field_expression
+                  (identifier)
+                  (field_identifier))))))
+        (call_expression
+          (identifier)
+          (argument_list))))))

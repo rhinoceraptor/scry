@@ -9,10 +9,10 @@ scripts and arbitrary file reads are out of scope.
 - [x] Fix library lookup in `gethostlatency`, `threadsnoop`, `ssllatency` and `sslsnoop`. They pass versioned names like `libssl.so.3`, but [find_binary](src/symbols.rs) expects a stem like `libssl` or an absolute path. Preserve the intended ABI when multiple versions are installed.
 - [x] Cover [examples/tools](examples/tools/) in the Rust parser and tree-sitter checks. [EXAMPLES](src/runtime.rs), [just tree-sitter](justfile) and [the flake check](flake.nix) only cover top-level scripts. Check probe fields and attachment in Lima for tools whose kernel and library prerequisites are present.
 - [x] Carry stack keys across pairs so `biostacks` can group completion latency by the issuing stack.
-- [ ] Support safe periodic reads of named kernel globals such as `avenrun` for `loads`.
+- [x] Support safe periodic reads of named kernel globals such as `avenrun` for `loads`.
 - [ ] Read typed user structures for the requested sleep time in `naptime`.
-- [ ] Resolve syscall IDs by target ABI in `syscount`.
-- [ ] Symbolize individual user addresses for the thread entry point in `threadsnoop`.
+- [x] Resolve syscall IDs by target ABI in `syscount`.
+- [x] Symbolize individual user addresses for the thread entry point in `threadsnoop`.
 - [ ] Support runtime lengths with a fixed upper bound in `buf()` for `undump`.
 
 ## Probes and stacks

@@ -3913,3 +3913,25 @@ fn tree_sitter_highlights_know_every_name() {
         "editors/tree-sitter-scry/queries/highlights.scm lacks {missing:?}"
     );
 }
+
+#[test]
+fn checks_names_and_allowlisted_loads() {
+    let script = check_ok(
+        "tracepoint:raw_syscalls:sys_enter { @[syscall(args.id), usym(args.id)] = count(); }",
+    );
+    assert_eq!(
+        script.maps[0].key,
+        [Type::Formatted(Formatted::Syscall), Type::UserSymbol]
+    );
+    check_ok(include_str!("../../examples/tools/loads.scry"));
+    for script in [
+        r#"BEGIN { printf("%s", usym(0)); }"#,
+        r#"BEGIN { printf("%s", syscall("read")); }"#,
+        r#"BEGIN { $x = kglobal("unknown", 0); }"#,
+        r#"interval:s:1 { $x = kglobal("avenrun", 3); }"#,
+        r#"interval:s:1 { $x = kglobal("avenrun", nsecs); }"#,
+        r#"profile:hz:1 { $x = kglobal("avenrun", 0); }"#,
+    ] {
+        check_err(script);
+    }
+}

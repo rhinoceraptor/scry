@@ -42,7 +42,7 @@ syn keyword scryBuiltin func probe kstack ustack args retval curtask ppid
 " Functions, where a call follows.
 syn match scryFunction "\<\%(count\|sum\|min\|max\|avg\|stats\|hist\|lhist\|llhist\)\ze\s*("
 syn match scryFunction "\<\%(printf\|print\|printa\|clear\|zero\|trunc\|normalize\|delete\|exit\)\ze\s*("
-syn match scryFunction "\<\%(str\|buf\|ntop\|join\|strftime\|strncmp\|len\|has_key\|open\)\ze\s*("
+syn match scryFunction "\<\%(str\|buf\|ntop\|kglobal\|syscall\|usym\|join\|strftime\|strncmp\|len\|has_key\|open\)\ze\s*("
 
 " Integer types, for casts such as `(u32)x`.
 syn match scryType "\<\%(u\|s\|uint\|int\)\%(8\|16\|32\|64\)\>"

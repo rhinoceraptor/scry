@@ -388,31 +388,50 @@ enum Flow {
     Stop(StopReason),
 }
 
+// sysinfo exports the three avenrun words shifted from FSHIFT (11) to
+// SI_LOAD_SHIFT (16). No symbol addresses or kernel memory access needed.
+fn avenrun() -> Result<[u64; 3]> {
+    // SAFETY: sysinfo writes into our suitably sized buffer. Zeroing also
+    // initializes reserved bytes beyond the fields written by the kernel.
+    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: info is writable for the whole call.
+    if unsafe { libc::sysinfo(&mut info) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("reading avenrun with sysinfo");
+    }
+    Ok(info.loads.map(|value| value >> 5))
+}
+
 impl Session<'_> {
-    // Runs `BEGIN` or `END` statements. Returns why to stop, if one says to.
+    // Runs `BEGIN`, `END` or `interval` statements. Returns why to stop, if one says to.
     fn run_userspace(
         &mut self,
         stmts: &[TypedStmt],
         emit: &mut dyn FnMut(Message),
     ) -> Result<Option<StopReason>> {
-        // The time and `len(@map)` are put in as constants: they are the
+        // Time, load averages and `len(@map)` are filled in once with the
         // values userspace blocks read from outside, as of now.
         let mut filled;
         let mut stmts = stmts;
         let mut uses_time = false;
+        let mut uses_loads = false;
         let mut lengths: Vec<(usize, u64)> = Vec::new();
         crate::types::visit_exprs(stmts, None, &mut |e| match e.kind {
             TypedExprKind::Builtin(Builtin::Nsecs | Builtin::Elapsed) => uses_time = true,
+            TypedExprKind::Avenrun(_) => uses_loads = true,
             TypedExprKind::MapLen { map } => lengths.push((map.0, 0)),
             _ => {}
         });
-        if uses_time || !lengths.is_empty() {
+        if uses_time || uses_loads || !lengths.is_empty() {
+            let loads = uses_loads.then(avenrun).transpose()?;
             for (map, len) in &mut lengths {
                 *len = self.snapshot(*map)?.entries.len() as u64;
             }
             let now = monotonic_ns();
             filled = stmts.to_vec();
             crate::types::map_exprs(&mut filled, &mut |e| match e.kind {
+                TypedExprKind::Avenrun(i) => {
+                    e.kind = TypedExprKind::Int(loads.expect("avenrun snapshot")[i])
+                }
                 TypedExprKind::Builtin(Builtin::Nsecs) => e.kind = TypedExprKind::Int(now),
                 TypedExprKind::Builtin(Builtin::Elapsed) => {
                     e.kind = TypedExprKind::Int(now.saturating_sub(self.start_ns))
@@ -1344,7 +1363,7 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Val
         Type::Str { .. } => Value::Str(evaluate_str(expr, vars).to_vec()),
         Type::Int { signed: true } => Value::Int(evaluate(expr, vars) as i64),
         Type::Int { signed: false } => Value::Uint(evaluate(expr, vars)),
-        Type::Stack { .. } => unreachable!("the checker keeps stacks out of userspace"),
+        Type::UserSymbol | Type::Stack { .. } => unreachable!("symbols and stacks require a probe"),
         Type::Tuple(_) => match &expr.kind {
             TypedExprKind::Tuple(items) => Value::Tuple(
                 items
@@ -2271,7 +2290,6 @@ mod tests {
                 ],
                 "swapin" => &["swap_read_folio"],
                 "mdflush" => &["md_flush_request"],
-                "loads" => &["do_sysinfo"],
                 _ => &[],
             };
             if let Some(missing) = required
@@ -4171,6 +4189,42 @@ mod tests {
             printed,
             [&vec![Value::Str(expected.join(" ").into_bytes())]]
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn names_addresses_and_syscalls_and_samples_loads() {
+        let address = scry_uprobe_target as *const () as usize;
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                r#"
+            interval:ms:20 {{ printf("%d %d %d", kglobal("avenrun", 0), kglobal("avenrun", 1), kglobal("avenrun", 2)); }}
+            tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {id}/ {{
+                printf("%s %s", syscall(args.id), usym({address}));
+            }}"#,
+                id = libc::SYS_getppid
+            ),
+            &LocalTarget,
+            128,
+        );
+        let worker = thread::spawn(|| {
+            wait_for_attach();
+            // SAFETY: getppid has no preconditions.
+            unsafe { libc::getppid() };
+        });
+        let messages = run_briefly(&compiled);
+        worker.join().unwrap();
+        let events = printfs(&messages);
+        assert!(
+            events
+                .iter()
+                .filter(|args| matches!(args, [Value::Uint(_), Value::Uint(_), Value::Uint(_)]))
+                .count()
+                >= 2,
+            "{events:?}"
+        );
+        assert!(events.iter().any(|args| matches!(args, [Value::Str(name), Value::Str(symbol)] if name == b"getppid" && symbol.starts_with(b"scry_uprobe_target+0x0 "))), "{events:?}");
     }
 
     // Needs root. username, ntop() and strftime() reach userspace as

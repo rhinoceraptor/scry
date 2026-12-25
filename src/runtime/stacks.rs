@@ -28,6 +28,12 @@ pub struct Stacks {
     /// Each stack's frames, under the hash the program gave them.
     map: BpfHashMap<MapData, u64, [u64; MAX_STACK_DEPTH as usize]>,
     kernel: RefCell<Option<KernelSymbols>>,
+    users: UserSymbols,
+}
+
+/// Shared symbolization logic for a single address and a user stack.
+#[derive(Debug, Default)]
+pub(super) struct UserSymbols {
     processes: RefCell<HashMap<u32, Option<Vec<Mapping>>>>,
     // Memory maps read while processes were running, which outlive them.
     remembered: RefCell<HashMap<u32, Vec<Mapping>>>,
@@ -39,9 +45,7 @@ impl Stacks {
         Stacks {
             map,
             kernel: RefCell::new(None),
-            processes: RefCell::new(HashMap::new()),
-            remembered: RefCell::new(HashMap::new()),
-            files: RefCell::new(HashMap::new()),
+            users: UserSymbols::default(),
         }
     }
 
@@ -61,7 +65,7 @@ impl Stacks {
         };
         let ips: Vec<u64> = frames.iter().copied().take_while(|&ip| ip != 0).collect();
         let frames = if let Some(pid) = pid {
-            ips.iter().map(|&ip| self.user_frame(pid, ip)).collect()
+            ips.iter().map(|&ip| self.users.frame(pid, ip)).collect()
         } else {
             let mut kernel = self.kernel.borrow_mut();
             let symbols = kernel.get_or_insert_with(KernelSymbols::read);
@@ -73,7 +77,7 @@ impl Stacks {
     /// Reads the memory map of process `pid` now, if it hasn't been, so
     /// its stacks can be named after it exits.
     pub fn remember(&self, pid: u32) {
-        let mut remembered = self.remembered.borrow_mut();
+        let mut remembered = self.users.remembered.borrow_mut();
         if remembered.len() < MAX_REMEMBERED
             && !remembered.contains_key(&pid)
             && let Some(mappings) = read_mappings(pid)
@@ -81,8 +85,10 @@ impl Stacks {
             remembered.insert(pid, mappings);
         }
     }
+}
 
-    fn user_frame(&self, pid: u32, ip: u64) -> String {
+impl UserSymbols {
+    pub(super) fn frame(&self, pid: u32, ip: u64) -> String {
         let mut processes = self.processes.borrow_mut();
         if processes.len() >= MAX_CACHED && !processes.contains_key(&pid) {
             processes.clear();
@@ -191,6 +197,7 @@ impl KernelSymbols {
 }
 
 /// An executable mapping of a file into a process.
+#[derive(Debug)]
 struct Mapping {
     start: u64,
     end: u64,

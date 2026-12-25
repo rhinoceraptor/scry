@@ -1,8 +1,8 @@
-// Samples arrive only when do_sysinfo returns. See ../../TODO.md#tool-examples.
-fexit:do_sysinfo {
-    $one = args.info->loads[0] * 100 / 65536;
-    $five = args.info->loads[1] * 100 / 65536;
-    $quarter = args.info->loads[2] * 100 / 65536;
+// avenrun holds the 1, 5 and 15 minute load averages in units of 1/2048.
+interval:s:1 {
+    $one = (kglobal("avenrun", 0) * 100 + 1024) / 2048;
+    $five = (kglobal("avenrun", 1) * 100 + 1024) / 2048;
+    $quarter = (kglobal("avenrun", 2) * 100 + 1024) / 2048;
     printf("%d.%02d %d.%02d %d.%02d\n", $one / 100, $one % 100,
            $five / 100, $five % 100, $quarter / 100, $quarter % 100);
 }

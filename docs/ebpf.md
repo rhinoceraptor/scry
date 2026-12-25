@@ -58,7 +58,8 @@ See [lower.rs](../src/codegen/lower.rs) for offsets, record kinds and limits.
 ## Strings and formatted values
 
 - Every string in scratch is zero from its first NUL to the end of its space. String comparison (`compare_strings`, also `strncmp`) relies on this; keep it true for any new string source.
-- `Type::Formatted(User | Ipv4 | Time)` is an integer in the kernel, shown as text by `runtime/shown.rs` on the traced host. Allowed as map keys and `printf %s` only, and `strftime()` not as a key.
+- `Type::Formatted(User | Ipv4 | Time | Syscall)` is an integer in the kernel, shown as text by `runtime/shown.rs` on the traced host. Allowed as map keys and `printf %s` only, and `strftime()` not as a key.
+- `usym()` keeps an address and tgid together for symbolization on the traced host. `syscall()` uses the native number table in `arch.rs`. Both send text using the existing string value.
 - `join()` is 16 fixed 64-byte slots joined in userspace; `printf` only.
 - `Type::Bytes { len, address }` is bytes copied whole, with nothing masked after a NUL (`TypedExprKind::ReadBytes`, from the tracepoint context or through a pointer). `buf()` makes raw ones (`Value::Bytes`, `%r`, `{"hex": ...}` in JSON); `ntop()` of a 4- or 16-byte array or struct makes addresses, shown as text on the traced host. Map keys and `printf` only.
 
@@ -66,7 +67,7 @@ See [lower.rs](../src/codegen/lower.rs) for offsets, record kinds and limits.
 
 **Stacks don't use the kernel's `STACK_TRACE` map,** which refuses a stack whose bucket holds a different one (`EEXIST`), so it loses stacks long before it is full.
 
-`bpf_get_stack` into scratch, a 64-bit hash over all 127 words unrolled in the program, top bit set, and the frames saved in a `HASH` map `stacks` under the hash. A key word without the top bit is the errno. A missing hash means the map was full. A `ustack` key is hash then tgid. `runtime/stacks.rs` names frames from `/proc/kallsyms`, and for user stacks from `/proc/PID/maps` and the file's symbols, scanning new processes once a second. Rust and C++ names are demangled.
+`bpf_get_stack` into scratch, a 64-bit hash over all 127 words unrolled in the program, top bit set, and the frames saved in a `HASH` map `stacks` under the hash. A key word without the top bit is the errno. A missing hash means the map was full. A `ustack` key is hash then tgid. Pair captures store these same words at issue time and copy them into keys on completion. `runtime/stacks.rs` names frames from `/proc/kallsyms`, and for user stacks from `/proc/PID/maps` and the file's symbols, scanning new processes once a second. Rust and C++ names are demangled.
 
 ## ELF and loading
 

@@ -572,6 +572,12 @@ pub fn decode_key(
                     }
                 }
                 Type::Formatted(how) => shown.show(how, word(offset)),
+                Type::UserSymbol => Value::Str(
+                    shown
+                        .symbols
+                        .frame(word(offset + 8) as u32, word(offset))
+                        .into_bytes(),
+                ),
                 Type::Bytes { len, address: true } => {
                     Value::Str(super::shown::address(&bytes[offset..offset + len]).into_bytes())
                 }

@@ -60,7 +60,7 @@
   (#any-of? @function.builtin
     "count" "sum" "min" "max" "avg" "stats" "hist" "lhist" "llhist"
     "printf" "print" "printa" "clear" "zero" "trunc" "normalize" "delete" "exit"
-    "str" "buf" "ntop" "join" "strftime" "strncmp" "len" "has_key" "open"))
+    "str" "buf" "ntop" "kglobal" "syscall" "usym" "join" "strftime" "strncmp" "len" "has_key" "open"))
 
 (field_identifier) @property
 

@@ -87,6 +87,7 @@ fn unfit(kind: crate::format::Kind, ty: Type) -> Option<&'static str> {
         ty,
         Type::Str { .. }
             | Type::Formatted(_)
+            | Type::UserSymbol
             | Type::Joined
             | Type::Bytes { address: true, .. }
             | Type::Tuple(_)
@@ -528,6 +529,8 @@ pub enum Type {
     /// user ID shown as the user's name. It can be a map key or a `printf`
     /// `%s` argument.
     Formatted(Formatted),
+    /// A user address and its process ID, shown as a symbol.
+    UserSymbol,
     /// The strings of an array of pointers, such as `execve`'s `argv`,
     /// from `join()`: [`JOIN_ARGS`] slots of [`JOIN_ARG_LEN`] bytes, which
     /// userspace joins with spaces. It can only be a `printf` `%s` argument.
@@ -572,6 +575,8 @@ pub const JOIN_ARG_LEN: usize = 64;
 /// How a [`Type::Formatted`] integer is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Formatted {
+    /// A syscall number in the traced machine's native ABI.
+    Syscall,
     /// A user ID, as the user's name: `username`.
     User,
     /// An IPv4 address as the kernel keeps it, in network byte order:
@@ -594,6 +599,8 @@ impl Type {
             Type::Str { len } => format!("string[{len}]"),
             Type::Stack { user: false } => "kstack".to_string(),
             Type::Stack { user: true } => "ustack".to_string(),
+            Type::UserSymbol => "usym".to_string(),
+            Type::Formatted(Formatted::Syscall) => "syscall".to_string(),
             Type::Formatted(Formatted::User) => "username".to_string(),
             Type::Formatted(Formatted::Ipv4) | Type::Bytes { address: true, .. } => {
                 "ntop".to_string()
@@ -632,7 +639,7 @@ impl Type {
             Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
             Type::Str { len } | Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
             // The stack's hash, then the process ID.
-            Type::Stack { user: true } => 16,
+            Type::Stack { user: true } | Type::UserSymbol => 16,
             Type::Tuple(elements) => elements.iter().map(|e| e.size()).sum(),
         }
     }
@@ -666,6 +673,8 @@ impl Type {
             Type::Str { len } => format!("a string of up to {len} bytes"),
             Type::Stack { user: false } => "a kernel stack".to_string(),
             Type::Stack { user: true } => "a user stack".to_string(),
+            Type::UserSymbol => "a user symbol".to_string(),
+            Type::Formatted(Formatted::Syscall) => "a syscall name".to_string(),
             Type::Formatted(Formatted::User) => "a user name".to_string(),
             Type::Formatted(Formatted::Ipv4) => "an IP address".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "a formatted time".to_string(),
@@ -847,6 +856,8 @@ pub struct TypedExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedExprKind {
     Int(u64),
+    /// Index in the block's snapshot of the kernel load averages.
+    Avenrun(usize),
     /// `(a, b, ...)`, of [`Type::Tuple`].
     Tuple(Vec<TypedExpr>),
     /// Element `index` of a tuple held in a variable or a map. An element
@@ -1026,7 +1037,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 
 /// Every function a script can call. Editors' syntax files are checked
 /// against this, and the builtins, probe kinds and keywords below.
-pub const FUNCTIONS: [&str; 26] = [
+pub const FUNCTIONS: [&str; 29] = [
     // Aggregates.
     "count",
     "sum",
@@ -1051,6 +1062,9 @@ pub const FUNCTIONS: [&str; 26] = [
     "str",
     "buf",
     "ntop",
+    "kglobal",
+    "syscall",
+    "usym",
     "join",
     "strftime",
     "strncmp",
@@ -1723,6 +1737,7 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         | TypedExprKind::CharArrayArg { .. }
         | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
         | TypedExprKind::DataLocArg { .. }
+        | TypedExprKind::Avenrun(_)
         | TypedExprKind::MapLen { .. }
         | TypedExprKind::Var(_) => Vec::new(),
     }
@@ -1757,6 +1772,7 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         | TypedExprKind::CharArrayArg { .. }
         | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
         | TypedExprKind::DataLocArg { .. }
+        | TypedExprKind::Avenrun(_)
         | TypedExprKind::MapLen { .. }
         | TypedExprKind::Var(_) => Vec::new(),
     }
@@ -2870,7 +2886,11 @@ impl Checker<'_> {
             let arg = self.expr(arg)?;
             if !matches!(
                 arg.ty,
-                Type::Formatted(_) | Type::Joined | Type::Bytes { .. } | Type::Tuple(_)
+                Type::Formatted(_)
+                    | Type::UserSymbol
+                    | Type::Joined
+                    | Type::Bytes { .. }
+                    | Type::Tuple(_)
             ) {
                 self.refuse_stack(&arg)?;
             }
@@ -3956,7 +3976,7 @@ impl Checker<'_> {
                     typed.ty.describe()
                 ),
             )),
-            Type::Formatted(_) => Err(Diagnostic::new(
+            Type::Formatted(_) | Type::UserSymbol => Err(Diagnostic::new(
                 Code::TypeMismatch,
                 typed.span,
                 format!(
@@ -4003,6 +4023,64 @@ impl Checker<'_> {
             ));
         }
         Ok(typed)
+    }
+
+    fn kglobal(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        if !self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "`kglobal()` runs in BEGIN, END and interval blocks",
+            ));
+        }
+        let [global, index] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                r#"`kglobal()` takes a name and index, as in `kglobal("avenrun", 0)`"#,
+            ));
+        };
+        if !matches!(&global.kind, ExprKind::Str(name) if name == "avenrun") {
+            return Err(unsupported(
+                global.span,
+                "`kglobal()` only exposes `avenrun`",
+            ));
+        }
+        let ExprKind::Int(i @ 0..=2) = index.kind else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                index.span,
+                "the avenrun index must be 0, 1 or 2",
+            ));
+        };
+        Ok((TypedExprKind::Avenrun(i as usize), Type::U64))
+    }
+
+    fn symbol_name(
+        &mut self,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                format!("`{name}()` takes one integer"),
+            ));
+        };
+        let ty = if name == "syscall" {
+            Type::Formatted(Formatted::Syscall)
+        } else if self.context.in_userspace() {
+            return Err(unsupported(span, "`usym()` needs a probe's process ID"));
+        } else {
+            Type::UserSymbol
+        };
+        let value = self.int_expr(arg, &format!("the argument of `{name}()`"))?;
+        Ok((value.kind, ty))
     }
 
     fn expr(&mut self, expr: &ast::Expr) -> Result<TypedExpr, Diagnostic> {
@@ -4125,6 +4203,9 @@ impl Checker<'_> {
                     span: expr.span,
                 });
             }
+            ExprKind::Call { name, args } if name == "syscall" || name == "usym" => {
+                self.symbol_name(name, args, expr.span)?
+            }
             ExprKind::Call { name, args } if name == "ntop" => {
                 let [arg] = args.as_slice() else {
                     return Err(Diagnostic::new(
@@ -4207,6 +4288,7 @@ impl Checker<'_> {
                     }),
                 )
             }
+            ExprKind::Call { name, args } if name == "kglobal" => self.kglobal(args, expr.span)?,
             ExprKind::Call { name, args } if name == "len" => self.map_len(args, expr.span)?,
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
             ExprKind::Cast {
