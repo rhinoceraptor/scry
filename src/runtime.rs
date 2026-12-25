@@ -812,8 +812,8 @@ impl Session<'_> {
             };
             for key in keys {
                 for &off in &offsets {
-                    let pid = u32::from_le_bytes(key[off..off + 4].try_into().unwrap());
-                    stacks.remember(pid);
+                    let word = u64::from_le_bytes(key[off..off + 8].try_into().unwrap());
+                    stacks.remember(stacks::Image::from_word(word));
                 }
             }
         }

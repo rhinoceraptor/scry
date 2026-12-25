@@ -43,9 +43,19 @@ pub struct SymbolTable {
 impl SymbolTable {
     /// Reads the functions of the ELF file at `path`.
     pub fn read(path: &Path) -> Result<SymbolTable, String> {
+        let file = std::fs::File::open(path)
+            .map_err(|err| format!("can't read {}: {err}", path.display()))?;
+        SymbolTable::read_open(file, path)
+    }
+
+    /// Reads the functions of an ELF file already opened, so the caller can
+    /// check it is the file it meant before reading it. `path` is only for
+    /// messages.
+    pub fn read_open(file: std::fs::File, path: &Path) -> Result<SymbolTable, String> {
+        use std::io::Read;
         let describe =
             |err: &dyn std::fmt::Display| format!("can't read {}: {err}", path.display());
-        let size = std::fs::metadata(path).map_err(|e| describe(&e))?.len();
+        let size = file.metadata().map_err(|e| describe(&e))?.len();
         if size > MAX_ELF_SIZE {
             return Err(format!(
                 "{} is larger than {} MiB",
@@ -53,7 +63,10 @@ impl SymbolTable {
                 MAX_ELF_SIZE >> 20
             ));
         }
-        let data = std::fs::read(path).map_err(|e| describe(&e))?;
+        let mut data = Vec::new();
+        file.take(MAX_ELF_SIZE)
+            .read_to_end(&mut data)
+            .map_err(|e| describe(&e))?;
         SymbolTable::parse(&data).map_err(|e| describe(&e))
     }
 

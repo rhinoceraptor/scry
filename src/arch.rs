@@ -81,6 +81,11 @@ mod imp {
     }
 }
 
+/// The clock ticks per second that `/proc/PID/stat` counts process start
+/// times in (`USER_HZ`). Both architectures use 100, whatever the kernel's
+/// own tick rate.
+pub const USER_HZ: u64 = 100;
+
 /// Native Linux syscall IDs on the traced host. The two ABIs share the
 /// range starting at 424. Reserved slots and unknown IDs stay numeric.
 pub fn syscall_name(id: u64) -> Option<&'static str> {

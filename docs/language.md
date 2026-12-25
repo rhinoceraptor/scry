@@ -397,8 +397,13 @@ process's memory map and the symbols of its files, with Rust and C++ names
 demangled. While the run goes on, scry reads the memory map of each
 process with a user stack about once a second, so a process that exits
 before the end still gets names. One that lives less than that shows
-addresses. User stacks are walked through frame pointers, so code built
-without them gives short stacks.
+addresses. A stack also records which program its process was running,
+so after an `exec`, or when another process reuses the ID, its frames
+are named from the memory map it had then, or shown as addresses if that
+wasn't read. Files are told apart by device and inode, so programs at the
+same path in two containers each get their own names. User stacks are
+walked through frame pointers, so code built without them gives short
+stacks.
 
 ### Kernel load averages
 

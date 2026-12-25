@@ -823,3 +823,63 @@ pub(super) fn one_index(span: Span) -> Diagnostic {
         "an array or pointer takes one index; only a pair's open start, as in `read[tid, func]`, takes more",
     )
 }
+
+/// What a probe computes to tell apart the programs a process ID has run,
+/// for user stacks and addresses: `runtime::stacks::identity` of the
+/// process's start time, in the clock ticks of `/proc/PID/stat`, and the
+/// start of its code. `None` if the kernel's types lack a field it reads,
+/// and then user stacks are named by process ID alone.
+pub(super) fn image_identity(target: &dyn Target) -> Option<TypedExpr> {
+    let btf = target.btf().ok()?;
+    let task = btf.struct_id("task_struct")?;
+    let mm = btf.struct_id("mm_struct")?;
+    // The byte offset of a member of 8 bytes, like each of these.
+    let offset = |id, name| {
+        let found = btf.member(id, name)?;
+        let whole = found.bitfield_size == 0 && found.bit_offset % 8 == 0;
+        (whole && btf.size(btf.resolve(found.ty)) == Some(8)).then_some(found.bit_offset / 8)
+    };
+    let (leader, start, mm_field, code) = (
+        offset(task, "group_leader")?,
+        offset(task, "start_boottime")?,
+        offset(task, "mm")?,
+        offset(mm, "start_code")?,
+    );
+    let span = Span::new(0, 0);
+    let int = |kind| TypedExpr {
+        kind,
+        ty: Type::U64,
+        span,
+    };
+    // A read that faults, as through a kernel thread's null `mm`, gives 0.
+    let load = |ptr, offset| {
+        int(TypedExprKind::Load {
+            ptr: Box::new(ptr),
+            offset,
+            size: 8,
+            user: false,
+        })
+    };
+    let binary = |op, lhs, rhs| {
+        int(TypedExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        })
+    };
+    let current = || int(TypedExprKind::Builtin(Builtin::CurTask));
+    // /proc counts the thread group leader's start, which an exec from
+    // another thread takes over.
+    let ticks = binary(
+        BinaryOp::Div,
+        load(load(current(), leader), start),
+        int(TypedExprKind::Int(1_000_000_000 / crate::arch::USER_HZ)),
+    );
+    let start_code = load(load(current(), mm_field), code);
+    let folded = binary(
+        BinaryOp::BitXor,
+        start_code.clone(),
+        binary(BinaryOp::Shr, start_code, int(TypedExprKind::Int(32))),
+    );
+    Some(binary(BinaryOp::BitXor, ticks, folded))
+}

@@ -19,7 +19,7 @@ scripts and arbitrary file reads are out of scope.
 
 - [ ] Names for user stacks of processes that exit within a second: `BPF_F_USER_BUILD_ID` and lookup by build ID.
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.
-- [ ] Prevent stale user stack names after exec, PID reuse or a change of mount namespace. [Stacks](src/runtime/stacks.rs) caches mappings by PID and symbol tables by path. Cover two processes with different binaries at the same path.
+- [x] Prevent stale user stack names after exec, PID reuse or a change of mount namespace. [Stacks](src/runtime/stacks.rs) caches mappings by PID and symbol tables by path. Cover two processes with different binaries at the same path.
 
 ## Remote and hosts
 

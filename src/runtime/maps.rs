@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 use super::raw;
 use super::shown::Shown;
+use super::stacks::Image;
 use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Value};
 use crate::types::{JOIN_ARG_LEN, JOIN_ARGS, MapValue, Type};
 
@@ -53,7 +54,7 @@ macro_rules! dispatch {
 
 /// Names a stack from its key: the hash of its frames, or the error that
 /// kept it from being recorded, and for a user stack the process ID.
-pub type StackNamer<'a> = &'a dyn Fn(u64, Option<u32>) -> Value;
+pub type StackNamer<'a> = &'a dyn Fn(u64, Option<Image>) -> Value;
 
 /// Reads every entry of a map and merges each across CPUs. `stacks` names
 /// the stacks in keys, if the map's keys have any.
@@ -575,7 +576,7 @@ pub fn decode_key(
                 Type::UserSymbol => Value::Str(
                     shown
                         .symbols
-                        .frame(word(offset + 8) as u32, word(offset))
+                        .frame(Image::from_word(word(offset + 8)), word(offset))
                         .into_bytes(),
                 ),
                 Type::Prefix { max } => {
@@ -603,7 +604,10 @@ pub fn decode_key(
                 }
                 Type::Stack { user } => {
                     let name = stacks.expect("a way to name stacks for a key with stacks");
-                    name(word(offset), user.then(|| word(offset + 8) as u32))
+                    name(
+                        word(offset),
+                        user.then(|| Image::from_word(word(offset + 8))),
+                    )
                 }
                 Type::Str { len } => {
                     let field = &bytes[offset..offset + len];

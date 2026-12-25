@@ -706,6 +706,7 @@ pub fn compile_in(
                 formats: &formats,
                 ring,
                 stacks,
+                image: script.image.as_ref(),
                 start,
                 stopped,
                 stack_base: stack_base as i16,
@@ -951,6 +952,8 @@ struct Lower<'a> {
     formats: &'a [CompiledFormat],
     ring: Option<MapId>,
     stacks: Option<MapId>,
+    // Identifies the program the process runs, stored after its ID.
+    image: Option<&'a TypedExpr>,
     start: Option<MapId>,
     stopped: Option<MapId>,
     // Where a stack's frames are read, in scratch.
@@ -2480,14 +2483,14 @@ impl Lower<'_> {
                 Type::UserSymbol => {
                     self.expr(value)?;
                     self.store_u64(Reg::R7, off, Reg::R0);
-                    self.store_pid(off + 8);
+                    self.store_process(off + 8)?;
                 }
                 Type::Stack { user } => {
                     self.b.set_span(value.span);
                     // A kept stack belongs to the start, possibly in a
                     // different process. Copy both the hash and any PID.
                     match &value.kind {
-                        TypedExprKind::Builtin(_) => self.stack(user, off),
+                        TypedExprKind::Builtin(_) => self.stack(user, off)?,
                         TypedExprKind::Var(var) => {
                             for word in (0..ty.size() as i16).step_by(8) {
                                 self.load_u64(Reg::R1, Reg::R7, self.vars[*var] + word);
@@ -3442,7 +3445,7 @@ impl Lower<'_> {
     //
     // A hash map chains colliding hashes, unlike the kernel's stack trace
     // map, which refuses a stack whose bucket holds another.
-    fn stack(&mut self, user: bool, off: i16) {
+    fn stack(&mut self, user: bool, off: i16) -> Result<(), Diagnostic> {
         let stacks = self.stacks.expect("a stack map when stacks are used");
         let failed = self.b.label();
         let done = self.b.label();
@@ -3506,15 +3509,28 @@ impl Lower<'_> {
 
         self.b.bind(done);
         if user {
-            self.store_pid(off + 8);
+            self.store_process(off + 8)?;
         }
+        Ok(())
     }
 
-    fn store_pid(&mut self, off: i16) {
+    // The process ID, as a u64 at `off`, then the identity of the program
+    // it runs over the upper half, when the kernel's types allow it.
+    fn store_process(&mut self, off: i16) -> Result<(), Diagnostic> {
         self.b
             .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
         self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
         self.store_u64(Reg::R7, off, Reg::R0);
+        if let Some(image) = self.image {
+            self.expr(image)?;
+            self.b.emit(Insn::Store {
+                size: Size::U32,
+                dst: Reg::R7,
+                off: off + 4,
+                src: Reg::R0,
+            });
+        }
+        Ok(())
     }
 
     fn store_u64(&mut self, dst: Reg, off: i16, src: Reg) {
@@ -3563,6 +3579,29 @@ mod tests {
                 .stacks
                 .is_some()
         );
+    }
+
+    #[test]
+    fn keeps_the_program_image_with_user_stacks_and_addresses() {
+        let text = "tracepoint:sched:sched_switch { @[ustack, usym(0x1000)] = count(); }";
+        let source = Source::new("-e", text).unwrap();
+        let mut script = parse(&source)
+            .and_then(|script| types::check(&source, &script, &EveryTracepoint))
+            .unwrap()
+            .script;
+        let stores = |script: &TypedScript| {
+            let compiled = compile(script, DEFAULT_MAP_ENTRIES, &[], None).unwrap();
+            let listing = listing(&compiled.object.programs[0]);
+            listing.matches("*(u32 *)(r7").count()
+        };
+        assert_eq!(stores(&script), 0);
+        script.image = Some(TypedExpr {
+            kind: TypedExprKind::Int(7),
+            ty: Type::U64,
+            span: Span::new(0, 0),
+        });
+        // Over the upper half of the process ID after each.
+        assert_eq!(stores(&script), 2);
     }
 
     #[test]

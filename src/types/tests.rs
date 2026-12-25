@@ -3985,3 +3985,64 @@ fn checks_bounded_prefixes() {
         ));
     }
 }
+
+// The reads of `expr`, outer before inner: the byte offset of each.
+fn load_offsets(expr: &TypedExpr, out: &mut Vec<u32>) {
+    match &expr.kind {
+        TypedExprKind::Load { ptr, offset, .. } => {
+            out.push(*offset);
+            load_offsets(ptr, out);
+        }
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            load_offsets(lhs, out);
+            load_offsets(rhs, out);
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn identifies_process_images_from_btf() {
+    // As the kernel has them: start_code is in an anonymous struct.
+    let mut b = crate::btf::builder::Builder::new();
+    let u64_ = b.int("long long unsigned int", 8, false);
+    let ulong = b.int("long unsigned int", 8, false);
+    // Two pointers and the anonymous struct come before mm_struct, then
+    // task_struct.
+    let mm = b.next_id() + 3;
+    let mm_ptr = b.ptr(mm);
+    let task_ptr = b.next_id() + 3;
+    let task_ptr = b.ptr(task_ptr);
+    let fields = b.composite(
+        "",
+        16,
+        false,
+        &[("mmap_base", ulong, 0, 0), ("start_code", ulong, 64, 0)],
+    );
+    assert_eq!(
+        b.composite("mm_struct", 24, false, &[("", fields, 64, 0)]),
+        mm
+    );
+    b.composite(
+        "task_struct",
+        64,
+        false,
+        &[
+            ("mm", mm_ptr, 64, 0),
+            ("group_leader", task_ptr, 192, 0),
+            ("start_boottime", u64_, 320, 0),
+        ],
+    );
+    let target = FakeTarget {
+        btf: Box::leak(Box::new(crate::btf::Btf::parse(&b.build()).unwrap())),
+        ..FakeTarget::new()
+    };
+    let image = super::places::image_identity(&target).expect("an identity");
+    let mut offsets = Vec::new();
+    load_offsets(&image, &mut offsets);
+    // start_boottime of the group leader, then start_code of mm, twice.
+    assert_eq!(offsets, [40, 24, 16, 8, 16, 8]);
+
+    // Without the fields, stacks are named by process ID alone.
+    assert!(super::places::image_identity(&FakeTarget::new()).is_none());
+}

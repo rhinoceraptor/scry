@@ -239,6 +239,51 @@ except OSError:
             expect that ($frames | any { |f| $f =~ 'malloc' }) $"a frame names malloc: ($frames | first 10)"
         }}
 
+        {name: "user stacks from before an exec", run: { |ctx|
+            # The shell opens /dev/null for 1.5s, long enough for its memory
+            # map to be read, then becomes sleep, which outlives the run. Its
+            # stacks must be named from the shell's map, not sleep's.
+            let workload = 'for i in 1 2 3 4 5 6; do echo > /dev/null; sleep 0.25; done; exec sleep 10'
+            let run = trace $ctx 'tracepoint:syscalls:sys_enter_openat /comm == "sh"/ { @[ustack] = count(); }' -c $workload --flags [--duration "3s"]
+            ok $run
+            let frames = frames $run "@"
+            expect that ($frames | any { |f| $f =~ '\+0x[0-9a-f]+ \(/.*libc' }) $"a frame names a libc function: ($frames | first 10)"
+            expect that ($frames | all { |f| $f !~ '/sleep\)' }) $"no frame is named from sleep: ($frames | first 10)"
+        }}
+
+        {name: "user stacks of different programs at one path", run: { |ctx|
+            # bash and python3, each bind-mounted at the same path in a mount
+            # namespace of its own, as two containers might have them. Each
+            # one's frames must be named from its own file.
+            let dir = "/opt/scry-test-samepath"
+            let app = $"($dir)/bin/app"
+            vm will-undo $ctx.vm $"pkill -f ($dir); rm -rf ($dir)"
+            vm out $ctx.vm $"sudo mkdir -p ($dir)/bin && sudo touch ($app) && sudo cp /usr/bin/bash ($dir)/bash && sudo cp \"$\(readlink -f /usr/bin/python3\)\" ($dir)/python" | ignore
+            let start = { |program, code|
+                let inner = $"mount --bind ($dir)/($program) ($app) && exec ($app) -c (vm quote $code)"
+                vm out $ctx.vm $"sudo sh -c (vm quote $"unshare -m sh -c (vm quote $inner) >/dev/null 2>&1 & echo $!")" | str trim | into int
+            }
+            let bash = do $start "bash" 'end=$((SECONDS + 6)); while [ $SECONDS -lt $end ]; do x=$x.; [ ${#x} -gt 5000 ] && x=; done'
+            let python = do $start "python" "import time\nend = time.time() + 6\nwhile time.time() < end: l = [str(i) for i in range(2000)]"
+            let run = trace $ctx 'uprobe:libc:malloc /comm == "app"/ { @[pid, ustack] = count(); }' --flags [--duration "2s"]
+            vm undo $ctx.vm
+            ok $run
+            let stacks = entries $run "@"
+            let frames_of = { |pid| $stacks | where { |e| $e.key.0 == $pid } | each { |e| $e.key.1.frames } | flatten }
+            # Without frame pointers, as in Ubuntu before 24.04, the walk
+            # doesn't get past malloc into the programs' own code.
+            let walked = [$bash $python] | all { |pid| do $frames_of $pid | any { |f| $f =~ 'bin/app\)$' } }
+            if not $walked {
+                expect skip "bash and python3 here aren't built with frame pointers"
+            }
+            let in_app = { |frames| $frames | where { |f| $f =~ '\+0x[0-9a-f]+ \(/opt/scry-test-samepath/bin/app\)' } }
+            let bash_named = do $in_app (do $frames_of $bash)
+            let python_named = do $in_app (do $frames_of $python)
+            expect that ($bash_named | is-not-empty) $"bash frames are named: (do $frames_of $bash | first 10)"
+            expect that ($bash_named | all { |f| $f !~ '^_?Py' }) $"bash frames aren't named from python: ($bash_named | first 10)"
+            expect that ($python_named | any { |f| $f =~ '^_?Py' }) $"python frames are named from python: ($python_named | first 10)"
+        }}
+
         {name: "pairs, with kept values", run: { |ctx|
             let script = 'pair r[tid] = kprobe:vfs_read with { n = args.count } -> kretprobe:vfs_read
             r:end /r.n == 777/ { @n[r.n] = count(); @ns = hist(r.ns); @slow = max(r.ns); }'

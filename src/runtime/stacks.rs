@@ -2,12 +2,22 @@
 //!
 //! This runs on the traced host when a map is read: kernel addresses are
 //! named from `/proc/kallsyms`, and user addresses from the process's
-//! memory map and the ELF symbols of the files mapped there. A user stack
-//! whose process has exited by then can't be named, and shows addresses.
+//! memory map and the ELF symbols of the files mapped there.
+//!
+//! A user stack carries the process ID and an identity of the program the
+//! process was running (see [`Image`]), so a PID reused by another process,
+//! or a process that has since run another program, isn't named from the
+//! wrong memory map. Files are known by device and inode rather than path,
+//! since two processes can see different files at one path. When the right
+//! map or file can't be found, frames show addresses rather than names that
+//! might be wrong.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::{File, Metadata};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::rc::Rc;
 
 use aya::maps::{HashMap as BpfHashMap, MapData};
 
@@ -20,8 +30,12 @@ use crate::symbols::SymbolTable;
 /// bound memory.
 const MAX_CACHED: usize = 256;
 
-/// The most processes whose memory maps are read while the run goes on.
+/// The most process images whose memory maps are read while the run goes
+/// on.
 const MAX_REMEMBERED: usize = 1024;
+
+/// The most of `/proc/PID/stat` read. Real ones are a few hundred bytes.
+const MAX_STAT_SIZE: u64 = 4096;
 
 /// Names stack frames, keeping what it reads for the next stack.
 pub struct Stacks {
@@ -31,13 +45,49 @@ pub struct Stacks {
     users: UserSymbols,
 }
 
+/// The process a user stack or address came from, as the probe saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Image {
+    pub pid: u32,
+    /// [`identity`] of the process's start time and the address its code
+    /// was loaded at, which changes when it runs another program. 0 means
+    /// unknown, when the kernel's types lack what the probe reads.
+    pub identity: u32,
+}
+
+impl Image {
+    /// From the word the probe writes after a stack's hash or an address:
+    /// the PID in the low half and the identity in the high half.
+    pub fn from_word(word: u64) -> Image {
+        Image {
+            pid: word as u32,
+            identity: (word >> 32) as u32,
+        }
+    }
+
+    // Whether a process seen now, with identity `now`, is this one.
+    fn is(&self, now: u32) -> bool {
+        self.identity == 0 || self.identity == now
+    }
+}
+
+/// What the probe computes to tell process images apart, from the start
+/// time in clock ticks and the start of the code, as `/proc/PID/stat` gives
+/// them (fields 22 and 26). A PID reused by another process differs in the
+/// first, and a process that ran another program almost always in the
+/// second, since programs load at random addresses.
+pub fn identity(start_ticks: u64, start_code: u64) -> u32 {
+    (start_ticks ^ start_code ^ (start_code >> 32)) as u32
+}
+
 /// Shared symbolization logic for a single address and a user stack.
 #[derive(Debug, Default)]
 pub(super) struct UserSymbols {
-    processes: RefCell<HashMap<u32, Option<Vec<Mapping>>>>,
+    // Memory maps read while naming, or `None` for images that are gone.
+    recent: RefCell<HashMap<Image, Option<Rc<Vec<Mapping>>>>>,
     // Memory maps read while processes were running, which outlive them.
-    remembered: RefCell<HashMap<u32, Vec<Mapping>>>,
-    files: RefCell<HashMap<PathBuf, Option<SymbolTable>>>,
+    remembered: RefCell<HashMap<Image, Rc<Vec<Mapping>>>>,
+    files: RefCell<HashMap<FileId, Option<SymbolTable>>>,
 }
 
 impl Stacks {
@@ -50,9 +100,9 @@ impl Stacks {
     }
 
     /// The stack a map key holds: the hash of its frames, which has its
-    /// top bit set, or else the error that kept it from being read. `pid`
+    /// top bit set, or else the error that kept it from being read. `image`
     /// is the process of a user stack.
-    pub fn name(&self, key: u64, pid: Option<u32>) -> Value {
+    pub fn name(&self, key: u64, image: Option<Image>) -> Value {
         if key >> 63 == 0 {
             return lost(lost_reason(key));
         }
@@ -64,8 +114,8 @@ impl Stacks {
             Err(err) => return lost(format!("couldn't read it from the stack map: {err}")),
         };
         let ips: Vec<u64> = frames.iter().copied().take_while(|&ip| ip != 0).collect();
-        let frames = if let Some(pid) = pid {
-            ips.iter().map(|&ip| self.users.frame(pid, ip)).collect()
+        let frames = if let Some(image) = image {
+            ips.iter().map(|&ip| self.users.frame(image, ip)).collect()
         } else {
             let mut kernel = self.kernel.borrow_mut();
             let symbols = kernel.get_or_insert_with(KernelSymbols::read);
@@ -74,66 +124,134 @@ impl Stacks {
         Value::Stack { frames, lost: None }
     }
 
-    /// Reads the memory map of process `pid` now, if it hasn't been, so
-    /// its stacks can be named after it exits.
-    pub fn remember(&self, pid: u32) {
-        let mut remembered = self.users.remembered.borrow_mut();
-        if remembered.len() < MAX_REMEMBERED
-            && !remembered.contains_key(&pid)
-            && let Some(mappings) = read_mappings(pid)
-        {
-            remembered.insert(pid, mappings);
-        }
+    /// Reads the memory map of `image` now, if it is still running and
+    /// hasn't been read, and the symbols of the files mapped there, so its
+    /// stacks can be named after it exits.
+    pub fn remember(&self, image: Image) {
+        self.users.remember(image);
     }
 }
 
 impl UserSymbols {
-    pub(super) fn frame(&self, pid: u32, ip: u64) -> String {
-        let mut processes = self.processes.borrow_mut();
-        if processes.len() >= MAX_CACHED && !processes.contains_key(&pid) {
-            processes.clear();
+    fn remember(&self, image: Image) {
+        let mappings = {
+            let mut remembered = self.remembered.borrow_mut();
+            if remembered.len() >= MAX_REMEMBERED || remembered.contains_key(&image) {
+                return;
+            }
+            let Some(mappings) = read_image(image) else {
+                return;
+            };
+            let mappings = Rc::new(mappings);
+            remembered.insert(image, Rc::clone(&mappings));
+            mappings
+        };
+        // The process's own view of its files may be gone by the time the
+        // stack is named, as when a container exits.
+        for mapping in mappings.iter() {
+            if let Some(file) = mapping.file {
+                self.with_table(image.pid, mapping, file, |_| ());
+            }
         }
-        let mappings = processes.entry(pid).or_insert_with(|| {
-            read_mappings(pid).or_else(|| self.remembered.borrow_mut().remove(&pid))
-        });
-        let Some(mappings) = mappings else {
-            return format!("{ip:#x} (process {pid} has exited)");
+    }
+
+    // The memory map of `image`: read now if the process is still running
+    // that program, else as it was remembered.
+    fn mappings(&self, image: Image) -> Option<Rc<Vec<Mapping>>> {
+        let mut recent = self.recent.borrow_mut();
+        if let Some(found) = recent.get(&image) {
+            return found.clone();
+        }
+        if recent.len() >= MAX_CACHED {
+            recent.clear();
+        }
+        let found = read_image(image)
+            .map(Rc::new)
+            .or_else(|| self.remembered.borrow().get(&image).cloned());
+        recent.insert(image, found.clone());
+        found
+    }
+
+    pub(super) fn frame(&self, image: Image, ip: u64) -> String {
+        let Some(mappings) = self.mappings(image) else {
+            return format!(
+                "{ip:#x} (process {} has exited or run another program)",
+                image.pid
+            );
         };
         let Some(mapping) = mappings.iter().find(|m| (m.start..m.end).contains(&ip)) else {
             return format!("{ip:#x}");
         };
-        if !mapping.path.starts_with('/') {
-            // [vdso] and the like.
+        let Some(file) = mapping.file else {
+            // [vdso], anonymous code and the like.
             return format!("{ip:#x} ({})", mapping.path);
-        }
+        };
         let offset = ip - mapping.start + mapping.offset;
-        let mut files = self.files.borrow_mut();
-        if files.len() >= MAX_CACHED && !files.contains_key(Path::new(&mapping.path)) {
-            files.clear();
-        }
-        let table = files
-            .entry(PathBuf::from(&mapping.path))
-            .or_insert_with(|| {
-                // The process's own view of its files, for containers.
-                let inside = format!("/proc/{pid}/root{}", mapping.path);
-                SymbolTable::read(Path::new(&inside))
-                    .or_else(|_| SymbolTable::read(Path::new(&mapping.path)))
-                    .ok()
-            });
-        let named = table.as_ref().and_then(|t| {
-            let address = t.address_of_offset(offset)?;
-            let function = t.function_at(address)?;
+        let named = self.with_table(image.pid, mapping, file, |table| {
+            let address = table.address_of_offset(offset)?;
+            let function = table.function_at(address)?;
             Some(format!(
                 "{}+{:#x}",
                 crate::symbols::demangle(&function.name),
                 address - function.address
             ))
         });
-        match named {
+        match named.flatten() {
             Some(name) => format!("{name} ({})", mapping.path),
             None => format!("{ip:#x} ({})", mapping.path),
         }
     }
+
+    // Calls `f` with the symbols of the file `mapping` maps, reading them
+    // the first time. `None` if they can't be read.
+    fn with_table<T>(
+        &self,
+        pid: u32,
+        mapping: &Mapping,
+        file: FileId,
+        f: impl FnOnce(&SymbolTable) -> T,
+    ) -> Option<T> {
+        let mut files = self.files.borrow_mut();
+        if files.len() >= MAX_CACHED && !files.contains_key(&file) {
+            files.clear();
+        }
+        files
+            .entry(file)
+            .or_insert_with(|| read_symbols(pid, mapping, file))
+            .as_ref()
+            .map(f)
+    }
+}
+
+// The symbols of the file `mapping` maps into process `pid`. The mapping's
+// own entry in `map_files` is that file, even in a container or after it
+// was deleted, but only while the process runs. Otherwise the path is
+// tried, in the process's view of the filesystem and then ours, and used
+// only if it leads to the same device and inode.
+fn read_symbols(pid: u32, mapping: &Mapping, file: FileId) -> Option<SymbolTable> {
+    let mapped = format!(
+        "/proc/{pid}/map_files/{:x}-{:x}",
+        mapping.start, mapping.end
+    );
+    if let Ok(open) = File::open(&mapped) {
+        // Not checked against the device and inode: on overlayfs the map
+        // can show the upper file while this opens the one beneath.
+        return SymbolTable::read_open(open, Path::new(&mapping.path)).ok();
+    }
+    if mapping.path.ends_with(" (deleted)") {
+        return None;
+    }
+    [
+        format!("/proc/{pid}/root{}", mapping.path),
+        mapping.path.clone(),
+    ]
+    .iter()
+    .find_map(|path| {
+        let open = File::open(path).ok()?;
+        let metadata = open.metadata().ok()?;
+        (FileId::of(&metadata) == file).then_some(())?;
+        SymbolTable::read_open(open, Path::new(path)).ok()
+    })
 }
 
 fn lost(reason: String) -> Value {
@@ -196,19 +314,65 @@ impl KernelSymbols {
     }
 }
 
-/// An executable mapping of a file into a process.
+/// An executable mapping into a process.
 #[derive(Debug)]
 struct Mapping {
     start: u64,
     end: u64,
     offset: u64,
+    /// The file mapped, or `None` for `[vdso]` and anonymous memory.
+    file: Option<FileId>,
     path: String,
 }
 
-// The executable mappings of process `pid`, or `None` if it has gone.
-fn read_mappings(pid: u32) -> Option<Vec<Mapping>> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
-    Some(parse_mappings(&text))
+/// A file, by device and inode, as `/proc/PID/maps` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileId {
+    major: u32,
+    minor: u32,
+    inode: u64,
+}
+
+impl FileId {
+    fn of(metadata: &Metadata) -> FileId {
+        // glibc's encoding of `dev_t`, as `major()` and `minor()` read it.
+        let dev = metadata.dev();
+        FileId {
+            major: (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff)) as u32,
+            minor: (((dev >> 12) & 0xffff_ff00) | (dev & 0xff)) as u32,
+            inode: metadata.ino(),
+        }
+    }
+}
+
+// The executable mappings of `image`, if its process is still running that
+// program. The identity is read before and after the map, so a program
+// started in between isn't taken for it.
+fn read_image(image: Image) -> Option<Vec<Mapping>> {
+    let before = read_identity(image.pid)?;
+    let text = std::fs::read_to_string(format!("/proc/{}/maps", image.pid)).ok()?;
+    let after = read_identity(image.pid)?;
+    (before == after && image.is(after)).then(|| parse_mappings(&text))
+}
+
+// The identity of the program process `pid` is running, from its stat.
+fn read_identity(pid: u32) -> Option<u32> {
+    use std::io::Read;
+    let mut text = String::new();
+    File::open(format!("/proc/{pid}/stat"))
+        .ok()?
+        .take(MAX_STAT_SIZE)
+        .read_to_string(&mut text)
+        .ok()?;
+    parse_identity(&text)
+}
+
+fn parse_identity(stat: &str) -> Option<u32> {
+    // The command name, in parentheses, can hold spaces and parentheses, so
+    // the fields are counted from the last `)`. The state is field 3.
+    let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
+    Some(identity(field(22)?, field(26)?))
 }
 
 fn parse_mappings(text: &str) -> Vec<Mapping> {
@@ -218,14 +382,22 @@ fn parse_mappings(text: &str) -> Vec<Mapping> {
             let (start, end) = parts.next()?.split_once('-')?;
             let perms = parts.next()?;
             let offset = parts.next()?;
-            let path = parts.nth(2).unwrap_or("").trim_start();
+            let (major, minor) = parts.next()?.split_once(':')?;
+            let inode: u64 = parts.next()?.parse().ok()?;
+            let path = parts.next().unwrap_or("").trim_start();
             if !perms.contains('x') {
                 return None;
             }
+            let file = (inode != 0 && path.starts_with('/')).then_some(FileId {
+                major: u32::from_str_radix(major, 16).ok()?,
+                minor: u32::from_str_radix(minor, 16).ok()?,
+                inode,
+            });
             Some(Mapping {
                 start: u64::from_str_radix(start, 16).ok()?,
                 end: u64::from_str_radix(end, 16).ok()?,
                 offset: u64::from_str_radix(offset, 16).ok()?,
+                file,
                 path: path.to_string(),
             })
         })
@@ -259,14 +431,97 @@ mod tests {
     fn reads_executable_mappings() {
         let mappings = parse_mappings(
             "55d0c0a00000-55d0c0a20000 r--p 00000000 08:01 1234    /usr/bin/bash\n\
-             55d0c0a20000-55d0c0b00000 r-xp 00020000 08:01 1234    /usr/bin/bash\n\
+             55d0c0a20000-55d0c0b00000 r-xp 00020000 fd:1a 1234    /usr/bin/bash\n\
+             7f0000000000-7f0000001000 r-xp 00000000 00:00 0 \n\
              7ffd1c5f0000-7ffd1c5f2000 r-xp 00000000 00:00 0       [vdso]\n\
-             7ffd1c600000-7ffd1c601000 rw-p 00000000 00:00 0 \n",
+             7ffd1c600000-7ffd1c601000 rw-p 00000000 00:00 0 \n\
+             7f1000000000-7f1000010000 r-xp 00001000 08:01 99      /tmp/a b (deleted)\n",
         );
-        assert_eq!(mappings.len(), 2);
+        assert_eq!(mappings.len(), 4);
         assert_eq!(mappings[0].offset, 0x20000);
         assert_eq!(mappings[0].path, "/usr/bin/bash");
-        assert_eq!(mappings[1].path, "[vdso]");
+        assert_eq!(
+            mappings[0].file,
+            Some(FileId {
+                major: 0xfd,
+                minor: 0x1a,
+                inode: 1234
+            })
+        );
+        assert_eq!(mappings[1].file, None);
+        assert_eq!(mappings[2].path, "[vdso]");
+        assert_eq!(mappings[2].file, None);
+        assert_eq!(mappings[3].path, "/tmp/a b (deleted)");
+        assert_eq!(mappings[3].file.map(|f| f.inode), Some(99));
+    }
+
+    #[test]
+    fn identifies_process_images() {
+        // Fields 22 (start time) and 26 (start code) of a real stat line,
+        // with a command name holding a space and a parenthesis.
+        let stat = "4242 (a b) c) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 \
+                    123456 1000000 200 18446744073709551615 94558866530304 94558866600000 \
+                    140735000000000 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0";
+        let start_code = 94558866530304;
+        assert_eq!(parse_identity(stat), Some(identity(123456, start_code)));
+        assert_eq!(parse_identity("4242 (a) S 1"), None);
+        // A PID reused later, or the same process after an exec that loaded
+        // the program elsewhere, isn't the same image.
+        assert_ne!(identity(123456, start_code), identity(123457, start_code));
+        assert_ne!(
+            identity(123456, start_code),
+            identity(123456, start_code + 0x1000)
+        );
+
+        let image = Image::from_word(0xdead_beef_0000_1234);
+        assert_eq!(image.pid, 0x1234);
+        assert_eq!(image.identity, 0xdead_beef);
+        assert!(image.is(0xdead_beef));
+        assert!(!image.is(0xdead_bef0));
+        assert!(
+            Image::from_word(0x1234).is(7),
+            "an unknown identity matches"
+        );
+    }
+
+    #[test]
+    fn knows_files_by_device_and_inode() {
+        // Our own executable, as the kernel's map shows it.
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        let mapping = parse_mappings(&maps)
+            .into_iter()
+            .find(|m| Path::new(&m.path) == exe)
+            .expect("our executable is mapped");
+        let metadata = std::fs::metadata(&exe).unwrap();
+        assert_eq!(mapping.file, Some(FileId::of(&metadata)));
+    }
+
+    #[test]
+    fn refuses_a_different_file_at_the_same_path() {
+        // A process in another mount namespace saw a different file at this
+        // path. Without its map_files entry, our file must not be used.
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        let ours = FileId::of(&std::fs::metadata(&exe).unwrap());
+        let theirs = FileId {
+            inode: ours.inode + 1,
+            ..ours
+        };
+        let mapping = |file| Mapping {
+            start: 0,
+            end: 0x1000,
+            offset: 0,
+            file: Some(file),
+            path: exe.to_str().unwrap().to_string(),
+        };
+        // PID 0 has no /proc entry, so only the path can be tried.
+        assert!(read_symbols(0, &mapping(ours), ours).is_some());
+        assert!(read_symbols(0, &mapping(theirs), theirs).is_none());
+        let deleted = Mapping {
+            path: format!("{} (deleted)", exe.display()),
+            ..mapping(ours)
+        };
+        assert!(read_symbols(0, &deleted, ours).is_none());
     }
 
     #[test]

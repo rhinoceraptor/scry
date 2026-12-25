@@ -44,6 +44,10 @@ pub struct TypedScript {
     /// Every pair. [`TypedStmt::PairStart`] and [`TypedStmt::PairEnd`]
     /// index into this.
     pub pairs: Vec<PairInfo>,
+    /// Identifies the program the current process runs, kept with user
+    /// stacks and addresses so they are named from the right memory map.
+    /// `None` if the kernel's types don't allow it.
+    pub image: Option<TypedExpr>,
 }
 
 /// A pair: its name, the types of its key, and the values it keeps at the
@@ -1539,6 +1543,7 @@ fn check_pass(
     let deferred = checker.deferred;
     let checked = Checked {
         script: TypedScript {
+            image: places::image_identity(target),
             blocks,
             maps: checker.maps,
             formats: checker.formats,
