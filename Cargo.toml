@@ -32,5 +32,8 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
+assert_cmd = "2.2.2"
 aya-obj = "0.6"
 object = { version = "0.40", default-features = false, features = ["std", "elf", "read_core"] }
+predicates = "3.1.4"
+regex = "1.13.2"

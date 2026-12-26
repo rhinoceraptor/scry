@@ -22,12 +22,12 @@
           # `just coverage`. The toolchain's llvm-tools-preview provides the
           # matching llvm-cov and llvm-profdata.
           cargo-llvm-cov
-          # The test VMs (`just vm-*`) and remote mode over SSH.
+          # The test VMs (`just vm-*`, `just itest`) and remote mode over SSH.
           lima
           qemu
           openssh
-          # The VM integration tests in tests/integration are nushell.
-          nushell
+          # script and setsid, for the remote integration tests.
+          util-linux
           # For the grammar in editors/tree-sitter-scry.
           tree-sitter
           nodejs

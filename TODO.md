@@ -4,27 +4,17 @@ Choose by production impact. The list is unordered. Keep the [hard constraints](
 in mind when evaluating new features. Destructive actions, shell execution from
 scripts and arbitrary file reads are out of scope.
 
-## Tool examples
-
-- [x] Match versioned library names exactly in `gethostlatency`, `threadsnoop`, `ssllatency` and `sslsnoop`.
-- [x] Parse [all tools](examples/tools/) in Rust and tree-sitter, and check fields and attachments in [Lima](docs/development.md#testing) where prerequisites are present.
-- [x] Carry stack keys across pairs so `biostacks` can group completion latency by the issuing stack.
-- [x] Support safe periodic reads of named kernel globals such as `avenrun` for `loads`.
-- [x] Read typed user structures for the requested sleep time in `naptime`.
-- [x] Resolve syscall IDs by target ABI in `syscount`.
-- [x] Symbolize individual user addresses for the thread entry point in `threadsnoop`.
-- [x] Support runtime lengths with a fixed upper bound in `buf()` for `undump`.
+## Overhauling test/builds
+- [x] Use rust-nix-template: https://github.com/srid/rust-nix-template
+- [x] Replace nushell integration test suite with pure Rust `assert_cmd`
+- [ ] Build instrumented static test binary for integration test coverage collection
+- [ ] Add proptest property based tests
 
 ## Probes and stacks
-
-- [x] Names for user stacks of processes that exit within a second: `BPF_F_USER_BUILD_ID` and lookup by build ID, behind `--build-ids`.
-- [x] Wildcards in the kind for `scry probes`, such as `k*probe:zpl_open*`. A first part that matches no kind is still a tracepoint category.
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.
-- [x] Prevent stale user stack names after exec, PID reuse or a change of mount namespace. [Stacks](src/runtime/stacks.rs) caches mappings by PID and symbol tables by path. Cover two processes with different binaries at the same path.
 
 ## Remote and hosts
 
-- [x] Hosts where sudo wants a password: ask on the terminal and answer sudo's prompt, before anything else is sent.
 - [ ] Handle large map snapshots and verbose probe listings without exceeding the [4 MiB frame limit](src/protocol/wire.rs). The [agent](src/remote/agent.rs) writes a whole reply per frame. Bound queued bytes as well as reply count and cover slow readers.
 - [ ] Several hosts at once.
 - [ ] Sending to a different architecture (would need both builds, perhaps embedded or fetched).

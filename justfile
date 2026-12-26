@@ -110,9 +110,18 @@ vm-test vm=default_vm *filters="":
     limactl copy result-tests$suffix/bin/scry-tests scry-{{vm}}:/tmp/scry-tests
     limactl shell --workdir /tmp scry-{{vm}} sudo /tmp/scry-tests --ignored --test-threads=1 {{filters}}
 
-# Integration tests against the VM (tests/integration): the language and
-# probes run on the VM, and remote mode from here over SSH. For example
-# `just itest ubuntu-26 pair`, or `just itest ubuntu-26 --list`
-[positional-arguments]
+# Integration tests against the VM (tests/integration): the language,
+# probes and commands run on the VM, and remote mode from here over SSH.
+# The arguments go to the test harness, for example `just itest ubuntu-26
+# pair`, `just itest ubuntu-26 remote::` or `just itest ubuntu-26 --list`.
+# For an arm64 VM, the copy for the VM is cross-built with nix.
 itest vm=default_vm *args="":
-    nu tests/integration/run.nu "$@"
+    #!/bin/sh
+    set -e
+    suffix=$(just _suffix {{vm}})
+    if [ -n "$suffix" ]; then
+        nix build .#static$suffix -o result$suffix
+        export SCRY_VM_BIN="$PWD/result$suffix/bin/scry"
+    fi
+    SCRY_VM={{vm}} cargo test --release --target "$(uname -m)-unknown-linux-musl" \
+        --test integration -- --ignored --test-threads=1 {{args}}

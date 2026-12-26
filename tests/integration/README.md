@@ -5,26 +5,37 @@ VM, never on this machine. Each test also checks that scry left nothing
 behind on the VM: no process, no loaded program, no temp copy, nothing
 pinned.
 
+They are an ordinary Cargo test target, `integration`, whose tests are all
+`#[ignore]`d, so `cargo test` passes them over. `just itest` runs them:
+
 ```sh
-just itest ubuntu-26                 # everything, stopping at the first failure
-just itest ubuntu-26 -k              # everything, whatever fails
-just itest ubuntu-26 pair stacks     # tests whose names contain "pair" or "stacks"
-just itest ubuntu-26 --suite remote  # one suite
-just itest ubuntu-26 --list          # list the tests
+just itest ubuntu-26                    # everything
+just itest ubuntu-26 pair stacks        # tests whose names contain "pair" or "stacks"
+just itest ubuntu-26 remote::           # one suite
+just itest ubuntu-26 --list             # list the tests
+just itest ubuntu-26 time_limit --exact # one test (give its full path)
 ```
 
-`just itest` runs `nu tests/integration/run.nu`; `--no-build` skips the
-nix build of the static binaries.
+The arguments after the VM go to the test harness. `just itest` builds
+scry for musl, since the copy on the VM and the one sent over SSH must be
+static, and runs:
 
-The VM must exist and be running (`just vm-create NAME`, `just vm-start
-NAME`): `ubuntu-22` (kernel 5.15), `ubuntu-24` (6.8), `ubuntu-26` (7.0) or
-`ubuntu-26-arm64`. Run one VM at a time, stopping the others
-(`just vm-stop NAME`). For a VM of another architecture, such as `ubuntu-26-arm64`, the
-runner cross-builds the binary it copies in. The remote suite runs this
-machine's binary over SSH, and scry sends itself to the host, so most of
-it is skipped there; instead it checks that scry refuses a host of
-another architecture. The arm64 VM is emulated and slow: write and debug
-tests against an x86_64 VM first.
+```sh
+SCRY_VM=ubuntu-26 cargo test --release --target x86_64-unknown-linux-musl \
+    --test integration -- --ignored --test-threads=1
+```
+
+`SCRY_VM` names the VM (default `ubuntu-26`). The VM must exist and be
+running (`just vm-create NAME`, `just vm-start NAME`): `ubuntu-22` (kernel
+5.15), `ubuntu-24` (6.8), `ubuntu-26` (7.0) or `ubuntu-26-arm64`. Run one
+VM at a time, stopping the others (`just vm-stop NAME`).
+
+For a VM of another architecture, such as `ubuntu-26-arm64`, `just itest`
+cross-builds the copy for the VM with nix and passes it in `SCRY_VM_BIN`.
+The remote suite runs this machine's binary over SSH, and scry sends
+itself to the host, so most of it is skipped there; instead it checks that
+scry refuses a host of another architecture. The arm64 VM is emulated and
+slow: write and debug tests against an x86_64 VM first.
 
 ## Suites
 
@@ -35,36 +46,52 @@ tests against an x86_64 VM first.
 | `commands` | `check`, `--approved`, `probes`, `doctor`, errors, limits, how runs stop, `-c`, `-p`, self-exclusion, escaping | on the VM |
 | `remote` | delivery and its fallbacks, root, the run log, Ctrl-C, `kill -9`, lost and quiet links | from here over SSH |
 
+The shared code is in `support/`: the VM (`lima.rs`), a parsed `--json`
+run (`trace.rs`) and local background processes (`job.rs`).
+`blocking-ssh.sh` is an `--ssh-command` the remote suite uses to run the
+bootstrap under a seccomp filter.
+
 ## Writing a test
 
-A suite is a module in `suites/` whose `tests` command gives a list of
-`{name, run}` records, where `run` is a closure taking the context (see
-`lib/scry.nu`). A test fails by raising an error, which is what the
-assertions in `lib/expect.nu` do, and is skipped by `expect skip REASON`.
+Each test is a `#[test]` with `#[ignore = "needs a test VM"]` that starts
+with `setup()`. That waits for any other test to finish, since they share
+the VM, and gives the context: the VM (`ctx.vm`), scry on the VM
+(`ctx.on([...])`, an `assert_cmd::Command`), scry on this machine over
+SSH (`ctx.remote("run")`), and `ctx.trace(script)` for a run with
+`--json`. When the fixture is dropped, it undoes the test's changes to the
+VM and fails the test if scry left anything there.
 
 Most tests trace a workload started with `-c`, so only it is traced and
 counts are exact:
 
-```nu
-{name: "sums reads", run: { |ctx|
-    let run = trace $ctx 'tracepoint:syscalls:sys_enter_read /args.count == 777/ { @s = sum(args.count); }' -c "dd if=/dev/zero of=/dev/null bs=777 count=2"
-    expect ok $run
-    expect equal (entries $run "@s") [{key: [], sum: 1554}]
-}}
+```rust
+#[test]
+#[ignore = "needs a test VM"]
+fn sums_reads() {
+    let ctx = setup();
+    let run = ctx
+        .trace("tracepoint:syscalls:sys_enter_read /args.count == 777/ { @s = sum(args.count); }")
+        .command("dd if=/dev/zero of=/dev/null bs=777 count=2")
+        .run();
+    run.assert_ok();
+    assert_eq!(run.entries("@s"), [json!({"key": [], "sum": 1554})]);
+}
 ```
 
-`trace` gives the run's JSON messages sorted out: `printed`, `maps` (by
-name), `pairs`, `finished`, `errors` and `warnings`.
+`trace` gives a `Trace`: what was `printed`, each map's entries as last
+reported (`entries`, `value`, `keys`, `count`), `pair`, `started`,
+`finished`, `errors` and every message. `refused()` checks that the run
+failed with one error and gives it.
 
 A plain `-c` command (no quotes, `$`, `;` or other shell syntax) runs
 directly and is the traced process. One with shell syntax runs under
 `sh -c`, and dash forks the programs it starts, so they aren't traced:
 prefix the last one with `exec` if it is the one to trace.
 
-Quote numbers and durations given as arguments (`--duration "1s"`), or
-nushell passes them as typed values.
+A test that can't run on this VM, such as one needing a newer kernel,
+calls `skip!("reason")`, which says so on stderr and returns.
 
 A test that changes the VM records how to undo the change first, with
-`vm will-undo $ctx.vm 'shell code run as root'`. The log of undo steps is
+`ctx.vm.will_undo("shell code run as root")`. The log of undo steps is
 kept on the VM and replayed after each test and at the start of each run,
 so an interrupted run is put right by the next.

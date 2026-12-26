@@ -18,13 +18,16 @@
     let
       craneLib = config.rust-project.crane-lib;
 
-      # Cargo's sources plus the files the tests read with include_str!.
+      # Cargo's sources plus the files the tests read with include_str!. The
+      # integration tests are included so the checks compile them; they need
+      # a VM, so they are #[ignore]d.
       src = lib.fileset.toSource {
         root = ../..;
         fileset = lib.fileset.unions [
           ../../Cargo.toml
           ../../Cargo.lock
           ../../src
+          ../../tests
           ../../examples
           ../../editors/vim/syntax
           ../../editors/tree-sitter-scry/queries

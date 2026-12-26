@@ -7,7 +7,7 @@ package managers. Build as a normal user. Never run `sudo cargo`.
 
 The dev shell comes from `flake.nix`. `.envrc` loads it through direnv: run `direnv allow` once, or use `nix develop`.
 
-The flake follows [rust-nix-template](https://github.com/srid/rust-nix-template): `flake-parts`, with one module per part in `nix/modules` (`rust.nix` for the packages, `devshell.nix`, `pre-commit.nix`, `tree-sitter.nix`). [rust-flake](https://github.com/juspay/rust-flake) builds the crate with crane. The toolchain comes from rust-overlay and is pinned in `rust-toolchain.toml`, which also lists the two musl targets and `llvm-tools-preview`. Change the Rust version there, and run `nix flake update rust-overlay` if rust-overlay doesn't have that version yet. The dev shell holds everything the checks, VM tests and integration tests need (Lima, QEMU, OpenSSH, nushell, tree-sitter), so CI can run them with `nix develop -c`. Entering the shell installs a git pre-commit hook that runs rustfmt and nixfmt.
+The flake follows [rust-nix-template](https://github.com/srid/rust-nix-template): `flake-parts`, with one module per part in `nix/modules` (`rust.nix` for the packages, `devshell.nix`, `pre-commit.nix`, `tree-sitter.nix`). [rust-flake](https://github.com/juspay/rust-flake) builds the crate with crane. The toolchain comes from rust-overlay and is pinned in `rust-toolchain.toml`, which also lists the two musl targets and `llvm-tools-preview`. Change the Rust version there, and run `nix flake update rust-overlay` if rust-overlay doesn't have that version yet. The dev shell holds everything the checks, VM tests and integration tests need (Lima, QEMU, OpenSSH, util-linux, tree-sitter), so CI can run them with `nix develop -c`. Entering the shell installs a git pre-commit hook that runs rustfmt and nixfmt.
 
 ```sh
 cargo build
@@ -55,7 +55,7 @@ when a separate connection is needed. Scry uses `%C`.
 - Unit tests: parser, type checker (with `FakeTarget` and fake BTF), instruction encoding, protocol, output.
 - Snapshot tests: script in, `llvm-objdump`-style disassembly out (`codegen/lower.rs`).
 - Root tests: `#[ignore]` tests in `runtime.rs` load programs into a real kernel. Run them with `just vm-test VM` on each VM.
-- Integration tests: `tests/integration` (nushell, `just itest VM`). The language, every probe kind and the commands run on the VM with `--json`, using workloads started by `-c`. Remote mode runs from the host over SSH (delivery fallbacks, root, disconnects, cleanup after `kill -9`). Every test checks nothing is left on the VM. See [the integration guide](../tests/integration/README.md). Write tests against an x86_64 VM first.
+- Integration tests: `tests/integration`, a Cargo test target of `#[ignore]`d tests using `assert_cmd` (`just itest VM`). The language, every probe kind and the commands run on the VM with `--json`, using workloads started by `-c`. Remote mode runs from the host over SSH (delivery fallbacks, root, disconnects, cleanup after `kill -9`). Every test checks nothing is left on the VM. See [the integration guide](../tests/integration/README.md). Write tests against an x86_64 VM first.
 - Coverage: `just coverage` runs the unprivileged tests under `cargo llvm-cov` and writes an HTML report to `target/llvm-cov/html`. It uses the toolchain's `llvm-tools-preview`, whose `llvm-cov` matches rustc's LLVM. The shell's `llvm` may be older and can't read newer profiles. The root tests and integration tests aren't included, so `runtime.rs` and the other kernel-facing modules show low coverage.
 
 A codegen change isn't finished until its output has passed the real verifier, on the x86_64 VM at least. If you can't run privileged tests, say so and provide the exact command to run. Never claim that untested codegen works.
@@ -67,7 +67,7 @@ Testing pitfalls:
 - On musl `pthread_t` is a pointer (not `Send`), and naming `libc::time_t` is deprecated. Only a musl build catches these (`nix build .#static-tests`, or `cargo build --target x86_64-unknown-linux-musl`), so run `just vm-test ubuntu-26` before committing runtime changes.
 - libtest with `--test-threads=1` runs tests on the main thread, so a test's `comm` is the binary name. Read `/proc/thread-self/comm`.
 - Root tests that wait a fixed time for a workload fail on the emulated arm64 VM, where loading is slow. Let the workload run until the run ends.
-- In integration tests, quote numbers and durations passed as arguments, and remember that `-c` with shell syntax traces only the shell.
+- In integration tests, remember that `-c` with shell syntax traces only the shell. They copy scry to the VM, so it must be a musl build: `just itest` passes `--target`, and the tests refuse a dynamically linked binary.
 
 ## Language and editor changes
 

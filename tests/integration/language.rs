@@ -1,0 +1,1067 @@
+//! The language, run on the VM. Workloads run with `-c`, so only they are
+//! traced and the counts are exact.
+
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::support::{dd, setup, skip};
+
+#[test]
+#[ignore = "needs a test VM"]
+fn counts_by_key() {
+    let ctx = setup();
+    let run = ctx
+        .trace("tracepoint:syscalls:sys_enter_openat { @[comm] = count(); }")
+        .command("cat /etc/hostname")
+        .run();
+    run.assert_ok();
+    assert_eq!(run.finished()["reason"], "command_exited");
+    let keys = run.string_keys("@");
+    assert!(keys.contains(&"cat"), "cat is among the keys: {keys:?}");
+    assert!(
+        keys.iter().all(|k| ["sh", "cat"].contains(k)),
+        "only the command is traced: {keys:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn predicates_and_printf() {
+    let ctx = setup();
+    let run = ctx
+        .trace(r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ { printf("read %d from fd %d\n", args.count, args.fd); }"#)
+        .command(dd(3))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["read 777 from fd 0\n"; 3]);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn aggregates() {
+    let ctx = setup();
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @c = count(); @s = sum(args.count); @mn = min(args.fd); @mx = max(args.count);
+        @a = avg(args.count); @st = stats(args.count); @k[comm] = sum(1);
+    }";
+    let run = ctx.trace(script).command(dd(4)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@c")["count"], 4, "count()");
+    assert_eq!(run.value("@s")["sum"], 3108, "sum()");
+    assert_eq!(run.value("@mn")["min"], 0, "min()");
+    assert_eq!(run.value("@mx")["max"], 777, "max()");
+    assert_eq!(
+        *run.value("@a"),
+        json!({"key": [], "avg": 777, "count": 4}),
+        "avg()"
+    );
+    assert_eq!(
+        *run.value("@st"),
+        json!({"key": [], "count": 4, "avg": 777, "total": 3108}),
+        "stats()"
+    );
+    assert_eq!(
+        run.entries("@k"),
+        [json!({"key": ["dd"], "sum": 4})],
+        "sum() by comm"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn histograms() {
+    let ctx = setup();
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @h = hist(args.count); @l = lhist(args.count, 0, 1000, 100); @neg = lhist(0 - 5, -10, 10, 5);
+    }";
+    let run = ctx.trace(script).command(dd(2)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.value("@h")["hist"],
+        json!([{"min": 512, "max": 1023, "count": 2}]),
+        "hist()"
+    );
+    assert_eq!(
+        run.value("@l")["lhist"],
+        json!([{"min": 700, "max": 799, "count": 2}]),
+        "lhist()"
+    );
+    assert_eq!(
+        run.value("@neg")["lhist"],
+        json!([{"min": -5, "max": -1, "count": 2}]),
+        "lhist() of a negative value"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn map_values_has_key_and_len() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @last = args.count; @n[comm] = @n[comm] + 1;
+        if (has_key(@n["dd"])) { @seen = 1; }
+        if (has_key(@n["nope"])) { @wrong = 1; }
+    }
+    END { printf("len %d\n", len(@n)); }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@last")["value"], 777, "@last");
+    assert_eq!(
+        run.entries("@n"),
+        [json!({"key": ["dd"], "value": 3})],
+        "@n"
+    );
+    assert_eq!(run.value("@seen")["value"], 1, "@seen");
+    assert!(run.map("@wrong").is_none(), "@wrong");
+    assert_eq!(run.printed, ["len 1\n"]);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn delete() {
+    let ctx = setup();
+    let script = "tracepoint:syscalls:sys_enter_openat { @open[tid] = nsecs; }
+    tracepoint:syscalls:sys_exit_openat /has_key(@open[tid])/ { @done = count(); delete(@open[tid]); }";
+    let run = ctx.trace(script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    assert!(run.count("@done") >= 1, "@done counts the opens");
+    assert!(
+        run.map("@open").unwrap_or_default().is_empty(),
+        "@open after deleting"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn delete_from_keyless_maps_and_histograms() {
+    let ctx = setup();
+    // dd reads, then writes, three times; each write deletes what the reads
+    // added, on every CPU.
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @n = count(); @h[1] = hist(args.count); @l = lhist(args.count, 0, 1000, 100); @v = 5; @kept = count();
+    }
+    tracepoint:syscalls:sys_enter_write /args.count == 777/ { delete(@n); delete(@h[1]); delete(@l); delete(@v); }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    for map in ["@n", "@h", "@l", "@v"] {
+        assert!(
+            run.map(map).unwrap_or_default().is_empty(),
+            "{map} after deleting"
+        );
+    }
+    assert_eq!(run.value("@kept")["count"], 3, "@kept");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn print_and_clear_from_probes() {
+    let ctx = setup();
+    // Each read prints @n; each write clears @k. Userspace does them as it
+    // reads the ring buffer, so a print may show a later count than when it
+    // was sent.
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ { @n = count(); @k[1] = count(); print(@n); }
+    tracepoint:syscalls:sys_enter_write /args.count == 777/ { clear(@k); }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    let prints: Vec<&Value> = run
+        .messages_of("map")
+        .filter(|m| m["name"] == "@n")
+        .collect();
+    // Three from the probe, then the results at the end.
+    assert_eq!(prints.len(), 4, "prints of @n: {prints:?}");
+    for print in prints {
+        let total: u64 = print["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["count"].as_u64())
+            .sum();
+        assert!(total >= 1, "every print shows a count: {print}");
+    }
+    assert_eq!(run.value("@n")["count"], 3, "@n at the end");
+    assert!(
+        run.map("@k").unwrap_or_default().is_empty(),
+        "@k after clearing"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn zero_and_trunc() {
+    let ctx = setup();
+    // dd's syscalls, counted three times over: @all is left alone, END keeps
+    // @top's 2 largest and zeroes @zero, and dd's exit has a probe zero @exit.
+    let script = "tracepoint:raw_syscalls:sys_enter { @all[args.id] = count(); @top[args.id] = count(); @zero[args.id] = count(); @exit[args.id] = count(); }
+    tracepoint:syscalls:sys_enter_exit_group { zero(@exit); }
+    END { trunc(@top, 2); zero(@zero); }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    let counts_of = |map: &str| {
+        let mut counts: Vec<u64> = run
+            .entries(map)
+            .iter()
+            .map(|e| e["count"].as_u64().unwrap())
+            .collect();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        counts
+    };
+    let keys_of = |map: &str| {
+        let mut keys: Vec<String> = run.keys(map).iter().map(Value::to_string).collect();
+        keys.sort_unstable();
+        keys
+    };
+    let all = counts_of("@all");
+    assert!(
+        all.len() > 2,
+        "dd makes more than 2 kinds of syscall: {all:?}"
+    );
+    assert_eq!(counts_of("@top"), all[..2], "the 2 largest");
+    for map in ["@zero", "@exit"] {
+        assert_eq!(keys_of(map), keys_of("@all"), "{map} keeps every key");
+        assert!(counts_of(map).iter().all(|&n| n == 0), "{map} is all zeros");
+    }
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn normalize() {
+    let ctx = setup();
+    // Three reads of 777 bytes: 2331 in all, so 23 hundreds. dd's exit has a
+    // probe normalize @avg, whose average is 777.
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ { @bytes = sum(args.count); @avg[1] = avg(args.count); @raw = sum(args.count); }
+    tracepoint:syscalls:sys_enter_exit_group { normalize(@avg, 10); }
+    END { normalize(@bytes, 100); }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.last_map("@bytes")["entries"][0]["sum"],
+        23,
+        "@bytes in hundreds"
+    );
+    assert_eq!(
+        run.last_map("@bytes")["divided_by"],
+        100,
+        "@bytes says what it was divided by"
+    );
+    assert_eq!(
+        run.last_map("@avg")["entries"][0]["avg"],
+        77,
+        "@avg in tens"
+    );
+    assert_eq!(
+        run.last_map("@raw")["entries"][0]["sum"],
+        2331,
+        "@raw, left alone"
+    );
+    assert!(
+        run.last_map("@raw")["divided_by"].is_null(),
+        "@raw has no divisor"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn printa() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ { @r[comm, args.fd] = count(); }
+    tracepoint:syscalls:sys_enter_exit_group { printa("from a probe: %@d %s %d\n", @r); }
+    END { printa("%-4s fd %d: %@d\n", @r); }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.printed.concat(),
+        "from a probe: 3 dd 0\ndd   fd 0: 3\n",
+        "each entry through the format"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn log_linear_histograms() {
+    let ctx = setup();
+    // dd's three reads of 777 bytes land in [700, 800), and -777 below the
+    // first power. @wide has 962 buckets, the most the verifier gets here.
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @ll = llhist(args.count, 10, 0, 3, 10);
+        @neg = llhist(0 - args.count, 10, 0, 3, 10);
+        @wide[comm] = llhist(args.count, 2, 6, 35, 64);
+    }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    let llhist = |map: &str| &run.last_map(map)["entries"][0]["llhist"];
+    assert_eq!(
+        *llhist("@ll"),
+        json!([{"min": 700, "max": 799, "count": 3}]),
+        "777 in [700, 800)"
+    );
+    assert_eq!(
+        *llhist("@neg"),
+        json!([{"min": null, "max": 0, "count": 3}]),
+        "-777 below 1"
+    );
+    assert_eq!(
+        *llhist("@wide"),
+        json!([{"min": 768, "max": 783, "count": 3}]),
+        "777 in [768, 784), buckets 16 wide from 512"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn reading_maps_in_end() {
+    let ctx = setup();
+    // Aggregates add up every CPU's part, a key can read a map, and each
+    // statement sees the map as it is then.
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @n[comm] = count(); @s[args.fd] = sum(args.count); @a = avg(args.count);
+        @v[1] = 0; @v[2] = args.fd + 5;
+    }
+    END {
+        $k = 2;
+        printf("%d %d %d %d %d %d %d\n", @n["dd"], @n["nope"], @s[@v[1]], @a, @v[$k], has_key(@v[2]), has_key(@v[3]));
+        clear(@n);
+        printf("%d\n", @n["dd"]);
+    }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.printed.concat(),
+        "3 0 2331 777 5 1 0\n0\n",
+        "values read in END"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn a_map_read_inside_a_reads_key() {
+    let ctx = setup();
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @fd[tid] = args.fd + 10;
+        @by[10] = args.count;
+        @got = @by[@fd[tid]];
+        @has = has_key(@by[@fd[tid] + @fd[tid] - 10]);
+    }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@got")["value"], 777, "@by[@fd[tid]]");
+    assert_eq!(
+        run.value("@has")["value"],
+        1,
+        "has_key() with reads in its key"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn strings_in_maps() {
+    let ctx = setup();
+    // comm and a user string kept in maps and thread variables, read back in
+    // probes, as keys and in END.
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ { @who[args.fd] = comm; self->who = comm; @last = comm; @gone[tid] = comm; }
+    tracepoint:syscalls:sys_exit_read /self->who == "dd"/ { @back[self->who] = count(); delete(self->who); }
+    tracepoint:syscalls:sys_enter_openat /comm == "dd"/ { self->path = str(args.filename); }
+    tracepoint:syscalls:sys_exit_openat /comm == "dd"/ { @opened[self->path] = count(); delete(self->path); }
+    END { printf("%s %s %d\n", @who[0], @last, has_key(@who[1])); clear(@gone); }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    // Empty once cleared, so not printed.
+    assert!(run.map("@gone").is_none(), "a map of strings, cleared");
+    assert_eq!(run.printed.concat(), "dd dd 0\n", "strings read in END");
+    assert_eq!(
+        *run.value("@back"),
+        json!({"key": ["dd"], "count": 3}),
+        "a string read back as a key"
+    );
+    assert_eq!(
+        *run.value("@who"),
+        json!({"key": [0], "value": "dd"}),
+        "a map of strings"
+    );
+    assert_eq!(
+        *run.value("@last"),
+        json!({"key": [], "value": "dd"}),
+        "a keyless map of strings"
+    );
+    let zero: Vec<&Value> = run
+        .entries("@opened")
+        .iter()
+        .filter(|e| e["key"] == json!(["/dev/zero"]))
+        .map(|e| &e["count"])
+        .collect();
+    assert_eq!(zero, [&json!(1)], "a user string kept in a thread variable");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn probe_groups_and_filters() {
+    let ctx = setup();
+    // Kernel functions and a syscall exit, rather than syscall entries, which
+    // some 7.0 kernels run on one CPU only.
+    let script = r#"probeset io = kprobe:vfs_read, kprobe:vfs_write
+    probeset io_returns = kretprobe:vfs_read, kretprobe:vfs_write
+    filter sized = args.count == 777
+    filter from_dd = comm == "dd"
+    io /sized && from_dd/ { @calls[func] = count(); }
+
+    probeset mixed = io, tracepoint:syscalls:sys_exit_read
+    mixed /from_dd/ { @kinds[probe] = count(); }
+
+    pair op[tid, func] = io /sized/ -> io_returns
+    filter whole = retval == 777
+    op:end /whole/ { @ops[func] = count(); }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    let by_func = [
+        json!({"key": ["vfs_read"], "count": 3}),
+        json!({"key": ["vfs_write"], "count": 3}),
+    ];
+    assert_eq!(
+        run.sorted_entries("@calls"),
+        by_func,
+        "a group with filters"
+    );
+    assert_eq!(
+        run.sorted_entries("@ops"),
+        by_func,
+        "a pair of groups, filtered at the start and in the handler"
+    );
+    let mut kinds = run.string_keys("@kinds");
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            "kprobe:vfs_read",
+            "kprobe:vfs_write",
+            "tracepoint:syscalls:sys_exit_read"
+        ],
+        "a group mixing kinds of probes"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn thread_variables() {
+    let ctx = setup();
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ { self->start = nsecs; }
+    tracepoint:syscalls:sys_exit_read /self->start != 0/ { @took = hist(nsecs - self->start); @n = count(); self->start = 0; }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@n")["count"], 3, "matched reads");
+    let total: u64 = run.value("@took")["hist"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bucket| bucket["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 3, "histogram total");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn if_else_and_ternary() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        if (args.fd == 0) { @a = count(); } else { @b = count(); }
+        @t[args.fd == 0 ? "stdin" : "other"] = count();
+    }"#;
+    let run = ctx.trace(script).command(dd(2)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@a")["count"], 2, "the if side");
+    assert!(run.map("@b").is_none(), "the else side");
+    assert_eq!(
+        run.entries("@t"),
+        [json!({"key": ["stdin"], "count": 2})],
+        "?:"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn scratch_variables() {
+    let ctx = setup();
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ { $x = args.count * 2; $x += 1; @v = max($x); }";
+    let run = ctx.trace(script).command(dd(1)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@v")["max"], 1555);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn integers_and_casts() {
+    let ctx = setup();
+    let script = r#"BEGIN { printf("%d %d %d %d %d\n", -7 / 2, -7 % 2, (u8)300, (s8)200, 1 << 40); }
+    tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        printf("%d %d %d %d\n", (0 - args.count) / 2, (0 - args.count) % 10, (u8)args.count, (s8)args.count);
+    }"#;
+    let run = ctx.trace(script).command(dd(1)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.printed,
+        ["-3 -1 44 -56 1099511627776\n", "-388 -7 9 9\n"]
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn strings() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_openat {
+        $p = str(args.filename);
+        if (strncmp($p, "/etc/host", 9) == 0) { @f[$p] = count(); }
+        if ($p == "/etc/hostname") { @eq = count(); }
+    }"#;
+    let run = ctx.trace(script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    assert_eq!(
+        run.entries("@f"),
+        [json!({"key": ["/etc/hostname"], "count": 1})],
+        "strncmp()"
+    );
+    assert_eq!(run.value("@eq")["count"], 1, "==");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn data_loc_strings() {
+    let ctx = setup();
+    let run = ctx
+        .trace("tracepoint:sched:sched_process_exec { @[args.filename] = count(); }")
+        .command("/bin/true")
+        .run();
+    run.assert_ok();
+    let names = run.string_keys("@");
+    assert!(
+        names.contains(&"/bin/true"),
+        "/bin/true is among: {names:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn join() {
+    let ctx = setup();
+    let run = ctx
+        .trace(r#"tracepoint:syscalls:sys_enter_execve { printf("%s\n", join(args.argv)); }"#)
+        .command("/bin/echo one two three")
+        .run();
+    run.assert_ok();
+    assert!(
+        run.printed.iter().any(|p| p == "/bin/echo one two three\n"),
+        "printed: {:?}",
+        run.printed
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn identity_builtins() {
+    let ctx = setup();
+    let script = "tracepoint:syscalls:sys_enter_openat {
+        @ids[pid == tid, uid, gid, username] = count();
+        @misc[cgroup != 0, curtask != 0, nsecs > elapsed, cpu < 4096, ppid != 0] = count();
+        @p[pid] = count();
+    }";
+    let run = ctx.trace(script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    assert_eq!(
+        run.keys("@ids"),
+        [json!([1, 0, 0, "root"])],
+        "pid, uid, gid, username"
+    );
+    assert_eq!(
+        run.keys("@misc"),
+        [json!([1, 1, 1, 1, 1])],
+        "cgroup, curtask, nsecs, elapsed, cpu, ppid"
+    );
+    assert_eq!(
+        run.keys("@p"),
+        [json!([run.started()["only_pid"]])],
+        "pid is the command's"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn script_arguments() {
+    let ctx = setup();
+    let run = ctx
+        .trace(r#"BEGIN { printf("%d %s %d\n", $1, str($2), $#); }"#)
+        .args(["42", "hello there"])
+        .run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["42 hello there 2\n"]);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn begin_end_and_interval() {
+    let ctx = setup();
+    let script = r#"BEGIN { printf("begin\n"); } interval:ms:200 { printf("tick\n"); } END { printf("end\n"); }"#;
+    let run = ctx.trace(script).flags(["--duration", "1100ms"]).run();
+    run.assert_ok();
+    assert_eq!(run.printed.first().map(String::as_str), Some("begin\n"));
+    assert_eq!(run.printed.last().map(String::as_str), Some("end\n"));
+    let ticks = run.printed.iter().filter(|p| *p == "tick\n").count();
+    assert!(
+        (4..=6).contains(&ticks),
+        "about 5 ticks in 1.1s, not {ticks}"
+    );
+    assert_eq!(run.finished()["reason"], "time_limit");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn exit_from_a_probe() {
+    let ctx = setup();
+    let run = ctx
+        .trace(r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ { printf("once\n"); exit(); }"#)
+        .command(dd(5))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["once\n"]);
+    assert_eq!(run.finished()["reason"], "exit");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn print_of_the_top_n_and_clear() {
+    let ctx = setup();
+    let script = "tracepoint:syscalls:sys_enter_read { @r[args.count] = count(); }
+    END { print(@r, 1); clear(@r); }";
+    let run = ctx.trace(script).command(dd(5)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.entries("@r"),
+        [json!({"key": [777], "count": 5})],
+        "the top entry"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn for_loops() {
+    let ctx = setup();
+    // In a kernel probe, a loop over read()'s and write()'s arguments: fd 0
+    // or 1, the buffer's address, then 777. Other syscalls can have a stale
+    // 777 in args[2], so the number is checked too.
+    let script = r#"tracepoint:raw_syscalls:sys_enter /args.args[2] == 777 && (args.id == READ || args.id == WRITE)/ {
+        for $i in 0..3 { @arg[$i, args.args[$i] == 777 || args.args[$i] == 0] = count(); }
+    }
+    BEGIN { for $i in 1..4 { for $j in 0..$i { printf("%d%d\n", $i, $j); } } }"#;
+    let read = ctx.vm.read_syscall();
+    let script = script
+        .replace("READ", &read.to_string())
+        .replace("WRITE", &(read + 1).to_string());
+    let run = ctx.trace(&script).command(dd(2)).run();
+    run.assert_ok();
+    let printed = run.printed.concat();
+    assert_eq!(
+        printed.lines().collect::<Vec<_>>(),
+        ["10", "20", "21", "30", "31", "32"],
+        "nested passes in BEGIN"
+    );
+    // dd's writes to fd 1 match too, but never with 0 or 777 for the buffer.
+    let mut args = run.keys("@arg");
+    args.sort_by_key(Value::to_string);
+    assert_eq!(
+        args,
+        [json!([0, 0]), json!([0, 1]), json!([1, 0]), json!([2, 1])],
+        "each argument's pass"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn buf_and_r() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_openat /str(args.filename) == "/etc/hostname"/ {
+        printf("%r|%r\n", buf(args.filename, 9), buf(args.filename, 14)); @[buf(args.filename, 4)] = count();
+    }"#;
+    let run = ctx.trace(script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["/etc/host|/etc/hostname\\x00\n"]);
+    assert_eq!(
+        run.keys("@"),
+        [json!([{"hex": "2f657463"}])],
+        "a buffer key in JSON"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn formatted_values() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @ip[ntop(0x0100007f)] = count(); @who[username] = count();
+        printf("%s|%s\n", strftime("%Y-%m-%d", nsecs), ntop(0x0101a8c0));
+    }"#;
+    let run = ctx.trace(script).command(dd(1)).run();
+    run.assert_ok();
+    assert_eq!(run.keys("@ip"), [json!(["127.0.0.1"])], "ntop() as a key");
+    assert_eq!(run.keys("@who"), [json!(["root"])], "username as a key");
+    let pattern = Regex::new(r"^\d{4}-\d\d-\d\d\|192\.168\.1\.1\n$").unwrap();
+    assert!(
+        run.printed
+            .first()
+            .is_some_and(|line| pattern.is_match(line)),
+        "strftime() and ntop() in printf: {:?}",
+        run.printed
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn tuples() {
+    let ctx = setup();
+    // A variable widened by a later assignment, a tuple that reads its own
+    // variable, a map of tuples whose string widens, a thread variable
+    // holding one, and reads of them in END, including a key that isn't
+    // there.
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        $t = (args.fd, comm);
+        $t = ($t.0 + 1, $t.1);
+        @last[tid] = $t;
+        @pair = ("short", -1);
+        @pair = ("a longer string", -2);
+        @s[1] = comm;
+        self->t = (args.count, "kept");
+        printf("%s %d %s|%10s|\n", $t, $t.0, $t.1, (7, "x"));
+    }
+    tracepoint:syscalls:sys_exit_read /self->t.0 == 777/ { @back[self->t.1] = count(); delete(self->t); }
+    END {
+        $e = @pair;
+        printf("%s %d %s %s\n", $e, $e.1, @pair.0, @last[0]);
+        printa("%s\n", @pair);
+        printa("%d %s\n", @s);
+    }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    let line = "(1, dd) 1 dd|    (7, x)|\n";
+    assert_eq!(
+        run.printed,
+        [
+            line,
+            line,
+            line,
+            "(a longer string, -2) -2 a longer string (0, )\n",
+            "(a longer string, -2)\n",
+            "1 dd\n",
+        ]
+    );
+    let values: Vec<&Value> = run.entries("@last").iter().map(|e| &e["value"]).collect();
+    assert_eq!(
+        values,
+        [&json!([1, "dd"])],
+        "a map of tuples, as JSON arrays"
+    );
+    assert_eq!(
+        run.value("@pair")["value"],
+        json!(["a longer string", -2]),
+        "a keyless map of tuples"
+    );
+    assert_eq!(
+        *run.value("@back"),
+        json!({"key": ["kept"], "count": 3}),
+        "a tuple in a thread variable"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn loops_with_bounds_known_at_run_time_and_break() {
+    let ctx = setup();
+    // 777 / 100 = 7 passes, cut to 5 by `break`; 777 passes, cut at the most
+    // allowed, 100, and counted, or all of them through `bpf_loop`; and
+    // comm's length found by a loop with a `break`. In END, a loop over a
+    // value read from a map, and one that runs 3000 passes, which userspace
+    // allows.
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        $n = args.count / 100;
+        for $i in 0..$n { @passes = count(); if ($i == 4) { break; } }
+        for $j in 0..args.count { @long = count(); }
+        $len = 0;
+        for $k in 0..16 { if (curtask->comm[$k] == 0) { break; } $len += 1; }
+        @len[$len] = count();
+    }
+    END {
+        $m = @passes / 5;
+        for $i in 0..$m { printf("%d\n", $i); }
+        for $j in 0..$m * 1000 { }
+    }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@passes")["count"], 15, "passes up to the break");
+    let bpf_loop = ctx.vm.has_bpf_loop();
+    let long = if bpf_loop { 777 } else { 100 };
+    assert_eq!(
+        run.value("@long")["count"],
+        3 * long,
+        "passes up to the most allowed"
+    );
+    assert_eq!(
+        *run.value("@len"),
+        json!({"key": [2], "count": 3}),
+        "comm's length"
+    );
+    assert_eq!(run.printed, ["0\n", "1\n", "2\n"], "a loop in END");
+    let cut = if bpf_loop { 0 } else { 3 };
+    assert_eq!(
+        run.finished()["cut_loops"],
+        cut,
+        "loops stopped at the most passes"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn long_loops_through_bpf_loop() {
+    let ctx = setup();
+    if !ctx.vm.has_bpf_loop() {
+        let (major, minor) = ctx.vm.kernel;
+        skip!("{major}.{minor} has no bpf_loop");
+    }
+    // A constant loop too long to unroll; one over read()'s count, with an
+    // unrolled loop, a break and a variable read in it.
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        for $i in 0..1000 { @constant = count(); }
+        for $j in 0..args.count {
+            @long = count();
+            for $k in 0..3 { @inner[$k] = sum($j); }
+            if ($j == 100) { break; }
+        }
+    }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.value("@constant")["count"],
+        3000,
+        "a constant loop of 1000 passes"
+    );
+    assert_eq!(run.value("@long")["count"], 303, "passes up to a break");
+    let sum = 3 * (100 * 101 / 2);
+    let sums: Vec<&Value> = run.entries("@inner").iter().map(|e| &e["sum"]).collect();
+    assert_eq!(sums, [&json!(sum); 3], "an unrolled loop in one");
+    assert_eq!(
+        run.finished()["cut_loops"],
+        0,
+        "no loop stopped at the most passes"
+    );
+
+    // Cut at 10000 passes for a read of 77777 bytes.
+    let script = "tracepoint:syscalls:sys_enter_read /args.count == 77777/ {
+        for $j in 0..args.count { @long = count(); }
+    }";
+    let run = ctx
+        .trace(script)
+        .command("dd if=/dev/zero of=/dev/null bs=77777 count=2 status=none")
+        .run();
+    run.assert_ok();
+    assert_eq!(run.value("@long")["count"], 20000, "passes up to the most");
+    assert_eq!(
+        run.finished()["cut_loops"],
+        2,
+        "loops stopped at the most passes"
+    );
+
+    // exit() from a loop.
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        for $i in 0..args.count { if ($i == 500) { printf("%d\n", $i); exit(); } }
+        @after = count();
+    }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    assert_eq!(run.finished()["reason"], "exit", "exit() in the loop");
+    assert_eq!(run.printed, ["500\n"], "printed before exit()");
+    assert!(
+        run.map("@after").unwrap_or_default().is_empty(),
+        "nothing after exit()"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn indexes_known_at_run_time() {
+    let ctx = setup();
+    // read(0, buf, 777): fd + 2 indexes the count. Past an array's end reads 0.
+    let script = "tracepoint:raw_syscalls:sys_enter /args.id == READ && args.args[2] == 777/ {
+        $i = args.args[0] + 2;
+        @count = max(args.args[$i]);
+        @past[args.args[$i + 10]] = count();
+        @comm[curtask->comm[args.args[0]], curtask->comm[args.args[0] + 100]] = count();
+    }"
+    .replace("READ", &ctx.vm.read_syscall().to_string());
+    let run = ctx.trace(&script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@count")["max"], 777, "args.args[fd + 2]");
+    assert_eq!(
+        *run.value("@past"),
+        json!({"key": [0], "count": 3}),
+        "an index past the end"
+    );
+    // 'd' from comm[0], and 0 past its end.
+    assert_eq!(
+        *run.value("@comm"),
+        json!({"key": [100, 0], "count": 3}),
+        "curtask->comm[i]"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn tracepoint_char_arrays() {
+    let ctx = setup();
+    // sleep blocks, so it switches out with its name in prev_comm.
+    let script = "tracepoint:sched:sched_switch /args.prev_pid == pid/ {
+        $i = (args.prev_pid & 0) + 1;
+        @c[args.prev_comm, args.prev_comm[0], args.prev_comm[$i], args.prev_comm[$i + 100]] = count();
+    }";
+    let run = ctx.trace(script).command("sleep 0.2").run();
+    run.assert_ok();
+    // "sleep": 's' and 'l', and 0 past the end. The process can also switch
+    // out before it execs, under its earlier name.
+    let keys: Vec<Value> = run
+        .keys("@c")
+        .into_iter()
+        .filter(|k| k[0] == "sleep")
+        .collect();
+    assert_eq!(
+        keys,
+        [json!(["sleep", 115, 108, 0])],
+        "a char[16] field and its bytes"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn delete_above_the_first_assignment() {
+    let ctx = setup();
+    // dd reads, then writes: each write deletes what its read kept.
+    let script = "tracepoint:syscalls:sys_enter_write /args.count == 777/ { delete(@pending[tid]); @deleted = count(); }
+    tracepoint:syscalls:sys_enter_read /args.count == 777/ { @pending[tid] = args.count; }";
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(run.value("@deleted")["count"], 3, "deletes");
+    assert!(
+        run.map("@pending").unwrap_or_default().is_empty(),
+        "@pending after deleting"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn comments_else_if_and_compound_assignments() {
+    let ctx = setup();
+    let script = "#!/usr/bin/env scry
+// A comment on its own line.
+/* A block comment,
+   over two lines. */
+tracepoint:syscalls:sys_enter_read /args.count == 777/ { // to the end of the line
+    $x = 100; $x -= 1; $x *= 3; $x /= 2; $x %= 100;
+    @x = max($x);
+    if (args.fd == 5) { @which = max(1); } else if (args.fd == 0) { @which = max(2); } else { @which = max(3); }
+}";
+    let run = ctx.trace(script).command(dd(1)).run();
+    run.assert_ok();
+    // (100 - 1) * 3 / 2 % 100
+    assert_eq!(run.value("@x")["max"], 48, "-=, *=, /= and %=");
+    assert_eq!(run.value("@which")["max"], 2, "else if");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn operators() {
+    let ctx = setup();
+    // The same operations in a kernel probe and in BEGIN, which scry
+    // evaluates itself: 777 is 0x309.
+    let ops = "~N, !N, !0, (0 - N) >> 4, N >> 4, N & 0xf, N | 0x1000, N ^ 0x309, N << 2, 0 - N < 1, 0xffffffffffffffff > N, N > 700 && N < 1000, N < 700 || N > 1000, N != 777";
+    let format = r#""%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n""#;
+    let kernel = ops.replace('N', "args.count");
+    let begin = ops.replace('N', "(u64)777");
+    let script = format!(
+        "tracepoint:syscalls:sys_enter_read /args.count == 777/ {{ printf({format}, {kernel}); }}
+        BEGIN {{ printf({format}, {begin}); }}"
+    );
+    let run = ctx.trace(&script).command(dd(1)).run();
+    run.assert_ok();
+    let line = "-778 0 1 -49 48 9 4873 0 3108 1 1 1 0 0\n";
+    assert_eq!(run.printed, [line, line], "in BEGIN, then in the kernel");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn printf_conversions_and_flags() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        printf("[%x] [%X] [%#x] [%o] [%#o] [%u] [%i] [%+d] [% d]\n", args.count, args.count, args.count, 8, 8, 0 - 1, 42, 5, 5);
+        printf("[%5d] [%-5d|] [%05d] [%c] [%.3s] [%-6s|] [%6s] [%p] [%%]\n", 42, 42, 42, 65, "abcdef", comm, comm, 4096);
+    }"#;
+    let run = ctx.trace(script).command(dd(1)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.printed,
+        [
+            "[309] [309] [0x309] [10] [010] [18446744073709551615] [42] [+5] [ 5]\n",
+            "[   42] [42   |] [00042] [A] [abc] [dd    |] [    dd] [0x1000] [%]\n",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn str_with_a_length_and_buf_of_arrays() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_openat /str(args.filename) == "/etc/hostname"/ {
+        @short[str(args.filename, 5)] = count();
+        @comm[buf(curtask->comm, 4)] = count();
+    }
+    tracepoint:raw_syscalls:sys_enter /args.id == READ && args.args[2] == 777/ { @args[buf(args.args)] = count(); }"#
+        .replace("READ", &ctx.vm.read_syscall().to_string());
+    let run = ctx.trace(&script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    assert_eq!(
+        run.value("@short")["key"],
+        json!(["/etc"]),
+        "the first 4 bytes and a NUL"
+    );
+    assert_eq!(
+        run.value("@comm")["key"],
+        json!([{"hex": "63617400"}]),
+        "a kernel array's first bytes: cat"
+    );
+    let run = ctx.trace(&script).command(dd(1)).run();
+    run.assert_ok();
+    // Six 8-byte arguments: the count is the third.
+    let hex = run.value("@args")["key"][0]["hex"].as_str().unwrap();
+    assert_eq!(hex.len(), 96, "the whole array: {hex}");
+    assert_eq!(
+        &hex[32..48],
+        "0903000000000000",
+        "the count, 777, little-endian"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn several_probes_in_a_block_and_userspace_builtins() {
+    let ctx = setup();
+    let block = "tracepoint:syscalls:sys_enter_read, tracepoint:syscalls:sys_enter_write /args.count == 777/ { @[probe] = count(); }";
+    let script = format!(
+        r#"{block}
+        BEGIN {{ printf("%s %d %d\n", probe, nsecs > 0, elapsed < 1000000000); }}
+        interval:200ms {{ printf("%s %d\n", probe, elapsed >= 200000000); exit(); }}
+        END {{ printf("%s\n", probe); }}"#
+    );
+    let run = ctx.trace(&script).command("sleep 5").run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["BEGIN 1 1\n", "interval:200ms 1\n", "END\n"]);
+    assert_eq!(run.finished()["reason"], "exit");
+    let run = ctx.trace(block).command(dd(2)).run();
+    run.assert_ok();
+    assert_eq!(
+        run.sorted_entries("@"),
+        [
+            json!({"key": ["tracepoint:syscalls:sys_enter_read"], "count": 2}),
+            json!({"key": ["tracepoint:syscalls:sys_enter_write"], "count": 2}),
+        ],
+        "a block on two probes"
+    );
+}
