@@ -15,7 +15,7 @@ pub const MAX_PROBES: usize = 20_000;
 /// searches kernel functions only, and `tracepoint:` tracepoints only.
 /// Without either, tracepoints come first, then kernel functions as
 /// kprobes. A kind with wildcards, such as `k*probe:`, searches every kind
-/// it matches (see [`by_kinds`]).
+/// it matches (see `by_kinds`).
 pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     let text = pattern.unwrap_or("");
     if let Some(found) = by_kinds(text, with_args) {
@@ -99,7 +99,10 @@ fn by_kinds(text: &str, with_args: bool) -> Option<Result<Vec<ProbeInfo>, String
 }
 
 fn matching_kinds(pattern: &str) -> Vec<&'static str> {
-    KINDS.into_iter().filter(|kind| glob(pattern, kind)).collect()
+    KINDS
+        .into_iter()
+        .filter(|kind| glob(pattern, kind))
+        .collect()
 }
 
 fn tracepoints(

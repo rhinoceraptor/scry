@@ -15,7 +15,7 @@
 //! a network drops packets, and sshd may never notice. So the local side
 //! sends [`Control::Ping`] every [`PING_INTERVAL`], and the agent stops the
 //! run if it hears nothing for [`LINK_TIMEOUT`]. If it is still running
-//! [`LINK_GRACE`] after that, stuck sending results nobody receives, it
+//! `LINK_GRACE` after that, stuck sending results nobody receives, it
 //! exits, which detaches everything just as `kill -9` would.
 
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};

@@ -33,7 +33,7 @@ const MONTHS: [&str; 12] = [
 /// The conversions [`format`] knows, after the `%`.
 const CONVERSIONS: &str = "YymdeHMSjaAbBpzZFTDRsf%";
 
-/// Checks that a format uses only the conversions [`format`] knows.
+/// Checks that a format uses only the conversions [`format()`] knows.
 pub fn check(text: &str) -> Result<(), String> {
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

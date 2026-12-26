@@ -338,7 +338,7 @@ fn tracepoint_in(
     Lookup::Unknown(first_error.unwrap_or_else(|| "tracefs isn't mounted".to_string()))
 }
 
-/// Reads a tracepoint's format file, up to [`MAX_FORMAT_SIZE`].
+/// Reads a tracepoint's format file, up to `MAX_FORMAT_SIZE`.
 pub fn read_format(path: &Path) -> io::Result<String> {
     use std::io::Read;
     let mut text = String::new();
