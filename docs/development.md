@@ -5,7 +5,9 @@ package managers. Build as a normal user. Never run `sudo cargo`.
 
 ## Builds and checks
 
-The dev shell comes from `flake.nix` (nixpkgs Rust, no overlay). `.envrc` loads it through direnv: run `direnv allow` once, or use `nix develop`.
+The dev shell comes from `flake.nix`. `.envrc` loads it through direnv: run `direnv allow` once, or use `nix develop`.
+
+The flake follows [rust-nix-template](https://github.com/srid/rust-nix-template): `flake-parts`, with one module per part in `nix/modules` (`rust.nix` for the packages, `devshell.nix`, `pre-commit.nix`, `tree-sitter.nix`). [rust-flake](https://github.com/juspay/rust-flake) builds the crate with crane. The toolchain comes from rust-overlay and is pinned in `rust-toolchain.toml`, which also lists the two musl targets and `llvm-tools-preview`. Change the Rust version there, and run `nix flake update rust-overlay` if rust-overlay doesn't have that version yet. The dev shell holds everything the checks, VM tests and integration tests need (Lima, QEMU, OpenSSH, nushell, tree-sitter), so CI can run them with `nix develop -c`. Entering the shell installs a git pre-commit hook that runs rustfmt and nixfmt.
 
 ```sh
 cargo build
@@ -15,7 +17,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt
 nix build .#static          # static musl release binary in result/bin/scry
 nix build .#static-aarch64  # cross-built for arm64 (from x86_64)
-nix flake check             # build, tests, clippy, fmt and the tree-sitter grammar
+nix flake check             # build, tests, clippy, docs, fmt, static build, tree-sitter grammar
+nix build .#coverage        # unprivileged test coverage as lcov, for CI
 just tree-sitter            # regenerate the tree-sitter grammar, test it, parse the examples
 just vm-test VM             # root tests in a Lima VM, for its architecture
 just itest VM               # integration tests against a Lima VM
@@ -23,7 +26,7 @@ just vm-run VM 5s 'SCRIPT'  # run a script in a VM
 just vm-example VM NAME 10s # run an example in a VM
 ```
 
-The dev shell's rustc has no musl target, so `cargo build --target ...-musl` won't work there. Use `nix build .#static`. It uses nixpkgs' `pkgsStatic` toolchain from the binary cache; the aarch64 build uses `pkgsCross.aarch64-multiplatform-musl.pkgsStatic`, which builds only the cross rustc locally.
+Release builds come from `nix build .#static`: crane with `CARGO_BUILD_TARGET` set to the host's musl target and `+crt-static`, linked with Rust's own crt objects and musl. `static-aarch64` cross-links with the aarch64 musl cc from `pkgsCross` (from the binary cache). `cargo build --target x86_64-unknown-linux-musl` also works in the dev shell, for a quick look at musl-only errors.
 
 ## Lima
 
@@ -53,7 +56,7 @@ when a separate connection is needed. Scry uses `%C`.
 - Snapshot tests: script in, `llvm-objdump`-style disassembly out (`codegen/lower.rs`).
 - Root tests: `#[ignore]` tests in `runtime.rs` load programs into a real kernel. Run them with `just vm-test VM` on each VM.
 - Integration tests: `tests/integration` (nushell, `just itest VM`). The language, every probe kind and the commands run on the VM with `--json`, using workloads started by `-c`. Remote mode runs from the host over SSH (delivery fallbacks, root, disconnects, cleanup after `kill -9`). Every test checks nothing is left on the VM. See [the integration guide](../tests/integration/README.md). Write tests against an x86_64 VM first.
-- Coverage: `just coverage` runs the unprivileged tests under `cargo llvm-cov` and writes an HTML report to `target/llvm-cov/html`. The dev shell points `LLVM_COV` and `LLVM_PROFDATA` at the LLVM that nixpkgs' rustc was built with, since the shell's `llvm` may be older and can't read newer profiles. The root tests and integration tests aren't included, so `runtime.rs` and the other kernel-facing modules show low coverage.
+- Coverage: `just coverage` runs the unprivileged tests under `cargo llvm-cov` and writes an HTML report to `target/llvm-cov/html`. It uses the toolchain's `llvm-tools-preview`, whose `llvm-cov` matches rustc's LLVM. The shell's `llvm` may be older and can't read newer profiles. The root tests and integration tests aren't included, so `runtime.rs` and the other kernel-facing modules show low coverage.
 
 A codegen change isn't finished until its output has passed the real verifier, on the x86_64 VM at least. If you can't run privileged tests, say so and provide the exact command to run. Never claim that untested codegen works.
 
@@ -61,7 +64,7 @@ When the verifier rejects a program, read the full log and explain the cause bef
 
 Testing pitfalls:
 - The nix build sandbox has no `/sys`, so unit tests must not read `/sys/devices/system/cpu/possible` or tracefs.
-- On musl `pthread_t` is a pointer (not `Send`), and naming `libc::time_t` is deprecated. Only the static test build catches these, so run `just vm-test ubuntu-26` before committing runtime changes.
+- On musl `pthread_t` is a pointer (not `Send`), and naming `libc::time_t` is deprecated. Only a musl build catches these (`nix build .#static-tests`, or `cargo build --target x86_64-unknown-linux-musl`), so run `just vm-test ubuntu-26` before committing runtime changes.
 - libtest with `--test-threads=1` runs tests on the main thread, so a test's `comm` is the binary name. Read `/proc/thread-self/comm`.
 - Root tests that wait a fixed time for a workload fail on the emulated arm64 VM, where loading is slow. Let the workload run until the run ends.
 - In integration tests, quote numbers and durations passed as arguments, and remember that `-c` with shell syntax traces only the shell.

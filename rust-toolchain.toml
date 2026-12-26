@@ -1,0 +1,8 @@
+# The toolchain for the dev shell and every nix build (through rust-overlay).
+# The musl targets build the static release binaries; llvm-tools-preview is
+# for `just coverage`.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy", "rust-src", "rust-analyzer", "llvm-tools-preview"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]

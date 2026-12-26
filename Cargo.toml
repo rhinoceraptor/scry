@@ -5,6 +5,7 @@ name = "scrytrace"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.98"
+description = "A bpftrace-like dynamic tracer for Linux"
 license = "MPL-2.0"
 publish = false
 
