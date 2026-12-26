@@ -137,8 +137,14 @@
             # llvm and bpftools are development dependencies only!!!
             llvm
             bpftools
+            # Coverage for `just coverage`.
+            cargo-llvm-cov
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          # cargo-llvm-cov needs the LLVM that rustc was built with to read its
+          # profiles, which may be newer than the `llvm` above.
+          LLVM_COV = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-cov";
+          LLVM_PROFDATA = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-profdata";
         };
       });
 

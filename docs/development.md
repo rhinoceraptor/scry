@@ -10,6 +10,7 @@ The dev shell comes from `flake.nix` (nixpkgs Rust, no overlay). `.envrc` loads 
 ```sh
 cargo build
 cargo test                  # must pass without root
+just coverage               # cargo test with coverage: summary and HTML report
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 nix build .#static          # static musl release binary in result/bin/scry
@@ -52,6 +53,7 @@ when a separate connection is needed. Scry uses `%C`.
 - Snapshot tests: script in, `llvm-objdump`-style disassembly out (`codegen/lower.rs`).
 - Root tests: `#[ignore]` tests in `runtime.rs` load programs into a real kernel. Run them with `just vm-test VM` on each VM.
 - Integration tests: `tests/integration` (nushell, `just itest VM`). The language, every probe kind and the commands run on the VM with `--json`, using workloads started by `-c`. Remote mode runs from the host over SSH (delivery fallbacks, root, disconnects, cleanup after `kill -9`). Every test checks nothing is left on the VM. See [the integration guide](../tests/integration/README.md). Write tests against an x86_64 VM first.
+- Coverage: `just coverage` runs the unprivileged tests under `cargo llvm-cov` and writes an HTML report to `target/llvm-cov/html`. The dev shell points `LLVM_COV` and `LLVM_PROFDATA` at the LLVM that nixpkgs' rustc was built with, since the shell's `llvm` may be older and can't read newer profiles. The root tests and integration tests aren't included, so `runtime.rs` and the other kernel-facing modules show low coverage.
 
 A codegen change isn't finished until its output has passed the real verifier, on the x86_64 VM at least. If you can't run privileged tests, say so and provide the exact command to run. Never claim that untested codegen works.
 

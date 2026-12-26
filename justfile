@@ -14,6 +14,13 @@ build:
 test:
     cargo test
 
+# Unprivileged test coverage: a summary, and HTML in target/llvm-cov/html
+coverage:
+    cargo llvm-cov --no-report
+    cargo llvm-cov report --summary-only
+    cargo llvm-cov report --html
+    @echo "HTML report: target/llvm-cov/html/index.html"
+
 clippy:
     cargo clippy --all-targets -- -D warnings
 
