@@ -312,4 +312,54 @@ mod tests {
         assert!(RunLog::start(&link, &start()).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::super::civil_date;
+
+        fn days_in_month(year: u64, month: u64) -> u64 {
+            let leap =
+                year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+            match month {
+                2 if leap => 29,
+                2 => 28,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            }
+        }
+
+        // Days since 1970-01-01, counted a different way: whole years, then
+        // whole months, then days.
+        fn days_since_epoch(year: u64, month: u64, day: u64) -> u64 {
+            let leap_years_before = |y: u64| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
+            let years = 365 * (year - 1970) + leap_years_before(year) - leap_years_before(1970);
+            let months: u64 = (1..month).map(|m| days_in_month(year, m)).sum();
+            years + months + day - 1
+        }
+
+        proptest! {
+            #[test]
+            fn counts_days_from_the_epoch(days in 0u64..10_000_000) {
+                let (year, month, day) = civil_date(days);
+                prop_assert_eq!(days_since_epoch(year, month, day), days);
+            }
+
+            // Every date is a real one, and the day after it comes next.
+            #[test]
+            fn days_follow_each_other(days in 0u64..10_000_000) {
+                let (year, month, day) = civil_date(days);
+                prop_assert!((1..=12).contains(&month));
+                prop_assert!((1..=days_in_month(year, month)).contains(&day));
+                let expected = if day < days_in_month(year, month) {
+                    (year, month, day + 1)
+                } else if month < 12 {
+                    (year, month + 1, 1)
+                } else {
+                    (year + 1, 1, 1)
+                };
+                prop_assert_eq!(civil_date(days + 1), expected);
+            }
+        }
+    }
 }

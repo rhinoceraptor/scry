@@ -625,4 +625,63 @@ mod tests {
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
     }
+
+    mod props {
+        use proptest::prelude::*;
+        use scry::output::format_duration;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn parses_times_in_each_unit(n in 1u64..1 << 40, unit in prop::sample::select(vec!["", "ms", "s", "m", "h"])) {
+                let expected = match unit {
+                    "ms" => Duration::from_millis(n),
+                    "m" => Duration::from_secs(n * 60),
+                    "h" => Duration::from_secs(n * 3600),
+                    _ => Duration::from_secs(n),
+                };
+                prop_assert_eq!(parse_duration(&format!("{n}{unit}")), Ok(expected));
+            }
+
+            // How a limit is shown adds up to the limit: `1h30m` is `1h` and
+            // `30m`, each of which parses.
+            #[test]
+            fn shows_times_that_parse_back(millis in 1u64..1 << 40) {
+                let duration = Duration::from_millis(millis);
+                let shown = format_duration(duration);
+                let mut total = Duration::ZERO;
+                let mut rest = shown.as_str();
+                while !rest.is_empty() {
+                    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+                    let unit_len = rest[digits..].find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len() - digits);
+                    let (part, next) = rest.split_at(digits + unit_len);
+                    total += parse_duration(part).unwrap();
+                    rest = next;
+                }
+                prop_assert_eq!(total, duration, "{}", shown);
+            }
+
+            #[test]
+            fn parses_sizes_or_says_too_large(n in any::<u64>(), unit in prop::sample::select(vec!["", "K", "k", "M", "MiB", "G", "GB"])) {
+                let shift = match unit.chars().next() {
+                    Some('K' | 'k') => 10,
+                    Some('M') => 20,
+                    Some('G') => 30,
+                    _ => 0,
+                };
+                let parsed = parse_size(&format!("{n}{unit}"));
+                match n.checked_mul(1 << shift) {
+                    Some(bytes) => prop_assert_eq!(parsed, Ok(bytes)),
+                    None => prop_assert!(parsed.unwrap_err().contains("too large")),
+                }
+            }
+
+            #[test]
+            fn refuses_odd_text_without_panicking(text in any::<String>()) {
+                let _ = parse_duration(&text);
+                let _ = parse_size(&text);
+            }
+        }
+    }
 }

@@ -221,3 +221,80 @@ mod tests {
         assert!((1..=12).contains(&m.month) && m.weekday < 7);
     }
 }
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn moment() -> impl Strategy<Value = Moment> {
+        (
+            (
+                -5000i64..10_000,
+                1u32..=12,
+                1u32..=31,
+                0u32..24,
+                0u32..60,
+                0u32..61,
+            ),
+            (
+                0u32..1_000_000_000,
+                any::<u32>(),
+                0u32..366,
+                -50_400i64..=50_400,
+            ),
+            ("[A-Z]{0,5}", any::<i64>()),
+        )
+            .prop_map(
+                |(
+                    (year, month, day, hour, minute, second),
+                    (nanos, weekday, yearday, offset),
+                    (zone, epoch),
+                )| Moment {
+                    year,
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    second,
+                    nanos,
+                    weekday,
+                    yearday,
+                    offset,
+                    zone,
+                    epoch,
+                },
+            )
+    }
+
+    proptest! {
+        // A format `check` accepts formats any moment without panicking, and
+        // one it refuses has a `%` that isn't followed by a conversion.
+        #[test]
+        fn formats_what_check_accepts(text in "([a-z :]|%.?){0,10}", moment in moment()) {
+            match check(&text) {
+                Ok(()) => {
+                    format(&text, &moment);
+                }
+                Err(_) => prop_assert!(text.contains('%')),
+            }
+        }
+
+        #[test]
+        fn doubled_percents_print_as_text(text in any::<String>(), moment in moment()) {
+            let format_text = text.replace('%', "%%");
+            prop_assert!(check(&format_text).is_ok());
+            prop_assert_eq!(format(&format_text, &moment), text);
+        }
+
+        // Fixed-width conversions are always as wide, so columns line up.
+        #[test]
+        fn fixed_widths(moment in moment()) {
+            for (conversion, width) in [("%m", 2), ("%d", 2), ("%e", 2), ("%H", 2), ("%M", 2), ("%S", 2),
+                ("%f", 6), ("%j", 3), ("%y", 2), ("%z", 5), ("%T", 8), ("%D", 8), ("%R", 5), ("%a", 3), ("%b", 3), ("%p", 2)] {
+                prop_assert_eq!(format(conversion, &moment).len(), width, "{}", conversion);
+            }
+        }
+    }
+}

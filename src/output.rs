@@ -1598,3 +1598,111 @@ mod tests {
         assert_eq!(format_duration(Duration::from_millis(1500)), "1500ms");
     }
 }
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::{escape, escape_text, format_age, is_invisible};
+
+    // Undoes `escape`, to show that it loses nothing: two different byte
+    // strings never print the same.
+    fn unescape(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                continue;
+            }
+            match chars.next().expect("a lone backslash") {
+                '\\' => out.push(b'\\'),
+                'n' => out.push(b'\n'),
+                't' => out.push(b'\t'),
+                'r' => out.push(b'\r'),
+                'x' => {
+                    let hex: String = chars.by_ref().take(2).collect();
+                    out.push(u8::from_str_radix(&hex, 16).unwrap());
+                }
+                'u' => {
+                    assert_eq!(chars.next(), Some('{'));
+                    let hex: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                    let c = char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).unwrap();
+                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                other => panic!("unknown escape \\{other}"),
+            }
+        }
+        out
+    }
+
+    // Mostly text with the characters that need escaping mixed in, since
+    // uniformly random bytes are rarely valid UTF-8.
+    fn traced_bytes() -> impl Strategy<Value = Vec<u8>> {
+        let piece = prop_oneof![
+            any::<u8>().prop_map(|b| vec![b]),
+            any::<char>().prop_map(|c| c.to_string().into_bytes()),
+            prop::sample::select(vec![
+                "\\",
+                "\n",
+                "\t",
+                "\r",
+                "\x1b[31m",
+                "\u{7f}",
+                "\u{85}",
+                "\u{200b}",
+                "\u{202e}",
+                "\u{2066}",
+                "\u{feff}",
+                "é",
+                "\u{1f600}",
+            ])
+            .prop_map(|s| s.as_bytes().to_vec()),
+        ];
+        prop::collection::vec(piece, 0..32).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn escape_loses_nothing(bytes in traced_bytes()) {
+            prop_assert_eq!(unescape(&escape(&bytes)), bytes);
+        }
+
+        #[test]
+        fn escape_shows_nothing_that_moves_the_terminal(bytes in traced_bytes()) {
+            let shown = escape(&bytes);
+            prop_assert!(!shown.chars().any(|c| c.is_control() || is_invisible(c)), "{shown:?}");
+        }
+
+        #[test]
+        fn escape_keeps_plain_text(text in "[^\\\\\\p{Cc}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{2069}\u{feff}]*") {
+            prop_assert_eq!(escape(text.as_bytes()), text);
+        }
+
+        #[test]
+        fn escape_text_keeps_only_newlines_and_tabs(bytes in traced_bytes()) {
+            let text = String::from_utf8_lossy(&bytes);
+            let shown = escape_text(&text);
+            prop_assert!(
+                !shown.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || is_invisible(c)),
+                "{shown:?}"
+            );
+        }
+
+        #[test]
+        fn ages_use_the_right_unit(ns in any::<u64>()) {
+            let age = format_age(ns);
+            // Everything after the leading number: `ms` in `12.3ms`, `m30s`
+            // in `2m30s`.
+            let unit = age.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+            let minutes = unit.starts_with('m') && unit.len() > 2;
+            let expected_unit = match ns {
+                0..1_000_000 => unit == "us",
+                1_000_000..1_000_000_000 => unit == "ms",
+                1_000_000_000..60_000_000_000 => unit == "s",
+                _ => minutes && unit.ends_with('s'),
+            };
+            prop_assert!(expected_unit, "{} ns shows as {}", ns, age);
+        }
+    }
+}

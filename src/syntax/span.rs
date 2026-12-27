@@ -168,3 +168,55 @@ mod tests {
         assert_eq!(Span::new(4, 6).to(Span::new(1, 2)), Span::new(1, 6));
     }
 }
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    // Lines of text with multibyte characters and CRLF endings in the mix.
+    fn script() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof!["[a-z{} ]{0,6}", "\n", "\r\n", "é", "\u{1f600}"],
+            0..16,
+        )
+        .prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        // The line is one more than the newlines before the offset, and the
+        // column one more than the characters since the last of them.
+        #[test]
+        fn finds_lines_and_columns(text in script(), at in any::<prop::sample::Index>()) {
+            let source = Source::new("-e", text.clone()).unwrap();
+            let boundaries: Vec<usize> = (0..=text.len()).filter(|&i| text.is_char_boundary(i)).collect();
+            let offset = *at.get(&boundaries);
+            let before = &text[..offset];
+            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+            let expected = (before.matches('\n').count() + 1, text[line_start..offset].chars().count() + 1);
+            prop_assert_eq!(source.line_col(offset as u32), expected);
+        }
+
+        // Reporting an error never causes another, whatever the span says.
+        #[test]
+        fn takes_any_offset(text in script(), offset in any::<u32>()) {
+            let source = Source::new("-e", text).unwrap();
+            let (line, col) = source.line_col(offset);
+            let shown = source.line_text(line);
+            prop_assert!(!shown.contains('\n') && !shown.ends_with('\r'));
+            prop_assert!(col <= shown.chars().count() + 2);
+        }
+
+        #[test]
+        fn joined_spans_cover_both(a in any::<(u16, u16)>(), b in any::<(u16, u16)>()) {
+            let span = |(x, y): (u16, u16)| Span::new(x.min(y).into(), x.max(y).into());
+            let (a, b) = (span(a), span(b));
+            let joined = a.to(b);
+            prop_assert_eq!(joined, b.to(a));
+            for part in [a, b] {
+                prop_assert!(joined.start <= part.start && part.end <= joined.end);
+            }
+        }
+    }
+}
