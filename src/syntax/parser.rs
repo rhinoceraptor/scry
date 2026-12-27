@@ -1525,4 +1525,123 @@ mod tests {
             Code::NestingTooDeep
         );
     }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        // Scripts made of the language's own tokens in any order, which
+        // reach further into the parser than random text does.
+        fn token_soup() -> impl Strategy<Value = String> {
+            let token = prop::sample::select(vec![
+                "BEGIN",
+                "END",
+                "tracepoint:a:b",
+                "kprobe:vfs_read",
+                "uprobe:/bin/sh:main",
+                "pair",
+                "with",
+                "->",
+                "if",
+                "else",
+                "while",
+                "for",
+                "unroll",
+                "{",
+                "}",
+                "(",
+                ")",
+                "[",
+                "]",
+                ",",
+                ";",
+                ":",
+                "?",
+                ".",
+                "..",
+                "/",
+                "*",
+                "+",
+                "-",
+                "%",
+                "!",
+                "~",
+                "&",
+                "|",
+                "^",
+                "<<",
+                ">>",
+                "&&",
+                "||",
+                "==",
+                "!=",
+                "<",
+                "<=",
+                ">",
+                ">=",
+                "=",
+                "+=",
+                "++",
+                "--",
+                "@",
+                "@m",
+                "$x",
+                "args",
+                "pid",
+                "comm",
+                "count()",
+                "0",
+                "0x",
+                "99999999999999999999",
+                "\"s\"",
+                "\"\\x",
+                "\"",
+                "//c\n",
+                "/*",
+                "*/",
+                "struct",
+                "self->t",
+                "\n",
+                " ",
+                "\u{feff}",
+                "é",
+            ]);
+            prop::collection::vec(token, 0..40).prop_map(|tokens| tokens.join(" "))
+        }
+
+        // Parsing, checking and compiling either works or gives an error
+        // whose span lies in the script, and showing it works.
+        fn assert_sound(text: &str) -> Result<(), TestCaseError> {
+            use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
+            use crate::types::{check, target::EveryTracepoint};
+
+            let source = Source::new("-e", text).unwrap();
+            let result = parse(&source)
+                .and_then(|script| check(&source, &script, &EveryTracepoint))
+                .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
+            if let Err(diagnostic) = result {
+                prop_assert!(diagnostic.span.start <= diagnostic.span.end);
+                prop_assert!(
+                    diagnostic.span.end as usize <= text.len(),
+                    "{:?}",
+                    diagnostic
+                );
+                diagnostic.render(&source);
+            }
+            Ok(())
+        }
+
+        proptest! {
+            #[test]
+            fn parses_token_soup_or_says_why(text in token_soup()) {
+                assert_sound(&text)?;
+            }
+
+            #[test]
+            fn parses_any_text_or_says_why(text in any::<String>()) {
+                assert_sound(&text)?;
+            }
+        }
+    }
 }

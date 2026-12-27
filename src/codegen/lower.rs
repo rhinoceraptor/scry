@@ -4410,4 +4410,183 @@ mod tests {
         let compiled = compile(&checked.script, 10, &[], None).unwrap();
         assert_eq!(compiled.object.maps[0].max_entries, 10);
     }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::codegen::insn::Insn;
+
+        // Integer expressions over what `EveryTracepoint` offers, with the
+        // odd integer at the edge of its type. Each map keeps one type, as
+        // `PRELUDE` sets it.
+        fn int_expr() -> impl Strategy<Value = String> {
+            let leaf = prop::sample::select(vec![
+                "0",
+                "1",
+                "-1",
+                "7",
+                "4096",
+                "0x7fffffffffffffff",
+                "18446744073709551615",
+                "args.a",
+                "args.b",
+                "args.c",
+                "args.big",
+                "pid",
+                "tid",
+                "nsecs",
+                "cpu",
+                "uid",
+                "$x",
+                "$y",
+                "@v",
+                "@m[pid]",
+                "@n[comm, 1]",
+                "self->t",
+            ])
+            .prop_map(String::from);
+            leaf.prop_recursive(3, 24, 3, |int| {
+                let op = prop::sample::select(vec![
+                    "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">",
+                    ">=", "&&", "||",
+                ]);
+                prop_oneof![
+                    (int.clone(), op, int.clone()).prop_map(|(a, op, b)| format!("({a} {op} {b})")),
+                    (prop::sample::select(vec!["-", "!", "~"]), int.clone())
+                        .prop_map(|(op, a)| format!("{op}({a})")),
+                    (int.clone(), int.clone(), int.clone())
+                        .prop_map(|(a, b, c)| format!("({a} ? {b} : {c})")),
+                    (
+                        str_expr(),
+                        prop::sample::select(vec!["==", "!="]),
+                        str_expr()
+                    )
+                        .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
+                    int.prop_map(|a| format!("@m[{a}]")),
+                ]
+            })
+        }
+
+        fn str_expr() -> impl Strategy<Value = String> {
+            prop::sample::select(vec!["comm", "\"text\"", "\"\"", "str(args.path)"])
+                .prop_map(String::from)
+        }
+
+        fn statement() -> impl Strategy<Value = String> {
+            let simple = prop_oneof![
+                int_expr().prop_map(|e| format!("@v = {e};")),
+                (int_expr(), int_expr()).prop_map(|(k, v)| format!("@m[{k}] = {v};")),
+                (str_expr(), int_expr()).prop_map(|(k, v)| format!("@n[{k}, 2] = {v};")),
+                (int_expr(), str_expr()).prop_map(|(k, v)| format!("@c[{k}, {v}] = count();")),
+                (int_expr(), int_expr()).prop_map(|(k, v)| format!("@s[{k}] = sum({v});")),
+                int_expr().prop_map(|e| format!("@h = hist({e});")),
+                int_expr().prop_map(|e| format!("@l[comm] = lhist({e}, 0, 100, 10);")),
+                int_expr().prop_map(|e| format!("@a = avg({e});")),
+                int_expr().prop_map(|e| format!("@k[kstack] = max({e});")),
+                int_expr().prop_map(|e| format!("$x = {e};")),
+                int_expr().prop_map(|e| format!("$y -= {e};")),
+                int_expr().prop_map(|e| format!("self->t = {e};")),
+                (int_expr(), str_expr())
+                    .prop_map(|(a, b)| format!("printf(\"%-5d %s %#x\\n\", {a}, {b}, {a});")),
+                int_expr().prop_map(|e| format!("delete(@m[{e}]);")),
+                Just("exit();".to_string()),
+            ];
+            simple.prop_recursive(2, 8, 4, |inner| {
+                let block = prop::collection::vec(inner, 0..3).prop_map(|s| s.join(" "));
+                (int_expr(), block.clone(), block).prop_map(|(cond, then, other)| {
+                    format!("if ({cond}) {{ {then} }} else {{ {other} }}")
+                })
+            })
+        }
+
+        // Sets every map and thread variable the statements use, so they
+        // have a type.
+        const PRELUDE: &str =
+            "tracepoint:a:c { @v = 1; @m[1] = 1; @n[\"\", 1] = 1; @s[1] = sum(1); self->t = 1; }";
+
+        fn script() -> impl Strategy<Value = String> {
+            let probe = prop::sample::select(vec![
+                "tracepoint:a:b",
+                "tracepoint:a:*",
+                "tracepoint:a:b, tracepoint:other:b",
+            ]);
+            // A filter runs before the block sets any variable.
+            let filter = prop_oneof![
+                Just(String::new()),
+                int_expr()
+                    .prop_map(|e| format!("/{}/", e.replace("$x", "pid").replace("$y", "tid"))),
+            ];
+            let block = (probe, filter, prop::collection::vec(statement(), 0..4)).prop_map(
+                |(probe, filter, body)| {
+                    format!("{probe} {filter} {{ $x = 1; $y = 2; {} }}", body.join(" "))
+                },
+            );
+            let end = prop::sample::select(vec![
+                "",
+                "END { print(@m); clear(@m); }",
+                "interval:s:1 { print(@s); exit(); }",
+            ]);
+            (prop::collection::vec(block, 1..4), end)
+                .prop_map(|(blocks, end)| format!("{PRELUDE}\n{}\n{end}", blocks.join("\n")))
+        }
+
+        // Checks that every jump in `insns` lands on the start of an
+        // instruction in the same function, and that the function ends
+        // with an exit or a jump, as the verifier requires.
+        fn assert_jumps_land(insns: &[Insn]) -> Result<(), TestCaseError> {
+            let mut starts = Vec::with_capacity(insns.len());
+            let mut slots = 0i64;
+            for insn in insns {
+                starts.push(slots);
+                slots += insn.slots() as i64;
+            }
+            for (insn, &start) in insns.iter().zip(&starts) {
+                let off = match *insn {
+                    Insn::Ja { off } | Insn::Jmp { off, .. } => off,
+                    _ => continue,
+                };
+                let target = start + 1 + i64::from(off);
+                prop_assert!(
+                    starts.binary_search(&target).is_ok(),
+                    "{insn} at slot {start} lands at {target}"
+                );
+            }
+            prop_assert!(
+                matches!(insns.last(), Some(Insn::Exit | Insn::Ja { .. })),
+                "{:?}",
+                insns.last()
+            );
+            Ok(())
+        }
+
+        proptest! {
+            #[test]
+            fn compiles_any_script_or_says_why(text in script()) {
+                let source = Source::new("-e", text.as_str()).unwrap();
+                let result = parse(&source)
+                    .and_then(|script| types::check(&source, &script, &EveryTracepoint))
+                    .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
+                let compiled = match result {
+                    Ok(compiled) => compiled,
+                    Err(diagnostic) => {
+                        prop_assert!(diagnostic.span.end as usize <= text.len(), "{:?}", diagnostic);
+                        diagnostic.render(&source);
+                        return Ok(());
+                    }
+                };
+                for program in &compiled.object.programs {
+                    prop_assert_eq!(program.insns.len(), program.spans.len());
+                    assert_jumps_land(&program.insns)?;
+                    for callback in &program.callbacks {
+                        prop_assert_eq!(callback.insns.len(), callback.spans.len());
+                        assert_jumps_land(&callback.insns)?;
+                    }
+                    for (_, span) in program.linked() {
+                        prop_assert!(span.start <= span.end && span.end as usize <= text.len(), "{:?}", span);
+                    }
+                }
+            }
+        }
+    }
 }

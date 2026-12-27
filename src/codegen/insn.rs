@@ -833,4 +833,135 @@ mod tests {
             assert_eq!(insn.to_string(), text);
         }
     }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn reg() -> impl Strategy<Value = Reg> {
+            use Reg::*;
+            prop::sample::select(vec![R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10])
+        }
+
+        fn operand() -> impl Strategy<Value = Operand> {
+            prop_oneof![
+                reg().prop_map(Operand::Reg),
+                any::<i32>().prop_map(Operand::Imm)
+            ]
+        }
+
+        fn size() -> impl Strategy<Value = Size> {
+            prop::sample::select(vec![Size::U8, Size::U16, Size::U32, Size::U64])
+        }
+
+        fn insn() -> impl Strategy<Value = Insn> {
+            use AluOp::*;
+            use JmpOp::*;
+            let alu = prop::sample::select(vec![
+                Add, Sub, Mul, Div, Or, And, Lsh, Rsh, Mod, Xor, Mov, Arsh,
+            ]);
+            let jmp = prop::sample::select(vec![Eq, Ne, Gt, Ge, Lt, Le, Sgt, Sge, Slt, Sle]);
+            prop_oneof![
+                (alu, reg(), operand()).prop_map(|(op, dst, src)| Insn::Alu64 { op, dst, src }),
+                reg().prop_map(|dst| Insn::Neg64 { dst }),
+                (reg(), any::<u64>()).prop_map(|(dst, imm)| Insn::LoadImm64 { dst, imm }),
+                (size(), reg(), reg(), any::<i16>()).prop_map(|(size, dst, src, off)| Insn::Load {
+                    size,
+                    dst,
+                    src,
+                    off
+                }),
+                (size(), reg(), any::<i16>(), reg()).prop_map(|(size, dst, off, src)| {
+                    Insn::Store {
+                        size,
+                        dst,
+                        off,
+                        src,
+                    }
+                }),
+                (size(), reg(), any::<i16>(), any::<i32>()).prop_map(|(size, dst, off, imm)| {
+                    Insn::StoreImm {
+                        size,
+                        dst,
+                        off,
+                        imm,
+                    }
+                }),
+                (reg(), any::<usize>()).prop_map(|(dst, map)| Insn::LoadMap {
+                    dst,
+                    map: MapId(map)
+                }),
+                (reg(), any::<usize>()).prop_map(|(dst, func)| Insn::LoadFunc { dst, func }),
+                any::<i16>().prop_map(|off| Insn::Ja { off }),
+                (jmp, reg(), operand(), any::<i16>()).prop_map(|(op, dst, src, off)| Insn::Jmp {
+                    op,
+                    dst,
+                    src,
+                    off
+                }),
+                Just(Insn::Call(BpfHelperFunction::MapLookupElem)),
+                Just(Insn::Call(BpfHelperFunction::Loop)),
+                Just(Insn::Exit),
+            ]
+        }
+
+        // What each instruction's first slot should hold, worked out from the
+        // eBPF instruction format rather than from `encode`: the class, the
+        // registers, the offset and the immediate.
+        fn expected(insn: Insn) -> (u8, Reg, Reg, i16, i32) {
+            let operand = |src| match src {
+                Operand::Reg(reg) => (reg, 0),
+                Operand::Imm(imm) => (Reg::R0, imm),
+            };
+            match insn {
+                Insn::Alu64 { dst, src, .. } => {
+                    let (src, imm) = operand(src);
+                    (BPF_ALU64, dst, src, 0, imm)
+                }
+                Insn::Neg64 { dst } => (BPF_ALU64, dst, Reg::R0, 0, 0),
+                Insn::LoadImm64 { dst, imm } => (BPF_LD, dst, Reg::R0, 0, imm as i32),
+                Insn::LoadMap { dst, .. } | Insn::LoadFunc { dst, .. } => {
+                    (BPF_LD, dst, Reg::R0, 0, 0)
+                }
+                Insn::Load { dst, src, off, .. } => (BPF_LDX, dst, src, off, 0),
+                Insn::Store { dst, off, src, .. } => (BPF_STX, dst, src, off, 0),
+                Insn::StoreImm { dst, off, imm, .. } => (BPF_ST, dst, Reg::R0, off, imm),
+                Insn::Ja { off } => (BPF_JMP, Reg::R0, Reg::R0, off, 0),
+                Insn::Jmp { dst, src, off, .. } => {
+                    let (src, imm) = operand(src);
+                    (BPF_JMP, dst, src, off, imm)
+                }
+                Insn::Call(helper) => (BPF_JMP, Reg::R0, Reg::R0, 0, helper as i32),
+                Insn::Exit => (BPF_JMP, Reg::R0, Reg::R0, 0, 0),
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn puts_each_field_in_its_place(insn in insn()) {
+                let bytes = encoded(insn);
+                let (class, dst, src, off, imm) = expected(insn);
+                prop_assert_eq!(bytes[0] & 0x07, class, "{}", insn);
+                prop_assert_eq!(bytes[1], (src as u8) << 4 | dst as u8, "{}", insn);
+                prop_assert_eq!(i16::from_le_bytes([bytes[2], bytes[3]]), off, "{}", insn);
+                prop_assert_eq!(i32::from_le_bytes(bytes[4..8].try_into().unwrap()), imm, "{}", insn);
+                // Register sources set the source bit, and immediates don't.
+                if let Insn::Alu64 { src, .. } | Insn::Jmp { src, .. } = insn {
+                    prop_assert_eq!(bytes[0] & BPF_X != 0, matches!(src, Operand::Reg(_)), "{}", insn);
+                }
+            }
+
+            // A 64-bit immediate is split across two slots, low half first,
+            // and the second slot holds nothing else.
+            #[test]
+            fn splits_wide_immediates(dst in reg(), imm in any::<u64>()) {
+                let bytes = encoded(Insn::LoadImm64 { dst, imm });
+                prop_assert_eq!(&bytes[8..12], &[0; 4]);
+                let low = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                let high = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+                prop_assert_eq!(u64::from(high) << 32 | u64::from(low), imm);
+            }
+        }
+    }
 }
