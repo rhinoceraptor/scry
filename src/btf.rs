@@ -21,6 +21,11 @@ const HEADER_LEN: usize = 24;
 /// Nesting of anonymous structs and unions, typedefs and modifiers that a
 /// lookup follows before it gives up. Real kernels stay far below this.
 const MAX_DEPTH: usize = 32;
+/// Anonymous structs and unions that one member lookup looks inside before
+/// it gives up. The depth limit alone allows a lookup to branch at every
+/// level, which BTF whose members point back at their own struct would
+/// make take forever.
+const MAX_ANONYMOUS: usize = 4096;
 
 /// A type's ID in a [`Btf`]. 0 is `void`.
 pub type TypeId = u32;
@@ -468,13 +473,20 @@ impl Btf {
 
     /// The size of a value of this type in bytes, if it has one.
     pub fn size(&self, id: TypeId) -> Option<u32> {
+        self.size_at(id, 0)
+    }
+
+    fn size_at(&self, id: TypeId, depth: usize) -> Option<u32> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         match self.kind(self.resolve(id)) {
             Kind::Int { size, .. } | Kind::Enum { size, .. } | Kind::Float { size, .. } => {
                 Some(*size)
             }
             Kind::Ptr { .. } => Some(8),
             Kind::Struct(c) | Kind::Union(c) => Some(c.size),
-            Kind::Array { elem, len } => self.size(*elem)?.checked_mul(*len),
+            Kind::Array { elem, len } => self.size_at(*elem, depth + 1)?.checked_mul(*len),
             _ => None,
         }
     }
@@ -547,19 +559,27 @@ impl Btf {
     /// Finds the member `name` of the struct or union `id`, looking inside
     /// anonymous members too, as C does.
     pub fn member(&self, id: TypeId, name: &str) -> Option<FoundMember> {
-        self.member_at(id, name, 0)
+        let mut visits = MAX_ANONYMOUS;
+        self.member_at(id, name, 0, &mut visits)
     }
 
-    fn member_at(&self, id: TypeId, name: &str, depth: usize) -> Option<FoundMember> {
-        if depth > MAX_DEPTH {
+    fn member_at(
+        &self,
+        id: TypeId,
+        name: &str,
+        depth: usize,
+        visits: &mut usize,
+    ) -> Option<FoundMember> {
+        if depth > MAX_DEPTH || *visits == 0 {
             return None;
         }
+        *visits -= 1;
         let (Kind::Struct(composite) | Kind::Union(composite)) = self.kind(self.resolve(id)) else {
             return None;
         };
         for member in self.members(composite) {
             if member.name == 0 {
-                if let Some(found) = self.member_at(member.ty, name, depth + 1) {
+                if let Some(found) = self.member_at(member.ty, name, depth + 1, visits) {
                     return Some(FoundMember {
                         bit_offset: found.bit_offset + member.bit_offset,
                         ..found
@@ -931,5 +951,152 @@ mod tests {
         let path = btf.member(*to, "f_path").unwrap();
         assert!(btf.describe(path.ty).ends_with("struct path"));
         assert!(btf.member(path.ty, "dentry").is_some());
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::builder::Builder;
+    use super::*;
+
+    // One type for the builder to write. References are type IDs that may
+    // point anywhere, including at the type itself or past the end.
+    #[derive(Debug, Clone)]
+    enum Spec {
+        Int(u32),
+        Ptr(TypeId),
+        Array(TypeId, u32),
+        Typedef(TypeId),
+        Const(TypeId),
+        Composite(u32, bool, Vec<(&'static str, TypeId, u32, u32)>),
+        Fwd,
+        Enum(u32),
+        Function(Vec<TypeId>, TypeId),
+    }
+
+    const NAMES: [&str; 4] = ["", "a", "f", "x"];
+
+    fn spec(types: u32) -> impl Strategy<Value = Spec> {
+        let id = move || 0..types + 3;
+        let name = || prop::sample::select(NAMES.to_vec());
+        prop_oneof![
+            prop::sample::select(vec![0u32, 1, 2, 4, 8, 16, 1 << 20]).prop_map(Spec::Int),
+            id().prop_map(Spec::Ptr),
+            (id(), prop_oneof![0u32..4, Just(u32::MAX)])
+                .prop_map(|(elem, len)| Spec::Array(elem, len)),
+            id().prop_map(Spec::Typedef),
+            id().prop_map(Spec::Const),
+            (
+                any::<u32>(),
+                any::<bool>(),
+                prop::collection::vec((name(), id(), 0u32..1 << 20, 0u32..64), 0..4)
+            )
+                .prop_map(|(size, union, members)| Spec::Composite(size, union, members)),
+            Just(Spec::Fwd),
+            any::<u32>().prop_map(Spec::Enum),
+            (prop::collection::vec(id(), 0..3), id())
+                .prop_map(|(params, ret)| Spec::Function(params, ret)),
+        ]
+    }
+
+    fn build(specs: &[Spec]) -> Vec<u8> {
+        let mut b = Builder::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let name = NAMES[i % NAMES.len()];
+            match spec {
+                Spec::Int(size) => b.int(name, *size, i % 2 == 0),
+                Spec::Ptr(to) => b.ptr(*to),
+                Spec::Array(elem, len) => b.array(*elem, *len),
+                Spec::Typedef(to) => b.typedef(name, *to),
+                Spec::Const(to) => b.constant(*to),
+                Spec::Composite(size, union, members) => b.composite(name, *size, *union, members),
+                Spec::Fwd => b.fwd(name),
+                Spec::Enum(size) => b.enumeration(name, *size),
+                Spec::Function(params, ret) => {
+                    let params: Vec<_> = params.iter().map(|&ty| ("p", ty)).collect();
+                    b.function(name, &params, *ret)
+                }
+            };
+        }
+        b.build()
+    }
+
+    fn type_graph() -> impl Strategy<Value = Vec<Spec>> {
+        (1u32..12).prop_flat_map(|types| prop::collection::vec(spec(types), types as usize))
+    }
+
+    // Asks everything the checker asks of a type, of every type and a few
+    // past the end. None of it may panic, overflow the stack or run away,
+    // whatever the types refer to.
+    fn walk(btf: &Btf) {
+        for id in 0..btf.len() as TypeId + 3 {
+            let _ = btf.kind(id);
+            let _ = btf.size(id);
+            assert!(btf.describe(id).len() < 4096);
+            for name in NAMES {
+                let _ = btf.member(id, name);
+            }
+            let resolved = btf.resolve(id);
+            let _ = btf.size(resolved);
+        }
+        for name in NAMES {
+            let _ = btf.struct_id(name);
+            let _ = btf.pointer_to_struct(name);
+            let _ = btf.function(name);
+        }
+        let _ = btf.function_names().count();
+    }
+
+    // Two shapes the tests below found: an array of itself, which once
+    // overflowed the stack, and a struct of anonymous copies of itself,
+    // whose member lookup once branched at every level.
+    #[test]
+    fn walks_types_that_contain_themselves() {
+        let mut b = Builder::new();
+        let array = b.next_id();
+        b.array(array, 2);
+        let s = b.next_id();
+        b.composite(
+            "s",
+            8,
+            false,
+            &[("", s, 0, 0), ("", s, 0, 0), ("", s, 0, 0)],
+        );
+        let btf = Btf::parse(&b.build()).unwrap();
+        assert_eq!(btf.size(array), None);
+        assert!(btf.member(s, "nope").is_none());
+    }
+
+    proptest! {
+        #[test]
+        fn walks_any_type_graph(specs in type_graph()) {
+            walk(&Btf::parse(&build(&specs)).unwrap());
+        }
+
+        // BTF with some of its bytes changed either parses into types that
+        // are safe to walk or is refused.
+        #[test]
+        fn parses_damaged_btf_or_refuses_it(
+            specs in type_graph(),
+            damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..8),
+        ) {
+            let mut bytes = build(&specs);
+            for (at, byte) in damage {
+                let at = at.index(bytes.len());
+                bytes[at] = byte;
+            }
+            if let Ok(btf) = Btf::parse(&bytes) {
+                walk(&btf);
+            }
+        }
+
+        #[test]
+        fn refuses_or_parses_any_bytes(bytes in prop::collection::vec(any::<u8>(), 0..128)) {
+            if let Ok(btf) = Btf::parse(&bytes) {
+                walk(&btf);
+            }
+        }
     }
 }
