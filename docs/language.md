@@ -416,6 +416,23 @@ four times the memory for stacks and a lookup for every frame of every
 stack. A frame the kernel couldn't get a build ID for, which can happen
 when the file isn't in the page cache, is named as without the flag.
 
+`scry run --folded` prints maps of counts and sums as folded stacks, the
+input of flame graph tools such as `flamegraph.pl`, inferno and
+speedscope: one line per key, its parts separated by `;`, then the count.
+
+```
+bash;_start;main;read;entry_SYSCALL_64;do_syscall_64;ksys_read 37
+```
+
+Stacks are reversed so each starts at its root, and other key parts, such
+as `comm`, are one frame each, in the order the key gives them. A frame
+keeps only its function's name, so keys that differ only in offsets add
+up into one line. A frame without a name becomes its file in brackets,
+or `[unknown]`; a lost stack becomes `[lost stack]`. `;` in traced text
+becomes `:`. With more than one such map, each line starts with the
+map's name. Everything else, including `printf` output and other maps,
+goes to stderr.
+
 ### Kernel load averages
 
 In `interval`, `BEGIN` and `END`, `kglobal("avenrun", 0)` reads the one-minute

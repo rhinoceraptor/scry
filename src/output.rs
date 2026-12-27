@@ -6,6 +6,7 @@
 //! Human output escapes such characters. JSON output keeps traced values in
 //! their own fields, where JSON's own escaping applies.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ use crate::protocol::{
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::Diagnostic;
 use crate::syntax::span::Source;
+
+mod folded;
 
 /// The version of the JSON output. Bump it on any change a consumer would
 /// misread. Every JSON line carries it.
@@ -34,6 +37,9 @@ pub enum Format {
     Human,
     /// One JSON object per line, all on `out`.
     Json,
+    /// Maps of counts and sums as folded stacks on `out`, for flame graphs.
+    /// Everything else as `Human`, but on `status`.
+    Folded,
 }
 
 pub struct Output<'a> {
@@ -45,6 +51,8 @@ pub struct Output<'a> {
     max_events: u64,
     // `Message::Warning`s, said again after the results they affect.
     warnings: Vec<String>,
+    // Folded lines start with the map's name when several maps print them.
+    folded_roots: bool,
 }
 
 impl<'a> Output<'a> {
@@ -56,14 +64,19 @@ impl<'a> Output<'a> {
             formats: Vec::new(),
             max_events: 0,
             warnings: Vec::new(),
+            folded_roots: false,
         }
     }
 
     pub fn message(&mut self, message: &Message) -> io::Result<()> {
         if let Message::Started {
-            formats, limits, ..
+            formats,
+            limits,
+            maps,
+            ..
         } = message
         {
+            self.folded_roots = maps.iter().filter(|m| folded::foldable(m)).count() > 1;
             // The runtime only sends formats that passed the type checker,
             // but a remote peer could send anything.
             self.formats = formats.iter().map(|f| format::parse(f).ok()).collect();
@@ -75,6 +88,7 @@ impl<'a> Output<'a> {
                 let json = self.json_message(message);
                 self.json_line(json)
             }
+            Format::Folded => self.folded_message(message),
         }
     }
 
@@ -87,7 +101,9 @@ impl<'a> Output<'a> {
     /// Reports an error or warning about the script.
     pub fn diagnostic(&mut self, source: &Source, diagnostic: &Diagnostic) -> io::Result<()> {
         match self.format {
-            Format::Human => self.status.write_all(diagnostic.render(source).as_bytes()),
+            Format::Human | Format::Folded => {
+                self.status.write_all(diagnostic.render(source).as_bytes())
+            }
             Format::Json => {
                 let (line, column) = source.line_col(diagnostic.span.start);
                 self.json_line(json!({
@@ -107,7 +123,7 @@ impl<'a> Output<'a> {
     /// be stable, like a diagnostic code.
     pub fn error(&mut self, code: &str, message: &str) -> io::Result<()> {
         match self.format {
-            Format::Human => writeln!(self.status, "error: {message}"),
+            Format::Human | Format::Folded => writeln!(self.status, "error: {message}"),
             Format::Json => self.json_line(json!({
                 "type": "error",
                 "code": code,
@@ -120,7 +136,7 @@ impl<'a> Output<'a> {
     /// agent was delivered.
     pub fn notice(&mut self, message: &str) -> io::Result<()> {
         match self.format {
-            Format::Human => writeln!(self.status, "notice: {message}"),
+            Format::Human | Format::Folded => writeln!(self.status, "notice: {message}"),
             Format::Json => self.json_line(json!({
                 "type": "notice",
                 "message": message,
@@ -307,6 +323,15 @@ impl<'a> Output<'a> {
         writeln!(self.out, "nothing was loaded or attached")
     }
 
+    // Where `Human` puts results: printf text, pair counts and maps. Folded
+    // output keeps `out` for folded lines alone.
+    fn results(&mut self) -> &mut dyn Write {
+        match self.format {
+            Format::Folded => &mut *self.status,
+            Format::Human | Format::Json => &mut *self.out,
+        }
+    }
+
     fn human_message(&mut self, message: &Message) -> io::Result<()> {
         match message {
             Message::Started {
@@ -352,8 +377,8 @@ impl<'a> Output<'a> {
                 )
             }
             Message::Printf { format, args } => match self.render_printf(*format, args) {
-                Some(text) => self.out.write_all(text.as_bytes()),
-                None => writeln!(self.out, "(an event with unknown format {format})"),
+                Some(text) => self.results().write_all(text.as_bytes()),
+                None => writeln!(self.results(), "(an event with unknown format {format})"),
             },
             Message::Map(snapshot) => self.human_map(snapshot),
             Message::Pair(stats) => {
@@ -386,7 +411,7 @@ impl<'a> Output<'a> {
                     }
                 }
                 writeln!(
-                    self.out,
+                    self.results(),
                     "pair {}{}: {}",
                     escape_text(&stats.name),
                     if stats.stopped { "" } else { " so far" },
@@ -474,7 +499,7 @@ impl<'a> Output<'a> {
     fn human_map(&mut self, snapshot: &MapSnapshot) -> io::Result<()> {
         let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
         if entries.is_empty() {
-            writeln!(self.out, "{}: (empty)", snapshot.name)?;
+            writeln!(self.results(), "{}: (empty)", snapshot.name)?;
         }
         // Largest values last, where they stay on screen. Ties are ordered by
         // key so the output is stable.
@@ -482,12 +507,12 @@ impl<'a> Output<'a> {
             (a.value.magnitude().cmp(&b.value.magnitude())).then_with(|| a.key.cmp(&b.key))
         });
         if let Some(by) = snapshot.divided_by {
-            writeln!(self.out, "{}: values divided by {by}", snapshot.name)?;
+            writeln!(self.results(), "{}: values divided by {by}", snapshot.name)?;
         }
         let hidden = entries.len().saturating_sub(MAX_PRINTED_ENTRIES);
         if hidden > 0 {
             writeln!(
-                self.out,
+                self.results(),
                 "{}: {hidden} entries with smaller values not shown",
                 snapshot.name
             )?;
@@ -501,7 +526,7 @@ impl<'a> Output<'a> {
                 Aggregate::Hist(_) | Aggregate::Lhist { .. } | Aggregate::Llhist { .. }
             );
             if drawn && printed > 0 {
-                writeln!(self.out)?;
+                writeln!(self.results())?;
             }
             let value = match &entry.value {
                 Aggregate::Count(n) => n.to_string(),
@@ -520,34 +545,82 @@ impl<'a> Output<'a> {
                 ),
                 Aggregate::Age(ns) => format!("open for {}", format_age(*ns)),
                 Aggregate::Hist(buckets) => {
-                    writeln!(self.out, "{name}:")?;
-                    self.out
+                    writeln!(self.results(), "{name}:")?;
+                    self.results()
                         .write_all(histogram(buckets, bucket_label).as_bytes())?;
                     continue;
                 }
                 Aggregate::Lhist { linear, buckets } => {
-                    writeln!(self.out, "{name}:")?;
+                    writeln!(self.results(), "{name}:")?;
                     let label = |index| range_label(linear.range(index));
-                    self.out.write_all(histogram(buckets, label).as_bytes())?;
+                    self.results()
+                        .write_all(histogram(buckets, label).as_bytes())?;
                     continue;
                 }
                 Aggregate::Llhist { log, buckets } => {
-                    writeln!(self.out, "{name}:")?;
+                    writeln!(self.results(), "{name}:")?;
                     let label = |index| range_label(log.range(index));
-                    self.out.write_all(histogram(buckets, label).as_bytes())?;
+                    self.results()
+                        .write_all(histogram(buckets, label).as_bytes())?;
                     continue;
                 }
             };
-            writeln!(self.out, "{name}: {value}")?;
+            writeln!(self.results(), "{name}: {value}")?;
         }
         if snapshot.failed_updates > 0 {
             writeln!(
-                self.out,
+                self.results(),
+                "{}: {} events were not counted because the map was full (raise --map-entries)",
+                snapshot.name,
+                snapshot.failed_updates
+            )?;
+        }
+        writeln!(self.results())
+    }
+
+    // Maps that fold go on `out`, and everything else that `Human` would put
+    // there goes on `status`, so `out` holds only folded lines.
+    fn folded_message(&mut self, message: &Message) -> io::Result<()> {
+        let Message::Map(snapshot) = message else {
+            return self.human_message(message);
+        };
+        let root = self.folded_roots.then_some(snapshot.name.as_str());
+        let mut stacks: HashMap<String, u64> = HashMap::new();
+        let mut unfolded = 0;
+        for entry in &snapshot.entries {
+            match folded::fold(entry, root) {
+                Some((stack, count)) => {
+                    let total = stacks.entry(stack).or_default();
+                    *total = total.saturating_add(count);
+                }
+                None if entry.value.magnitude() == 0 => {}
+                None => unfolded += 1,
+            }
+        }
+        // Largest first, then by stack so the output is stable.
+        let mut stacks: Vec<(String, u64)> = stacks.into_iter().collect();
+        stacks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (stack, count) in stacks {
+            writeln!(self.out, "{stack} {count}")?;
+        }
+        if unfolded > 0 {
+            writeln!(
+                self.status,
+                "{}: {unfolded} entries not printed, since folded output takes only counts and sums of zero or more",
+                snapshot.name
+            )?;
+        }
+        if let Some(by) = snapshot.divided_by {
+            writeln!(self.status, "{}: values divided by {by}", snapshot.name)?;
+        }
+        if snapshot.failed_updates > 0 {
+            writeln!(
+                self.status,
                 "{}: {} events were not counted because the map was full (raise --map-entries)",
                 snapshot.name, snapshot.failed_updates
             )?;
         }
-        writeln!(self.out)
+        Ok(())
     }
 
     fn json_line(&mut self, mut value: Json) -> io::Result<()> {
@@ -1342,6 +1415,73 @@ mod tests {
         let tuple = Value::Tuple(vec![Value::Int(-3), Value::Str(b"evil\x1b[2J".to_vec())]);
         assert_eq!(value_text(&tuple), "(-3, evil\\x1b[2J)");
         assert_eq!(json_value(&tuple), json!([-3, "evil\u{1b}[2J"]));
+    }
+
+    #[test]
+    fn prints_only_folded_stacks_on_out() {
+        let printf = Message::Printf {
+            format: 0,
+            args: vec![Value::Str(b"bash".to_vec()), Value::Int(3)],
+        };
+        let messages = [
+            started(),
+            printf,
+            snapshot(vec![(comm(b"sshd"), 340), (comm(b"bash"), 12)], 5),
+            finished(StopReason::Exit),
+        ];
+        let (out, status) = render(Format::Folded, &messages);
+        assert_eq!(out, "sshd 340\nbash 12\n");
+        assert!(status.contains("bash: 3\n"), "{status}");
+        assert!(status.contains("@: 5 events were not counted"), "{status}");
+        assert!(status.contains("Stopped after"), "{status}");
+    }
+
+    #[test]
+    fn folds_each_map_under_its_name_when_there_are_several() {
+        let mut started = started();
+        if let Message::Started { maps, .. } = &mut started {
+            maps.push(MapMeta {
+                name: "@bytes".to_string(),
+                key_types: vec!["string[16]".to_string()],
+                value: "sum(uint)".to_string(),
+            });
+        }
+        let (out, _) = render(
+            Format::Folded,
+            &[started, snapshot(vec![(comm(b"sshd"), 340)], 0)],
+        );
+        assert_eq!(out, "@;sshd 340\n");
+    }
+
+    #[test]
+    fn adds_up_stacks_that_differ_only_in_offsets() {
+        let stack = |frame: &str| Value::Stack {
+            frames: vec![frame.to_string()],
+            lost: None,
+        };
+        let entries = vec![
+            (vec![stack("vfs_read+0x1")], 2),
+            (vec![stack("vfs_read+0x2")], 3),
+            (vec![stack("vfs_write+0x2")], 4),
+        ];
+        let (out, _) = render(Format::Folded, &[snapshot(entries, 0)]);
+        assert_eq!(out, "vfs_read 5\nvfs_write 4\n");
+    }
+
+    #[test]
+    fn says_which_entries_do_not_fold() {
+        let map = Message::Map(MapSnapshot {
+            name: "@max".to_string(),
+            entries: vec![MapEntry {
+                key: comm(b"a"),
+                value: Aggregate::Max(Value::Uint(4)),
+            }],
+            failed_updates: 0,
+            divided_by: None,
+        });
+        let (out, status) = render(Format::Folded, &[map]);
+        assert_eq!(out, "");
+        assert!(status.contains("@max: 1 entries not printed"), "{status}");
     }
 
     #[test]

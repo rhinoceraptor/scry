@@ -91,6 +91,10 @@ struct RunArgs {
     /// hash, so it doesn't prove that a person approved
     #[arg(long, value_name = "HASH")]
     approved: Option<String>,
+    /// Print maps of counts and sums as folded stacks, one line per key,
+    /// for flame graph tools. Everything else goes to stderr
+    #[arg(long, conflicts_with = "json")]
+    folded: bool,
 }
 
 #[derive(Args)]
@@ -226,15 +230,19 @@ impl ScriptArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (invocation, json) = match &cli.command {
+    let (invocation, format) = match &cli.command {
         Command::Run(args) => (
             Invocation {
                 approved: args.approved.clone(),
                 ..Invocation::script(Action::Run, &args.common)
             },
-            args.common.json,
+            if args.folded {
+                Format::Folded
+            } else {
+                format(args.common.json)
+            },
         ),
-        Command::Check(args) => (Invocation::script(Action::Check, args), args.json),
+        Command::Check(args) => (Invocation::script(Action::Check, args), format(args.json)),
         Command::Probes(args) => (
             Invocation {
                 action: Action::Probes {
@@ -250,7 +258,7 @@ fn main() -> ExitCode {
                 approved: None,
                 remote: &args.remote,
             },
-            args.json,
+            format(args.json),
         ),
         Command::Doctor(args) => (
             Invocation {
@@ -264,11 +272,10 @@ fn main() -> ExitCode {
                 approved: None,
                 remote: &args.remote,
             },
-            args.json,
+            format(args.json),
         ),
         Command::Agent { remove } => return agent(remove.as_deref()),
     };
-    let format = if json { Format::Json } else { Format::Human };
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
     let mut output = Output::new(format, &mut stdout, &mut stderr);
     match execute(&invocation, &mut output) {
@@ -281,6 +288,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn format(json: bool) -> Format {
+    if json { Format::Json } else { Format::Human }
 }
 
 // Serves a request on stdin and stdout. Problems with the conversation
