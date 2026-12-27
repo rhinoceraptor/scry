@@ -4,12 +4,6 @@ Choose by production impact. The list is unordered. Keep the [hard constraints](
 in mind when evaluating new features. Destructive actions, shell execution from
 scripts and arbitrary file reads are out of scope.
 
-## Overhauling test/builds
-- [x] Use rust-nix-template: https://github.com/srid/rust-nix-template
-- [x] Replace nushell integration test suite with pure Rust `assert_cmd`
-- [x] Build instrumented static test binary for integration test coverage collection
-- [ ] Add proptest property based tests
-
 ## Probes and stacks
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.
 
