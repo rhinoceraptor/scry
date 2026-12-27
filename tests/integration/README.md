@@ -37,6 +37,26 @@ itself to the host, so most of it is skipped there; instead it checks that
 scry refuses a host of another architecture. The arm64 VM is emulated and
 slow: write and debug tests against an x86_64 VM first.
 
+## Coverage
+
+`just itest-coverage ubuntu-26` runs the same tests, with the same
+arguments, under `cargo llvm-cov` and prints a summary, with HTML in
+`target/llvm-cov/html`. The scry it builds for musl is instrumented,
+both the copy on the VM and the one that sends itself over SSH, so the
+report covers what ran on the VM as well as on this machine.
+
+scry on this machine writes its profiles where `cargo llvm-cov` says, in
+`LLVM_PROFILE_FILE`. When the tests see that variable, each test also
+adds `LLVM_PROFILE_FILE` to the VM's `/etc/environment`, undone after the
+test. sudo and SSH logins read that file, so it reaches `ctx.on` and the
+remote copy alike, and every scry on the VM merges its profile into one
+file in `/var/tmp/scry-coverage`. The recipe fetches that file and removes
+the directory afterwards, even when tests fail. A scry killed with
+`kill -9` writes no profile.
+
+It needs a VM of this machine's architecture, since the cross-built copy
+for another isn't instrumented.
+
 ## Suites
 
 | Suite | What it covers | How it runs |

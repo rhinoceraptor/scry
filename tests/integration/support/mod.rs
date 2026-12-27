@@ -23,6 +23,10 @@ pub use trace::Trace;
 /// Where the VM's copy of scry is.
 pub const VM_BIN: &str = "/tmp/scry";
 
+/// Where scry on the VM writes its coverage profiles, when the tests run
+/// under `cargo llvm-cov` (`just itest-coverage`), which collects them.
+const VM_PROFILES: &str = "/var/tmp/scry-coverage";
+
 /// Skips the rest of a test, for a reason such as a kernel without the
 /// feature. It writes straight to stderr, so the test harness doesn't
 /// capture it.
@@ -53,6 +57,9 @@ pub struct Ctx {
     /// `XDG_STATE_HOME` for local runs, to keep them out of the user's own
     /// run log.
     pub state_home: PathBuf,
+    /// Whether scry is built to collect coverage, and should write its
+    /// profiles on the VM to `VM_PROFILES`.
+    coverage: bool,
 }
 
 static CTX: LazyLock<Ctx> = LazyLock::new(Ctx::new);
@@ -62,10 +69,11 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// and gives the context. The VM is checked when the fixture is dropped.
 pub fn setup() -> Fixture {
     let lock = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    Fixture {
-        ctx: &CTX,
-        _lock: lock,
+    let ctx = &*CTX;
+    if ctx.coverage {
+        ctx.profile_on_vm();
     }
+    Fixture { ctx, _lock: lock }
 }
 
 /// A running test. When it is dropped, it undoes the test's changes to the
@@ -134,13 +142,40 @@ impl Ctx {
         );
         let state_home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("state");
         fs::create_dir_all(&state_home).expect("a state directory");
+        // cargo llvm-cov sets this for the tests, and scry on this machine
+        // inherits it.
+        let coverage = std::env::var_os("LLVM_PROFILE_FILE").is_some();
+        if coverage {
+            assert!(
+                same_arch,
+                "coverage needs scry on the VM to be the instrumented build, so the VM must be {}",
+                std::env::consts::ARCH
+            );
+            vm.out(&format!(
+                "sudo rm -rf {VM_PROFILES} && sudo install -d -m 755 {VM_PROFILES}"
+            ));
+        }
         eprintln!("testing on {} ({})", vm.lima, vm.arch);
         Ctx {
             vm,
             bin,
             same_arch,
             state_home,
+            coverage,
         }
+    }
+
+    /// Has every scry on the VM write its coverage profile to `VM_PROFILES`
+    /// until the end of the test. sudo, and SSH logins such as root's, set
+    /// the environment from /etc/environment, so this reaches runs over SSH
+    /// as well as those started with `on`. `%m` merges the profiles of every
+    /// process into one file.
+    fn profile_on_vm(&self) {
+        self.vm
+            .will_undo("sed -i '/^LLVM_PROFILE_FILE=/d' /etc/environment");
+        self.vm.out(&format!(
+            "echo LLVM_PROFILE_FILE={VM_PROFILES}/scry-%m.profraw | sudo tee -a /etc/environment > /dev/null"
+        ));
     }
 
     /// scry on the VM, as root: `ctx.on(["check", "-e", script])`.

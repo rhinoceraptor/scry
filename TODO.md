@@ -7,7 +7,7 @@ scripts and arbitrary file reads are out of scope.
 ## Overhauling test/builds
 - [x] Use rust-nix-template: https://github.com/srid/rust-nix-template
 - [x] Replace nushell integration test suite with pure Rust `assert_cmd`
-- [ ] Build instrumented static test binary for integration test coverage collection
+- [x] Build instrumented static test binary for integration test coverage collection
 - [ ] Add proptest property based tests
 
 ## Probes and stacks
