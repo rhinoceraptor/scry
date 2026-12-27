@@ -14,12 +14,13 @@ build:
 test:
     cargo test
 
-# Unprivileged test coverage: a summary, and HTML in target/llvm-cov/html
+# Unprivileged test coverage: a summary, and HTML in target/llvm-cov/unit
 coverage:
+    cargo llvm-cov clean --workspace
     cargo llvm-cov --no-report
     cargo llvm-cov report --summary-only
-    cargo llvm-cov report --html
-    @echo "HTML report: target/llvm-cov/html/index.html"
+    cargo llvm-cov report --html --output-dir target/llvm-cov/unit
+    @echo "HTML report: target/llvm-cov/unit/html/index.html"
 
 clippy:
     cargo clippy --all-targets -- -D warnings
@@ -126,11 +127,40 @@ itest vm=default_vm *args="":
     SCRY_VM={{vm}} cargo test --release --target "$(uname -m)-unknown-linux-musl" \
         --test integration -- --ignored --test-threads=1 {{args}}
 
-# The integration tests with an instrumented static scry, for coverage of
-# what runs on the VM and over SSH: a summary, and HTML in
-# target/llvm-cov/html. The profiles written on the VM are fetched and
-# removed afterwards, even when tests fail. x86_64 VMs only.
+# The instrumented scry covers what runs on the VM and over SSH. x86_64 VMs
+# only. Prints a summary and writes HTML to target/llvm-cov/integration.
+# Integration test coverage: takes the same arguments as itest
 itest-coverage vm=default_vm *args="":
+    #!/bin/sh
+    target="$(uname -m)-unknown-linux-musl"
+    cargo llvm-cov clean --workspace || exit
+    just _itest-profiles {{vm}} {{args}}
+    status=$?
+    cargo llvm-cov report --release --target "$target" --summary-only || exit
+    cargo llvm-cov report --release --target "$target" --html --output-dir target/llvm-cov/integration || exit
+    echo "HTML report: target/llvm-cov/integration/html/index.html"
+    exit $status
+
+# The unit tests are built the way the integration tests are, release for
+# musl, so that one report covers both. Prints a summary and writes HTML to
+# target/llvm-cov/all.
+# Unit and integration test coverage in one report
+coverage-all vm=default_vm *args="":
+    #!/bin/sh
+    target="$(uname -m)-unknown-linux-musl"
+    cargo llvm-cov clean --workspace || exit
+    cargo llvm-cov --no-report --release --target "$target"
+    status=$?
+    just _itest-profiles {{vm}} {{args}} || status=$?
+    cargo llvm-cov report --release --target "$target" --summary-only || exit
+    cargo llvm-cov report --release --target "$target" --html --output-dir target/llvm-cov/all || exit
+    echo "HTML report: target/llvm-cov/all/html/index.html"
+    exit $status
+
+# Runs the integration tests under cargo llvm-cov, without a report, then
+# fetches the profiles scry wrote on the VM into target/llvm-cov-target and
+# removes them there, even when tests fail. Exits as the tests did.
+_itest-profiles vm *args="":
     #!/bin/sh
     set -e
     if [ -n "$(just _suffix {{vm}})" ]; then
@@ -140,7 +170,6 @@ itest-coverage vm=default_vm *args="":
     target="$(uname -m)-unknown-linux-musl"
     dir=$(limactl list --format '{{{{.Dir}}' scry-{{vm}})
     vm="ssh -F $dir/ssh.config lima-scry-{{vm}}"
-    cargo llvm-cov clean --workspace
     status=0
     SCRY_VM={{vm}} cargo llvm-cov --no-report --release --target "$target" \
         --test integration -- --ignored --test-threads=1 {{args}} || status=$?
@@ -149,7 +178,4 @@ itest-coverage vm=default_vm *args="":
         sudo tar -cf - --transform "s/^/vm-/" *.profraw; sudo rm -rf /var/tmp/scry-coverage' > "$profiles"
     if [ -s "$profiles" ]; then tar -xf "$profiles" -C target/llvm-cov-target; fi
     rm -f "$profiles"
-    cargo llvm-cov report --release --target "$target" --summary-only
-    cargo llvm-cov report --release --target "$target" --html
-    echo "HTML report: target/llvm-cov/html/index.html"
     exit $status

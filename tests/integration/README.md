@@ -41,7 +41,8 @@ slow: write and debug tests against an x86_64 VM first.
 
 `just itest-coverage ubuntu-26` runs the same tests, with the same
 arguments, under `cargo llvm-cov` and prints a summary, with HTML in
-`target/llvm-cov/html`. The scry it builds for musl is instrumented,
+`target/llvm-cov/integration`. `just coverage-all ubuntu-26` adds the
+unit tests to the same report, in `target/llvm-cov/all`. The scry it builds for musl is instrumented,
 both the copy on the VM and the one that sends itself over SSH, so the
 report covers what ran on the VM as well as on this machine.
 

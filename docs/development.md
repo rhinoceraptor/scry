@@ -23,6 +23,7 @@ just tree-sitter            # regenerate the tree-sitter grammar, test it, parse
 just vm-test VM             # root tests in a Lima VM, for its architecture
 just itest VM               # integration tests against a Lima VM
 just itest-coverage VM      # the same, with coverage of scry on the VM and over SSH
+just coverage-all VM        # unit and integration coverage in one report
 just vm-run VM 5s 'SCRIPT'  # run a script in a VM
 just vm-example VM NAME 10s # run an example in a VM
 ```
@@ -57,7 +58,12 @@ when a separate connection is needed. Scry uses `%C`.
 - Snapshot tests: script in, `llvm-objdump`-style disassembly out (`codegen/lower.rs`).
 - Root tests: `#[ignore]` tests in `runtime.rs` load programs into a real kernel. Run them with `just vm-test VM` on each VM.
 - Integration tests: `tests/integration`, a Cargo test target of `#[ignore]`d tests using `assert_cmd` (`just itest VM`). The language, every probe kind and the commands run on the VM with `--json`, using workloads started by `-c`. Remote mode runs from the host over SSH (delivery fallbacks, root, disconnects, cleanup after `kill -9`). Every test checks nothing is left on the VM. See [the integration guide](../tests/integration/README.md). Write tests against an x86_64 VM first.
-- Coverage: `just coverage` runs the unprivileged tests under `cargo llvm-cov` and writes an HTML report to `target/llvm-cov/html`. It uses the toolchain's `llvm-tools-preview`, whose `llvm-cov` matches rustc's LLVM. The shell's `llvm` may be older and can't read newer profiles. The root tests and integration tests aren't included, so `runtime.rs` and the other kernel-facing modules show low coverage there. `just itest-coverage VM` covers them: it runs the integration tests under `cargo llvm-cov` with an instrumented static scry and fetches the profiles that scry wrote on the VM (see [the integration guide](../tests/integration/README.md#coverage)). The root tests in `runtime.rs` still aren't included.
+- Coverage: `cargo llvm-cov`, using the toolchain's `llvm-tools-preview`, whose `llvm-cov` matches rustc's LLVM. The shell's `llvm` may be older and can't read newer profiles. Each recipe starts afresh and writes its own HTML report:
+  - `just coverage`: the unprivileged tests, in `target/llvm-cov/unit`. `runtime.rs` and the other kernel-facing modules show low coverage here.
+  - `just itest-coverage VM`: the integration tests, with an instrumented static scry whose profiles from the VM are fetched afterwards (see [the integration guide](../tests/integration/README.md#coverage)), in `target/llvm-cov/integration`.
+  - `just coverage-all VM`: both in one report, in `target/llvm-cov/all`. A report only reads profiles from binaries built with the flags it is given, so the unit tests are built here the way the integration tests are, release for musl.
+
+  The root tests in `runtime.rs` aren't included in any of them.
 
 A codegen change isn't finished until its output has passed the real verifier, on the x86_64 VM at least. If you can't run privileged tests, say so and provide the exact command to run. Never claim that untested codegen works.
 
