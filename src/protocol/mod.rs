@@ -256,14 +256,16 @@ impl LogLinear {
             }
             // The magnitude's own start, then every multiple of the width
             // above it, up to the next magnitude.
+            // Near the top of a u64 the next multiple can overflow, which
+            // ends the magnitude like reaching `end` does.
             bounds.push(start);
-            let mut next = (start / width + 1) * width;
-            while next < end {
+            let mut next = (start / width + 1).checked_mul(width);
+            while let Some(at) = next.filter(|&at| at < end) {
                 if bounds.len() >= Self::MAX_BOUNDS {
                     return bounds;
                 }
-                bounds.push(next);
-                next += width;
+                bounds.push(at);
+                next = at.checked_add(width);
             }
         }
         if let Some(last) = self.factor.checked_pow(self.high + 1) {
@@ -610,4 +612,193 @@ pub struct TargetInfo {
     pub hostname: String,
     pub kernel: String,
     pub arch: String,
+}
+
+/// Proptest strategies for protocol values, for the tests of anything that
+/// takes them.
+#[cfg(test)]
+pub(crate) mod strategies {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Any value, with tuples nested a little.
+    pub fn value() -> impl Strategy<Value = Value> {
+        let bytes = || prop::collection::vec(any::<u8>(), 0..16);
+        let leaf = prop_oneof![
+            any::<i64>().prop_map(Value::Int),
+            any::<u64>().prop_map(Value::Uint),
+            bytes().prop_map(Value::Str),
+            bytes().prop_map(Value::Bytes),
+            (
+                prop::collection::vec(any::<String>(), 0..4),
+                any::<Option<String>>()
+            )
+                .prop_map(|(frames, lost)| Value::Stack { frames, lost }),
+        ];
+        leaf.prop_recursive(2, 8, 4, |inner| {
+            prop::collection::vec(inner, 0..4).prop_map(Value::Tuple)
+        })
+    }
+
+    pub fn buckets() -> impl Strategy<Value = Vec<Bucket>> {
+        prop::collection::vec(
+            (0u32..70, any::<u64>()).prop_map(|(index, count)| Bucket { index, count }),
+            0..8,
+        )
+    }
+
+    pub fn aggregate() -> impl Strategy<Value = Aggregate> {
+        prop_oneof![
+            any::<u64>().prop_map(Aggregate::Count),
+            value().prop_map(Aggregate::Sum),
+            value().prop_map(Aggregate::Min),
+            value().prop_map(Aggregate::Max),
+            value().prop_map(Aggregate::Value),
+            any::<u64>().prop_map(Aggregate::Age),
+            (value(), any::<u64>()).prop_map(|(average, count)| Aggregate::Avg { average, count }),
+            (any::<u64>(), value(), value()).prop_map(|(count, average, total)| {
+                Aggregate::Stats {
+                    count,
+                    average,
+                    total,
+                }
+            }),
+            buckets().prop_map(Aggregate::Hist),
+            (any::<(i64, i64, i64)>(), buckets()).prop_map(|((min, max, step), buckets)| {
+                Aggregate::Lhist {
+                    linear: Linear { min, max, step },
+                    buckets,
+                }
+            }),
+            (any::<(u64, u32, u32, u64)>(), buckets()).prop_map(
+                |((factor, low, high, steps), buckets)| Aggregate::Llhist {
+                    log: LogLinear {
+                        factor,
+                        low,
+                        high,
+                        steps,
+                    },
+                    buckets,
+                }
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::strategies::aggregate;
+    use super::*;
+
+    // Linear shapes the checker accepts: a positive step and `min < max`,
+    // with few enough buckets to walk.
+    fn linear() -> impl Strategy<Value = Linear> {
+        (any::<i64>(), 1i64..1 << 40, 1u32..200).prop_map(|(min, step, buckets)| {
+            let max = min.saturating_add(step.saturating_mul(i64::from(buckets)));
+            Linear { min, max, step }
+        })
+    }
+
+    fn log_linear() -> impl Strategy<Value = LogLinear> {
+        (2u64..20, 0u32..12, 0u32..6, 1u64..64).prop_map(|(factor, low, span, steps)| LogLinear {
+            factor,
+            low,
+            high: low + span,
+            steps,
+        })
+    }
+
+    // Checks that consecutive buckets meet with no gap or overlap, that only
+    // the first is open below and only the last open above.
+    fn assert_contiguous(ranges: &[(Option<i128>, Option<i128>)]) -> Result<(), TestCaseError> {
+        let last = ranges.len() - 1;
+        for (i, &(low, high)) in ranges.iter().enumerate() {
+            prop_assert_eq!(low.is_none(), i == 0, "bucket {} of {:?}", i, ranges);
+            prop_assert_eq!(high.is_none(), i == last, "bucket {} of {:?}", i, ranges);
+            if let (Some(low), Some(high)) = (low, high) {
+                prop_assert!(low <= high, "bucket {} of {:?}", i, ranges);
+            }
+            if i > 0 {
+                prop_assert_eq!(
+                    ranges[i - 1].1.map(|h| h + 1),
+                    low,
+                    "bucket {} of {:?}",
+                    i,
+                    ranges
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // A shape whose last bound is near the top of a u64, where stepping
+    // past it once overflowed.
+    #[test]
+    fn log_linear_bounds_stop_before_overflowing() {
+        let log = LogLinear {
+            factor: 19,
+            low: 9,
+            high: 14,
+            steps: 2,
+        };
+        let bounds = log.bounds();
+        assert!(bounds.windows(2).all(|w| w[0] < w[1]), "{bounds:?}");
+        assert_eq!(bounds.last(), Some(&19u64.pow(15)));
+    }
+
+    proptest! {
+        #[test]
+        fn hist_buckets_meet(index in 0u32..65) {
+            let (low, high) = Bucket { index, count: 0 }.range();
+            prop_assert!(low <= high);
+            let (next, _) = Bucket { index: index + 1, count: 0 }.range();
+            prop_assert_eq!(high + 1, next);
+        }
+
+        #[test]
+        fn linear_buckets_meet(linear in linear()) {
+            let buckets = (linear.max - linear.min) / linear.step + 2;
+            let ranges: Vec<_> = (0..buckets as u32 + 1).map(|i| linear.range(i)).collect();
+            // The bucket after the last repeats it, both open above.
+            prop_assert_eq!(ranges[ranges.len() - 1], ranges[ranges.len() - 2]);
+            assert_contiguous(&ranges[..ranges.len() - 1])?;
+        }
+
+        #[test]
+        fn log_linear_buckets_meet(log in log_linear()) {
+            let bounds = log.bounds();
+            prop_assert!(bounds.windows(2).all(|w| w[0] < w[1]), "{:?}", bounds);
+            prop_assert!(bounds.len() <= LogLinear::MAX_BOUNDS + 1);
+            if bounds.is_empty() {
+                return Ok(());
+            }
+            let ranges: Vec<_> = (0..=bounds.len() as u32).map(|i| log.range(i)).collect();
+            assert_contiguous(&ranges)?;
+        }
+
+        // Shapes from a confused peer don't panic or run away.
+        #[test]
+        fn any_log_linear_shape_is_safe(log in any::<(u64, u32, u32, u64)>()) {
+            let (factor, low, high, steps) = log;
+            let log = LogLinear { factor, low, high, steps };
+            prop_assert!(log.bounds().len() <= LogLinear::MAX_BOUNDS + 1);
+            let _ = log.range(0);
+            let _ = log.range(u32::MAX);
+        }
+
+        #[test]
+        fn dividing_by_one_changes_nothing(aggregate in aggregate()) {
+            prop_assert_eq!(aggregate.clone().divided_by(1), aggregate);
+        }
+
+        #[test]
+        fn dividing_never_grows(aggregate in aggregate(), by in 1u64..1 << 20) {
+            let before = aggregate.magnitude();
+            let after = aggregate.divided_by(by).magnitude();
+            prop_assert!(after.abs() <= before.abs(), "{} became {}", before, after);
+        }
+    }
 }

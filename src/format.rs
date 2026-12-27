@@ -435,3 +435,92 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::protocol::strategies::value;
+
+    // Formats made of the pieces `parse` knows, plus stray `%`s and other
+    // text, so that most parse and some don't.
+    fn format_text() -> impl Strategy<Value = String> {
+        let piece = prop_oneof![
+            "[a-z %\\\\\n]{0,4}",
+            "%[-0+ #@]{0,3}[0-9]{0,3}(\\.[0-9]{0,3})?[lhz]{0,2}[diuxXopsrc%*q]",
+            any::<char>().prop_map(String::from),
+        ];
+        prop::collection::vec(piece, 0..8).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        // A format from a confused peer, with any arguments, still renders,
+        // and puts no control characters but the format's own in the output.
+        #[test]
+        fn renders_any_arguments(
+            text in format_text(),
+            args in prop::collection::vec(value(), 0..6),
+        ) {
+            let Ok(format) = parse(&text) else { return Ok(()) };
+            let shown = format.render(&args);
+            let literal_controls = text.chars().filter(|c| c.is_control()).count();
+            let shown_controls = shown.chars().filter(|c| c.is_control()).count();
+            prop_assert!(shown_controls <= literal_controls, "{text:?} gave {shown:?}");
+        }
+
+        #[test]
+        fn errors_point_at_a_percent(text in format_text()) {
+            if let Err(err) = parse(&text) {
+                prop_assert_eq!(text[err.offset..].chars().next(), Some('%'));
+            }
+        }
+
+        // Any text with its `%`s doubled is a format that prints that text.
+        #[test]
+        fn doubled_percents_print_as_text(text in any::<String>()) {
+            let format = parse(&text.replace('%', "%%")).unwrap();
+            prop_assert_eq!(format.conversions().count(), 0);
+            prop_assert_eq!(format.render(&[]), text);
+        }
+
+        // Integer conversions agree with Rust's formatting, which follows C
+        // here: the sign before zero padding, `0x` only with `#` and only
+        // for nonzero values.
+        #[test]
+        fn integers_print_like_c(n in any::<i64>(), width in 0usize..24) {
+            let render = |format: &str, value: Value| parse(format).unwrap().render(&[value]);
+            prop_assert_eq!(render(&format!("%{width}d"), Value::Int(n)), format!("{n:>width$}"));
+            prop_assert_eq!(render(&format!("%-{width}d"), Value::Int(n)), format!("{n:<width$}"));
+            prop_assert_eq!(render(&format!("%0{width}d"), Value::Int(n)), format!("{n:0width$}"));
+            prop_assert_eq!(render(&format!("%+{width}d"), Value::Int(n)), format!("{n:>+width$}"));
+            let bits = n as u64;
+            prop_assert_eq!(render(&format!("%{width}u"), Value::Int(n)), format!("{bits:>width$}"));
+            prop_assert_eq!(render(&format!("%0{width}x"), Value::Int(n)), format!("{bits:0width$x}"));
+            prop_assert_eq!(render(&format!("%{width}X"), Value::Int(n)), format!("{bits:>width$X}"));
+            prop_assert_eq!(render(&format!("%{width}o"), Value::Int(n)), format!("{bits:>width$o}"));
+            let hex = if bits == 0 { "0".to_string() } else { format!("{bits:#x}") };
+            prop_assert_eq!(render("%#x", Value::Int(n)), hex);
+            prop_assert_eq!(render("%p", Value::Int(n)), format!("{bits:#x}"));
+        }
+
+        // `%s` with a precision shows at most that many bytes of the string,
+        // before escaping.
+        #[test]
+        fn precision_cuts_strings(bytes in prop::collection::vec(any::<u8>(), 0..32), precision in 0usize..40) {
+            let shown = parse(&format!("%.{precision}s")).unwrap().render(&[Value::Str(bytes.clone())]);
+            prop_assert_eq!(shown, escape(&bytes[..bytes.len().min(precision)]));
+        }
+
+        #[test]
+        fn raw_is_printable_ascii(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
+            let shown = escape_raw(&bytes);
+            prop_assert!(shown.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{shown:?}");
+            // Each byte is itself, `\\` or `\xNN`, so the length says how many
+            // were escaped.
+            let escaped = bytes.iter().filter(|&&b| !(0x20..=0x7e).contains(&b)).count();
+            let backslashes = bytes.iter().filter(|&&b| b == b'\\').count();
+            prop_assert_eq!(shown.len(), bytes.len() + 3 * escaped + backslashes);
+        }
+    }
+}

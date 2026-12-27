@@ -176,4 +176,59 @@ mod tests {
             Err(FrameError::Malformed(_))
         ));
     }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::protocol::strategies::{aggregate, value};
+
+        proptest! {
+            // Whatever a broken or hostile peer sends, reading it gives a
+            // value or an error, never a panic.
+            #[test]
+            fn reads_any_bytes(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
+                let _ = read_frame::<Reply>(&mut bytes.as_slice());
+                let _ = read_frame::<Request>(&mut bytes.as_slice());
+            }
+
+            // The same, for bytes that pass the length check.
+            #[test]
+            fn reads_any_frame_body(body in prop::collection::vec(any::<u8>(), 0..256)) {
+                let mut stream = (body.len() as u32).to_le_bytes().to_vec();
+                stream.extend_from_slice(&body);
+                let _ = read_frame::<Reply>(&mut stream.as_slice());
+                let _ = read_frame::<Request>(&mut stream.as_slice());
+            }
+
+            #[test]
+            fn round_trips_values(
+                values in prop::collection::vec(value(), 0..4),
+                aggregates in prop::collection::vec(aggregate(), 0..4),
+            ) {
+                let mut stream = Vec::new();
+                write_frame(&mut stream, &values).unwrap();
+                write_frame(&mut stream, &aggregates).unwrap();
+                let mut input = stream.as_slice();
+                prop_assert_eq!(read_frame::<Vec<Value>>(&mut input).unwrap(), Some(values));
+                prop_assert_eq!(read_frame(&mut input).unwrap(), Some(aggregates));
+                prop_assert!(input.is_empty());
+            }
+
+            // A stream cut anywhere inside a frame is an error, never a
+            // shorter value, and cut between frames is a clean end.
+            #[test]
+            fn notices_cut_frames(values in prop::collection::vec(value(), 0..4), cut in any::<prop::sample::Index>()) {
+                let mut stream = Vec::new();
+                write_frame(&mut stream, &values).unwrap();
+                let cut = cut.index(stream.len());
+                let result = read_frame::<Vec<Value>>(&mut &stream[..cut]);
+                if cut == 0 {
+                    prop_assert!(matches!(result, Ok(None)));
+                } else {
+                    prop_assert!(matches!(result, Err(FrameError::Io(_))), "{:?}", result);
+                }
+            }
+        }
+    }
 }

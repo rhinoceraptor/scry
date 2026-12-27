@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4167aeded68d6ff023e57613e4d4d3fe8360de98e4ebf3f091c5a0655046e1a7 # shrinks to log = LogLinear { factor: 19, low: 9, high: 14, steps: 2 }
