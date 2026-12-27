@@ -161,4 +161,36 @@ mod tests {
         v6[15] = 1;
         assert_eq!(address(&v6), "2001:db8::1");
     }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            // Each uid names the first user listed with it, and lines that
+            // aren't `name:password:uid:...` are skipped.
+            #[test]
+            fn reads_passwd(lines in prop::collection::vec(
+                prop_oneof![
+                    ("[a-z]{0,6}", 0u32..8).prop_map(|(name, uid)| format!("{name}:x:{uid}:0::/:/bin/sh")),
+                    "[^\n]{0,12}",
+                ],
+                0..12,
+            )) {
+                let users = parse_passwd(lines.join("\n").as_bytes());
+                let mut expected: HashMap<u32, Vec<u8>> = HashMap::new();
+                for line in &lines {
+                    let fields: Vec<&str> = line.split(':').collect();
+                    if let [name, _, uid, ..] = fields[..]
+                        && !name.is_empty()
+                        && let Ok(uid) = uid.parse::<u32>()
+                    {
+                        expected.entry(uid).or_insert_with(|| name.as_bytes().to_vec());
+                    }
+                }
+                prop_assert_eq!(users, expected);
+            }
+        }
+    }
 }

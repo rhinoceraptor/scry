@@ -421,4 +421,68 @@ mod tests {
         assert!(missing.contains("debug symbols"), "{missing}");
         assert!(location("8@16(%rip)").is_err());
     }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn probe() -> impl Strategy<Value = (u64, u64, String, String, Vec<String>)> {
+            (
+                any::<u64>(),
+                any::<u64>(),
+                "[a-z_]{1,8}",
+                "[a-z_]{1,8}",
+                prop::collection::vec("-?[1248]@%[a-z0-9]{2,3}", 0..4),
+            )
+        }
+
+        proptest! {
+            // Notes written as sys/sdt.h writes them read back as written.
+            #[test]
+            fn reads_back_written_notes(probes in prop::collection::vec(probe(), 0..4)) {
+                let mut data = Vec::new();
+                for (pc, semaphore, provider, name, args) in &probes {
+                    data.extend(super::note(*pc, 0, *semaphore, &format!("{provider}\0{name}\0{}\0", args.join(" "))));
+                }
+                let read = parse_notes(&data, None, &|_| None);
+                prop_assert_eq!(read.len(), probes.len());
+                for (probe, (pc, semaphore, provider, name, args)) in read.iter().zip(&probes) {
+                    prop_assert_eq!(&probe.provider, provider);
+                    prop_assert_eq!(&probe.name, name);
+                    prop_assert_eq!(probe.address, *pc);
+                    prop_assert_eq!(probe.semaphore, *semaphore);
+                    let texts: Vec<&str> = probe.args.iter().map(|a| a.text.as_str()).collect();
+                    prop_assert_eq!(texts, args.iter().map(String::as_str).collect::<Vec<_>>());
+                }
+            }
+
+            #[test]
+            fn reads_damaged_notes(
+                probes in prop::collection::vec(probe(), 1..4),
+                damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..8),
+            ) {
+                let mut data = Vec::new();
+                for (pc, semaphore, provider, name, args) in &probes {
+                    data.extend(super::note(*pc, 0, *semaphore, &format!("{provider}\0{name}\0{}\0", args.join(" "))));
+                }
+                for (at, byte) in damage {
+                    let at = at.index(data.len());
+                    data[at] = byte;
+                }
+                let _ = parse_notes(&data, Some(0x1000), &|_| Some(0x2000));
+            }
+
+            // Any argument text gives a readable size, or an error saying why
+            // it can't be read.
+            #[test]
+            fn parses_any_argument(text in "(-?[0-9]{1,3}@)?[-$%()+,a-z0-9_\\[\\]# ]{0,16}", address in any::<u64>()) {
+                let arg = parse_arg_at(&text, address, &|name| (name.len() % 2 == 0).then_some(0x5000));
+                prop_assert_eq!(&arg.text, &text);
+                if arg.location.is_ok() {
+                    prop_assert!(matches!(arg.size, 1 | 2 | 4 | 8), "{:?}", arg);
+                }
+            }
+        }
+    }
 }

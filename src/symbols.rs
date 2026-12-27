@@ -177,7 +177,8 @@ impl SymbolTable {
     pub fn function_at(&self, address: u64) -> Option<&Function> {
         let at = self.functions.partition_point(|f| f.address <= address);
         let function = &self.functions[at.checked_sub(1)?];
-        (function.size == 0 || address < function.address + function.size).then_some(function)
+        let end = function.address.saturating_add(function.size);
+        (function.size == 0 || address < end).then_some(function)
     }
 
     /// The address of the code at `offset` in the file: the reverse of
@@ -185,8 +186,8 @@ impl SymbolTable {
     pub fn address_of_offset(&self, offset: u64) -> Option<u64> {
         self.segments
             .iter()
-            .find(|(_, start, size)| (*start..start + size).contains(&offset))
-            .map(|(address, start, _)| address + (offset - start))
+            .find(|(_, start, size)| (*start..start.saturating_add(*size)).contains(&offset))
+            .and_then(|(address, start, _)| address.checked_add(offset - start))
     }
 
     /// The offset in the file of the code at `address`, which is what the
@@ -194,8 +195,8 @@ impl SymbolTable {
     pub fn file_offset(&self, address: u64) -> Option<u64> {
         self.segments
             .iter()
-            .find(|(start, _, size)| (*start..start + size).contains(&address))
-            .map(|(start, offset, _)| offset + (address - start))
+            .find(|(start, _, size)| (*start..start.saturating_add(*size)).contains(&address))
+            .and_then(|(start, offset, _)| offset.checked_add(address - start))
     }
 }
 
@@ -792,5 +793,152 @@ mod tests {
             let _ = ld_cache_lookup(&cache[..len], "libc");
         }
         assert_eq!(ld_cache_lookup(b"something else", "libc"), None);
+    }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn entry() -> impl Strategy<Value = (i32, String, String)> {
+            let flags = prop::sample::select(vec![LD_CACHE_FLAGS, 0x0303, 0x0a03, 0]);
+            let name = prop_oneof![
+                Just("libc.so.6".to_string()),
+                Just("libc.so".to_string()),
+                Just("libcrypt.so.1".to_string()),
+                "lib(c|ssl|z)(\\.so(\\.[0-9]{1,2}){0,3})?",
+            ];
+            (flags, name, "/[a-z]{1,6}/[a-z.0-9]{1,8}")
+        }
+
+        // Whether the linker would give `name` for `library`, worked out
+        // apart from `library_matches`.
+        fn wanted(library: &str, name: &str) -> bool {
+            if library.contains(".so") {
+                name == library
+            } else {
+                name.strip_prefix(library)
+                    .is_some_and(|rest| rest == ".so" || rest.starts_with(".so."))
+            }
+        }
+
+        // A small ELF file with a few functions, to damage.
+        fn small_elf() -> Vec<u8> {
+            use object::write::{Object, Symbol, SymbolSection};
+            use object::{
+                Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolScope,
+            };
+            let mut elf = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+            let text = elf.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+            elf.append_section_data(text, &[0xc3; 64], 16);
+            for (i, name) in ["main", "helper", "_ZN3foo3barEi"].iter().enumerate() {
+                elf.add_symbol(Symbol {
+                    name: name.as_bytes().to_vec(),
+                    value: 16 * i as u64 + 16,
+                    size: 16,
+                    kind: object::SymbolKind::Text,
+                    scope: SymbolScope::Dynamic,
+                    weak: false,
+                    section: SymbolSection::Section(text),
+                    flags: SymbolFlags::None,
+                });
+            }
+            elf.write().unwrap()
+        }
+
+        proptest! {
+            // The cache gives the longest wanted name for this machine, the
+            // first of those if several are as long.
+            #[test]
+            fn finds_the_longest_match(
+                entries in prop::collection::vec(entry(), 0..8),
+                old in any::<bool>(),
+                library in prop::sample::select(vec!["libc", "libssl", "libc.so.6", "libz.so"]),
+            ) {
+                let as_refs: Vec<(i32, &str, &str)> =
+                    entries.iter().map(|(f, n, p)| (*f, n.as_str(), p.as_str())).collect();
+                let cache = ld_cache(&as_refs, old);
+                let mut expected: Option<&(i32, String, String)> = None;
+                for entry in &entries {
+                    if entry.0 == LD_CACHE_FLAGS
+                        && wanted(library, &entry.1)
+                        && expected.is_none_or(|e| entry.1.len() > e.1.len())
+                    {
+                        expected = Some(entry);
+                    }
+                }
+                prop_assert_eq!(ld_cache_lookup(&cache, library), expected.map(|e| PathBuf::from(&e.2)));
+            }
+
+            #[test]
+            fn reads_damaged_caches(
+                entries in prop::collection::vec(entry(), 1..6),
+                damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..8),
+            ) {
+                let as_refs: Vec<(i32, &str, &str)> =
+                    entries.iter().map(|(f, n, p)| (*f, n.as_str(), p.as_str())).collect();
+                let mut cache = ld_cache(&as_refs, true);
+                for (at, byte) in damage {
+                    let at = at.index(cache.len());
+                    cache[at] = byte;
+                }
+                let _ = ld_cache_lookup(&cache, "libc");
+            }
+
+            // A traced program's file, damaged, is read or refused, and what
+            // is read can be looked up.
+            #[test]
+            fn reads_damaged_elf_files(
+                damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..8),
+                address in any::<u64>(),
+            ) {
+                let mut elf = small_elf();
+                for (at, byte) in damage {
+                    let at = at.index(elf.len());
+                    elf[at] = byte;
+                }
+                if let Ok(table) = SymbolTable::parse(&elf) {
+                    let _ = table.function_at(address);
+                    let _ = table.file_offset(address);
+                    let _ = table.address_of_offset(address);
+                    for function in table.functions() {
+                        demangle(&function.name);
+                    }
+                }
+            }
+
+            #[test]
+            fn demangles_anything(name in prop_oneof!["_(Z|R)[A-Za-z0-9_$.]{0,24}", any::<String>()]) {
+                let shown = demangle(&name);
+                // A name that isn't mangled comes back as it is.
+                if !name.starts_with("_Z") && !name.starts_with("_R") && !name.starts_with("__Z") {
+                    prop_assert_eq!(shown, name);
+                }
+            }
+        }
+
+        // A file whose last function and segment run past the end of the
+        // address space, which once overflowed. Ends are clamped to
+        // `u64::MAX`, so that last address is in neither.
+        #[test]
+        fn looks_up_addresses_near_the_top() {
+            let mut table = SymbolTable::fake(&[("last", u64::MAX - 4)]);
+            table.segments = vec![(u64::MAX - 8, u64::MAX - 8, 64)];
+            assert_eq!(
+                table.function_at(u64::MAX - 1).map(|f| f.name.as_str()),
+                Some("last")
+            );
+            assert_eq!(table.file_offset(u64::MAX - 1), Some(u64::MAX - 1));
+            assert_eq!(table.address_of_offset(u64::MAX - 1), Some(u64::MAX - 1));
+            table.segments = vec![(u64::MAX - 8, u64::MAX - 4, 64)];
+            assert_eq!(table.file_offset(u64::MAX - 1), None);
+        }
+
+        #[test]
+        fn small_elf_has_its_functions() {
+            let table = SymbolTable::parse(&small_elf()).unwrap();
+            assert!(table.function("main").is_some());
+            assert!(table.function("helper").is_some());
+        }
     }
 }
