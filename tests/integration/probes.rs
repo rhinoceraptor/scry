@@ -379,6 +379,66 @@ fn profile() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn flamegraph_folds_a_commands_stacks() {
+    let ctx = setup();
+    let output = ctx
+        .on(["flamegraph", "--folded", "-c", BUSY])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // Only the busy shell, named first, then its frames and a count.
+    let line = Regex::new(r"^sh(;[^;]+)* [1-9][0-9]*$").unwrap();
+    assert!(!stdout.is_empty(), "no samples: {stderr}");
+    assert!(stdout.lines().all(|l| line.is_match(l)), "{stdout}");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn flamegraph_draws_an_svg() {
+    let ctx = setup();
+    let path = "/tmp/scry-test-flamegraph.svg";
+    ctx.vm.will_undo(&format!("rm -f {path}"));
+    ctx.on(["flamegraph", "-o", path, "-c", BUSY])
+        .assert()
+        .success()
+        .stderr(contains(format!("wrote {path}: ")));
+    let svg = ctx.vm.out(&format!("sudo cat {path}"));
+    assert!(svg.starts_with("<?xml"), "{svg}");
+    assert!(svg.contains(r#"<g data-name="sh""#), "{svg}");
+    assert!(svg.trim_end().ends_with("</svg>"), "{svg}");
+    ctx.vm.undo();
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn flamegraph_without_samples_leaves_no_file() {
+    let ctx = setup();
+    let path = "/tmp/scry-test-empty.svg";
+    ctx.vm.will_undo(&format!("rm -f {path}"));
+    // At 1 Hz the first sample comes a second in, after the command is gone.
+    ctx.on([
+        "flamegraph",
+        "--hz",
+        "1",
+        "-o",
+        path,
+        "-c",
+        "exec sleep 0.2",
+    ])
+    .assert()
+    .failure()
+    .stderr(contains("no samples were recorded"));
+    assert_eq!(
+        ctx.vm.out(&format!("ls {path} 2>/dev/null || echo gone")),
+        "gone\n"
+    );
+    ctx.vm.undo();
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn kernel_stacks() {
     let ctx = setup();
     let run = ctx

@@ -22,6 +22,7 @@ One crate. `syntax`, `types`, `ir` and `codegen` work without root and without l
 - No C headers or `#include`. Kernel types come from BTF only.
 - Aggregate in the kernel with per-CPU maps, and merge across CPUs in userspace.
 - `printf` formats in userspace. The kernel side sends a format ID and raw arguments over a ring buffer.
+- Flame graphs are drawn by our own SVG writer (`flamegraph`), decided 2026-12-27. inferno, the Rust port of `flamegraph.pl`, is CDDL-1.0, which would need its notice and source offer shipped with every binary. Don't read or translate `flamegraph.pl` either: it is CDDL too.
 - The tool is MPL-2.0. Generated programs declare `"Dual MPL/GPL"`. The kernel only allows GPL-only helpers, such as `bpf_probe_read_kernel` and the ring buffer helpers, when the program's `license` section holds one of the exact strings in `include/linux/license.h`. Plain `"MPL-2.0"` isn't on that list, but `"Dual MPL/GPL"` is, and it matches the tool's license. Document which string we embed and why. Dependencies must stay compatible with MPL-2.0, such as MIT or Apache-2.0. Never copy GPL code (for example ply) into the tree.
 
 ## Source map
@@ -43,7 +44,8 @@ Paths are relative to [src](../src/).
 | `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
 | `runtime.rs`, `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `raw` (maps with values of varying size, through `bpf(2)`), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`, `syscall_entry` (per-CPU check), `trampoline` (module BTF), `refcount` (USDT). Emits messages, never prints |
 | `protocol/` | Versioned messages; `wire`: postcard frames for remote mode |
-| `output` | Human text or JSON Lines from messages; escapes traced text |
+| `output` | Human text, JSON Lines or folded stacks (`folded`) from messages; escapes traced text |
+| `flamegraph` | The `flamegraph` command's script, and the SVG it draws from folded stacks |
 | `session` | Runs one `Request` (run, check, probes, doctor) for both local runs and the agent |
 | `remote/` | `ssh` (command line, ControlMaster), `preflight`, `bootstrap` (memfd or temp file), `agent` (both ends of the link) |
 | `approval`, `runlog` | Plan hash for `--approved`; the local run log |
@@ -107,6 +109,8 @@ handlers so two ends can't claim the same start.
 - Plan hash (`approval`): SHA-256 over length-prefixed fields (a version tag, currently `scry plan v3`: script, arguments, every limit, `-p`, `-c`, `include_self`, the expanded probes, and the target's hostname, kernel release and machine), shown as 16 hex digits and computed on the target. `--approved` recomputes it and refuses with `plan-changed` before loading anything, without printing the new hash.
 - Run log (`runlog`): JSON Lines in `$XDG_STATE_HOME/scry/runs.jsonl` (else `~/.local/state/...`), directory `0700`, file `0600`, opened with `O_NOFOLLOW`, refused if owned by someone else. Only `run` is logged: a `start` line and an `end` line with the same `id`. If it can't be written, the run goes on with a notice.
 - Keep trace output out of the log. Treat it as untrusted data, escape control characters, and keep traced values in separate JSON fields. Never use it to authorize a later run.
+- Folded output parses the frame text the runtime writes (`name+0x1f`, `name+0x1f [module]`, `name+0x1f (/path)`, `0x7f12 (/path)`) to keep only the function's name, so stacks that differ in offsets add up. A change to frame text in `runtime/stacks.rs` needs the same change in `output/folded.rs`.
+- Flame graph SVGs put traced names only in escaped text and attributes. Their zoom script sets names only through `textContent`.
 - Count and report failed updates, lost and dropped events, truncated loops and unmatched pairs with the affected results.
 - Preserve stable diagnostic codes and versioned JSON. Bump `protocol::VERSION` for protocol changes. Strings travel as raw bytes until `output` escapes them.
 

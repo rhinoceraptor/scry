@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use std::io::Write;
+
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
 use scry::codegen::lower::DEFAULT_MAP_ENTRIES;
@@ -31,6 +33,9 @@ enum Command {
     Check(CommonArgs),
     /// List the probes a host has, such as `scry probes 'syscalls:*open*'`
     Probes(ProbesArgs),
+    /// Sample every CPU's stacks until stopped, then draw them as a flame
+    /// graph
+    Flamegraph(FlamegraphArgs),
     /// Check whether a host can be traced: kernel, privileges, tracefs, BTF.
     /// Attaches one test probe for a moment, which traces only itself
     Doctor(DoctorArgs),
@@ -52,6 +57,13 @@ struct CommonArgs {
     /// Print one JSON object per line instead of text
     #[arg(long)]
     json: bool,
+    #[command(flatten)]
+    target: TargetArgs,
+}
+
+/// What to trace, and where.
+#[derive(Args)]
+struct TargetArgs {
     /// Trace scry's own processes too: itself and, over SSH, the session
     /// that started it. They are left out by default, so the run doesn't
     /// trace its own output
@@ -95,6 +107,25 @@ struct RunArgs {
     /// for flame graph tools. Everything else goes to stderr
     #[arg(long, conflicts_with = "json")]
     folded: bool,
+}
+
+#[derive(Args)]
+struct FlamegraphArgs {
+    /// How many times a second to sample each CPU
+    #[arg(long, value_name = "N", default_value_t = 99,
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(scry::flamegraph::MAX_HZ)))]
+    hz: u32,
+    /// Where to write it, or - for stdout. Without it, flamegraph.svg, or
+    /// stdout with --folded
+    #[arg(short = 'o', long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    /// Write folded stacks, as `scry run --folded` does, instead of an SVG
+    #[arg(long)]
+    folded: bool,
+    #[command(flatten)]
+    limits: LimitArgs,
+    #[command(flatten)]
+    target: TargetArgs,
 }
 
 #[derive(Args)]
@@ -275,6 +306,7 @@ fn main() -> ExitCode {
             format(args.json),
         ),
         Command::Agent { remove } => return agent(remove.as_deref()),
+        Command::Flamegraph(args) => return flamegraph(args),
     };
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
     let mut output = Output::new(format, &mut stdout, &mut stderr);
@@ -292,6 +324,110 @@ fn main() -> ExitCode {
 
 fn format(json: bool) -> Format {
     if json { Format::Json } else { Format::Human }
+}
+
+fn flamegraph(args: &FlamegraphArgs) -> ExitCode {
+    let path = match (&args.output, args.folded) {
+        (Some(path), _) => path.clone(),
+        (None, false) => PathBuf::from("flamegraph.svg"),
+        (None, true) => PathBuf::from("-"),
+    };
+    let path = (path != Path::new("-")).then_some(path);
+    let existed = path.as_ref().is_some_and(|path| path.exists());
+    let result = draw_flamegraph(args, path.as_deref());
+    if !matches!(result, Ok(true))
+        && !existed
+        && let Some(path) = &path
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            let mut status = io::stderr().lock();
+            let _ = Output::new(Format::Human, &mut io::sink(), &mut status)
+                .error("error", &format!("{err:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// Runs the flame graph script and writes what it drew to `path`, or to
+// stdout without one. The file is opened before the run, so the run isn't
+// wasted on a path that can't be written, but it is only emptied once
+// there is something to write.
+fn draw_flamegraph(args: &FlamegraphArgs, path: Option<&Path>) -> Result<bool> {
+    let file = match path {
+        Some(path) => Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .with_context(|| format!("can't write {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let script = ScriptArgs {
+        expr: Some(scry::flamegraph::script(args.hz)),
+        args: Vec::new(),
+    };
+    let invocation = Invocation::traced(Action::Run, &script, &args.limits, &args.target);
+    let mut folded = Vec::new();
+    let mut status = io::stderr().lock();
+    if !execute(
+        &invocation,
+        &mut Output::new(Format::Folded, &mut folded, &mut status),
+    )? {
+        return Ok(false);
+    }
+    let folded = String::from_utf8_lossy(&folded);
+    let mut out: Box<dyn Write> = match file {
+        Some(file) => {
+            file.set_len(0)?;
+            Box::new(io::BufWriter::new(file))
+        }
+        None => Box::new(io::stdout().lock()),
+    };
+    let place = path.map_or("stdout".to_string(), |path| path.display().to_string());
+    let mut sink = io::sink();
+    let mut status = Output::new(Format::Human, &mut sink, &mut status);
+    if args.folded {
+        out.write_all(folded.as_bytes())?;
+        out.flush()?;
+        if folded.is_empty() {
+            status.notice("no samples were recorded")?;
+        }
+        return Ok(true);
+    }
+    let Some(drawn) = scry::flamegraph::svg(&folded, &subtitle(args), &mut out)? else {
+        bail!("no samples were recorded, so there is no flame graph to draw");
+    };
+    out.flush()?;
+    status.notice(&format!(
+        "wrote {}: {} samples in {} stacks",
+        escape_text(&place),
+        drawn.samples,
+        drawn.stacks
+    ))?;
+    Ok(true)
+}
+
+// What a flame graph sampled, such as `99 Hz, process 412, on web1`.
+fn subtitle(args: &FlamegraphArgs) -> String {
+    let target = &args.target;
+    let mut parts = vec![format!("{} Hz", args.hz)];
+    if let Some(pid) = target.pid {
+        parts.push(format!("process {pid}"));
+    }
+    if let Some(command) = &target.command {
+        parts.push(format!("command {command}"));
+    }
+    if let Some(host) = &target.remote.host {
+        parts.push(format!("on {host}"));
+    }
+    parts.join(", ")
 }
 
 // Serves a request on stdin and stdout. Problems with the conversation
@@ -326,10 +462,20 @@ struct Invocation<'a> {
 
 impl Invocation<'_> {
     fn script(action: Action, args: &CommonArgs) -> Invocation<'_> {
+        Invocation::traced(action, &args.script, &args.limits, &args.target)
+    }
+
+    fn traced<'a>(
+        action: Action,
+        script: &'a ScriptArgs,
+        limits: &LimitArgs,
+        target: &'a TargetArgs,
+    ) -> Invocation<'a> {
+        let args = target;
         Invocation {
             action,
-            script: Some(&args.script),
-            limits: args.limits.limits(),
+            script: Some(script),
+            limits: limits.limits(),
             include_self: args.include_self,
             build_ids: args.build_ids,
             pid: args.pid,

@@ -149,6 +149,17 @@ ok       syscall-entry a test probe on syscall entry tracepoints ran on all 28 C
 Ready to trace.
 ```
 
+### `scry flamegraph`
+Samples every CPU's stacks 99 times a second until Ctrl-C or `--duration`, then draws them as a flame graph: each box is a function, as wide as its share of the samples, with its callers below it. Hover over a box to see its count, and click one to zoom in. `--folded` writes folded stacks for other tools instead, as `scry run --folded` does for any map of stacks.
+
+```bash
+sudo scry flamegraph --duration 30s            # writes flamegraph.svg
+sudo scry flamegraph -p 4121 -o api.svg        # one process
+scry flamegraph --host web1 --folded > web1.folded
+```
+
+`-p` and `-c` sample only that process, not the processes it starts, so profile a shell command with `-c 'exec make'` rather than `-c 'make'`. User stacks need frame pointers. Without them, or once a short-lived process has exited, frames show as their file or `[unknown]`. `--build-ids` names the frames of processes that exit within a second.
+
 ## Requirements
 
 - Linux 5.8 or later on x86_64 or aarch64, with BTF

@@ -6,6 +6,9 @@ scripts and arbitrary file reads are out of scope.
 
 ## Probes and stacks
 - [ ] `interval` (and maybe `BEGIN`/`END`) as perf-event programs in the kernel, if userspace timing proves limiting.
+- [ ] Follow child processes with `-p` and `-c` (perhaps opt-in), tracking descendants from `sched_process_fork`. Now `scry flamegraph -c 'make'` samples only the shell.
+- [ ] Name JIT frames (Java, Node) from `/tmp/perf-PID.map`.
+- [ ] Off-CPU flame graphs: time blocked, by stack, from `sched_switch`.
 
 ## Remote and hosts
 

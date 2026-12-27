@@ -419,6 +419,8 @@ when the file isn't in the page cache, is named as without the flag.
 `scry run --folded` prints maps of counts and sums as folded stacks, the
 input of flame graph tools such as `flamegraph.pl`, inferno and
 speedscope: one line per key, its parts separated by `;`, then the count.
+`scry flamegraph` runs a sampling script like the one above and draws the
+result as an SVG itself.
 
 ```
 bash;_start;main;read;entry_SYSCALL_64;do_syscall_64;ksys_read 37

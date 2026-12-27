@@ -148,6 +148,26 @@ fn runs_from_memory() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn flamegraph_over_ssh() {
+    let ctx = setup();
+    require_same_arch!(ctx);
+    // Something to sample, gone by itself shortly after the run.
+    ctx.vm
+        .sh("nohup timeout 5 sh -c 'while :; do :; done' > /dev/null 2>&1 &");
+    let path = ctx.state_home.join("remote-flamegraph.svg");
+    ctx.remote("flamegraph")
+        .args(["--duration", "2s", "-o"])
+        .arg(&path)
+        .assert()
+        .success()
+        .stderr(contains("running on").and(contains("wrote ")));
+    let svg = fs::read_to_string(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(svg.contains(r#"<g data-name="sh""#), "{svg}");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn temp_file() {
     let ctx = setup();
     require_same_arch!(ctx);

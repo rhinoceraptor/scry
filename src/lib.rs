@@ -4,6 +4,7 @@ pub mod btf;
 pub mod codegen;
 pub mod doctor;
 pub mod elf;
+pub mod flamegraph;
 pub mod format;
 pub mod input;
 pub mod ir;
