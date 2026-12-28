@@ -39,6 +39,18 @@ predicates = "3.1.4"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 regex = "1.13.2"
 
+# The release binary, built by `nix build .#static`. Remote mode sends it over
+# SSH on every run, so smaller starts traces sooner: this halves its size.
+# `opt-level = "s"` rather than "z", to keep event handling fast on a busy host.
+# Panics still unwind, so guards such as the terminal's raw mode and a `-c`
+# command's SIGTERM still run. `--release` stays quick to build for the tests.
+[profile.dist]
+inherits = "release"
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+
 # The Kani proofs are behind #[cfg(kani)], which `cargo kani` sets.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

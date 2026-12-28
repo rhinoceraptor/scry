@@ -67,9 +67,14 @@
               "CARGO_TARGET_${envTarget}_LINKER" = "${cross.stdenv.cc}/bin/${cross.stdenv.cc.targetPrefix}cc";
             };
           cargoArtifacts = craneLib.buildDepsOnly args;
+          # The release binary uses Cargo.toml's dist profile; the tests stay
+          # on release, which builds faster.
+          distArgs = args // {
+            CARGO_PROFILE = "dist";
+          };
         in
         {
-          package = craneLib.buildPackage (args // { inherit cargoArtifacts; });
+          package = craneLib.buildPackage (distArgs // { cargoArtifacts = craneLib.buildDepsOnly distArgs; });
 
           # The unit test binary, to run the #[ignore] root tests in a VM
           # with `just vm-test`.

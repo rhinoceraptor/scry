@@ -28,6 +28,8 @@ just vm-run VM 5s 'SCRIPT'  # run a script in a VM
 just vm-example VM NAME 10s # run an example in a VM
 ```
 
+The static packages build with Cargo's `dist` profile, which keeps the binary small: stripped, fat LTO, one codegen unit and `opt-level = "s"`. That roughly halves its size, from 6.9 MiB to 3.4 MiB on x86_64. Remote mode sends the binary over SSH on every run, so a smaller one starts tracing sooner. Panics still unwind, so cleanup guards still run: the terminal leaves raw mode after a sudo prompt, and a `-c` command gets SIGTERM before SIGKILL. `opt-level = "z"` would save about 300 KiB more, but it could slow event handling on a busy host. `panic = "abort"` would save about 400 KiB more, but those guards would no longer run. Tests and `just itest` still build with `--release`, which compiles much faster. A stripped binary's panic backtraces have no function names: to debug one, rebuild the same commit with `CARGO_PROFILE_DIST_STRIP=none cargo build --profile dist --target x86_64-unknown-linux-musl`.
+
 Release builds come from `nix build .#static`: crane with `CARGO_BUILD_TARGET` set to the host's musl target and `+crt-static`, linked with Rust's own crt objects and musl. `static-aarch64` cross-links with the aarch64 musl cc from `pkgsCross` (from the binary cache). `cargo build --target x86_64-unknown-linux-musl` also works in the dev shell, for a quick look at musl-only errors.
 
 ## Lima
