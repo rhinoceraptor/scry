@@ -4,16 +4,29 @@
 //! The parser drives the [`Lexer`]: it asks for a probe where one can start,
 //! and for an ordinary token everywhere else. It stops at the first error.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::ast::*;
 use super::diagnostic::{Code, Diagnostic};
 use super::lexer::{Lexer, Token, TokenKind};
 use super::span::{Source, Span};
 
-/// How deeply parentheses and unary operators may nest. Real scripts stay far
-/// below this. The cap stops input like `((((...` from overflowing the stack.
-const MAX_DEPTH: usize = 64;
+/// How deeply parentheses, unary operators, casts, `?:` and blocks may
+/// nest: each is a call deeper in the parser. Real scripts stay far below
+/// this. The cap stops input like `((((...` from overflowing the stack.
+const MAX_NESTING: usize = 64;
+
+/// How deep an expression's tree may go, counting its values as a level.
+/// The parser reads a chain such as `a + b + c` in a loop, but builds a tree
+/// as deep as the chain is long, and filters add theirs where they are
+/// used. The cap keeps the tree shallow enough for every pass over it to
+/// recurse without overflowing the stack.
+const MAX_DEPTH: usize = 128;
+
+/// How many tokens filters may add to a script where they are used. A
+/// filter can use another twice, which doubles its size each time, so
+/// without a cap a few lines could expand past any amount of memory.
+const MAX_EXPANSION: usize = 100_000;
 
 /// Parses a whole script.
 pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
@@ -21,7 +34,11 @@ pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
         source,
         lexer: Lexer::new(source),
         peeked: VecDeque::new(),
+        nesting: 0,
         depth: 0,
+        exprs: 0,
+        tokens: 0,
+        expanded: 0,
         groups: HashMap::new(),
         filters: HashMap::new(),
         names: HashMap::new(),
@@ -31,16 +48,31 @@ pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
     .script()
 }
 
+// A named filter's expression, and how many tokens it stands for,
+// counting the filters it uses.
+struct Filter {
+    expr: Expr,
+    size: usize,
+}
+
 struct Parser<'a> {
     source: &'a Source,
     lexer: Lexer<'a>,
     // Tokens read ahead but not yet consumed. Never more than two.
     peeked: VecDeque<Token>,
+    nesting: usize,
+    // How far the expression being read goes down the current path. It
+    // stops a chain from building a deep tree before it is measured.
     depth: usize,
+    // How many calls to `expr` are under way.
+    exprs: usize,
+    // Tokens read so far, and tokens filters have added where they are used.
+    tokens: usize,
+    expanded: usize,
     // `probeset NAME = ...`, as the probes each stands for.
     groups: HashMap<String, Vec<Probe>>,
     // `filter NAME = expr`, as the expression each stands for.
-    filters: HashMap<String, Expr>,
+    filters: HashMap<String, Filter>,
     // Where each probe group, filter and pair is declared. They share one
     // set of names.
     names: HashMap<String, Span>,
@@ -212,7 +244,7 @@ impl Parser<'_> {
         };
         self.declare(&name, token.span, "probe group")?;
         self.expect(TokenKind::Assign, "`=` and the group's probes")?;
-        let mut probes = Vec::new();
+        let (mut probes, mut seen) = (Vec::new(), HashSet::new());
         loop {
             let token = self.probe_token()?;
             if token.kind == TokenKind::Eof {
@@ -222,7 +254,7 @@ impl Parser<'_> {
                     format!("expected a probe for group `{name}`"),
                 ));
             }
-            probes.extend(self.probes_of(token)?);
+            add_probes(&mut probes, &mut seen, self.probes_of(token)?);
             if !self.lexer.next_is(b',')? {
                 break;
             }
@@ -250,7 +282,12 @@ impl Parser<'_> {
         };
         self.declare(&name, token.span, "filter")?;
         self.expect(TokenKind::Assign, "`=` and the filter's condition")?;
+        let (tokens, expanded) = (self.tokens, self.expanded);
         let expr = self.predicate()?;
+        let filter = Filter {
+            expr,
+            size: (self.tokens - tokens) + (self.expanded - expanded),
+        };
         if self.peek()?.kind == TokenKind::Semi {
             self.bump()?;
         }
@@ -261,7 +298,7 @@ impl Parser<'_> {
             self.peeked.clear();
             self.lexer.rewind(next.span.start as usize);
         }
-        self.filters.insert(name, expr);
+        self.filters.insert(name, filter);
         Ok(())
     }
 
@@ -328,7 +365,8 @@ impl Parser<'_> {
 
     fn probe_block(&mut self, first: Token) -> Result<ProbeBlock, Diagnostic> {
         let first_span = first.span;
-        let mut probes = self.probes_of(first)?;
+        let (mut probes, mut seen) = (Vec::new(), HashSet::new());
+        add_probes(&mut probes, &mut seen, self.probes_of(first)?);
         while self.peek()?.kind == TokenKind::Comma {
             let comma = self.bump()?;
             let token = self.probe_token()?;
@@ -340,7 +378,7 @@ impl Parser<'_> {
                 )
                 .with_note(format!("the `,` is on line {}", self.line(comma.span))));
             }
-            probes.extend(self.probes_of(token)?);
+            add_probes(&mut probes, &mut seen, self.probes_of(token)?);
         }
 
         let predicate = if self.peek()?.kind == TokenKind::Slash {
@@ -369,12 +407,14 @@ impl Parser<'_> {
     // A `{ ... }` block, where `expected` says what the `{` starts.
     fn block_after(&mut self, expected: &str) -> Result<Block, Diagnostic> {
         let open = self.expect(TokenKind::LBrace, expected)?;
+        self.nest(open.span, false)?;
         let mut stmts = Vec::new();
         loop {
             let token = self.peek()?;
             match token.kind {
                 TokenKind::RBrace => {
                     let close = self.bump()?;
+                    self.unnest(false);
                     return Ok(Block {
                         stmts,
                         span: open.span.to(close.span),
@@ -520,12 +560,27 @@ impl Parser<'_> {
         })
     }
 
+    // An expression, measured once it is whole: what went into it, such as
+    // a filter or a deep left side, can make it deeper than the path
+    // `depth` follows.
     fn expr(&mut self) -> Result<Expr, Diagnostic> {
+        self.exprs += 1;
+        let expr = self.expr_here();
+        self.exprs -= 1;
+        let expr = expr?;
+        if self.exprs == 0 && tree_depth(&expr) > MAX_DEPTH {
+            return Err(self.too_deep(expr.span));
+        }
+        Ok(expr)
+    }
+
+    fn expr_here(&mut self) -> Result<Expr, Diagnostic> {
         let cond = self.binary(0)?;
         if self.peek()?.kind != TokenKind::Question {
             return Ok(cond);
         }
-        self.bump()?;
+        let question = self.bump()?;
+        self.nest(question.span, true)?;
         let then = self.expr()?;
         self.expect(
             TokenKind::Colon,
@@ -533,6 +588,7 @@ impl Parser<'_> {
         )?;
         // Right to left, so `a ? b : c ? d : e` is `a ? b : (c ? d : e)`.
         let otherwise = self.expr()?;
+        self.unnest(true);
         let span = cond.span.to(otherwise.span);
         Ok(Expr {
             kind: ExprKind::Cond {
@@ -549,6 +605,8 @@ impl Parser<'_> {
     // tighter, which makes every operator left-associative.
     fn binary(&mut self, min_power: u8) -> Result<Expr, Diagnostic> {
         let mut lhs = self.unary()?;
+        // Each operator in a chain puts the tree a level deeper.
+        let depth = self.depth;
         while let Some((op, power)) = binary_op(&self.peek()?.kind) {
             if power < min_power {
                 break;
@@ -566,7 +624,8 @@ impl Parser<'_> {
                     break;
                 }
             }
-            self.bump()?;
+            let token = self.bump()?;
+            self.deeper(token.span)?;
             let rhs = self.binary(power + 1)?;
             let span = lhs.span.to(rhs.span);
             lhs = Expr {
@@ -578,24 +637,22 @@ impl Parser<'_> {
                 span,
             };
         }
+        self.depth = depth;
         Ok(lhs)
     }
 
     fn unary(&mut self) -> Result<Expr, Diagnostic> {
         let start = self.peek()?.span;
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err(Diagnostic::new(
-                Code::NestingTooDeep,
-                start,
-                format!("expression is nested more than {MAX_DEPTH} levels deep"),
-            ));
-        }
+        // Parentheses come through here too, as a call deeper, but they
+        // build no node of their own.
+        self.nest(start, false)?;
 
         if let Some(to) = self.cast_type()? {
+            self.deeper(start)?;
             let operand = self.unary()?;
             let span = start.to(operand.span);
             self.depth -= 1;
+            self.unnest(false);
             return Ok(Expr {
                 kind: ExprKind::Cast {
                     to,
@@ -614,7 +671,9 @@ impl Parser<'_> {
         let expr = match op {
             Some(op) => {
                 self.bump()?;
+                self.deeper(start)?;
                 let operand = self.unary()?;
+                self.depth -= 1;
                 let span = start.to(operand.span);
                 Expr {
                     kind: ExprKind::Unary {
@@ -627,7 +686,7 @@ impl Parser<'_> {
             None => self.postfix()?,
         };
 
-        self.depth -= 1;
+        self.unnest(false);
         Ok(expr)
     }
 
@@ -666,7 +725,16 @@ impl Parser<'_> {
 
     fn postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.primary()?;
+        // Each member or index puts the tree a level deeper.
+        let depth = self.depth;
         loop {
+            if matches!(
+                self.peek()?.kind,
+                TokenKind::Dot | TokenKind::Arrow | TokenKind::LBracket
+            ) {
+                let span = self.peek()?.span;
+                self.deeper(span)?;
+            }
             match self.peek()?.kind {
                 TokenKind::Dot | TokenKind::Arrow => {
                     let arrow = self.bump()?.kind == TokenKind::Arrow;
@@ -716,7 +784,10 @@ impl Parser<'_> {
                         span,
                     };
                 }
-                _ => return Ok(expr),
+                _ => {
+                    self.depth = depth;
+                    return Ok(expr);
+                }
             }
         }
     }
@@ -762,8 +833,20 @@ impl Parser<'_> {
                     )
                     .with_note(format!("as in `PROBE /{name}/ {{ ... }}`")));
                 }
+                let filter = &self.filters[&name];
+                self.expanded += filter.size;
+                if self.expanded > MAX_EXPANSION {
+                    return Err(Diagnostic::new(
+                        Code::ExpressionTooComplex,
+                        token.span,
+                        format!(
+                            "filters add more than {MAX_EXPANSION} tokens to the script where they are used"
+                        ),
+                    )
+                    .with_note("each use of a filter copies its expression, including the filters it uses"));
+                }
                 // The filter's own spans, so errors point at its text.
-                let filter = self.filters[&name].clone();
+                let filter = filter.expr.clone();
                 (filter.kind, filter.span)
             }
             TokenKind::Ident(name) if self.groups.contains_key(&name) => {
@@ -861,7 +944,55 @@ impl Parser<'_> {
 
     fn bump(&mut self) -> Result<Token, Diagnostic> {
         self.fill(1)?;
+        self.tokens += 1;
         Ok(self.peeked.pop_front().expect("fill(1) read a token"))
+    }
+
+    // Goes a level deeper in the parser, and in the tree if `node`, which
+    // the caller undoes when it is done.
+    fn nest(&mut self, span: Span, node: bool) -> Result<(), Diagnostic> {
+        self.nesting += 1;
+        if self.nesting > MAX_NESTING {
+            return Err(Diagnostic::new(
+                Code::NestingTooDeep,
+                span,
+                format!("the script is nested more than {MAX_NESTING} levels deep here"),
+            )
+            .with_note("each parenthesis, unary operator, cast, `?:` and block counts a level"));
+        }
+        if node {
+            self.deeper(span)?;
+        }
+        Ok(())
+    }
+
+    fn unnest(&mut self, node: bool) {
+        self.nesting -= 1;
+        if node {
+            self.depth -= 1;
+        }
+    }
+
+    // Goes a level deeper in the tree, which the caller undoes when it is
+    // done.
+    fn deeper(&mut self, span: Span) -> Result<(), Diagnostic> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.too_deep(span));
+        }
+        Ok(())
+    }
+
+    fn too_deep(&self, span: Span) -> Diagnostic {
+        Diagnostic::new(
+            Code::NestingTooDeep,
+            span,
+            format!("this goes more than {MAX_DEPTH} operations deep"),
+        )
+        .with_note(
+            "each operator, cast, member, index and `?:` counts one, and a filter as many as \
+             its expression; variables can hold parts of it",
+        )
     }
 
     fn expect(&mut self, kind: TokenKind, expected: &str) -> Result<Token, Diagnostic> {
@@ -938,6 +1069,46 @@ fn assign_op(kind: &TokenKind) -> Option<AssignOp> {
 
 // Binary operators and their binding power. Higher binds tighter. The order
 // follows C.
+// How many levels deep `expr`'s tree goes, without recursing.
+fn tree_depth(expr: &Expr) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(expr, 1)];
+    while let Some((expr, level)) = stack.pop() {
+        deepest = deepest.max(level);
+        let children: Vec<&Expr> = match &expr.kind {
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Ident(_) | ExprKind::Var(_) => {
+                Vec::new()
+            }
+            ExprKind::Map { keys: list, .. }
+            | ExprKind::Call { args: list, .. }
+            | ExprKind::Tuple(list) => list.iter().collect(),
+            ExprKind::Field { base, .. } | ExprKind::TupleElement { base, .. } => vec![base],
+            ExprKind::Index { base, index } => std::iter::once(&**base).chain(index).collect(),
+            ExprKind::Unary { operand, .. } | ExprKind::Cast { operand, .. } => vec![operand],
+            ExprKind::Cond {
+                cond,
+                then,
+                otherwise,
+            } => vec![cond, then, otherwise],
+            ExprKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
+        };
+        stack.extend(children.into_iter().map(|child| (child, level + 1)));
+    }
+    deepest
+}
+
+// Adds probes to a list, leaving out any already in it, which would attach
+// once anyway. Groups that include another twice would otherwise double in
+// size each time.
+// `seen` holds the parts of every probe in the list.
+fn add_probes(probes: &mut Vec<Probe>, seen: &mut HashSet<Vec<String>>, more: Vec<Probe>) {
+    for probe in more {
+        if seen.insert(probe.parts.clone()) {
+            probes.push(probe);
+        }
+    }
+}
+
 fn binary_op(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
     Some(match kind {
         TokenKind::OrOr => (BinaryOp::Or, 1),
@@ -1508,13 +1679,14 @@ mod tests {
 
     #[test]
     fn caps_nesting_depth() {
+        // The block counts a level, and so does reading the `1`.
         let ok = format!(
             "{}1{}",
-            "(".repeat(MAX_DEPTH - 1),
-            ")".repeat(MAX_DEPTH - 1)
+            "(".repeat(MAX_NESTING - 2),
+            ")".repeat(MAX_NESTING - 2)
         );
         parse_expr(&ok);
-        let deep = format!("{}1{}", "(".repeat(MAX_DEPTH), ")".repeat(MAX_DEPTH));
+        let deep = format!("{}1{}", "(".repeat(MAX_NESTING), ")".repeat(MAX_NESTING));
         assert_eq!(
             parse_err(&format!("BEGIN {{ {deep} }}")).code,
             Code::NestingTooDeep
@@ -1526,6 +1698,132 @@ mod tests {
         );
     }
 
+    // Each shape a script can nest in is refused past its limit, quickly,
+    // however long it goes on.
+    #[test]
+    fn refuses_deep_scripts_of_every_shape() {
+        let n = 20_000;
+        let shapes = [
+            format!("BEGIN {{ $x = 1{}; }}", " + 1".repeat(n)),
+            format!("BEGIN {{ $x = 1{}; }}", " - -1".repeat(n)),
+            format!("BEGIN {{ $x = {}1; }}", "1 ? 1 : ".repeat(n)),
+            format!("BEGIN {{ {}{} }}", "if (1) { ".repeat(n), "}".repeat(n)),
+            format!(
+                "BEGIN {{ {}{} }}",
+                "for $i in 0..1 { ".repeat(n),
+                "}".repeat(n)
+            ),
+            format!("kprobe:f {{ $x = curtask{}; }}", "->real_parent".repeat(n)),
+            format!("kprobe:f {{ $x = args.a{}; }}", "[0]".repeat(n)),
+            format!("BEGIN {{ $x = {}1; }}", "(u8)".repeat(n)),
+            format!("kprobe:f /{}1/ {{ }}", "pid == 1 || ".repeat(n)),
+            // Chains in parentheses: each is short, but they add up.
+            format!(
+                "BEGIN {{ $x = {}1{}; }}",
+                "(".repeat(40),
+                format!("{})", " + 1".repeat(100)).repeat(40)
+            ),
+        ];
+        for text in shapes {
+            let start = std::time::Instant::now();
+            assert_eq!(
+                parse_err(&text).code,
+                Code::NestingTooDeep,
+                "{}",
+                &text[..40]
+            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        }
+    }
+
+    // A filter that uses another twice doubles in size: a few lines could
+    // stand for more than any memory holds, so expansion is capped.
+    #[test]
+    fn caps_how_much_filters_expand() {
+        let mut text = "filter f0 = pid == 1\n".to_string();
+        for i in 1..40 {
+            text.push_str(&format!("filter f{i} = f{} && f{}\n", i - 1, i - 1));
+        }
+        text.push_str("kprobe:f /f39/ { }");
+        assert_eq!(parse_err(&text).code, Code::ExpressionTooComplex);
+        // A chain of filters, each using the last once, adds its depth.
+        let mut text = "filter f0 = pid == 1\n".to_string();
+        for i in 1..200 {
+            text.push_str(&format!("filter f{i} = f{} && 1\n", i - 1));
+        }
+        text.push_str("kprobe:f /f199/ { }");
+        assert_eq!(parse_err(&text).code, Code::NestingTooDeep);
+    }
+
+    // Groups that include another twice stay one copy of each probe.
+    #[test]
+    fn merges_probes_that_groups_repeat() {
+        let mut text = "probeset g0 = kprobe:a, kprobe:b\n".to_string();
+        for i in 1..64 {
+            text.push_str(&format!("probeset g{i} = g{}, g{}\n", i - 1, i - 1));
+        }
+        text.push_str("g63, kprobe:a { }");
+        assert_eq!(parse_ok(&text), "(probe [kprobe:a kprobe:b])");
+    }
+
+    // The deepest script the parser allows, in each shape, checks and
+    // compiles on the stack scry gives scripts, in a debug build too.
+    #[test]
+    fn checks_and_compiles_the_deepest_scripts_allowed() {
+        use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
+        use crate::types::{check, target::FakeKernel};
+
+        let shapes: [(&str, &str, &str); 7] = [
+            ("kprobe:vfs_read { $x = curtask", " - pid", "; @m = $x; }"),
+            ("tracepoint:a:b { $x = 1", " + args.a", "; @m = $x; }"),
+            ("tracepoint:a:b /1", " || pid == args.a", "/ { @m = 1; }"),
+            ("tracepoint:a:b { @m = ", "args.a ? 1 : ", "2; }"),
+            (
+                "kprobe:vfs_read { $x = curtask",
+                "->real_parent",
+                "->pid; @m = $x; }",
+            ),
+            (
+                "tracepoint:a:b { @m = 1; ",
+                "if (args.a > 1) { @m = 2; ",
+                "",
+            ),
+            // The deepest blocks, around the deepest expression.
+            (
+                "tracepoint:a:b { @m = 1; ",
+                "if (args.a > 1) { ",
+                "@m = curtask - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid - pid; ",
+            ),
+        ];
+        for (head, repeat, tail) in shapes {
+            let text = |n: usize| {
+                let blocks = repeat.contains('{');
+                let close = if blocks {
+                    "}".repeat(n + 1)
+                } else {
+                    String::new()
+                };
+                format!("{head}{}{tail}{close}", repeat.repeat(n))
+            };
+            // The most repeats that parse.
+            let mut n = 1;
+            while parse(&Source::new("-e", text(n + 1)).unwrap()).is_ok() {
+                n += 1;
+            }
+            assert!(n > 30, "{head}: only {n}");
+            let text = text(n);
+            crate::syntax::on_script_stack(|| {
+                let source = Source::new("-e", text.as_str()).unwrap();
+                let script = parse(&source).unwrap();
+                let target = FakeKernel { bpf_loop: true };
+                if let Ok(checked) = check(&source, &script, &target) {
+                    let _ = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None);
+                }
+            })
+            .unwrap();
+        }
+    }
+
     mod props {
         use proptest::prelude::*;
 
@@ -1534,7 +1832,12 @@ mod tests {
         // Scripts made of the language's own tokens in any order, which
         // reach further into the parser than random text does.
         fn token_soup() -> impl Strategy<Value = String> {
-            let token = prop::sample::select(vec![
+            prop::collection::vec(token(), 0..40).prop_map(|tokens| tokens.join(" "))
+        }
+
+        // One of the language's tokens, or something near one.
+        fn token() -> impl Strategy<Value = &'static str> {
+            prop::sample::select(vec![
                 "BEGIN",
                 "END",
                 "tracepoint:a:b",
@@ -1606,19 +1909,155 @@ mod tests {
                 " ",
                 "\u{feff}",
                 "é",
-            ]);
-            prop::collection::vec(token, 0..40).prop_map(|tokens| tokens.join(" "))
+            ])
+        }
+
+        // The examples, and scripts from the codegen tests' generator.
+        fn valid_script() -> impl Strategy<Value = String> {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+            let examples: Vec<String> = ["", "tools"]
+                .iter()
+                .filter_map(|sub| std::fs::read_dir(dir.join(sub)).ok())
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    let scry = path.extension().is_some_and(|e| e == "scry");
+                    scry.then(|| std::fs::read_to_string(path).ok())?
+                })
+                .collect();
+            let generated = crate::codegen::strategies::script(&crate::codegen::strategies::FAKE);
+            if examples.is_empty() {
+                return generated.boxed();
+            }
+            prop_oneof![prop::sample::select(examples), generated].boxed()
+        }
+
+        // A change to a script: deleting part of it, putting a token in
+        // place of part, or repeating part many times, which builds deep or
+        // long structures from real ones.
+        #[derive(Debug, Clone)]
+        enum Mutation {
+            Delete(prop::sample::Index, usize),
+            Replace(prop::sample::Index, usize, &'static str),
+            Repeat(prop::sample::Index, usize, usize),
+            Swap(prop::sample::Index, prop::sample::Index),
+        }
+
+        // Words that can stand in for one another without breaking the
+        // syntax, so a swap changes what a script means.
+        const SWAPS: &[&[&str]] = &[
+            &[
+                "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">",
+                ">=", "&&", "||",
+            ],
+            &[
+                "0",
+                "1",
+                "2",
+                "7",
+                "64",
+                "255",
+                "256",
+                "4096",
+                "65536",
+                "0x7fffffffffffffff",
+                "18446744073709551615",
+            ],
+            &[
+                "pid", "tid", "comm", "nsecs", "cpu", "uid", "curtask", "retval", "args", "ppid",
+                "func", "probe", "kstack", "ustack", "elapsed", "cgroup",
+            ],
+            &["$x", "$y", "$i", "$j", "$new"],
+            &["@m", "@n", "@v", "@s", "@h", "@new", "@"],
+            &[
+                "count", "sum", "avg", "min", "max", "hist", "lhist", "str", "printf", "print",
+            ],
+        ];
+
+        // Swaps the first word in `piece` for another of its kind.
+        fn swap(piece: &str, choice: prop::sample::Index) -> String {
+            let word_char = |c: char| c.is_ascii_alphanumeric() || "_$@".contains(c);
+            let op_char = |c: char| "+-*/%&|^<>=!".contains(c);
+            let start = piece.find(|c: char| word_char(c) || op_char(c));
+            let Some(start) = start else {
+                return piece.to_string();
+            };
+            let ops = op_char(piece[start..].chars().next().unwrap());
+            let len = piece[start..]
+                .find(|c: char| if ops { !op_char(c) } else { !word_char(c) })
+                .unwrap_or(piece.len() - start);
+            let word = &piece[start..start + len];
+            let Some(kind) = SWAPS
+                .iter()
+                .find(|kind| kind.contains(&word) || (word.starts_with('@') && kind[0] == "@m"))
+            else {
+                return piece.to_string();
+            };
+            let new = kind[choice.index(kind.len())];
+            format!("{}{new}{}", &piece[..start], &piece[start + len..])
+        }
+
+        fn mutation() -> impl Strategy<Value = Mutation> {
+            let at = any::<prop::sample::Index>();
+            prop_oneof![
+                1 => (at.clone(), 1..4usize).prop_map(|(at, len)| Mutation::Delete(at, len)),
+                1 => (at.clone(), 0..3usize, token())
+                    .prop_map(|(at, len, token)| Mutation::Replace(at, len, token)),
+                1 => (at.clone(), 1..8usize, 2..200usize)
+                    .prop_map(|(at, len, times)| Mutation::Repeat(at, len, times)),
+                3 => (at, any::<prop::sample::Index>())
+                    .prop_map(|(at, choice)| Mutation::Swap(at, choice)),
+            ]
+        }
+
+        // Mutations work on pieces of the text that end in whitespace, so
+        // they mostly keep tokens whole.
+        fn mutate(text: &str, mutations: &[Mutation]) -> String {
+            let mut pieces: Vec<String> = text
+                .split_inclusive(char::is_whitespace)
+                .map(String::from)
+                .collect();
+            for mutation in mutations {
+                let (at, len) = match mutation {
+                    Mutation::Delete(at, len)
+                    | Mutation::Replace(at, len, _)
+                    | Mutation::Repeat(at, len, _) => (at.index(pieces.len() + 1), *len),
+                    Mutation::Swap(at, choice) => {
+                        if !pieces.is_empty() {
+                            let at = at.index(pieces.len());
+                            pieces[at] = swap(&pieces[at], *choice);
+                        }
+                        continue;
+                    }
+                };
+                let end = (at + len).min(pieces.len());
+                let new: Vec<String> = match mutation {
+                    Mutation::Delete(..) | Mutation::Swap(..) => Vec::new(),
+                    Mutation::Replace(_, _, token) => vec![format!("{token} ")],
+                    Mutation::Repeat(_, _, times) => {
+                        let part = &pieces[at..end];
+                        (0..*times).flat_map(|_| part.iter().cloned()).collect()
+                    }
+                };
+                pieces.splice(at..end, new);
+            }
+            pieces.concat()
         }
 
         // Parsing, checking and compiling either works or gives an error
-        // whose span lies in the script, and showing it works.
+        // whose span lies in the script, and showing it works. It runs on
+        // the stack scry gives scripts.
         fn assert_sound(text: &str) -> Result<(), TestCaseError> {
+            crate::syntax::on_script_stack(|| assert_sound_here(text)).unwrap()
+        }
+
+        fn assert_sound_here(text: &str) -> Result<(), TestCaseError> {
             use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
-            use crate::types::{check, target::EveryTracepoint};
+            use crate::types::{check, target::FakeKernel};
 
             let source = Source::new("-e", text).unwrap();
             let result = parse(&source)
-                .and_then(|script| check(&source, &script, &EveryTracepoint))
+                .and_then(|script| check(&source, &script, &FakeKernel { bpf_loop: true }))
                 .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
             if let Err(diagnostic) = result {
                 prop_assert!(diagnostic.span.start <= diagnostic.span.end);
@@ -1641,6 +2080,24 @@ mod tests {
             #[test]
             fn parses_any_text_or_says_why(text in any::<String>()) {
                 assert_sound(&text)?;
+            }
+
+            // Valid scripts, damaged: what gets furthest into the checker
+            // and codegen. Each must also be quick, so a script can't make
+            // scry hang.
+            #[test]
+            fn checks_damaged_scripts_or_says_why(
+                text in valid_script(),
+                mutations in prop::collection::vec(mutation(), 1..4),
+            ) {
+                let text = mutate(&text, &mutations);
+                let start = std::time::Instant::now();
+                assert_sound(&text)?;
+                prop_assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "took {:?}",
+                    start.elapsed()
+                );
             }
         }
     }

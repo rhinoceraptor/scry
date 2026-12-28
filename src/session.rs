@@ -103,8 +103,32 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
 
 // Parses, checks and compiles, reporting warnings. A script error is
 // reported as a diagnostic, then as the failure. `pid` is the one process
-// to trace, from `-p` or `-c`.
+// to trace, from `-p` or `-c`. The work happens on a thread with a stack
+// sized for the deepest script the parser allows; what it reports is
+// passed on once it is done.
 fn prepare(
+    source: &Source,
+    request: &Request,
+    pid: Option<u32>,
+    emit: &mut dyn FnMut(Reply),
+) -> Result<Compiled, Failure> {
+    let mut replies = Vec::new();
+    let result = crate::syntax::on_script_stack(|| {
+        prepare_here(source, request, pid, &mut |reply| replies.push(reply))
+    })
+    .map_err(|err| {
+        Failure::new(
+            "error",
+            format!("can't start a thread to compile on: {err}"),
+        )
+    });
+    for reply in replies {
+        emit(reply);
+    }
+    result?
+}
+
+fn prepare_here(
     source: &Source,
     request: &Request,
     pid: Option<u32>,

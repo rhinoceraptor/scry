@@ -880,6 +880,18 @@ Every run is bounded. The limits are shown by `check`, and can be raised:
 A script with no kernel probes, no intervals and no time limit stops right
 after `BEGIN`.
 
+Scripts themselves have fixed limits, far past what real ones need, so a
+script, perhaps written by an agent, can't make scry crash or run out of
+memory:
+
+- A script is at most 1 MiB.
+- Parentheses, unary operators, casts, `?:` and blocks nest at most 64 deep.
+- An expression is at most 128 operations deep, a chain such as `a || b ||
+  c` counting one for each operator. Variables can hold parts of a longer
+  one.
+- Filters add at most 100,000 tokens where they are used, counting the
+  filters they use.
+
 ## What scry never does
 
 scry only observes. It has no way to change what the system does: no
