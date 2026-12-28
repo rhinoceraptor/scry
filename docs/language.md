@@ -692,6 +692,10 @@ scry counts and reports.
 kretprobe:vfs_read /has_key(@start[tid])/ { ... }
 ```
 
+`has_key(@map, key)` is another way to write it, and `delete(@map, key)`
+is `delete(@map[key])`. A key of several parts is written the same way:
+`has_key(@m, pid, comm)`.
+
 `len(@map)` is how many keys a map has, in a `BEGIN`, `END` or `interval`
 block:
 

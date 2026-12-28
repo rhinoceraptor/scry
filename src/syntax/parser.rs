@@ -801,7 +801,7 @@ impl Parser<'_> {
             TokenKind::Ident(name) if self.peek()?.kind == TokenKind::LParen => {
                 self.bump()?;
                 let (args, close) = self.list(TokenKind::RParen, "`)` to end the arguments")?;
-                (ExprKind::Call { name, args }, token.span.to(close))
+                (map_call(name, args), token.span.to(close))
             }
             // `self->name`, a variable per thread, is the map
             // `@self->name[tid]`. No map named in a script can hold `->`.
@@ -1039,6 +1039,23 @@ fn probe(token: Token) -> Probe {
         parts,
         span: token.span,
     }
+}
+
+// A call, with `has_key(@m, k...)` and `delete(@m, k...)` spelled as
+// `has_key(@m[k...])` and `delete(@m[k...])`.
+fn map_call(name: String, mut args: Vec<Expr>) -> ExprKind {
+    let map_entry = matches!(name.as_str(), "has_key" | "delete")
+        && args.len() > 1
+        && matches!(&args[0].kind, ExprKind::Map { keys, .. } if keys.is_empty());
+    if map_entry {
+        let keys = args.split_off(1);
+        let map = &mut args[0];
+        map.span = map.span.to(keys[keys.len() - 1].span);
+        if let ExprKind::Map { keys: entry, .. } = &mut map.kind {
+            *entry = keys;
+        }
+    }
+    ExprKind::Call { name, args }
 }
 
 fn place(expr: Expr) -> Result<Place, Diagnostic> {
@@ -1356,6 +1373,22 @@ mod tests {
             parse_ok("probeset k = t:a:b\nk {}"),
             "(probe [tracepoint:a:b])"
         );
+    }
+
+    #[test]
+    fn reads_map_entries_given_as_arguments() {
+        assert_eq!(
+            parse_expr("has_key(@m, pid)"),
+            parse_expr("has_key(@m[pid])")
+        );
+        assert_eq!(
+            parse_expr("delete(@m, pid, comm)"),
+            parse_expr("delete(@m[pid, comm])")
+        );
+        // A map that already has a key, or another call, is left as written
+        // for the checker to explain.
+        assert_eq!(parse_expr("delete(@m[1], 2)"), "(delete @m[1] 2)");
+        assert_eq!(parse_expr("count(@m, 2)"), "(count @m 2)");
     }
 
     #[test]
