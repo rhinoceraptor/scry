@@ -98,7 +98,7 @@ fn unfit(kind: crate::format::Kind, ty: Type) -> Option<&'static str> {
     );
     let (fits, wanted) = match kind {
         crate::format::Kind::Str => (text, "a string"),
-        crate::format::Kind::Raw => (
+        crate::format::Kind::Raw(_) => (
             matches!(
                 ty,
                 Type::Str { .. } | Type::Bytes { address: false, .. } | Type::Prefix { .. }

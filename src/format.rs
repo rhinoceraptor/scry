@@ -6,7 +6,8 @@
 //!
 //! The syntax is a subset of C's: `%[flags][width][.precision][length]conv`,
 //! with the flags `-`, `0`, `+`, space and `#`, and the conversions `d`, `i`,
-//! `u`, `x`, `X`, `o`, `p`, `s` and `c`, plus `%%`. Every integer is 64 bits, so the
+//! `u`, `x`, `X`, `o`, `p`, `s` and `c`, plus `%%`, and `r`, `rx` and `rh` for
+//! bytes. Every integer is 64 bits, so the
 //! length modifiers `l`, `ll`, `z`, `h` and `hh` are accepted and ignored.
 
 use crate::output::escape;
@@ -63,10 +64,34 @@ pub enum Kind {
     Pointer,
     /// `%s`
     Str,
-    /// `%r`: bytes, with anything but printable ASCII as `\xNN`
-    Raw,
+    /// `%r`, `%rx` or `%rh`: bytes, in the given style
+    Raw(Raw),
     /// `%c`, an integer printed as one byte
     Char,
+}
+
+/// How a `%r` conversion shows bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Raw {
+    /// `%r`: printable ASCII as it is, anything else as `\xNN`
+    Escaped,
+    /// `%rx`: every byte as `\xNN`
+    Hex,
+    /// `%rh`: every byte as two hex digits, with spaces between
+    Spaced,
+}
+
+impl Raw {
+    fn text(self, bytes: &[u8]) -> String {
+        match self {
+            Raw::Escaped => escape_raw(bytes),
+            Raw::Hex => bytes.iter().map(|b| format!("\\x{b:02x}")).collect(),
+            Raw::Spaced => {
+                let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                hex.join(" ")
+            }
+        }
+    }
 }
 
 /// Bytes as `%r` shows them: printable ASCII as it is (with `\\` for a
@@ -138,6 +163,13 @@ pub fn tuple_text(items: &[Value]) -> String {
 
 impl Conversion {
     fn render(&self, value: &Value, out: &mut String) {
+        if let (Value::Str(bytes) | Value::Bytes(bytes), Kind::Raw(raw)) = (value, self.kind) {
+            let shown = match self.precision {
+                Some(max) => &bytes[..bytes.len().min(max)],
+                None => bytes,
+            };
+            return self.pad("", &raw.text(shown), false, out);
+        }
         // C reinterprets the bits when the signedness differs, and so do we.
         let bits = match value {
             Value::Int(n) => *n as u64,
@@ -148,13 +180,6 @@ impl Conversion {
                     None => bytes,
                 };
                 return self.pad("", &escape(shown), false, out);
-            }
-            Value::Str(bytes) | Value::Bytes(bytes) if self.kind == Kind::Raw => {
-                let shown = match self.precision {
-                    Some(max) => &bytes[..bytes.len().min(max)],
-                    None => bytes,
-                };
-                return self.pad("", &escape_raw(shown), false, out);
             }
             Value::Tuple(items) if self.kind == Kind::Str => {
                 return self.pad("", &tuple_text(items), false, out);
@@ -198,7 +223,7 @@ impl Conversion {
                 (prefix, format!("{bits:o}"))
             }
             Kind::Char => return self.pad("", &escape(&[bits as u8]), false, out),
-            Kind::Str | Kind::Raw => return out.push('?'),
+            Kind::Str | Kind::Raw(_) => return out.push('?'),
         };
         self.pad(sign, &digits, self.zero, out);
     }
@@ -304,11 +329,23 @@ pub fn parse(text: &str) -> Result<Format, FormatError> {
             'o' => Kind::Octal,
             'p' => Kind::Pointer,
             's' => Kind::Str,
-            'r' => Kind::Raw,
+            // `%rx` and `%rh` take the letter after `r`, so `%r` can't be
+            // followed by a literal `x` or `h`.
+            'r' => match chars.peek().map(|&(_, c)| c) {
+                Some('x') => {
+                    chars.next();
+                    Kind::Raw(Raw::Hex)
+                }
+                Some('h') => {
+                    chars.next();
+                    Kind::Raw(Raw::Spaced)
+                }
+                _ => Kind::Raw(Raw::Escaped),
+            },
             'c' => Kind::Char,
             other => {
                 return Err(error(format!(
-                    "unknown conversion `%{}`: use %d, %u, %x, %o, %p, %s, %c or %%",
+                    "unknown conversion `%{}`: use %d, %u, %x, %o, %p, %s, %c, %r or %%",
                     other.escape_debug()
                 )));
             }
@@ -398,6 +435,24 @@ mod tests {
     }
 
     #[test]
+    fn formats_bytes_escaped_or_in_hex() {
+        let bytes = Value::Bytes(b"a\x00\xff\\".to_vec());
+        assert_eq!(
+            render(
+                "[%r] [%rx] [%rh] [%.2rh] [%r x]",
+                &[
+                    bytes.clone(),
+                    bytes.clone(),
+                    bytes.clone(),
+                    bytes.clone(),
+                    bytes
+                ]
+            ),
+            "[a\\x00\\xff\\\\] [\\x61\\x00\\xff\\x5c] [61 00 ff 5c] [61 00] [a\\x00\\xff\\\\ x]"
+        );
+    }
+
+    #[test]
     fn formats_tuples_with_s() {
         let tuple = Value::Tuple(vec![
             Value::Int(-1),
@@ -448,7 +503,7 @@ mod props {
     fn format_text() -> impl Strategy<Value = String> {
         let piece = prop_oneof![
             "[a-z %\\\\\n]{0,4}",
-            "%[-0+ #@]{0,3}[0-9]{0,3}(\\.[0-9]{0,3})?[lhz]{0,2}[diuxXopsrc%*q]",
+            "%[-0+ #@]{0,3}[0-9]{0,3}(\\.[0-9]{0,3})?[lhz]{0,2}([diuxXopsrc%*q]|r[xh])",
             any::<char>().prop_map(String::from),
         ];
         prop::collection::vec(piece, 0..8).prop_map(|pieces| pieces.concat())

@@ -526,7 +526,10 @@ as in `buf(args.skb->data + args.offset, 8)`. `buf(x)` copies an array or
 struct whole, such as a tracepoint's `u8` array or a kernel struct member,
 and `buf(x, n)` its first `n` bytes. Unlike a string, nothing is cut at a
 NUL. A buffer can be a map key or a `printf` `%r` argument, which shows
-printable ASCII as it is and other bytes as `\xNN`. In `--json` output a
+printable ASCII as it is and other bytes as `\xNN`. `%rx` shows every byte
+as `\xNN`, and `%rh` as two hex digits with spaces between, as in
+`de ad be ef`. So `%r` can't be followed directly by a literal `x` or `h`.
+A precision limits the bytes shown, as in `%.4rh`. In `--json` output a
 buffer is `{"hex": "..."}`.
 
 `buf(ptr, length, max)` reads a runtime length up to a literal maximum
@@ -884,9 +887,9 @@ again before their end, and the starts the full map couldn't keep:
 
 | Action | Does |
 |---|---|
-| `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r` for `buf()`, with flags, widths and precision. Up to 16 arguments |
+| `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r`, `%rx` or `%rh` for `buf()`, with flags, widths and precision. Up to 16 arguments |
 | `print(@map)` | Prints a map now |
-| `print(value)` | Prints one value and a newline, as `printf` would with `%d` or `%u` for an integer, `%s` for a string, a tuple or text such as `ksym()`, and `%r` for a buffer. `print(@map)` with no key prints the whole map |
+| `print(value)` | Prints one value and a newline, as `printf` would with `%d` or `%u` for an integer, `%s` for a string, a tuple or text such as `username`, and `%r` for a buffer. `print(@map)` with no key prints the whole map |
 | `printa(format, @map)` | Prints a line per entry through a `printf` format: the key's parts fill its conversions in order, and the value goes where `%@` marks, as in `printa("%-16s %@8d\n", @calls)`, or last if no conversion has `@`. Entries come in the order `print()` shows them, largest last. For maps holding one number per entry: `count()`, `sum()`, `min()`, `max()`, `avg()` and assigned values. Counts as one event |
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map |
