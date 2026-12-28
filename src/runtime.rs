@@ -222,7 +222,12 @@ pub fn run_command(
                 };
             }
             if let Some(ring) = &mut ring
-                && let Some(reason) = session.drain(ring, emit)?
+                && let Some(reason) = {
+                    // Back in time for the next signal check or the deadline.
+                    let until = Instant::now() + POLL_INTERVAL;
+                    let until = deadline.map_or(until, |deadline| deadline.min(until));
+                    session.drain(ring, Some(until), emit)?
+                }
             {
                 break reason;
             }
@@ -285,7 +290,7 @@ pub fn run_command(
         Some(ring),
     ) = (&reason, &mut ring)
     {
-        session.drain(ring, emit)?;
+        session.drain(ring, None, emit)?;
     }
 
     // `END` runs to its end or to an `exit()`, which has nothing left to stop.
@@ -691,14 +696,26 @@ impl Session<'_> {
         (self.printed >= self.limits.max_events).then_some(StopReason::EventLimit)
     }
 
-    // Reads every record now in the ring buffer. Returns why to stop, if a
-    // record says to.
+    // Reads the records in the ring buffer, until it is empty or, if there
+    // is one, `until`. Probes that fire fast enough refill it as fast as it
+    // is read, and the run must still get back to its time limit and
+    // signals. Returns why to stop, if a record says to.
     fn drain(
         &mut self,
         ring: &mut RingBuf<MapData>,
+        until: Option<Instant>,
         emit: &mut dyn FnMut(Message),
     ) -> Result<Option<StopReason>> {
-        while let Some(record) = ring.next() {
+        let mut read = 0u64;
+        loop {
+            // Checked before taking a record: one taken is consumed.
+            if read.is_multiple_of(256) && until.is_some_and(|until| Instant::now() >= until) {
+                return Ok(None);
+            }
+            let Some(record) = ring.next() else {
+                break;
+            };
+            read += 1;
             let action = match decode_record(&self.compiled.formats, &record, &self.shown) {
                 Some(Record::Printf { format, args }) => {
                     if let Some(reason) = self.printf(format, args, emit) {
