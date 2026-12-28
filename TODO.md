@@ -9,7 +9,7 @@ scripts and arbitrary file reads are out of scope.
 Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear aliases (the probe short names and the map-call spellings below), and keep scry's own `for $i in`, `self->` and the rest: no `while`, `unroll`, `++`/`--` or scratch `let`. New helpers go into the `BpfHelperFunction` allowlist.
 
 Small items, no new runtime machinery:
-- [ ] Probe short names `k kr f fr t rt u ur U p i s h it`, normalized after the lexer's `probe_spec` so `check` shows canonical names.
+- [x] Probe short names `k kr f fr t rt u ur U p i s h it`, normalized after the lexer's `probe_spec` so `check` shows canonical names.
 - [ ] `has_key(@m, k...)` and `delete(@m, k...)`, desugared in the parser to `has_key(@m[k])` and `delete(@m[k])`.
 - [ ] `continue` in `for`: jump to the step label, return 0 from a `bpf_loop` callback, or go to the next unrolled pass. Treat it like `break` for variable flow.
 - [ ] `return` to leave a probe block (jump to the epilogue, or stop evaluating a userspace block), reusing the reachability checks for `exit()` and `break`.

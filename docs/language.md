@@ -34,6 +34,11 @@ starting with `#!` is ignored, so scripts can be made executable.
 | `END` | Once, after they stop |
 | `interval:s:N`, `interval:ms:N` | Every N seconds or milliseconds, from 10ms to 24 hours. Also written `interval:5s` |
 
+Each kind has a short name, which `check` shows in full: `k` (kprobe), `kr`
+(kretprobe), `f` (fentry), `fr` (fexit), `t` (tracepoint), `u` (uprobe), `ur`
+(uretprobe), `U` (usdt), `p` (profile) and `i` (interval), as in
+`k:vfs_read`. `scry probes` takes them too.
+
 A block can name several probes, separated by commas:
 
 ```

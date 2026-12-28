@@ -269,9 +269,8 @@ impl<'a> Lexer<'a> {
         // only before the last part: `uprobe:/bin/bash:readline`. A `/`
         // after a space still starts a predicate.
         let kind = &self.text[start..self.pos];
-        if USER_PROBES
-            .iter()
-            .any(|k| kind.strip_prefix(k) == Some(":"))
+        if let Some(kind) = kind.strip_suffix(':')
+            && USER_PROBES.contains(&super::ast::probe_kind(kind))
         {
             while self.peek().is_some_and(|c| is_probe_char(c) || c == b'/') {
                 self.pos += 1;

@@ -59,6 +59,34 @@ pub struct Probe {
     pub span: Span,
 }
 
+/// Short names for probe kinds, as `k:vfs_read` for `kprobe:vfs_read`, and
+/// the kind each stands for. The parser replaces them, so the checker and
+/// `check`'s plan see only full names.
+pub const PROBE_SHORT_NAMES: [(&str, &str); 14] = [
+    ("k", "kprobe"),
+    ("kr", "kretprobe"),
+    ("f", "fentry"),
+    ("fr", "fexit"),
+    ("t", "tracepoint"),
+    ("rt", "rawtracepoint"),
+    ("u", "uprobe"),
+    ("ur", "uretprobe"),
+    ("U", "usdt"),
+    ("p", "profile"),
+    ("i", "interval"),
+    ("s", "software"),
+    ("h", "hardware"),
+    ("it", "iter"),
+];
+
+/// The full name of a probe kind: `kind` itself, unless it is a short name.
+pub fn probe_kind(kind: &str) -> &str {
+    PROBE_SHORT_NAMES
+        .iter()
+        .find(|(short, _)| *short == kind)
+        .map_or(kind, |(_, full)| full)
+}
+
 /// Statements between `{` and `}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {

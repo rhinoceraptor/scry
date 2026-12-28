@@ -17,7 +17,12 @@ pub const MAX_PROBES: usize = 20_000;
 /// kprobes. A kind with wildcards, such as `k*probe:`, searches every kind
 /// it matches (see `by_kinds`).
 pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
-    let text = pattern.unwrap_or("");
+    // A short kind, as in `k:vfs_*`, searches as its full name.
+    let text = match pattern.unwrap_or("").split_once(':') {
+        Some((kind, rest)) => format!("{}:{rest}", crate::syntax::ast::probe_kind(kind)),
+        None => pattern.unwrap_or("").to_string(),
+    };
+    let text = text.as_str();
     if let Some(found) = by_kinds(text, with_args) {
         return found;
     }

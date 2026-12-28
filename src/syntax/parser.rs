@@ -1029,8 +1029,14 @@ fn probe(token: Token) -> Probe {
     let TokenKind::Probe(spec) = token.kind else {
         unreachable!("probe_spec returned {:?}", token.kind);
     };
+    let mut parts: Vec<String> = spec.split(':').map(str::to_string).collect();
+    // A short kind such as `k` only counts before a `:`, so a probe group
+    // or pair called `k` keeps its name.
+    if parts.len() > 1 {
+        parts[0] = probe_kind(&parts[0]).to_string();
+    }
     Probe {
-        parts: spec.split(':').map(str::to_string).collect(),
+        parts,
         span: token.span,
     }
 }
@@ -1330,6 +1336,25 @@ mod tests {
         assert_eq!(
             script.probes[0].probes[0].parts,
             ["tracepoint", "raw_syscalls", "sys_enter"]
+        );
+    }
+
+    #[test]
+    fn expands_short_probe_kinds() {
+        assert_eq!(
+            parse_ok(
+                "k:vfs_read, kr:vfs_*, t:sched:sched_switch, u:/bin/bash:readline, U:/bin/x:p:n {}"
+            ),
+            "(probe [kprobe:vfs_read kretprobe:vfs_* tracepoint:sched:sched_switch uprobe:/bin/bash:readline usdt:/bin/x:p:n])"
+        );
+        assert_eq!(
+            parse_ok("f:a, fr:a, ur:libc:malloc, p:hz:99 {} i:s:1 {}"),
+            "(probe [fentry:a fexit:a uretprobe:libc:malloc profile:hz:99])(probe [interval:s:1])"
+        );
+        // Only a kind is short: a probe group called `k` keeps its name.
+        assert_eq!(
+            parse_ok("probeset k = t:a:b\nk {}"),
+            "(probe [tracepoint:a:b])"
         );
     }
 

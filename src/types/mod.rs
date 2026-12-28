@@ -1102,7 +1102,7 @@ const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 /// be told to read.
 pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
-const LATER_PROBES: [&str; 1] = ["hardware"];
+const LATER_PROBES: [&str; 4] = ["software", "hardware", "rawtracepoint", "iter"];
 
 // The probe types this version supports.
 const PROBE_KINDS: [&str; 12] = [
