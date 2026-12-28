@@ -1236,14 +1236,21 @@ pub struct VerifierRejected {
     pub log: String,
 }
 
+impl VerifierRejected {
+    /// Whether the verifier gave up rather than finding a fault. It follows
+    /// every path, and gives up past a limit: a script can be correct and
+    /// still have too many, mostly from loops. Linux 5.17 and later say "is
+    /// too complex"; before, "BPF program is too large".
+    pub fn too_complex(&self) -> bool {
+        ["is too complex", "BPF program is too large"]
+            .iter()
+            .any(|limit| self.log.contains(limit))
+    }
+}
+
 impl fmt::Display for VerifierRejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The verifier follows every path, and gives up past a limit: a
-        // script can be correct and still have too many, mostly from loops.
-        let too_complex = ["is too complex", "BPF program is too large"]
-            .iter()
-            .any(|limit| self.log.contains(limit));
-        if too_complex {
+        if self.too_complex() {
             return write!(
                 f,
                 "the kernel's verifier gave up on program {:?} ({}): it has too many paths for it to follow\n\

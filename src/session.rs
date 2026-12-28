@@ -196,10 +196,15 @@ fn run(
     // Point a verifier rejection at the script, then give the full log.
     if let Some(rejected) = err.downcast_ref::<VerifierRejected>() {
         if let Some(span) = rejected.span {
+            let message = if rejected.too_complex() {
+                "the kernel's verifier gave up here, with too many paths to follow"
+            } else {
+                "the kernel's verifier rejected the code generated for this"
+            };
             emit(Reply::Diagnostic(Diagnostic::new(
                 Code::VerifierRejected,
                 span,
-                "the kernel's verifier rejected the code generated for this",
+                message,
             )));
         }
         return Err(Failure::new(
