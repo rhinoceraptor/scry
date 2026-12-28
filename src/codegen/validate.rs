@@ -14,15 +14,29 @@
 //!   the system can run.
 //! - r10, the frame pointer, is never written.
 //! - Loads and stores through r10 stay inside the 512-byte stack and are
-//!   aligned to their size.
+//!   aligned to their size, and so do the pointers into the stack that
+//!   codegen builds for helpers, as `rX = r10; rX += off`.
 //! - Every jump lands on the start of an instruction in the same function,
 //!   nothing runs off the end, and every instruction can be reached.
 //! - Every map and callback reference exists.
 //!
+//! And for every program with its callbacks:
+//!
+//! - It holds at most `BPF_COMPLEXITY_LIMIT_INSNS` instructions, callbacks
+//!   included, as the kernel counts them once they're linked in.
+//! - The program's stack and its deepest callback's fit in 512 bytes
+//!   together, each rounded up to 32 bytes. Linux 6.8 counts a `bpf_loop`
+//!   callback's stack with its caller's like this, and refuses a program
+//!   over the limit with "combined stack size of 2 calls is N. Too large".
+//!
 //! It doesn't prove what only the kernel's verifier can: that registers are
 //! set before they're read, that pointers are null-checked, that pointers
-//! derived from r10 stay inside the stack, or that loops end. Codegen emits
-//! backward jumps for counted loops, which the verifier bounds.
+//! derived from r10 stay inside the stack once they're moved on from where
+//! codegen built them, or that loops end. Codegen emits backward jumps for
+//! counted loops, which the verifier bounds. The stack depth it works out
+//! is the deepest offset the bytecode names, which is what the kernel
+//! finds for codegen's layout, where helpers only write at or above the
+//! pointers they're given.
 //!
 //! It checks the bytes as `Insn::encode` writes them, before aya or
 //! `runtime/trampoline.rs` fill in map fds and callback offsets. Those only
@@ -34,8 +48,13 @@ use super::Object;
 use super::insn::{INSN_SIZE, Insn};
 use crate::syntax::span::Span;
 
-/// The kernel's stack limit for one eBPF function, in bytes.
+/// The kernel's stack limit for one eBPF program, in bytes, callbacks
+/// included.
 const STACK_SIZE: i64 = 512;
+
+/// The kernel rounds each function's stack up to a multiple of this when
+/// it adds them up.
+const STACK_ROUNDING: i64 = 32;
 
 /// The most instructions the kernel accepts in one program
 /// (`BPF_COMPLEXITY_LIMIT_INSNS`).
@@ -101,20 +120,67 @@ pub fn object(object: &Object) -> Result<(), Violation> {
     let maps = object.maps.len();
     for program in &object.programs {
         let callbacks = program.callbacks.len();
-        function(
+        let main = function(
             &program.name,
             &program.insns,
             &program.spans,
             maps,
             callbacks,
         )?;
+        let mut slots = main.slots;
+        // The callback with the deepest stack: its depth and its name.
+        let mut deepest: Option<(i64, String)> = None;
         for (index, callback) in program.callbacks.iter().enumerate() {
             let name = program.callback_name(index);
             // A callback can't pass a callback of its own.
-            function(&name, &callback.insns, &callback.spans, maps, 0)?;
+            let summary = function(&name, &callback.insns, &callback.spans, maps, 0)?;
+            slots += summary.slots;
+            if deepest
+                .as_ref()
+                .is_none_or(|(depth, _)| summary.stack > *depth)
+            {
+                deepest = Some((summary.stack, name));
+            }
+        }
+        let violation = |message: String| Violation {
+            function: program.name.clone(),
+            slot: 0,
+            span: program.spans.first().copied().unwrap_or(Span::new(0, 0)),
+            message,
+        };
+        if slots > MAX_SLOTS {
+            return Err(violation(format!(
+                "{slots} instructions with its callbacks is over the limit of {MAX_SLOTS}"
+            )));
+        }
+        if let Some((depth, name)) = deepest {
+            let combined = rounded(main.stack) + rounded(depth);
+            if combined > STACK_SIZE {
+                return Err(violation(format!(
+                    "its {} bytes of stack and {name}'s {depth} come to {combined} once \
+                     rounded, over the limit of {STACK_SIZE}",
+                    main.stack
+                )));
+            }
         }
     }
     Ok(())
+}
+
+// A function's stack depth as the kernel counts it towards a program's
+// total: at least 1 byte, rounded up.
+fn rounded(depth: i64) -> i64 {
+    (depth.max(1) + STACK_ROUNDING - 1) / STACK_ROUNDING * STACK_ROUNDING
+}
+
+/// What a function that passed its check needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    /// How many instruction slots it takes.
+    pub slots: usize,
+    /// How many bytes of stack it uses: the deepest offset below r10 that it
+    /// names.
+    pub stack: i64,
 }
 
 // Checks one function's references, then its encoded bytes.
@@ -124,7 +190,7 @@ fn function(
     spans: &[Span],
     maps: usize,
     callbacks: usize,
-) -> Result<(), Violation> {
+) -> Result<Summary, Violation> {
     let mut bytes = Vec::new();
     // The index in `insns` of the instruction each slot belongs to.
     let mut owners = Vec::new();
@@ -149,8 +215,9 @@ fn function(
         Some(problem) => Err(problem),
         None => bytecode(&bytes),
     };
-    let Err((slot, message)) = result else {
-        return Ok(());
+    let (slot, message) = match result {
+        Ok(summary) => return Ok(summary),
+        Err(error) => error,
     };
     let owner = owners.get(slot).copied();
     let span = owner.and_then(|i| spans.get(i)).copied();
@@ -201,9 +268,10 @@ enum Flow {
     Exit,
 }
 
-/// Checks one function's encoded bytes. On failure, gives the slot of the
-/// first bad instruction and what is wrong with it.
-pub fn bytecode(bytes: &[u8]) -> Result<(), (usize, String)> {
+/// Checks one function's encoded bytes, and says how much it needs. On
+/// failure, gives the slot of the first bad instruction and what is wrong
+/// with it.
+pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(INSN_SIZE) {
         let message = format!("{} bytes isn't a whole number of instructions", bytes.len());
         return Err((0, message));
@@ -217,15 +285,36 @@ pub fn bytecode(bytes: &[u8]) -> Result<(), (usize, String)> {
         return Err((0, message));
     }
 
-    // Decode every instruction, noting where each starts and where control
-    // goes from it.
+    // Decode every instruction, noting where each starts, where control
+    // goes from it, and the deepest stack offset any of them names.
     let mut flows = vec![None; slots.len()];
+    let mut stack_depth = 0;
     let mut slot = 0;
+    let mut previous: Option<Slot> = None;
     while slot < slots.len() {
-        let (width, flow) =
-            decode(slots[slot], slots.get(slot + 1).copied()).map_err(|m| (slot, m))?;
-        flows[slot] = Some(flow);
-        slot += width;
+        let insn = slots[slot];
+        let decoded = decode(insn, slots.get(slot + 1).copied()).map_err(|m| (slot, m))?;
+        let mut offset = decoded.stack;
+        // `rX = r10; rX += off` makes a pointer into the stack for a helper.
+        if let Some(mov) = previous
+            && mov.code == 0xbf
+            && mov.src == R10
+            && insn.code == 0x07
+            && insn.dst == mov.dst
+        {
+            let off = i64::from(insn.imm);
+            if !(-STACK_SIZE..0).contains(&off) {
+                let message = format!("points r{} at r10{off:+}, outside the stack", insn.dst);
+                return Err((slot, message));
+            }
+            offset = Some(off);
+        }
+        if let Some(offset) = offset {
+            stack_depth = stack_depth.max(-offset);
+        }
+        flows[slot] = Some(decoded.flow);
+        previous = Some(insn);
+        slot += decoded.width;
     }
 
     // The slots control can go to from `slot`, each checked to be the start
@@ -274,12 +363,32 @@ pub fn bytecode(bytes: &[u8]) -> Result<(), (usize, String)> {
     if let Some(slot) = (0..slots.len()).find(|&s| flows[s].is_some() && !reached[s]) {
         return Err((slot, "can't be reached".to_string()));
     }
-    Ok(())
+    Ok(Summary {
+        slots: slots.len(),
+        stack: stack_depth,
+    })
+}
+
+/// One decoded instruction.
+struct Decoded {
+    /// How many slots it takes.
+    width: usize,
+    /// Where control goes after it.
+    flow: Flow,
+    /// The offset from r10 it loads or stores at, if it does.
+    stack: Option<i64>,
 }
 
 // Decodes the instruction in `insn`, with `next` the slot after it, and
 // gives how many slots it takes and where control goes after it.
-fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
+fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
+    let done = |width, flow| {
+        Ok(Decoded {
+            width,
+            flow,
+            stack: None,
+        })
+    };
     let Slot {
         code,
         dst,
@@ -331,17 +440,19 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
                 return Err("an ld_imm64's second slot holds more than an immediate".to_string());
             }
             writes(dst)?;
-            Ok((2, Flow::Next))
+            done(2, Flow::Next)
         }
         // BPF_LDX
         0x01 => {
             let width = memory()?;
             unused("imm", imm.into())?;
             writes(dst)?;
-            if src == R10 {
-                stack(off, width)?;
-            }
-            Ok((1, Flow::Next))
+            let stack = (src == R10).then(|| self::stack(off, width)).transpose()?;
+            Ok(Decoded {
+                width: 1,
+                flow: Flow::Next,
+                stack,
+            })
         }
         // BPF_ST and BPF_STX
         0x02 | 0x03 => {
@@ -351,10 +462,12 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
             } else {
                 unused("imm", imm.into())?;
             }
-            if dst == R10 {
-                stack(off, width)?;
-            }
-            Ok((1, Flow::Next))
+            let stack = (dst == R10).then(|| self::stack(off, width)).transpose()?;
+            Ok(Decoded {
+                width: 1,
+                flow: Flow::Next,
+                stack,
+            })
         }
         // BPF_JMP
         0x05 => match code {
@@ -363,7 +476,7 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
                 unused("dst", dst.into())?;
                 unused("src", src.into())?;
                 unused("imm", imm.into())?;
-                Ok((1, Flow::Jump(off)))
+                done(1, Flow::Jump(off))
             }
             // BPF_CALL
             0x85 => {
@@ -375,7 +488,7 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
                 if !ALLOWED_HELPERS.iter().any(|&(number, _)| number == imm) {
                     return Err(format!("calls helper {imm}, which isn't on the allowlist"));
                 }
-                Ok((1, Flow::Next))
+                done(1, Flow::Next)
             }
             // BPF_EXIT
             0x95 => {
@@ -383,7 +496,7 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
                 unused("src", src.into())?;
                 unused("off", off.into())?;
                 unused("imm", imm.into())?;
-                Ok((1, Flow::Exit))
+                done(1, Flow::Exit)
             }
             _ => {
                 // JEQ, JGT, JGE, JNE, JSGT, JSGE, JLT, JLE, JSLT, JSLE.
@@ -392,7 +505,7 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
                     return Err(unknown());
                 }
                 operand(code, src, imm)?;
-                Ok((1, Flow::Branch(off)))
+                done(1, Flow::Branch(off))
             }
         },
         // BPF_ALU64
@@ -420,7 +533,7 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
                 }
             }
             writes(dst)?;
-            Ok((1, Flow::Next))
+            done(1, Flow::Next)
         }
         // BPF_ALU and BPF_JMP32: codegen only does 64-bit arithmetic.
         _ => Err(unknown()),
@@ -443,8 +556,9 @@ fn operand(code: u8, src: u8, imm: i32) -> Result<bool, String> {
 }
 
 // Checks a `width`-byte access at `off` from r10: inside the stack, and
-// aligned, which the kernel always requires of stack accesses.
-fn stack(off: i16, width: i64) -> Result<(), String> {
+// aligned, which the kernel always requires of stack accesses. Returns the
+// offset.
+fn stack(off: i16, width: i64) -> Result<i64, String> {
     let off = i64::from(off);
     if off < -STACK_SIZE || off + width > 0 {
         return Err(format!(
@@ -456,7 +570,7 @@ fn stack(off: i16, width: i64) -> Result<(), String> {
             "a {width}-byte access at r10{off:+} isn't aligned to its size"
         ));
     }
-    Ok(())
+    Ok(off)
 }
 
 #[cfg(test)]
@@ -844,6 +958,117 @@ mod tests {
             Insn::Exit,
         ];
         program.spans = vec![Span::new(0, 0); 3];
+    }
+
+    #[test]
+    fn counts_the_stack_a_function_names() {
+        let store = |off| Insn::StoreImm {
+            size: Size::U64,
+            dst: Reg::R10,
+            off,
+            imm: 0,
+        };
+        let pointer = |off| {
+            [
+                Insn::Alu64 {
+                    op: AluOp::Mov,
+                    dst: Reg::R3,
+                    src: Operand::Reg(Reg::R10),
+                },
+                Insn::Alu64 {
+                    op: AluOp::Add,
+                    dst: Reg::R3,
+                    src: Operand::Imm(off),
+                },
+            ]
+        };
+        let summary = bytecode(&bytes(&[store(-16), Insn::Exit])).unwrap();
+        assert_eq!(
+            summary,
+            Summary {
+                slots: 2,
+                stack: 16
+            }
+        );
+        // A pointer for a helper counts as deep as it points.
+        let mut insns = vec![store(-16)];
+        insns.extend(pointer(-40));
+        insns.push(Insn::Exit);
+        assert_eq!(bytecode(&bytes(&insns)).unwrap().stack, 40);
+
+        let mut insns = pointer(-520).to_vec();
+        insns.push(Insn::Exit);
+        assert_eq!(
+            refused(&insns),
+            (1, "points r3 at r10-520, outside the stack".to_string())
+        );
+    }
+
+    // A program at `program` below r10 with a callback at `callback`.
+    fn with_callback(program: i16, callback: i16) -> Object {
+        let store = |off| Insn::StoreImm {
+            size: Size::U64,
+            dst: Reg::R10,
+            off,
+            imm: 0,
+        };
+        let mut object = count_object();
+        let main = &mut object.programs[0];
+        main.insns = vec![
+            store(program),
+            Insn::LoadFunc {
+                dst: Reg::R2,
+                func: 0,
+            },
+            mov(Reg::R0, 0),
+            Insn::Exit,
+        ];
+        main.spans = vec![Span::new(0, 0); main.insns.len()];
+        let insns = vec![store(callback), mov(Reg::R0, 0), Insn::Exit];
+        main.callbacks = vec![crate::codegen::Callback {
+            spans: vec![Span::new(0, 0); insns.len()],
+            insns,
+        }];
+        object
+    }
+
+    #[test]
+    fn keeps_a_program_and_its_callbacks_within_one_stack() {
+        object(&with_callback(-480, -32)).unwrap();
+        object(&with_callback(-256, -256)).unwrap();
+        // 488 rounds up to 512.
+        let violation = object(&with_callback(-488, -32)).unwrap_err();
+        assert_eq!(violation.function, "count_events");
+        assert_eq!(
+            violation.message,
+            "its 488 bytes of stack and count_events_loop0's 32 come to 544 once rounded, \
+             over the limit of 512"
+        );
+        // A callback that names no stack still counts as 32.
+        let mut object = with_callback(-512, -8);
+        object.programs[0].callbacks[0].insns.remove(0);
+        object.programs[0].callbacks[0].spans.remove(0);
+        assert!(super::object(&object).is_err());
+    }
+
+    #[test]
+    fn counts_callbacks_towards_the_instruction_limit() {
+        let mut object = with_callback(-8, -8);
+        let program = &mut object.programs[0];
+        let filler = MAX_SLOTS / 2;
+        let callback = &mut program.callbacks[0];
+        callback.insns.splice(0..0, vec![mov(Reg::R0, 0); filler]);
+        callback.spans = vec![Span::new(0, 0); callback.insns.len()];
+        program.insns.splice(0..0, vec![mov(Reg::R0, 0); filler]);
+        program.spans = vec![Span::new(0, 0); program.insns.len()];
+        assert_eq!(
+            super::object(&object).unwrap_err().message,
+            format!(
+                "{} instructions with its callbacks is over the limit of {MAX_SLOTS}",
+                // `with_callback` makes 5 slots of program and 3 of callback.
+                2 * filler + 8
+            )
+        );
     }
 
     #[test]

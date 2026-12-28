@@ -49,6 +49,20 @@ const UPDATE: i16 = -24;
 /// Temporary values for expressions start here and grow down.
 const TEMPS: i16 = -32;
 const MAX_TEMPS: usize = ((STACK_SIZE + TEMPS) / 8 + 1) as usize;
+/// Linux 6.8 adds a `bpf_loop` callback's stack to its program's, each
+/// rounded up to a multiple of this, and holds the total to [`STACK_SIZE`].
+const STACK_ROUNDING: i64 = 32;
+
+/// The stack a function takes with at most `temps` temporaries in use at
+/// once: the fixed slots above [`TEMPS`], then the temporaries.
+fn stack_bytes(temps: usize) -> i64 {
+    -i64::from(TEMPS) - 8 + 8 * temps as i64
+}
+
+/// A function's stack as the kernel counts it towards its program's total.
+fn rounded_stack(temps: usize) -> i64 {
+    (stack_bytes(temps) + STACK_ROUNDING - 1) / STACK_ROUNDING * STACK_ROUNDING
+}
 
 /// `bpf_map_update_elem` flag: create the entry or replace it.
 const BPF_ANY: i32 = 0;
@@ -737,6 +751,8 @@ pub fn compile_in(
                 only,
                 namespace,
                 temps: 0,
+                most_temps: 0,
+                callback_temps: 0,
                 breaks: Vec::new(),
                 callbacks: Vec::new(),
                 cut_loops_index: cut_loops_index(maps.len(), pairs.len()),
@@ -1014,6 +1030,11 @@ struct Lower<'a> {
     namespace: Option<PidNamespace>,
     // Temporary stack slots in use.
     temps: usize,
+    // The most temporary slots in use at once so far, in the function
+    // being lowered.
+    most_temps: usize,
+    // The most that any callback lowered so far had in use at once.
+    callback_temps: usize,
     // Where each loop around the code being lowered ends, for `break`, and
     // whether a `break` jumps there.
     breaks: Vec<(Label, bool)>,
@@ -1474,10 +1495,13 @@ impl Lower<'_> {
     ) -> Result<Callback, Diagnostic> {
         let program = std::mem::replace(&mut self.b, Builder::new(span));
         let temps = std::mem::replace(&mut self.temps, 0);
+        let most_temps = std::mem::replace(&mut self.most_temps, 0);
         let breaks = std::mem::take(&mut self.breaks);
         let lowered = self.callback_body(counter, body, span, stop_break, stop_exit);
         self.breaks = breaks;
         self.temps = temps;
+        self.callback_temps = self.callback_temps.max(self.most_temps);
+        self.most_temps = most_temps;
         let callback = std::mem::replace(&mut self.b, program);
         lowered?;
         let lowered = callback.finish()?;
@@ -1787,6 +1811,25 @@ impl Lower<'_> {
 
     fn finish_block(mut self, index: usize, block: &TypedBlock) -> Result<Program, Diagnostic> {
         self.b.emit(Insn::Exit);
+
+        if !self.callbacks.is_empty() {
+            let needed = rounded_stack(self.most_temps) + rounded_stack(self.callback_temps);
+            if needed > i64::from(STACK_SIZE) {
+                return Err(Diagnostic::new(
+                    Code::ExpressionTooComplex,
+                    block.span,
+                    format!(
+                        "this probe needs {needed} bytes of stack with its loop bodies, \
+                         over the limit of {STACK_SIZE}"
+                    ),
+                )
+                .with_note(
+                    "the kernel counts the stack of a loop body run by `bpf_loop` with its \
+                     probe's. Keep parts of long expressions in variables, which aren't on \
+                     the stack",
+                ));
+            }
+        }
 
         let lowered = self.b.finish()?;
         Ok(Program {
@@ -3429,6 +3472,7 @@ impl Lower<'_> {
         }
         let slot = TEMPS - 8 * self.temps as i16;
         self.temps += 1;
+        self.most_temps = self.most_temps.max(self.temps);
         Ok(slot)
     }
 
@@ -3756,6 +3800,32 @@ mod tests {
             "{listing}"
         );
         assert_eq!(callback.insns.last(), Some(&Insn::Exit));
+    }
+
+    // Linux 6.8 adds a `bpf_loop` callback's stack to its program's, each
+    // rounded up to 32 bytes, and refuses a total over 512 bytes.
+    #[test]
+    fn keeps_a_program_and_its_callbacks_within_one_stack() {
+        // `pid + (pid + (...))` holds n temporaries at once, which with the
+        // update slot above them take 24 + 8n bytes.
+        let compile_nested = |n: usize| {
+            let expr = (0..n).fold("pid".to_string(), |acc, _| format!("pid + ({acc})"));
+            let text =
+                format!("tracepoint:a:b /({expr}) > 0/ {{ for $i in 0..pid {{ @c = count(); }} }}");
+            let source = Source::new("-e", text).unwrap();
+            let checked = types::check(&source, &parse(&source).unwrap(), &WithBpfLoop).unwrap();
+            compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None)
+        };
+        // 480 bytes for the program, and 32 for the callback.
+        let compiled = compile_nested(57).unwrap();
+        assert_eq!(compiled.object.programs[0].callbacks.len(), 1);
+        // 488 bytes, rounded up to 512, and 32.
+        let err = compile_nested(58).unwrap_err();
+        assert_eq!(err.code, Code::ExpressionTooComplex);
+        assert_eq!(
+            err.message,
+            "this probe needs 544 bytes of stack with its loop bodies, over the limit of 512"
+        );
     }
 
     #[test]
