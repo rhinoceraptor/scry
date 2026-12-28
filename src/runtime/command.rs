@@ -32,6 +32,7 @@ impl HeldCommand {
     pub fn spawn(text: &str) -> Result<HeldCommand> {
         let (read, write) = pipe().context("making a pipe for the command failed")?;
         let (read_fd, write_fd) = (read.as_raw_fd(), write.as_raw_fd());
+        let parent = std::process::id() as libc::pid_t;
         // The shell waits for a line on fd 3, then becomes the command with
         // exec, so the process ID we trace stays the same. It can't wait in
         // pre_exec: spawn() itself waits until the child has exec'd.
@@ -67,6 +68,17 @@ impl HeldCommand {
                 let mut none: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut none);
                 libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+                // If scry dies without stopping the command, as when it is
+                // killed, the kernel kills the command too, rather than
+                // leave it running untraced. It is tied to the thread that
+                // forks, which holds the command for the whole run. If scry
+                // died before this, the command goes now.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::raise(libc::SIGKILL);
+                }
                 Ok(())
             });
         }

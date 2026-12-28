@@ -221,7 +221,8 @@ cheaper than a `/pid == N/` predicate and can't be forgotten in one block.
 
 `run -c CMD` starts `CMD` and traces only that process, the same way. The command waits until the probes are attached and `BEGIN` has
 run, and the run stops when it exits, showing its exit status. If the run
-stops first, the command gets SIGTERM, then SIGKILL a second later. A plain
+stops first, the command gets SIGTERM, then SIGKILL a second later; if scry
+itself is killed, the kernel kills the command with SIGKILL. A plain
 command such as `-c 'tar xf big.tar'` runs directly, so the traced process
 is `tar`. One that uses shell syntax (quotes, `$`, globs, redirections,
 `;`, `|`, `&&` or a leading `X=1`) runs under `sh -c`, and then the traced
