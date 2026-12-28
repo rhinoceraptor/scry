@@ -985,6 +985,9 @@ pub struct Loaded {
 ///
 /// If the verifier rejects a program, the error is a [`VerifierRejected`].
 pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
+    // Refuse anything codegen shouldn't have emitted, such as a helper off
+    // the allowlist, before the kernel sees it.
+    crate::codegen::validate::object(&compiled.object)?;
     let elf = build_object(&compiled.object).context("building the ELF object failed")?;
     let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
     // Written before anything is attached, so `elapsed` never sees it unset.

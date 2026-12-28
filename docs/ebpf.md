@@ -28,7 +28,11 @@ See [lower.rs](../src/codegen/lower.rs) for offsets, record kinds and limits.
 - Jumps only go forward, except a loop's jump back to its top. The kernel rejects unreachable code, so the checker leaves out statements after an unconditional `exit()` or `break` (with an `unreachable-code` warning, after checking them), and a loop whose body always leaves gets no jump back.
 - Ring buffer records are a `u32` kind, a `u32` format index (or map or pair index for `RECORD_PRINT`, `RECORD_CLEAR`, `RECORD_PRINT_OPEN`: userspace does those as a userspace block would, checking the index), then arguments laid out like keys, sent with `BPF_RB_NO_WAKEUP` to a 256 KiB ring polled every 100ms.
 - Ring buffer sizes must be a power-of-two multiple of the target page size. Allow for 16 KiB pages on arm64.
-- `BpfHelperFunction` is the observe-only allowlist. Add a helper only in the same change as the code that emits it. Don't add helpers the kernel refuses in tracing programs (spin locks), or helpers newer than 5.8 without a fallback.
+- `BpfHelperFunction` is the observe-only allowlist, and `validate::ALLOWED_HELPERS` is a second copy that a test keeps in step. Add a helper to both only in the same change as the code that emits it. Don't add helpers the kernel refuses in tracing programs (spin locks), or helpers newer than 5.8 without a fallback.
+
+## Bytecode validation
+
+`codegen/validate.rs` checks every object before `runtime::load` loads it, and after every compile in debug builds, so all tests run it. It decodes the encoded bytes with its own opcode table, and refuses: instructions outside the forms codegen emits or with unused fields set, helpers off its allowlist, writes to r10, r10 accesses outside the stack or unaligned, jumps that don't land on an instruction in the same function, code that runs off the end or can't be reached, and missing maps or callbacks. A refusal is a codegen bug, reported with the function, slot and instruction. The verifier remains the judge of everything else: registers read before they're set, null checks, pointers derived from r10, and loop bounds, since counted loops jump backward. The check sees bytes before aya or `runtime/trampoline.rs` fill in map fds and callback offsets, which only change an `ld_imm64`'s `src` and immediate.
 
 ## Loop budgets
 

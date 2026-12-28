@@ -39,7 +39,7 @@ Paths are relative to [src](../src/).
 | `symbols`, `usdt` | ELF function symbols for uprobes; `.note.stapsdt` parsing |
 | `arch` | `pt_regs` offsets and register names for x86_64 and aarch64 |
 | `ir` | Instructions with symbolic labels and a span each; `finish()` resolves jumps |
-| `codegen/` | `insn` (encoding, helper allowlist, disassembler), `lower` (typed script to programs), `mod` (`Compiled`, map definitions) |
+| `codegen/` | `insn` (encoding, helper allowlist, disassembler), `lower` (typed script to programs), `validate` (independent check of the encoded bytecode before loading), `mod` (`Compiled`, map definitions) |
 | `elf` | In-memory ELF object for aya |
 | `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
 | `runtime.rs`, `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `raw` (maps with values of varying size, through `bpf(2)`), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`, `syscall_entry` (per-CPU check), `trampoline` (module BTF), `refcount` (USDT). Emits messages, never prints |

@@ -1,0 +1,896 @@
+//! An independent check of the bytecode that codegen emits, run on every
+//! object before it is loaded.
+//!
+//! It decodes the encoded bytes with its own opcode table, taken from the
+//! kernel's instruction-set documentation rather than from `insn`, so a bug
+//! in `lower`, `ir` or `Insn::encode` can't hide from it. It keeps its own
+//! copy of the helper allowlist for the same reason.
+//!
+//! What it proves, for every function (a program or a `bpf_loop` callback):
+//!
+//! - Every instruction is one of the forms codegen emits, with the fields it
+//!   doesn't use set to zero, as the kernel requires.
+//! - Every helper call is on [`ALLOWED_HELPERS`], so nothing that changes
+//!   the system can run.
+//! - r10, the frame pointer, is never written.
+//! - Loads and stores through r10 stay inside the 512-byte stack and are
+//!   aligned to their size.
+//! - Every jump lands on the start of an instruction in the same function,
+//!   nothing runs off the end, and every instruction can be reached.
+//! - Every map and callback reference exists.
+//!
+//! It doesn't prove what only the kernel's verifier can: that registers are
+//! set before they're read, that pointers are null-checked, that pointers
+//! derived from r10 stay inside the stack, or that loops end. Codegen emits
+//! backward jumps for counted loops, which the verifier bounds.
+//!
+//! It checks the bytes as `Insn::encode` writes them, before aya or
+//! `runtime/trampoline.rs` fill in map fds and callback offsets. Those only
+//! change the `src` register and immediate of an `ld_imm64`.
+
+use std::fmt;
+
+use super::Object;
+use super::insn::{INSN_SIZE, Insn};
+use crate::syntax::span::Span;
+
+/// The kernel's stack limit for one eBPF function, in bytes.
+const STACK_SIZE: i64 = 512;
+
+/// The most instructions the kernel accepts in one program
+/// (`BPF_COMPLEXITY_LIMIT_INSNS`).
+const MAX_SLOTS: usize = 1_000_000;
+
+/// The frame pointer's register number.
+const R10: u8 = 10;
+
+/// The helpers that emitted code may call, by their number in the kernel
+/// UAPI. None of them changes the traced system: they read it, or write
+/// only to our own maps and ring buffer, or call our own callback.
+///
+/// This is a second copy of `BpfHelperFunction`. A test checks that the two
+/// agree, so adding a helper means changing both.
+pub const ALLOWED_HELPERS: &[(i32, &str)] = &[
+    (1, "bpf_map_lookup_elem"),
+    (2, "bpf_map_update_elem"),
+    (3, "bpf_map_delete_elem"),
+    (5, "bpf_ktime_get_ns"),
+    (8, "bpf_get_smp_processor_id"),
+    (14, "bpf_get_current_pid_tgid"),
+    (15, "bpf_get_current_uid_gid"),
+    (16, "bpf_get_current_comm"),
+    (35, "bpf_get_current_task"),
+    (67, "bpf_get_stack"),
+    (80, "bpf_get_current_cgroup_id"),
+    (112, "bpf_probe_read_user"),
+    (113, "bpf_probe_read_kernel"),
+    (114, "bpf_probe_read_user_str"),
+    (115, "bpf_probe_read_kernel_str"),
+    (120, "bpf_get_ns_current_pid_tgid"),
+    (130, "bpf_ringbuf_output"),
+    (181, "bpf_loop"),
+];
+
+/// Something in an object that codegen should never have emitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    /// The program or callback that holds the instruction.
+    pub function: String,
+    /// The instruction's slot in that function.
+    pub slot: usize,
+    /// The script span the instruction came from.
+    pub span: Span,
+    pub message: String,
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "codegen bug: {} at slot {}: {}",
+            self.function, self.slot, self.message
+        )
+    }
+}
+
+impl std::error::Error for Violation {}
+
+/// Checks every program in `object`, and every callback, as the module
+/// documentation describes.
+pub fn object(object: &Object) -> Result<(), Violation> {
+    let maps = object.maps.len();
+    for program in &object.programs {
+        let callbacks = program.callbacks.len();
+        function(
+            &program.name,
+            &program.insns,
+            &program.spans,
+            maps,
+            callbacks,
+        )?;
+        for (index, callback) in program.callbacks.iter().enumerate() {
+            let name = program.callback_name(index);
+            // A callback can't pass a callback of its own.
+            function(&name, &callback.insns, &callback.spans, maps, 0)?;
+        }
+    }
+    Ok(())
+}
+
+// Checks one function's references, then its encoded bytes.
+fn function(
+    name: &str,
+    insns: &[Insn],
+    spans: &[Span],
+    maps: usize,
+    callbacks: usize,
+) -> Result<(), Violation> {
+    let mut bytes = Vec::new();
+    // The index in `insns` of the instruction each slot belongs to.
+    let mut owners = Vec::new();
+    let mut problem = None;
+    for (index, insn) in insns.iter().enumerate() {
+        let slot = owners.len();
+        match *insn {
+            Insn::LoadMap { map, .. } if map.0 >= maps => {
+                let message = format!("map#{} doesn't exist, out of {maps}", map.0);
+                problem.get_or_insert((slot, message));
+            }
+            Insn::LoadFunc { func, .. } if func >= callbacks => {
+                let message = format!("callback#{func} doesn't exist, out of {callbacks}");
+                problem.get_or_insert((slot, message));
+            }
+            _ => {}
+        }
+        insn.encode(&mut bytes);
+        owners.resize(bytes.len() / INSN_SIZE, index);
+    }
+    let result = match problem {
+        Some(problem) => Err(problem),
+        None => bytecode(&bytes),
+    };
+    let Err((slot, message)) = result else {
+        return Ok(());
+    };
+    let owner = owners.get(slot).copied();
+    let span = owner.and_then(|i| spans.get(i)).copied();
+    let message = match owner.and_then(|i| insns.get(i)) {
+        Some(insn) => format!("{message}, in `{insn}`"),
+        None => message,
+    };
+    Err(Violation {
+        function: name.to_string(),
+        slot,
+        span: span.unwrap_or(Span::new(0, 0)),
+        message,
+    })
+}
+
+/// One 8-byte instruction slot, split into its fields.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    code: u8,
+    dst: u8,
+    src: u8,
+    off: i16,
+    imm: i32,
+}
+
+impl Slot {
+    fn new(bytes: &[u8; INSN_SIZE]) -> Slot {
+        Slot {
+            code: bytes[0],
+            dst: bytes[1] & 0x0f,
+            src: bytes[1] >> 4,
+            off: i16::from_le_bytes([bytes[2], bytes[3]]),
+            imm: i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        }
+    }
+}
+
+/// Where control goes after an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// On to the next instruction.
+    Next,
+    /// Always `off` slots past the next instruction.
+    Jump(i16),
+    /// To the next instruction, or `off` slots past it.
+    Branch(i16),
+    /// Nowhere: the function returns.
+    Exit,
+}
+
+/// Checks one function's encoded bytes. On failure, gives the slot of the
+/// first bad instruction and what is wrong with it.
+pub fn bytecode(bytes: &[u8]) -> Result<(), (usize, String)> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(INSN_SIZE) {
+        let message = format!("{} bytes isn't a whole number of instructions", bytes.len());
+        return Err((0, message));
+    }
+    let slots: Vec<Slot> = bytes.as_chunks().0.iter().map(Slot::new).collect();
+    if slots.len() > MAX_SLOTS {
+        let message = format!(
+            "{} instructions is over the limit of {MAX_SLOTS}",
+            slots.len()
+        );
+        return Err((0, message));
+    }
+
+    // Decode every instruction, noting where each starts and where control
+    // goes from it.
+    let mut flows = vec![None; slots.len()];
+    let mut slot = 0;
+    while slot < slots.len() {
+        let (width, flow) =
+            decode(slots[slot], slots.get(slot + 1).copied()).map_err(|m| (slot, m))?;
+        flows[slot] = Some(flow);
+        slot += width;
+    }
+
+    // The slots control can go to from `slot`, each checked to be the start
+    // of an instruction.
+    let successors = |slot: usize| -> Result<Vec<usize>, (usize, String)> {
+        let flow = flows[slot].expect("only starts are followed");
+        let width = if slot + 1 < flows.len() && flows[slot + 1].is_none() {
+            2
+        } else {
+            1
+        };
+        let mut next = Vec::new();
+        if matches!(flow, Flow::Next | Flow::Branch(_)) {
+            if slot + width >= flows.len() {
+                return Err((slot, "runs off the end of the function".to_string()));
+            }
+            next.push(slot + width);
+        }
+        if let Flow::Jump(off) | Flow::Branch(off) = flow {
+            let target = slot as i64 + 1 + i64::from(off);
+            let start = usize::try_from(target)
+                .ok()
+                .filter(|&t| t < flows.len() && flows[t].is_some());
+            let Some(target) = start else {
+                let message = format!("jumps to slot {target}, not the start of an instruction");
+                return Err((slot, message));
+            };
+            next.push(target);
+        }
+        Ok(next)
+    };
+
+    // Follow control from the entry. The kernel refuses instructions that
+    // can't be reached.
+    let mut reached = vec![false; slots.len()];
+    let mut stack = vec![0];
+    reached[0] = true;
+    while let Some(slot) = stack.pop() {
+        for next in successors(slot)? {
+            if !reached[next] {
+                reached[next] = true;
+                stack.push(next);
+            }
+        }
+    }
+    if let Some(slot) = (0..slots.len()).find(|&s| flows[s].is_some() && !reached[s]) {
+        return Err((slot, "can't be reached".to_string()));
+    }
+    Ok(())
+}
+
+// Decodes the instruction in `insn`, with `next` the slot after it, and
+// gives how many slots it takes and where control goes after it.
+fn decode(insn: Slot, next: Option<Slot>) -> Result<(usize, Flow), String> {
+    let Slot {
+        code,
+        dst,
+        src,
+        off,
+        imm,
+    } = insn;
+    if dst > R10 || src > R10 {
+        return Err(format!("names register r{}", dst.max(src)));
+    }
+    let unknown = || format!("opcode {code:#04x} isn't one codegen emits");
+    // The fields an instruction doesn't use must be zero.
+    let unused = |field: &str, value: i64| {
+        if value == 0 {
+            Ok(())
+        } else {
+            Err(format!("sets the unused `{field}` field to {value}"))
+        }
+    };
+    let writes = |reg: u8| {
+        if reg == R10 {
+            Err("writes r10, the read-only frame pointer".to_string())
+        } else {
+            Ok(())
+        }
+    };
+    // The width of a load or store, if its mode is a plain memory access.
+    let memory = || match code & 0xe0 {
+        0x60 => Ok(match code & 0x18 {
+            0x00 => 4,
+            0x08 => 2,
+            0x10 => 1,
+            _ => 8,
+        }),
+        _ => Err(unknown()),
+    };
+    match code & 0x07 {
+        // BPF_LD: only `ld_imm64`, which takes two slots.
+        0x00 => {
+            if code != 0x18 {
+                return Err(unknown());
+            }
+            unused("src", src.into())?;
+            unused("off", off.into())?;
+            let Some(next) = next else {
+                return Err("an ld_imm64 is missing its second slot".to_string());
+            };
+            if next.code != 0 || next.dst != 0 || next.src != 0 || next.off != 0 {
+                return Err("an ld_imm64's second slot holds more than an immediate".to_string());
+            }
+            writes(dst)?;
+            Ok((2, Flow::Next))
+        }
+        // BPF_LDX
+        0x01 => {
+            let width = memory()?;
+            unused("imm", imm.into())?;
+            writes(dst)?;
+            if src == R10 {
+                stack(off, width)?;
+            }
+            Ok((1, Flow::Next))
+        }
+        // BPF_ST and BPF_STX
+        0x02 | 0x03 => {
+            let width = memory()?;
+            if code & 0x07 == 0x02 {
+                unused("src", src.into())?;
+            } else {
+                unused("imm", imm.into())?;
+            }
+            if dst == R10 {
+                stack(off, width)?;
+            }
+            Ok((1, Flow::Next))
+        }
+        // BPF_JMP
+        0x05 => match code {
+            // BPF_JA
+            0x05 => {
+                unused("dst", dst.into())?;
+                unused("src", src.into())?;
+                unused("imm", imm.into())?;
+                Ok((1, Flow::Jump(off)))
+            }
+            // BPF_CALL
+            0x85 => {
+                unused("dst", dst.into())?;
+                // A non-zero `src` would make this a call to a BPF function
+                // or a kfunc, not to a helper.
+                unused("src", src.into())?;
+                unused("off", off.into())?;
+                if !ALLOWED_HELPERS.iter().any(|&(number, _)| number == imm) {
+                    return Err(format!("calls helper {imm}, which isn't on the allowlist"));
+                }
+                Ok((1, Flow::Next))
+            }
+            // BPF_EXIT
+            0x95 => {
+                unused("dst", dst.into())?;
+                unused("src", src.into())?;
+                unused("off", off.into())?;
+                unused("imm", imm.into())?;
+                Ok((1, Flow::Exit))
+            }
+            _ => {
+                // JEQ, JGT, JGE, JNE, JSGT, JSGE, JLT, JLE, JSLT, JSLE.
+                let conditions = [0x10, 0x20, 0x30, 0x50, 0x60, 0x70, 0xa0, 0xb0, 0xc0, 0xd0];
+                if !conditions.contains(&(code & 0xf0)) {
+                    return Err(unknown());
+                }
+                operand(code, src, imm)?;
+                Ok((1, Flow::Branch(off)))
+            }
+        },
+        // BPF_ALU64
+        0x07 => {
+            unused("off", off.into())?;
+            let op = code & 0xf0;
+            if op == 0x80 {
+                // BPF_NEG takes no operand.
+                if code != 0x87 {
+                    return Err(unknown());
+                }
+                unused("src", src.into())?;
+                unused("imm", imm.into())?;
+            } else if op > 0xc0 {
+                // BPF_END, and anything past it.
+                return Err(unknown());
+            } else if operand(code, src, imm)? {
+                // The kernel refuses a constant divisor of 0, and a constant
+                // shift by 64 or more.
+                if matches!(op, 0x30 | 0x90) && imm == 0 {
+                    return Err("divides by a constant 0".to_string());
+                }
+                if matches!(op, 0x60 | 0x70 | 0xc0) && !(0..64).contains(&imm) {
+                    return Err(format!("shifts by {imm}, outside 0 to 63"));
+                }
+            }
+            writes(dst)?;
+            Ok((1, Flow::Next))
+        }
+        // BPF_ALU and BPF_JMP32: codegen only does 64-bit arithmetic.
+        _ => Err(unknown()),
+    }
+}
+
+// Checks the operand fields of an ALU or jump instruction: an immediate
+// with `src` unused, or a register with `imm` unused. Returns whether the
+// operand is an immediate.
+fn operand(code: u8, src: u8, imm: i32) -> Result<bool, String> {
+    let (field, value) = if code & 0x08 == 0 {
+        ("src", i64::from(src))
+    } else {
+        ("imm", i64::from(imm))
+    };
+    if value != 0 {
+        return Err(format!("sets the unused `{field}` field to {value}"));
+    }
+    Ok(code & 0x08 == 0)
+}
+
+// Checks a `width`-byte access at `off` from r10: inside the stack, and
+// aligned, which the kernel always requires of stack accesses.
+fn stack(off: i16, width: i64) -> Result<(), String> {
+    let off = i64::from(off);
+    if off < -STACK_SIZE || off + width > 0 {
+        return Err(format!(
+            "a {width}-byte access at r10{off:+} is outside the {STACK_SIZE}-byte stack"
+        ));
+    }
+    if off % width != 0 {
+        return Err(format!(
+            "a {width}-byte access at r10{off:+} isn't aligned to its size"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::count_object;
+    use crate::codegen::insn::{AluOp, BpfHelperFunction, JmpOp, MapId, Operand, Reg, Size};
+
+    fn bytes(insns: &[Insn]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for insn in insns {
+            insn.encode(&mut out);
+        }
+        out
+    }
+
+    fn mov(dst: Reg, imm: i32) -> Insn {
+        Insn::Alu64 {
+            op: AluOp::Mov,
+            dst,
+            src: Operand::Imm(imm),
+        }
+    }
+
+    // The error for `insns`, which must be refused.
+    fn refused(insns: &[Insn]) -> (usize, String) {
+        bytecode(&bytes(insns)).expect_err("should be refused")
+    }
+
+    // The error for one raw slot followed by `exit`.
+    fn refused_raw(slot: [u8; 8]) -> String {
+        let mut code = slot.to_vec();
+        code.extend(bytes(&[Insn::Exit]));
+        bytecode(&code).expect_err("should be refused").1
+    }
+
+    // Every helper `BpfHelperFunction` has.
+    fn every_helper() -> Vec<BpfHelperFunction> {
+        use BpfHelperFunction::*;
+        let all = vec![
+            MapLookupElem,
+            MapUpdateElem,
+            MapDeleteElem,
+            KtimeGetNs,
+            GetSmpProcessorId,
+            GetCurrentPidTgid,
+            GetCurrentUidGid,
+            GetCurrentComm,
+            GetCurrentTask,
+            GetStack,
+            GetCurrentCgroupId,
+            GetNsCurrentPidTgid,
+            ProbeReadUser,
+            ProbeReadKernel,
+            ProbeReadUserStr,
+            ProbeReadKernelStr,
+            RingbufOutput,
+            Loop,
+        ];
+        // Stops compiling when a helper is added without being listed above.
+        for helper in &all {
+            match helper {
+                MapLookupElem | MapUpdateElem | MapDeleteElem | KtimeGetNs | GetSmpProcessorId
+                | GetCurrentPidTgid | GetCurrentUidGid | GetCurrentComm | GetCurrentTask
+                | GetStack | GetCurrentCgroupId | GetNsCurrentPidTgid | ProbeReadUser
+                | ProbeReadKernel | ProbeReadUserStr | ProbeReadKernelStr | RingbufOutput
+                | Loop => {}
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn allowlist_matches_the_helpers_codegen_has() {
+        let helpers = every_helper();
+        for &helper in &helpers {
+            assert!(
+                ALLOWED_HELPERS.contains(&(helper as i32, helper.name())),
+                "{helper:?} is missing from ALLOWED_HELPERS"
+            );
+        }
+        assert_eq!(helpers.len(), ALLOWED_HELPERS.len());
+    }
+
+    // Numbers from include/uapi/linux/bpf.h.
+    #[test]
+    fn allowlist_leaves_out_helpers_that_change_the_system() {
+        for (number, name) in [
+            (9, "bpf_skb_store_bytes"),
+            (12, "bpf_tail_call"),
+            (23, "bpf_redirect"),
+            (36, "bpf_probe_write_user"),
+            (58, "bpf_override_return"),
+            (93, "bpf_spin_lock"),
+            (109, "bpf_send_signal"),
+            (117, "bpf_send_signal_thread"),
+            (166, "bpf_sys_bpf"),
+            (168, "bpf_sys_close"),
+            (187, "bpf_set_retval"),
+        ] {
+            assert!(
+                ALLOWED_HELPERS.iter().all(|&(n, _)| n != number),
+                "{name} is allowed"
+            );
+            // A call to it is refused, as raw bytes, since `Insn` can't
+            // say it.
+            let imm = number.to_le_bytes();
+            let message = refused_raw([0x85, 0, 0, 0, imm[0], imm[1], imm[2], imm[3]]);
+            assert_eq!(
+                message,
+                format!("calls helper {number}, which isn't on the allowlist")
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_the_count_program() {
+        object(&count_object()).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_jump_into_an_ld_imm64() {
+        let insns = [
+            Insn::Jmp {
+                op: JmpOp::Eq,
+                dst: Reg::R1,
+                src: Operand::Imm(0),
+                off: 1,
+            },
+            Insn::LoadImm64 {
+                dst: Reg::R0,
+                imm: 1 << 40,
+            },
+            Insn::Exit,
+        ];
+        assert_eq!(
+            refused(&insns),
+            (
+                0,
+                "jumps to slot 2, not the start of an instruction".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn refuses_jumps_out_of_the_function() {
+        assert_eq!(
+            refused(&[Insn::Ja { off: 1 }, Insn::Exit]).1,
+            "jumps to slot 2, not the start of an instruction"
+        );
+        assert_eq!(
+            refused(&[Insn::Ja { off: -2 }, Insn::Exit]).1,
+            "jumps to slot -1, not the start of an instruction"
+        );
+    }
+
+    #[test]
+    fn refuses_running_off_the_end() {
+        assert_eq!(
+            refused(&[mov(Reg::R0, 0)]),
+            (0, "runs off the end of the function".to_string())
+        );
+        let branch_last = Insn::Jmp {
+            op: JmpOp::Ne,
+            dst: Reg::R0,
+            src: Operand::Imm(0),
+            off: -2,
+        };
+        assert_eq!(
+            refused(&[mov(Reg::R0, 0), branch_last]),
+            (1, "runs off the end of the function".to_string())
+        );
+    }
+
+    #[test]
+    fn refuses_unreachable_code() {
+        let insns = [mov(Reg::R0, 0), Insn::Exit, mov(Reg::R0, 1), Insn::Exit];
+        assert_eq!(refused(&insns), (2, "can't be reached".to_string()));
+    }
+
+    #[test]
+    fn accepts_a_loop_back_to_its_top() {
+        let insns = [
+            mov(Reg::R0, 0),
+            Insn::Alu64 {
+                op: AluOp::Add,
+                dst: Reg::R0,
+                src: Operand::Imm(1),
+            },
+            Insn::Jmp {
+                op: JmpOp::Lt,
+                dst: Reg::R0,
+                src: Operand::Imm(10),
+                off: -2,
+            },
+            Insn::Exit,
+        ];
+        bytecode(&bytes(&insns)).unwrap();
+    }
+
+    #[test]
+    fn refuses_writes_to_the_frame_pointer() {
+        let message = "writes r10, the read-only frame pointer";
+        assert_eq!(refused(&[mov(Reg::R10, 0), Insn::Exit]).1, message);
+        let load = Insn::Load {
+            size: Size::U64,
+            dst: Reg::R10,
+            src: Reg::R1,
+            off: 0,
+        };
+        assert_eq!(refused(&[load, Insn::Exit]).1, message);
+        let wide = Insn::LoadImm64 {
+            dst: Reg::R10,
+            imm: 0,
+        };
+        assert_eq!(refused(&[wide, Insn::Exit]).1, message);
+    }
+
+    #[test]
+    fn keeps_stack_accesses_inside_the_stack_and_aligned() {
+        let store = |size, off| Insn::StoreImm {
+            size,
+            dst: Reg::R10,
+            off,
+            imm: 0,
+        };
+        let load = |size, off| Insn::Load {
+            size,
+            dst: Reg::R0,
+            src: Reg::R10,
+            off,
+        };
+        for ok in [
+            store(Size::U64, -512),
+            store(Size::U64, -8),
+            store(Size::U8, -1),
+            load(Size::U32, -4),
+            load(Size::U16, -510),
+        ] {
+            bytecode(&bytes(&[ok, Insn::Exit])).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+        }
+        assert_eq!(
+            refused(&[store(Size::U64, -520), Insn::Exit]).1,
+            "a 8-byte access at r10-520 is outside the 512-byte stack"
+        );
+        assert_eq!(
+            refused(&[load(Size::U32, -2), Insn::Exit]).1,
+            "a 4-byte access at r10-2 is outside the 512-byte stack"
+        );
+        assert_eq!(
+            refused(&[load(Size::U64, 0), Insn::Exit]).1,
+            "a 8-byte access at r10+0 is outside the 512-byte stack"
+        );
+        assert_eq!(
+            refused(&[store(Size::U32, -6), Insn::Exit]).1,
+            "a 4-byte access at r10-6 isn't aligned to its size"
+        );
+        // Other registers' accesses are the verifier's to check.
+        let elsewhere = Insn::Store {
+            size: Size::U64,
+            dst: Reg::R7,
+            off: 3,
+            src: Reg::R0,
+        };
+        bytecode(&bytes(&[elsewhere, Insn::Exit])).unwrap();
+    }
+
+    #[test]
+    fn refuses_constants_the_kernel_refuses() {
+        let alu = |op, imm| Insn::Alu64 {
+            op,
+            dst: Reg::R0,
+            src: Operand::Imm(imm),
+        };
+        assert_eq!(
+            refused(&[alu(AluOp::Div, 0), Insn::Exit]).1,
+            "divides by a constant 0"
+        );
+        assert_eq!(
+            refused(&[alu(AluOp::Mod, 0), Insn::Exit]).1,
+            "divides by a constant 0"
+        );
+        assert_eq!(
+            refused(&[alu(AluOp::Lsh, 64), Insn::Exit]).1,
+            "shifts by 64, outside 0 to 63"
+        );
+        assert_eq!(
+            refused(&[alu(AluOp::Arsh, -1), Insn::Exit]).1,
+            "shifts by -1, outside 0 to 63"
+        );
+        bytecode(&bytes(&[alu(AluOp::Rsh, 63), Insn::Exit])).unwrap();
+    }
+
+    #[test]
+    fn refuses_opcodes_codegen_never_emits() {
+        // 32-bit add, a 32-bit jump, an atomic add, a sign-extending load,
+        // a byte swap, BPF_JSET, and a legacy packet load.
+        for code in [0x04, 0x16, 0xdb, 0x91, 0xd7, 0x45, 0x20] {
+            assert_eq!(
+                refused_raw([code, 0, 0, 0, 0, 0, 0, 0]),
+                format!("opcode {code:#04x} isn't one codegen emits")
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_unused_fields_that_are_set() {
+        // `exit` with an immediate.
+        assert_eq!(
+            refused_raw([0x95, 0, 0, 0, 1, 0, 0, 0]),
+            "sets the unused `imm` field to 1"
+        );
+        // A call to a BPF function rather than a helper.
+        assert_eq!(
+            refused_raw([0x85, 0x10, 0, 0, 1, 0, 0, 0]),
+            "sets the unused `src` field to 1"
+        );
+        // `mov r0, r1` with an offset: `movsx` on newer kernels.
+        assert_eq!(
+            refused_raw([0xbf, 0x10, 8, 0, 0, 0, 0, 0]),
+            "sets the unused `off` field to 8"
+        );
+        assert_eq!(
+            refused_raw([0xb7, 0x0b, 0, 0, 0, 0, 0, 0]),
+            "names register r11"
+        );
+    }
+
+    #[test]
+    fn refuses_a_damaged_ld_imm64() {
+        let mut code = bytes(&[
+            Insn::LoadImm64 {
+                dst: Reg::R0,
+                imm: 0,
+            },
+            Insn::Exit,
+        ]);
+        code[8] = 0x07;
+        assert_eq!(
+            bytecode(&code).unwrap_err().1,
+            "an ld_imm64's second slot holds more than an immediate"
+        );
+        assert_eq!(
+            bytecode(&code[..8]).unwrap_err().1,
+            "an ld_imm64 is missing its second slot"
+        );
+    }
+
+    #[test]
+    fn refuses_references_to_missing_maps_and_callbacks() {
+        let mut object = count_object();
+        let program = &mut object.programs[0];
+        let at = program
+            .insns
+            .iter()
+            .position(|i| matches!(i, Insn::LoadMap { .. }))
+            .unwrap();
+        program.insns[at] = Insn::LoadMap {
+            dst: Reg::R1,
+            map: MapId(1),
+        };
+        let violation = super::object(&object).unwrap_err();
+        assert_eq!(violation.function, "count_events");
+        assert_eq!(violation.slot, 4);
+        assert_eq!(
+            violation.message,
+            "map#1 doesn't exist, out of 1, in `r1 = map#1 ll`"
+        );
+
+        program_with_callback_ref(&mut object);
+        assert_eq!(
+            super::object(&object).unwrap_err().message,
+            "callback#0 doesn't exist, out of 0, in `r1 = callback#0 ll`"
+        );
+    }
+
+    fn program_with_callback_ref(object: &mut Object) {
+        let program = &mut object.programs[0];
+        program.insns = vec![
+            Insn::LoadFunc {
+                dst: Reg::R1,
+                func: 0,
+            },
+            mov(Reg::R0, 0),
+            Insn::Exit,
+        ];
+        program.spans = vec![Span::new(0, 0); 3];
+    }
+
+    #[test]
+    fn refuses_empty_and_partial_functions() {
+        assert_eq!(
+            bytecode(&[]).unwrap_err().1,
+            "0 bytes isn't a whole number of instructions"
+        );
+        assert_eq!(
+            bytecode(&[0x95, 0, 0]).unwrap_err().1,
+            "3 bytes isn't a whole number of instructions"
+        );
+    }
+
+    mod props {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            // Whatever the bytes, the check gives an answer rather than
+            // panicking.
+            #[test]
+            fn never_panics(code in prop::collection::vec(any::<u8>(), 0..256)) {
+                let _ = bytecode(&code);
+            }
+
+            // Random slots of valid opcodes reach the deeper checks more
+            // often than random bytes do.
+            #[test]
+            fn never_panics_on_known_opcodes(
+                slots in prop::collection::vec(
+                    (prop::sample::select(vec![
+                        0x07u8, 0x0f, 0x18, 0x61, 0x7b, 0x62, 0x05, 0x15, 0x85, 0x95, 0x87, 0x00
+                    ]), any::<u8>(), any::<i16>(), any::<i32>()),
+                    1..32,
+                )
+            ) {
+                let mut code = Vec::new();
+                for (op, regs, off, imm) in slots {
+                    code.push(op);
+                    code.push(regs);
+                    code.extend(off.to_le_bytes());
+                    code.extend(imm.to_le_bytes());
+                }
+                let _ = bytecode(&code);
+            }
+        }
+    }
+}

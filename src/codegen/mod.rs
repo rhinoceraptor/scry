@@ -1,5 +1,6 @@
 pub mod insn;
 pub mod lower;
+pub mod validate;
 
 use insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
 

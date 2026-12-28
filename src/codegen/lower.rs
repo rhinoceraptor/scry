@@ -13,7 +13,7 @@
 //!   map never loses data silently.
 
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
-use super::{Callback, MapDef, MapType, Object, Program};
+use super::{Callback, MapDef, MapType, Object, Program, validate};
 use crate::ir::{Builder, Label};
 use crate::protocol::Process;
 use crate::syntax::ast::{BinaryOp, UnaryOp};
@@ -753,11 +753,21 @@ pub fn compile_in(
             .collect()
     };
 
+    let object = Object {
+        programs,
+        maps: defs,
+    };
+    // `runtime::load` checks every object before loading it. Debug builds
+    // check here too, so that every test that compiles a script runs the
+    // check, root or not.
+    if cfg!(debug_assertions)
+        && let Err(violation) = validate::object(&object)
+    {
+        panic!("{violation}");
+    }
+
     Ok(Compiled {
-        object: Object {
-            programs,
-            maps: defs,
-        },
+        object,
         maps,
         errors,
         formats,
@@ -4415,7 +4425,6 @@ mod tests {
         use proptest::prelude::*;
 
         use super::*;
-        use crate::codegen::insn::Insn;
 
         // Integer expressions over what `EveryTracepoint` offers, with the
         // odd integer at the edge of its type. Each map keeps one type, as
@@ -4531,35 +4540,6 @@ mod tests {
                 .prop_map(|(blocks, end)| format!("{PRELUDE}\n{}\n{end}", blocks.join("\n")))
         }
 
-        // Checks that every jump in `insns` lands on the start of an
-        // instruction in the same function, and that the function ends
-        // with an exit or a jump, as the verifier requires.
-        fn assert_jumps_land(insns: &[Insn]) -> Result<(), TestCaseError> {
-            let mut starts = Vec::with_capacity(insns.len());
-            let mut slots = 0i64;
-            for insn in insns {
-                starts.push(slots);
-                slots += insn.slots() as i64;
-            }
-            for (insn, &start) in insns.iter().zip(&starts) {
-                let off = match *insn {
-                    Insn::Ja { off } | Insn::Jmp { off, .. } => off,
-                    _ => continue,
-                };
-                let target = start + 1 + i64::from(off);
-                prop_assert!(
-                    starts.binary_search(&target).is_ok(),
-                    "{insn} at slot {start} lands at {target}"
-                );
-            }
-            prop_assert!(
-                matches!(insns.last(), Some(Insn::Exit | Insn::Ja { .. })),
-                "{:?}",
-                insns.last()
-            );
-            Ok(())
-        }
-
         proptest! {
             #[test]
             fn compiles_any_script_or_says_why(text in script()) {
@@ -4575,12 +4555,13 @@ mod tests {
                         return Ok(());
                     }
                 };
+                if let Err(violation) = validate::object(&compiled.object) {
+                    return Err(TestCaseError::fail(violation.to_string()));
+                }
                 for program in &compiled.object.programs {
                     prop_assert_eq!(program.insns.len(), program.spans.len());
-                    assert_jumps_land(&program.insns)?;
                     for callback in &program.callbacks {
                         prop_assert_eq!(callback.insns.len(), callback.spans.len());
-                        assert_jumps_land(&callback.insns)?;
                     }
                     for (_, span) in program.linked() {
                         prop_assert!(span.start <= span.end && span.end as usize <= text.len(), "{:?}", span);
