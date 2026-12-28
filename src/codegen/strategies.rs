@@ -265,3 +265,82 @@ fn for_loop(
         },
     )
 }
+
+/// The variables [`arithmetic`] reads, and the cast each is given when set,
+/// so they hold signed and unsigned values of several widths.
+pub const ARITHMETIC_VARS: [(&str, &str); 4] = [
+    ("$a", "(s64)"),
+    ("$b", "(u64)"),
+    ("$c", "(s32)"),
+    ("$d", "(u16)"),
+];
+
+/// Integer expressions over [`ARITHMETIC_VARS`] and constants, with every
+/// operator and cast, and constants at the edges of their types: for
+/// comparing the kernel's arithmetic with what `types::evaluate` gives in
+/// userspace.
+pub fn arithmetic() -> impl Strategy<Value = String> {
+    let leaf = prop::sample::select(vec![
+        "$a",
+        "$b",
+        "$c",
+        "$d",
+        "0",
+        "1",
+        "-1",
+        "2",
+        "7",
+        "31",
+        "32",
+        "63",
+        "64",
+        "65",
+        "255",
+        "0x7fffffffffffffff",
+        "18446744073709551615",
+        "(-0x7fffffffffffffff - 1)",
+    ])
+    .prop_map(String::from);
+    leaf.prop_recursive(4, 32, 3, |int| {
+        let binary = prop::sample::select(vec![
+            "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">", ">=",
+            "&&", "||",
+        ]);
+        let unary = prop::sample::select(vec![
+            "-", "!", "~", "(u8)", "(u16)", "(u32)", "(u64)", "(s8)", "(s16)", "(s32)", "(s64)",
+        ]);
+        prop_oneof![
+            3 => (int.clone(), binary, int.clone()).prop_map(|(a, op, b)| format!("({a} {op} {b})")),
+            2 => (unary, int.clone()).prop_map(|(op, a)| format!("{op}({a})")),
+            1 => (int.clone(), int.clone(), int)
+                .prop_map(|(a, b, c)| format!("({a} ? {b} : {c})")),
+        ]
+    })
+}
+
+/// Values for [`ARITHMETIC_VARS`]: the edges of each width, or anything.
+pub fn arithmetic_input() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        prop::sample::select(vec![
+            0,
+            1,
+            2,
+            63,
+            64,
+            0x7f,
+            0x80,
+            0xff,
+            0x7fff,
+            0x8000,
+            0xffff,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+            0x7fff_ffff_ffff_ffff,
+            0x8000_0000_0000_0000,
+            u64::MAX,
+            u64::MAX - 1,
+        ]),
+        any::<u64>(),
+    ]
+}

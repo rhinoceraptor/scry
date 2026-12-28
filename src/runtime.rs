@@ -2472,6 +2472,132 @@ mod tests {
         );
     }
 
+    // Needs root. The kernel's arithmetic gives what `types::evaluate` does
+    // in userspace for `BEGIN` and `END` blocks. Each script works out the
+    // same generated expressions twice: in `BEGIN`, from constants, and in
+    // a probe, from a system call's arguments, which codegen can't fold
+    // away. `SCRY_ARITHMETIC_SCRIPTS` sets how many scripts to try.
+    #[test]
+    #[ignore]
+    fn kernel_arithmetic_matches_userspace() {
+        use proptest::prelude::*;
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::TestRunner;
+
+        use crate::codegen::strategies::{ARITHMETIC_VARS, arithmetic, arithmetic_input};
+
+        // A system call number nothing has: the call fails with ENOSYS,
+        // after `raw_syscalls:sys_enter` has seen its arguments.
+        const CALL: i64 = 4040;
+        const EXPRESSIONS: usize = 16;
+        let scripts: usize = std::env::var("SCRY_ARITHMETIC_SCRIPTS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(25);
+        let pid = std::process::id();
+        let strategy = (
+            prop::collection::vec(arithmetic(), EXPRESSIONS),
+            std::array::from_fn::<_, { ARITHMETIC_VARS.len() }, _>(|_| arithmetic_input()),
+        );
+        let mut runner = TestRunner::deterministic();
+        let (mut compared, mut refused) = (0, Vec::new());
+        let mut failures = Vec::new();
+        for _ in 0..scripts {
+            let (expressions, inputs) = strategy.new_tree(&mut runner).unwrap().current();
+            let set = |value: &dyn Fn(usize) -> String| {
+                let sets: Vec<String> = ARITHMETIC_VARS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (var, cast))| format!("{var} = {cast}{};", value(i)))
+                    .collect();
+                sets.join(" ")
+            };
+            // Each value printed with its side, 0 for userspace and 1 for
+            // the kernel, and which expression it is.
+            let print = |side: u8| {
+                let prints: Vec<String> = expressions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| format!("printf(\"%d %d %d\\n\", {side}, {i}, {e});"))
+                    .collect();
+                prints.join(" ")
+            };
+            let text = format!(
+                "BEGIN {{ {} {} }}\n\
+                 tracepoint:raw_syscalls:sys_enter /args.id == {CALL} && pid == {pid}/ {{ {} {} exit(); }}",
+                set(&|i| inputs[i].to_string()),
+                print(0),
+                set(&|i| format!("args.args[{i}]")),
+                print(1),
+            );
+            let source = Source::new("-e", text.as_str()).unwrap();
+            let compiled = match parse(&source)
+                .and_then(|script| check(&source, &script, &LocalTarget))
+                .and_then(|checked| compile(&checked.script, 128, &[], None))
+            {
+                Ok(compiled) => compiled,
+                Err(diagnostic) => {
+                    refused.push(diagnostic.message);
+                    continue;
+                }
+            };
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker = {
+                let done = std::sync::Arc::clone(&done);
+                thread::spawn(move || {
+                    wait_for_attach();
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        let [a, b, c, d] = inputs;
+                        // SAFETY: the call doesn't exist, so it does nothing.
+                        unsafe { libc::syscall(CALL, a, b, c, d, 0u64, 0u64) };
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            };
+            let mut messages = Vec::new();
+            let result = run(&compiled, &limits(Duration::from_secs(10)), &mut |m| {
+                messages.push(m)
+            });
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            worker.join().unwrap();
+            result.unwrap_or_else(|err| panic!("{err:#}"));
+            assert!(
+                matches!(finished(&messages).0, StopReason::Exit),
+                "the probe never ran: {:?}",
+                finished(&messages)
+            );
+            // The first value printed for each side and expression: the
+            // probe may run again before `exit()` stops it.
+            let mut values = std::collections::HashMap::new();
+            for args in printfs(&messages) {
+                let [Value::Int(side), Value::Int(i), value] = args else {
+                    panic!("{args:?}");
+                };
+                values.entry((*side, *i)).or_insert(value);
+            }
+            for (i, expression) in expressions.iter().enumerate() {
+                let user = values.get(&(0, i as i64));
+                let kernel = values.get(&(1, i as i64));
+                compared += 1;
+                if user.is_none() || user != kernel {
+                    failures.push(format!(
+                        "{expression}\n  with {inputs:?}: userspace {user:?}, kernel {kernel:?}"
+                    ));
+                }
+            }
+        }
+        eprintln!(
+            "{compared} expressions compared from {} scripts; {} scripts refused",
+            scripts - refused.len(),
+            refused.len()
+        );
+        for message in &refused {
+            eprintln!("  refused: {message}");
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(refused.len() < scripts / 4, "too many scripts refused");
+    }
+
     // Needs root. Codegen counts each instruction a jump spans at the most
     // the kernel may grow it to after verifying it. For statements dense in
     // what grows, map lookups, helpers and division by a register, finds
