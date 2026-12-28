@@ -1443,6 +1443,50 @@ fn reads_ids_in_a_pid_namespace() {
 }
 
 #[test]
+fn works_out_sizes_offsets_and_addresses() {
+    let constant = |text: &str| {
+        let script = check_ok(&format!("{SYS_ENTER} {{ @[{text}] = count(); }}"));
+        match &first_key(&script).kind {
+            TypedExprKind::Int(n) => *n,
+            other => panic!("{text}: {other:?}"),
+        }
+    };
+    assert_eq!(constant("sizeof(struct task_struct)"), 40);
+    assert_eq!(constant("sizeof(u16)"), 2);
+    assert_eq!(constant("sizeof(curtask->comm)"), 16);
+    assert_eq!(constant("sizeof(comm)"), 16);
+    assert_eq!(constant("sizeof(pid)"), 8);
+    assert_eq!(constant("offsetof(struct task_struct, comm)"), 16);
+    assert_eq!(constant("offsetof(struct task_struct, group_leader)"), 32);
+    assert_eq!(constant("pton(\"10.1.2.3\")"), 0x0302_010a);
+    // `container_of()` goes back from a member to the struct around it.
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @[container_of((u64)curtask + 16, struct task_struct, comm)->pid] = count(); }}"
+    ));
+    assert!(matches!(
+        first_key(&script).kind,
+        TypedExprKind::Load { .. }
+    ));
+    check_ok(&format!("{SYS_ENTER} /is_err(curtask)/ {{ }}"));
+    for (text, code) in [
+        ("sizeof(struct nope)", Code::UnknownName),
+        ("offsetof(struct task_struct, nope)", Code::UnknownName),
+        ("offsetof(struct task_struct, comm.x)", Code::UnknownName),
+        ("offsetof(task_struct, comm)", Code::WrongArgCount),
+        ("pton(\"::1\")", Code::Unsupported),
+        ("pton(\"1.2.3\")", Code::TypeMismatch),
+        ("container_of(curtask, comm)", Code::WrongArgCount),
+        (
+            "sizeof(1) + offsetof(struct task_struct, struct x)",
+            Code::TypeMismatch,
+        ),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ @[{text}] = count(); }}"));
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+    }
+}
+
+#[test]
 fn reads_helpers_and_the_number_of_cpus() {
     let script = check_ok(
         "tracepoint:raw_syscalls:sys_enter { @[rand, numaid, jiffies, ncpus] = count(); }",

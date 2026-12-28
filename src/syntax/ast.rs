@@ -298,6 +298,8 @@ pub enum ExprKind {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
+    /// `struct NAME`, as an argument of `sizeof()` and `offsetof()`.
+    StructType(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

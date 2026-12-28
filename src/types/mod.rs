@@ -1301,6 +1301,66 @@ pub fn usdt_field(index: usize, arg: &crate::usdt::Arg) -> Field {
 }
 
 // Whether `$name` is a script argument: `$1` and on, or `$#`.
+// The error for a `container_of()` the parser couldn't turn into other
+// expressions, or a `struct NAME` outside the calls that take one. Kept
+// out of `expr`, whose frame every level of an expression adds to the
+// stack.
+#[inline(never)]
+fn misplaced_type(expr: &ast::Expr) -> Diagnostic {
+    match &expr.kind {
+        ExprKind::StructType(name) => Diagnostic::new(
+            Code::TypeMismatch,
+            expr.span,
+            format!("`struct {name}` is a type, not a value"),
+        )
+        .with_note("types go in `sizeof()`, `offsetof()`, `container_of()` and casts"),
+        _ => Diagnostic::new(
+            Code::WrongArgCount,
+            expr.span,
+            "`container_of()` takes a pointer, a struct and its member, as in `container_of(p, struct sock, sk_node)`",
+        ),
+    }
+}
+
+fn no_struct(name: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        Code::UnknownName,
+        span,
+        format!("the kernel's types have no `struct {name}`"),
+    )
+}
+
+// `pton("10.1.2.3")`: an IPv4 address as the kernel keeps it, in network
+// byte order, read as an integer: what `ntop()` shows as that address.
+#[inline(never)]
+fn pton(args: &[ast::Expr], span: Span) -> Result<u64, Diagnostic> {
+    let [
+        ast::Expr {
+            kind: ExprKind::Str(text),
+            span: arg_span,
+        },
+    ] = args
+    else {
+        return Err(Diagnostic::new(
+            Code::WrongArgCount,
+            span,
+            "`pton()` takes an address as a string, as in `pton(\"10.1.2.3\")`",
+        ));
+    };
+    match text.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) => Ok(u32::from_le_bytes(address.octets()).into()),
+        Ok(std::net::IpAddr::V6(_)) => Err(unsupported(
+            *arg_span,
+            "`pton()` of an IPv6 address isn't supported yet",
+        )),
+        Err(_) => Err(Diagnostic::new(
+            Code::TypeMismatch,
+            *arg_span,
+            format!("{text:?} isn't an IP address"),
+        )),
+    }
+}
+
 // The script argument `$N` in `params`, which must have been given.
 fn param<'p>(params: &'p [String], name: &str, span: Span) -> Result<&'p str, Diagnostic> {
     let index: usize = name.parse().unwrap_or(0);
@@ -4061,6 +4121,113 @@ impl Checker<'_> {
         Ok((TypedExprKind::Builtin(builtin), Type::U64))
     }
 
+    // `sizeof(struct NAME)`, `sizeof(u32)` or `sizeof(EXPR)`: the bytes the
+    // type takes, from the kernel's types for a struct or a kernel value.
+    #[inline(never)]
+    fn size_of(&mut self, args: &[ast::Expr], span: Span) -> Result<u64, Diagnostic> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`sizeof()` takes a type or a value, as in `sizeof(struct file)`",
+            ));
+        };
+        if let ExprKind::StructType(name) = &arg.kind {
+            let btf = self.btf(arg.span)?;
+            let id = btf
+                .struct_id(name)
+                .ok_or_else(|| no_struct(name, arg.span))?;
+            return Ok(btf.size(id).unwrap_or(0).into());
+        }
+        if let ExprKind::Ident(name) = &arg.kind
+            && let Some(ast::CastType::Int { size, .. }) = ast::CastType::int(name)
+        {
+            return Ok(size.into());
+        }
+        if let Some(place) = self.kernel_place(arg)? {
+            let btf = self.btf(arg.span)?;
+            return Ok(btf.size(btf.resolve(place.ty)).unwrap_or(0).into());
+        }
+        let typed = self.expr(arg)?;
+        Ok(match typed.ty {
+            Type::Str { len } => len as u64,
+            ty => ty.size().into(),
+        })
+    }
+
+    // `offsetof(struct NAME, member)`, where the member can be inside
+    // others, as in `offsetof(struct sk_buff, cb)` or `offsetof(struct
+    // sock, __sk_common.skc_daddr)`: its byte offset.
+    #[inline(never)]
+    fn offset_of(&self, args: &[ast::Expr], span: Span) -> Result<u64, Diagnostic> {
+        let wrong = || {
+            Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`offsetof()` takes a struct and a member, as in `offsetof(struct file, f_pos)`",
+            )
+        };
+        let [struct_type, member] = args else {
+            return Err(wrong());
+        };
+        let ExprKind::StructType(name) = &struct_type.kind else {
+            return Err(wrong());
+        };
+        // `a.b.c`, outermost first.
+        let mut path = Vec::new();
+        let mut at = member;
+        loop {
+            match &at.kind {
+                ExprKind::Field {
+                    base,
+                    field,
+                    arrow: false,
+                } => {
+                    path.push(field.as_str());
+                    at = base;
+                }
+                ExprKind::Ident(field) => {
+                    path.push(field.as_str());
+                    break;
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        at.span,
+                        "expected a member's name, or names joined by `.`",
+                    ));
+                }
+            }
+        }
+        path.reverse();
+        let btf = self.btf(span)?;
+        let mut ty = btf
+            .struct_id(name)
+            .ok_or_else(|| no_struct(name, struct_type.span))?;
+        let mut bits = 0;
+        let mut within = format!("struct {name}");
+        for field in path {
+            let Some(found) = btf.member(ty, field) else {
+                return Err(Diagnostic::new(
+                    Code::UnknownName,
+                    member.span,
+                    format!("`{within}` has no member `{field}`"),
+                ));
+            };
+            if found.bitfield_size != 0 {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    member.span,
+                    format!("`{field}` is a bitfield, which has no byte offset"),
+                ));
+            }
+            bits += found.bit_offset;
+            ty = found.ty;
+            within = btf.describe(ty);
+        }
+        Ok((bits / 8).into())
+    }
+
     // How many CPUs the target could have, for `ncpus`. Kept out of
     // `expr`, whose frame every level of an expression adds to the stack.
     #[inline(never)]
@@ -4529,6 +4696,21 @@ impl Checker<'_> {
             }
             ExprKind::Call { name, args } if name == "kglobal" => self.kglobal(args, expr.span)?,
             ExprKind::Call { name, args } if name == "len" => self.map_len(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "sizeof" => (
+                TypedExprKind::Int(self.size_of(args, expr.span)?),
+                Type::U64,
+            ),
+            ExprKind::Call { name, args } if name == "offsetof" => (
+                TypedExprKind::Int(self.offset_of(args, expr.span)?),
+                Type::U64,
+            ),
+            ExprKind::Call { name, args } if name == "pton" => {
+                (TypedExprKind::Int(pton(args, expr.span)?), Type::U64)
+            }
+            ExprKind::Call { name, .. } if name == "container_of" => {
+                return Err(misplaced_type(expr));
+            }
+            ExprKind::StructType(_) => return Err(misplaced_type(expr)),
             ExprKind::Call { name, args } if name == "pid" || name == "tid" => {
                 self.id_in_namespace(name, args, expr.span)?
             }

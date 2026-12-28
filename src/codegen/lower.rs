@@ -3962,6 +3962,11 @@ mod tests {
     // rounded up to 32 bytes, and refuses a total over 512 bytes.
     #[test]
     fn keeps_a_program_and_its_callbacks_within_one_stack() {
+        // On the stack scry gives scripts: a debug build's frames are large.
+        crate::syntax::on_script_stack(keeps_within_one_stack).unwrap();
+    }
+
+    fn keeps_within_one_stack() {
         // `pid + (pid + (...))` holds n temporaries at once, which with the
         // update slot above them take 24 + 8n bytes.
         let compile_nested = |n: usize| {

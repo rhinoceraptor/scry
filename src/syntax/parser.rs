@@ -816,8 +816,12 @@ impl Parser<'_> {
             TokenKind::Var(name) => (ExprKind::Var(name), token.span),
             TokenKind::Ident(name) if self.peek()?.kind == TokenKind::LParen => {
                 self.bump()?;
-                let (args, close) = self.list(TokenKind::RParen, "`)` to end the arguments")?;
-                (map_call(name, args), token.span.to(close))
+                let (args, close) = if TYPE_FUNCTIONS.contains(&name.as_str()) {
+                    self.type_args()?
+                } else {
+                    self.list(TokenKind::RParen, "`)` to end the arguments")?
+                };
+                (call(name, args, token.span.to(close)), token.span.to(close))
             }
             // `self->name`, a variable per thread, is the map
             // `@self->name[tid]`. No map named in a script can hold `->`.
@@ -928,6 +932,35 @@ impl Parser<'_> {
             }
             if token.kind != TokenKind::Comma {
                 return Err(self.unexpected(&token, &format!("`,` or {expected}")));
+            }
+        }
+    }
+
+    // The arguments of a function in `TYPE_FUNCTIONS`, after its `(`, where
+    // `struct NAME` can stand for a type.
+    fn type_args(&mut self) -> Result<(Vec<Expr>, Span), Diagnostic> {
+        let mut args = Vec::new();
+        loop {
+            let struct_type = matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "struct")
+                && matches!(self.peek2()?.kind, TokenKind::Ident(_));
+            if struct_type {
+                let start = self.bump()?.span;
+                let token = self.bump()?;
+                let TokenKind::Ident(name) = token.kind else {
+                    unreachable!("peeked an identifier")
+                };
+                args.push(Expr {
+                    kind: ExprKind::StructType(name),
+                    span: start.to(token.span),
+                });
+            } else {
+                args.push(self.expr()?);
+            }
+            let token = self.bump()?;
+            match token.kind {
+                TokenKind::RParen => return Ok((args, token.span)),
+                TokenKind::Comma => {}
+                _ => return Err(self.unexpected(&token, "`,` or `)` to end the arguments")),
             }
         }
     }
@@ -1063,6 +1096,57 @@ fn probe(token: Token, names: &HashMap<String, Span>) -> Probe {
     }
 }
 
+// Functions whose arguments can name a type, as `struct NAME`.
+const TYPE_FUNCTIONS: [&str; 3] = ["sizeof", "offsetof", "container_of"];
+
+// A call, with the ones that stand for other expressions replaced:
+// `is_err(p)`, `container_of(p, struct X, member)`, and the map entries
+// of `has_key(@m, k...)` and `delete(@m, k...)`.
+fn call(name: String, args: Vec<Expr>, span: Span) -> ExprKind {
+    let node = |kind| Box::new(Expr { kind, span });
+    let to_u64 = |operand| ExprKind::Cast {
+        to: CastType::Int {
+            size: 8,
+            signed: false,
+        },
+        operand,
+    };
+    match (name.as_str(), args.as_slice()) {
+        // The kernel's IS_ERR(): an address in the last 4095 bytes, where
+        // it keeps error numbers.
+        ("is_err", [_]) => {
+            let pointer = Box::new(args.into_iter().next().expect("one argument"));
+            ExprKind::Binary {
+                op: BinaryOp::Ge,
+                lhs: node(to_u64(pointer)),
+                rhs: node(ExprKind::Int((-4095i64) as u64)),
+            }
+        }
+        // `(struct X *)((u64)p - offsetof(struct X, member))`.
+        ("container_of", [_, struct_type, _]) => {
+            let ExprKind::StructType(type_name) = &struct_type.kind else {
+                return ExprKind::Call { name, args };
+            };
+            let type_name = type_name.clone();
+            let mut args = args.into_iter();
+            let pointer = Box::new(args.next().expect("three arguments"));
+            let offset = ExprKind::Call {
+                name: "offsetof".to_string(),
+                args: args.collect(),
+            };
+            ExprKind::Cast {
+                to: CastType::Struct(type_name),
+                operand: node(ExprKind::Binary {
+                    op: BinaryOp::Sub,
+                    lhs: node(to_u64(pointer)),
+                    rhs: node(offset),
+                }),
+            }
+        }
+        _ => map_call(name, args),
+    }
+}
+
 // A call, with `has_key(@m, k...)` and `delete(@m, k...)` spelled as
 // `has_key(@m[k...])` and `delete(@m[k...])`.
 fn map_call(name: String, mut args: Vec<Expr>) -> ExprKind {
@@ -1126,9 +1210,11 @@ fn tree_depth(expr: &Expr) -> usize {
     while let Some((expr, level)) = stack.pop() {
         deepest = deepest.max(level);
         let children: Vec<&Expr> = match &expr.kind {
-            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Ident(_) | ExprKind::Var(_) => {
-                Vec::new()
-            }
+            ExprKind::Int(_)
+            | ExprKind::Str(_)
+            | ExprKind::Ident(_)
+            | ExprKind::Var(_)
+            | ExprKind::StructType(_) => Vec::new(),
             ExprKind::Map { keys: list, .. }
             | ExprKind::Call { args: list, .. }
             | ExprKind::Tuple(list) => list.iter().collect(),
@@ -1291,6 +1377,7 @@ mod tests {
             ExprKind::Int(v) => v.to_string(),
             ExprKind::Str(s) => format!("{s:?}"),
             ExprKind::Ident(name) => name.clone(),
+            ExprKind::StructType(name) => format!("struct-{name}"),
             ExprKind::Var(name) => format!("${name}"),
             ExprKind::Map { name, keys } => map(name, keys),
             ExprKind::Call { name, args } => {
@@ -1424,6 +1511,28 @@ mod tests {
         // for the checker to explain.
         assert_eq!(parse_expr("delete(@m[1], 2)"), "(delete @m[1] 2)");
         assert_eq!(parse_expr("count(@m, 2)"), "(count @m 2)");
+    }
+
+    #[test]
+    fn reads_types_and_the_calls_that_stand_for_others() {
+        assert_eq!(
+            parse_expr("sizeof(struct file) + offsetof(struct sock, a.b)"),
+            "(+ (sizeof struct-file) (offsetof struct-sock (. a b)))"
+        );
+        assert_eq!(
+            parse_expr("is_err(retval)"),
+            "(>= (cast Int { size: 8, signed: false } retval) 18446744073709547521)"
+        );
+        assert_eq!(
+            parse_expr("container_of(args.p, struct page, lru)"),
+            "(cast Struct(\"page\") (- (cast Int { size: 8, signed: false } (. args p)) (offsetof struct-page lru)))"
+        );
+        // `struct` only names a type in those calls.
+        assert!(
+            parse_err("BEGIN { count(struct x) }")
+                .message
+                .contains("`x`")
+        );
     }
 
     #[test]

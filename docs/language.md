@@ -575,6 +575,16 @@ unsigned value; `(s8)x` to `(s64)x` keep them as a signed one, extending the
 sign. `uint8` to `uint64` and `int8` to `int64` are other names for the same.
 A cast binds like `-x`, so `(u32)x + 1` casts only `x`.
 
+### Sizes, offsets and addresses
+
+| Function | Value |
+|---|---|
+| `sizeof(struct NAME)`, `sizeof(u32)`, `sizeof(x)` | The bytes a type takes, from the kernel's types for a struct or a kernel value such as `curtask->comm`. A constant |
+| `offsetof(struct NAME, member)` | A member's byte offset in the struct; `a.b` names one inside another. A constant |
+| `container_of(p, struct NAME, member)` | The struct that `p`, a pointer to its `member`, is in: `(struct NAME *)((u64)p - offsetof(struct NAME, member))` |
+| `is_err(p)` | 1 if `p` is an error number the kernel returns as a pointer, as its `IS_ERR()` says, else 0 |
+| `pton("10.1.2.3")` | An IPv4 address as the kernel keeps it, to compare with one such as `sk->__sk_common.skc_daddr`. IPv6 isn't supported yet |
+
 ### Operators
 
 From tightest to loosest:
