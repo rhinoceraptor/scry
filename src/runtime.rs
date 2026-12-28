@@ -4633,6 +4633,64 @@ mod tests {
         assert_eq!(cut, Some(3));
     }
 
+    // The parent's, thread group leader's and own names and IDs, the CPU
+    // count, and values from helpers, read on a system call from a thread
+    // of the test.
+    #[test]
+    #[ignore = "needs root"]
+    fn reads_task_builtins_and_helpers() {
+        let pid = std::process::id();
+        let compiled = compile_with(
+            &format!(
+                r#"tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek}/ {{
+                    printf("%s %s %d %d %d %d %d %d\n", pcomm, leader_comm, leader_tid, tid,
+                        ncpus, numaid, jiffies, rand);
+                }}"#,
+                lseek = libc::SYS_lseek,
+            ),
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let worker = thread::spawn(|| {
+            wait_for_attach();
+            for _ in 0..2 {
+                unsafe { libc::syscall(libc::SYS_lseek, -1i64, 0u64, 0u64) };
+            }
+            unsafe { libc::gettid() as u64 }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        let worker_tid = worker.join().unwrap();
+        let comm = |pid: u32| {
+            let mut comm = std::fs::read(format!("/proc/{pid}/comm")).unwrap();
+            comm.pop();
+            Value::Str(comm)
+        };
+        let parent = std::os::unix::process::parent_id();
+        let printed = printfs(&messages);
+        assert_eq!(printed.len(), 2, "{printed:?}");
+        let int = |v: &Value| match v {
+            Value::Int(n) => *n as u64,
+            Value::Uint(n) => *n,
+            other => panic!("{other:?}"),
+        };
+        let cpus = aya::util::nr_cpus().unwrap().get() as u64;
+        for line in &printed {
+            assert_eq!(line[0], comm(parent));
+            assert_eq!(line[1], comm(pid));
+            assert_eq!(int(&line[2]), u64::from(pid));
+            assert_eq!(int(&line[3]), worker_tid);
+            assert_eq!(int(&line[4]), cpus);
+            assert!(int(&line[5]) < 1024, "{line:?}");
+            assert!(int(&line[6]) > 0, "{line:?}");
+            assert!(int(&line[7]) <= u64::from(u32::MAX), "{line:?}");
+        }
+        assert_ne!(printed[0][7], printed[1][7], "rand gave the same twice");
+    }
+
     // Needs root. Run it in a VM with `just vm-test`.
     #[test]
     #[ignore]

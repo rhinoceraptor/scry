@@ -1019,6 +1019,12 @@ pub enum Builtin {
     KStack,
     /// The user stack and process ID, as a [`Type::Stack`].
     UStack,
+    /// A pseudo-random 32-bit number, from `bpf_get_prandom_u32`.
+    Rand,
+    /// The NUMA node of the CPU the probe fired on.
+    NumaId,
+    /// The kernel's `jiffies`, ticks since boot.
+    Jiffies,
     /// The probe that fired, as the script would name it, such as
     /// `tracepoint:sched:sched_switch`. The checker replaces it with a
     /// string constant, splitting a block with several probes into one per
@@ -1033,7 +1039,7 @@ pub const PROBE_LEN: usize = 64;
 /// The length of `comm`, the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
 
-const BUILTINS: [(&str, Builtin, Type); 14] = [
+const BUILTINS: [(&str, Builtin, Type); 17] = [
     ("pid", Builtin::Pid, Type::U64),
     ("username", Builtin::Uid, Type::Formatted(Formatted::User)),
     ("nsecs", Builtin::Nsecs, Type::U64),
@@ -1048,6 +1054,18 @@ const BUILTINS: [(&str, Builtin, Type); 14] = [
     ("tid", Builtin::Tid, Type::U64),
     ("comm", Builtin::Comm, Type::Str { len: COMM_LEN }),
     ("probe", Builtin::Probe, Type::Str { len: PROBE_LEN }),
+    ("rand", Builtin::Rand, Type::U64),
+    ("numaid", Builtin::NumaId, Type::U64),
+    ("jiffies", Builtin::Jiffies, Type::U64),
+];
+
+/// Builtins read from `curtask` through the kernel's types: each name, and
+/// the members of `struct task_struct` it follows.
+pub(crate) const TASK_BUILTINS: [(&str, &[&str]); 4] = [
+    ("ppid", &["real_parent", "tgid"]),
+    ("pcomm", &["real_parent", "comm"]),
+    ("leader_comm", &["group_leader", "comm"]),
+    ("leader_tid", &["group_leader", "pid"]),
 ];
 
 /// Whether a bare name means something to the checker: a builtin, or a
@@ -1056,8 +1074,9 @@ pub fn is_builtin_name(name: &str) -> bool {
     BUILTINS.iter().any(|(n, ..)| *n == name)
         || matches!(
             name,
-            "args" | "retval" | "curtask" | "ppid" | "BEGIN" | "END" | "true" | "false"
+            "args" | "retval" | "curtask" | "ncpus" | "BEGIN" | "END" | "true" | "false"
         )
+        || TASK_BUILTINS.iter().any(|(n, _)| *n == name)
 }
 
 /// Every function a script can call.
@@ -3965,6 +3984,19 @@ impl Checker<'_> {
 
     // `$name = value`, or `$name += value` and the like, which mean
     // `$name = $name + value`.
+    // How many CPUs the target could have, for `ncpus`. Kept out of
+    // `expr`, whose frame every level of an expression adds to the stack.
+    #[inline(never)]
+    fn ncpus(&self, span: Span) -> Result<u64, Diagnostic> {
+        self.target.possible_cpus().map_err(|why| {
+            Diagnostic::new(
+                Code::ProbeUnverified,
+                span,
+                format!("can't count the CPUs for `ncpus`: {why}"),
+            )
+        })
+    }
+
     // The script argument `$N`, which must have been given.
     fn param(&self, name: &str, span: Span) -> Result<&str, Diagnostic> {
         param(self.params, name, span)
@@ -4438,11 +4470,16 @@ impl Checker<'_> {
                     .expect("struct casts are kernel places");
                 self.finish_place(place, expr.span)?
             }
-            ExprKind::Ident(name) if name == "curtask" || name == "ppid" => {
+            ExprKind::Ident(name)
+                if name == "curtask" || TASK_BUILTINS.iter().any(|(n, _)| n == name) =>
+            {
                 let place = self
                     .kernel_place(expr)?
-                    .expect("curtask and ppid are kernel places");
+                    .expect("curtask and the builtins read through it are kernel places");
                 self.finish_place(place, expr.span)?
+            }
+            ExprKind::Ident(name) if name == "ncpus" => {
+                (TypedExprKind::Int(self.ncpus(expr.span)?), Type::U64)
             }
             ExprKind::Ident(name) => {
                 let Some(&(_, builtin, ty)) = BUILTINS.iter().find(|(n, ..)| n == name) else {
@@ -4457,7 +4494,7 @@ impl Checker<'_> {
                         expr.span,
                         format!("unknown name `{name}`"),
                     )
-                    .with_note("the builtins are pid, tid, ppid, uid, gid, comm, cpu, cgroup, nsecs, elapsed, probe, func, retval, curtask, kstack and ustack"));
+                    .with_note("the builtins are pid, tid, ppid, uid, gid, comm, pcomm, leader_comm, leader_tid, cpu, ncpus, numaid, cgroup, nsecs, elapsed, jiffies, rand, probe, func, retval, curtask, kstack and ustack"));
                 };
                 // The runtime gives userspace blocks the time when they run.
                 let timeless =
@@ -4469,6 +4506,12 @@ impl Checker<'_> {
                         format!(
                             "`{name}` describes the traced event, so BEGIN, END and interval blocks don't have it"
                         ),
+                    ));
+                }
+                if builtin == Builtin::Jiffies && !self.target.has_jiffies64() {
+                    return Err(unsupported(
+                        expr.span,
+                        "`jiffies` needs Linux 5.10 or later, where probes can read it",
                     ));
                 }
                 (TypedExprKind::Builtin(builtin), ty)

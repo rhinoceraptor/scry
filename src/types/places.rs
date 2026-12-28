@@ -464,7 +464,9 @@ impl Checker<'_> {
                     ty,
                 }))
             }
-            ExprKind::Ident(name) if name == "curtask" || name == "ppid" => {
+            ExprKind::Ident(name)
+                if name == "curtask" || TASK_BUILTINS.iter().any(|(n, _)| n == name) =>
+            {
                 if self.context.in_userspace() {
                     return Err(Diagnostic::new(
                         Code::Unsupported,
@@ -490,12 +492,16 @@ impl Checker<'_> {
                     }),
                     ty,
                 };
-                if name == "curtask" {
-                    return Ok(Some(task));
+                let path = TASK_BUILTINS
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map_or(&[][..], |(_, path)| path);
+                // Such as ppid, which is curtask->real_parent->tgid.
+                let mut place = task;
+                for member in path {
+                    place = self.member(place, member, true, expr.span)?;
                 }
-                // ppid is curtask->real_parent->tgid.
-                let parent = self.member(task, "real_parent", true, expr.span)?;
-                self.member(parent, "tgid", true, expr.span).map(Some)
+                Ok(Some(place))
             }
             ExprKind::Ident(name) if name == "retval" && !self.context.in_userspace() => {
                 let found = self.retval_field(expr.span)?;

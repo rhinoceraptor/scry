@@ -1366,6 +1366,66 @@ fn reads_ppid_and_curtask_members_through_btf() {
     assert_eq!(ptr.kind, TypedExprKind::Builtin(Builtin::CurTask));
     assert!(matches!(keys[1].kind, TypedExprKind::Load { size: 4, .. }));
     assert_eq!(keys[0].ty, Type::I64);
+
+    // The parent's name, and the thread group leader's name and ID.
+    let script = check_ok(
+        "tracepoint:raw_syscalls:sys_enter { @[pcomm, leader_comm, leader_tid] = count(); }",
+    );
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(keys[0].ty, Type::Str { len: COMM_LEN });
+    assert_eq!(keys[1].ty, Type::Str { len: COMM_LEN });
+    let TypedExprKind::Load {
+        ptr,
+        offset: 0,
+        size: 4,
+        ..
+    } = &keys[2].kind
+    else {
+        panic!("{:?}", keys[2])
+    };
+    assert!(
+        matches!(
+            &ptr.kind,
+            TypedExprKind::Load {
+                offset: 32,
+                size: 8,
+                ..
+            }
+        ),
+        "{ptr:?}"
+    );
+    assert_eq!(
+        check_err("END { printf(\"%s\\n\", pcomm); }").code,
+        Code::Unsupported
+    );
+}
+
+#[test]
+fn reads_helpers_and_the_number_of_cpus() {
+    let script = check_ok(
+        "tracepoint:raw_syscalls:sys_enter { @[rand, numaid, jiffies, ncpus] = count(); }",
+    );
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    let kinds: Vec<_> = keys.iter().map(|k| k.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        [
+            TypedExprKind::Builtin(Builtin::Rand),
+            TypedExprKind::Builtin(Builtin::NumaId),
+            TypedExprKind::Builtin(Builtin::Jiffies),
+            TypedExprKind::Int(4),
+        ]
+    );
+    // ncpus is a constant, so userspace blocks have it.
+    check_ok("BEGIN { printf(\"%d\\n\", ncpus); }");
+    assert_eq!(
+        check_err("BEGIN { printf(\"%d\\n\", rand); }").code,
+        Code::Unsupported
+    );
 }
 
 #[test]

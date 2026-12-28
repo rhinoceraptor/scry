@@ -212,6 +212,8 @@ Tuples keep several of them together.
 | `pid` | The process ID (thread group ID) of the task that hit the probe |
 | `tid` | Its thread ID |
 | `ppid` | Its parent's process ID |
+| `pcomm` | Its parent's name |
+| `leader_tid`, `leader_comm` | The thread ID and name of its thread group's leader, the process's first thread |
 | `uid`, `gid` | Its user and group IDs |
 | `username` | Its user's name, from the traced host's `/etc/passwd`. See below |
 | `comm` | Its name, up to 15 characters |
@@ -223,6 +225,10 @@ Tuples keep several of them together.
 | `func` | The traced function, in `kprobe`, `kretprobe`, `fentry`, `fexit`, `uprobe` and `uretprobe` blocks |
 | `retval` | The return value, in `kretprobe`, `fexit` and `uretprobe` blocks |
 | `cpu` | The CPU the probe fired on |
+| `numaid` | The NUMA node of that CPU |
+| `ncpus` | How many CPUs the host could have, counting those offline: a constant, so `BEGIN`, `END` and `interval` blocks have it too |
+| `jiffies` | The kernel's clock ticks since boot. Linux 5.10 and later |
+| `rand` | A pseudo-random number from 0 to 2^32 - 1, not for anything secret |
 | `kstack` | The kernel stack, as a map key |
 | `ustack` | The user stack, as a map key |
 
@@ -241,8 +247,8 @@ process is that shell: the programs it starts are its children, which
 aren't traced. `-c` works on this machine only, not with `--host`.
 
 `pid`, `tid` and `ppid` are as the kernel's initial PID namespace sees
-them, which differs from the IDs inside a container. `ppid` and `curtask`
-need the kernel's BTF. When scry itself runs in a container, `-p` takes
+them, which differs from the IDs inside a container. `ppid`, `pcomm`,
+`leader_tid`, `leader_comm` and `curtask` need the kernel's BTF. When scry itself runs in a container, `-p` takes
 an ID as the container sees it, and only processes in the container's
 PID namespace can match it (not those of a container nested in it);
 `-c` and leaving out scry's own processes work the same way.

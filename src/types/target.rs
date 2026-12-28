@@ -65,6 +65,19 @@ pub trait Target {
         false
     }
 
+    /// Whether kprobe and tracepoint programs can call `bpf_jiffies64`,
+    /// for `jiffies`. Linux 5.8 has the helper, but only 5.10 and later let
+    /// tracing programs call it.
+    fn has_jiffies64(&self) -> bool {
+        true
+    }
+
+    /// How many CPUs the kernel could bring online, which is what `ncpus`
+    /// is.
+    fn possible_cpus(&self) -> Result<u64, String> {
+        Ok(4)
+    }
+
     /// The kernel module a function is in, if it isn't in the kernel
     /// itself. A module's name is made of ASCII letters, digits, `_` and
     /// `-`.
@@ -126,6 +139,17 @@ impl Target for LocalTarget {
 
     fn btf(&self) -> Result<&Btf, String> {
         local_vmlinux()
+    }
+
+    fn has_jiffies64(&self) -> bool {
+        crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
+            .is_some_and(|version| version >= (5, 10))
+    }
+
+    fn possible_cpus(&self) -> Result<u64, String> {
+        aya::util::nr_cpus()
+            .map(|cpus| u64::from(cpus.get()))
+            .map_err(|(path, err)| format!("can't read {path}: {err}"))
     }
 
     // The functions BTF describes. When tracefs can be read, only those
@@ -512,13 +536,14 @@ fn build_fake_btf() -> crate::btf::Btf {
     let task_ptr = b.ptr(task_ptr);
     b.composite(
         "task_struct",
-        32,
+        40,
         false,
         &[
             ("pid", pid_t, 0, 0),
             ("tgid", pid_t, 32, 0),
             ("real_parent", task_ptr, 64, 0),
             ("comm", comm, 128, 0),
+            ("group_leader", task_ptr, 256, 0),
         ],
     );
     crate::btf::Btf::parse(&b.build()).unwrap()

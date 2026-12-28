@@ -3154,6 +3154,15 @@ impl Lower<'_> {
                 self.b
                     .emit(Insn::Call(BpfHelperFunction::GetSmpProcessorId));
             }
+            TypedExprKind::Builtin(Builtin::Rand) => {
+                self.b.emit(Insn::Call(BpfHelperFunction::GetPrandomU32));
+            }
+            TypedExprKind::Builtin(Builtin::NumaId) => {
+                self.b.emit(Insn::Call(BpfHelperFunction::GetNumaNodeId));
+            }
+            TypedExprKind::Builtin(Builtin::Jiffies) => {
+                self.b.emit(Insn::Call(BpfHelperFunction::Jiffies64));
+            }
             TypedExprKind::MapRead { map, keys } => self.read_map(*map, keys, expr.span, false)?,
             TypedExprKind::HasKey { map, keys } => self.read_map(*map, keys, expr.span, true)?,
             TypedExprKind::StrNcmp { lhs, rhs, len } => {
@@ -4536,9 +4545,13 @@ mod tests {
             let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint);
             compile(&checked.unwrap().script, DEFAULT_MAP_ENTRIES, &[], None)
         };
-        assert!(nested(MAX_TEMPS).is_ok());
-        let err = nested(MAX_TEMPS + 1).unwrap_err();
-        assert_eq!(err.code, Code::ExpressionTooComplex);
+        // On the stack scry gives scripts: a debug build's frames are large.
+        crate::syntax::on_script_stack(|| {
+            assert!(nested(MAX_TEMPS).is_ok());
+            let err = nested(MAX_TEMPS + 1).unwrap_err();
+            assert_eq!(err.code, Code::ExpressionTooComplex);
+        })
+        .unwrap();
     }
 
     #[test]

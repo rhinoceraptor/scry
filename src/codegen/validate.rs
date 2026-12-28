@@ -82,17 +82,20 @@ pub const ALLOWED_HELPERS: &[(i32, &str)] = &[
     (2, "bpf_map_update_elem"),
     (3, "bpf_map_delete_elem"),
     (5, "bpf_ktime_get_ns"),
+    (7, "bpf_get_prandom_u32"),
     (8, "bpf_get_smp_processor_id"),
     (14, "bpf_get_current_pid_tgid"),
     (15, "bpf_get_current_uid_gid"),
     (16, "bpf_get_current_comm"),
     (35, "bpf_get_current_task"),
+    (42, "bpf_get_numa_node_id"),
     (67, "bpf_get_stack"),
     (80, "bpf_get_current_cgroup_id"),
     (112, "bpf_probe_read_user"),
     (113, "bpf_probe_read_kernel"),
     (114, "bpf_probe_read_user_str"),
     (115, "bpf_probe_read_kernel_str"),
+    (118, "bpf_jiffies64"),
     (120, "bpf_get_ns_current_pid_tgid"),
     (130, "bpf_ringbuf_output"),
     (181, "bpf_loop"),
@@ -744,6 +747,9 @@ mod tests {
             ProbeReadKernelStr,
             RingbufOutput,
             Loop,
+            GetPrandomU32,
+            GetNumaNodeId,
+            Jiffies64,
         ];
         // Stops compiling when a helper is added without being listed above.
         for helper in &all {
@@ -752,7 +758,7 @@ mod tests {
                 | GetCurrentPidTgid | GetCurrentUidGid | GetCurrentComm | GetCurrentTask
                 | GetStack | GetCurrentCgroupId | GetNsCurrentPidTgid | ProbeReadUser
                 | ProbeReadKernel | ProbeReadUserStr | ProbeReadKernelStr | RingbufOutput
-                | Loop => {}
+                | Loop | GetPrandomU32 | GetNumaNodeId | Jiffies64 => {}
             }
         }
         all
