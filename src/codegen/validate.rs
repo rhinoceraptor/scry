@@ -18,6 +18,11 @@
 //!   codegen builds for helpers, as `rX = r10; rX += off`.
 //! - Every jump lands on the start of an instruction in the same function,
 //!   nothing runs off the end, and every instruction can be reached.
+//! - Every jump still fits its 16-bit offset once the kernel has grown the
+//!   instructions it spans, as it does after verifying a program: inlining
+//!   map lookups and some helpers, guarding division by a register, and
+//!   turning some context loads into two. Each instruction counts as the
+//!   most it may grow to, rounded up generously, assuming root.
 //! - Every map and callback reference exists.
 //!
 //! And for every program with its callbacks:
@@ -62,6 +67,9 @@ const MAX_SLOTS: usize = 1_000_000;
 
 /// The frame pointer's register number.
 const R10: u8 = 10;
+
+/// `bpf_loop`'s helper number.
+const BPF_LOOP: i32 = 181;
 
 /// The helpers that emitted code may call, by their number in the kernel
 /// UAPI. None of them changes the traced system: they read it, or write
@@ -288,6 +296,10 @@ pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
     // Decode every instruction, noting where each starts, where control
     // goes from it, and the deepest stack offset any of them names.
     let mut flows = vec![None; slots.len()];
+    // Where each instruction starts once the kernel may have grown the
+    // ones before it.
+    let mut patched_starts = vec![0; slots.len()];
+    let mut patched = 0;
     let mut stack_depth = 0;
     let mut slot = 0;
     let mut previous: Option<Slot> = None;
@@ -313,6 +325,8 @@ pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
             stack_depth = stack_depth.max(-offset);
         }
         flows[slot] = Some(decoded.flow);
+        patched_starts[slot] = patched;
+        patched += decoded.most_patched;
         previous = Some(insn);
         slot += decoded.width;
     }
@@ -342,6 +356,15 @@ pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
                 let message = format!("jumps to slot {target}, not the start of an instruction");
                 return Err((slot, message));
             };
+            // A jump is never grown itself.
+            let patched_off = patched_starts[target] as i64 - (patched_starts[slot] as i64 + 1);
+            if i16::try_from(patched_off).is_err() {
+                let message = format!(
+                    "jumps {patched_off} instructions once the kernel may have grown them, \
+                     past the 16-bit offset"
+                );
+                return Err((slot, message));
+            }
             next.push(target);
         }
         Ok(next)
@@ -377,6 +400,8 @@ struct Decoded {
     flow: Flow,
     /// The offset from r10 it loads or stores at, if it does.
     stack: Option<i64>,
+    /// The most slots the kernel may rewrite it into.
+    most_patched: usize,
 }
 
 // Decodes the instruction in `insn`, with `next` the slot after it, and
@@ -387,6 +412,7 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
             width,
             flow,
             stack: None,
+            most_patched: width,
         })
     };
     let Slot {
@@ -448,10 +474,12 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
             unused("imm", imm.into())?;
             writes(dst)?;
             let stack = (src == R10).then(|| self::stack(off, width)).transpose()?;
+            // A `perf_event` context load can become two.
             Ok(Decoded {
                 width: 1,
                 flow: Flow::Next,
                 stack,
+                most_patched: 2,
             })
         }
         // BPF_ST and BPF_STX
@@ -467,6 +495,7 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
                 width: 1,
                 flow: Flow::Next,
                 stack,
+                most_patched: 1,
             })
         }
         // BPF_JMP
@@ -488,7 +517,15 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
                 if !ALLOWED_HELPERS.iter().any(|&(number, _)| number == imm) {
                     return Err(format!("calls helper {imm}, which isn't on the allowlist"));
                 }
-                done(1, Flow::Next)
+                // The kernel may inline the helper: a map lookup takes about
+                // 8 slots, and all of `bpf_loop` about 18.
+                let most_patched = if imm == BPF_LOOP { 32 } else { 16 };
+                Ok(Decoded {
+                    width: 1,
+                    flow: Flow::Next,
+                    stack: None,
+                    most_patched,
+                })
             }
             // BPF_EXIT
             0x95 => {
@@ -533,7 +570,15 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
                 }
             }
             writes(dst)?;
-            done(1, Flow::Next)
+            // The kernel guards division and modulo by a register against
+            // 0, in about 4 slots.
+            let by_register = code & 0x08 != 0 && matches!(op, 0x30 | 0x90);
+            Ok(Decoded {
+                width: 1,
+                flow: Flow::Next,
+                stack: None,
+                most_patched: if by_register { 8 } else { 1 },
+            })
         }
         // BPF_ALU and BPF_JMP32: codegen only does 64-bit arithmetic.
         _ => Err(unknown()),
@@ -1069,6 +1114,44 @@ mod tests {
                 2 * filler + 8
             )
         );
+    }
+
+    // 2,000 helper calls take 2,000 slots, but the kernel may grow each to
+    // 16, which is too far for a jump across them.
+    #[test]
+    fn counts_jumps_at_the_size_the_kernel_may_grow_them_to() {
+        let skip = |off: usize| Insn::Jmp {
+            op: JmpOp::Eq,
+            dst: Reg::R0,
+            src: Operand::Imm(0),
+            off: off as i16,
+        };
+        let jump_over = |calls: usize, helper| {
+            let mut insns = vec![skip(calls)];
+            insns.extend(std::iter::repeat_n(Insn::Call(helper), calls));
+            insns.push(Insn::Exit);
+            bytecode(&bytes(&insns))
+        };
+        jump_over(2047, BpfHelperFunction::KtimeGetNs).unwrap();
+        assert_eq!(
+            jump_over(2048, BpfHelperFunction::KtimeGetNs).unwrap_err(),
+            (
+                0,
+                "jumps 32768 instructions once the kernel may have grown them, \
+                 past the 16-bit offset"
+                    .to_string()
+            )
+        );
+        assert!(jump_over(1024, BpfHelperFunction::Loop).is_err());
+        let divide = Insn::Alu64 {
+            op: AluOp::Div,
+            dst: Reg::R0,
+            src: Operand::Reg(Reg::R1),
+        };
+        let mut insns = vec![skip(4096)];
+        insns.extend(std::iter::repeat_n(divide, 4096));
+        insns.push(Insn::Exit);
+        assert!(bytecode(&bytes(&insns)).is_err());
     }
 
     #[test]

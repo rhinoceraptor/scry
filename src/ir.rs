@@ -89,21 +89,30 @@ impl Builder {
     }
 
     /// Resolves labels to jump offsets. Fails if a jump is too far for the
-    /// 16-bit offset field.
+    /// 16-bit offset field once the kernel may have grown the instructions
+    /// it spans, as [`Insn::most_patched_slots`] counts them.
     ///
     /// # Panics
     ///
     /// Panics if a label was never bound or bound twice. That's a codegen bug.
     pub fn finish(self) -> Result<Lowered, Diagnostic> {
-        // First pass: find the slot each label points to.
+        // First pass: find the slot each label points to, and the same
+        // counting each instruction at its most patched size.
         let mut targets = vec![None; self.labels];
         let mut slot = 0;
+        let mut patched = 0;
         for (op, _) in &self.ops {
             match op {
-                Op::Insn(insn) => slot += insn.slots(),
-                Op::Jump { .. } => slot += 1,
+                Op::Insn(insn) => {
+                    slot += insn.slots();
+                    patched += insn.most_patched_slots();
+                }
+                Op::Jump { .. } => {
+                    slot += 1;
+                    patched += 1;
+                }
                 Op::Bind(label) => {
-                    let old = targets[label.0].replace(slot);
+                    let old = targets[label.0].replace((slot, patched));
                     assert!(old.is_none(), "{label:?} bound twice");
                 }
             }
@@ -114,20 +123,26 @@ impl Builder {
         let mut insns = Vec::new();
         let mut spans = Vec::new();
         let mut slot = 0;
+        let mut patched = 0;
         for (op, span) in self.ops {
             let insn = match op {
                 Op::Insn(insn) => insn,
                 Op::Bind(_) => continue,
                 Op::Jump { cond, target } => {
-                    let target =
+                    let (target, patched_target) =
                         targets[target.0].unwrap_or_else(|| panic!("{target:?} never bound"));
-                    let off = i16::try_from(target as i64 - (slot as i64 + 1)).map_err(|_| {
+                    let too_far = || {
                         Diagnostic::new(
                             Code::ProgramTooLarge,
                             span,
-                            "the program is too large: a jump spans more than 32767 instructions",
+                            "the program is too large: a jump spans more than 32767 \
+                             instructions once the kernel has expanded them",
                         )
-                    })?;
+                    };
+                    i16::try_from(patched_target as i64 - (patched as i64 + 1))
+                        .map_err(|_| too_far())?;
+                    let off =
+                        i16::try_from(target as i64 - (slot as i64 + 1)).map_err(|_| too_far())?;
                     match cond {
                         None => Insn::Ja { off },
                         Some((op, dst, src)) => Insn::Jmp { op, dst, src, off },
@@ -135,6 +150,7 @@ impl Builder {
                 }
             };
             slot += insn.slots();
+            patched += insn.most_patched_slots();
             insns.push(insn);
             spans.push(span);
         }
@@ -221,6 +237,27 @@ mod tests {
         let err = b.finish().unwrap_err();
         assert_eq!(err.code, Code::ProgramTooLarge);
         assert_eq!(err.span, Span::new(3, 4));
+    }
+
+    // 2,000 helper calls take 2,000 slots, but the kernel may grow each to
+    // 16, which is too far for a jump across them.
+    #[test]
+    fn counts_jumps_at_the_size_the_kernel_may_grow_them_to() {
+        let jump_over = |calls: usize| {
+            let mut b = Builder::new(Span::new(0, 0));
+            let end = b.label();
+            b.jump(end);
+            for _ in 0..calls {
+                b.emit(Insn::Call(
+                    crate::codegen::insn::BpfHelperFunction::KtimeGetNs,
+                ));
+            }
+            b.bind(end);
+            b.emit(Insn::Exit);
+            b.finish()
+        };
+        assert!(jump_over(2047).is_ok());
+        assert_eq!(jump_over(2048).unwrap_err().code, Code::ProgramTooLarge);
     }
 
     #[test]

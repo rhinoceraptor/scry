@@ -2348,6 +2348,71 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    // Needs root. Codegen counts each instruction a jump spans at the most
+    // the kernel may grow it to after verifying it. For statements dense in
+    // what grows, map lookups, helpers and division by a register, finds
+    // the most a filter's jump can span that codegen allows, and loads it:
+    // the kernel refuses it if any instruction grew more than counted.
+    #[test]
+    #[ignore]
+    fn the_longest_jumps_codegen_allows_still_load() {
+        let script = |statement: &str, repeats: usize| {
+            format!(
+                "tracepoint:syscalls:sys_enter_openat /pid == 1/ {{ $x = 1; {} }}",
+                statement.repeat(repeats)
+            )
+        };
+        let compiles = |text: &str| {
+            let source = Source::new("-e", text).unwrap();
+            parse(&source)
+                .and_then(|script| check(&source, &script, &LocalTarget))
+                .and_then(|checked| compile(&checked.script, 128, &[], None))
+        };
+        for statement in [
+            "@v = 1; ",
+            "@m[$x] = nsecs; ",
+            "$x = $x / (pid | 1); ",
+            "$x = $x % (tid | 1) + cpu; ",
+        ] {
+            // The most repeats that compile, between `fits` and `too_many`.
+            let (mut fits, mut too_many) = (1, 1);
+            while compiles(&script(statement, too_many)).is_ok() {
+                fits = too_many;
+                too_many *= 2;
+            }
+            while too_many - fits > 1 {
+                let middle = (fits + too_many) / 2;
+                if compiles(&script(statement, middle)).is_ok() {
+                    fits = middle;
+                } else {
+                    too_many = middle;
+                }
+            }
+            let err = compiles(&script(statement, too_many)).unwrap_err();
+            assert_eq!(err.code, crate::syntax::diagnostic::Code::ProgramTooLarge);
+            let compiled = compiles(&script(statement, fits)).unwrap();
+            let slots: usize = compiled.object.programs[0]
+                .insns
+                .iter()
+                .map(Insn::slots)
+                .sum();
+            eprintln!("{statement:?}: {fits} repeats, {slots} slots");
+            if let Err(err) = load(&compiled, monotonic_ns()) {
+                let log = match err.downcast_ref::<VerifierRejected>() {
+                    Some(rejected) => rejected
+                        .log
+                        .lines()
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    None => format!("{err:#}"),
+                };
+                panic!("{statement:?} repeated {fits} times: {log}");
+            }
+        }
+    }
+
     // Needs root. Loads and runs every example briefly.
     #[test]
     #[ignore]

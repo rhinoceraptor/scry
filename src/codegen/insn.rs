@@ -375,6 +375,33 @@ impl Insn {
         }
     }
 
+    /// The most slots the kernel may rewrite this instruction into after
+    /// verifying it, rounded up generously. A jump's 16-bit offset must
+    /// still fit once the instructions it spans have grown, or the kernel
+    /// refuses the program ("cannot be patched due to 16-bit range").
+    ///
+    /// - It inlines map lookups (about 8 slots for an array) and a few
+    ///   other helpers, and may inline all of `bpf_loop` (about 18).
+    /// - It guards division and modulo by a register against 0 (about 4).
+    /// - It turns some context loads into two, in `perf_event` programs.
+    ///
+    /// This assumes root, which bypasses the kernel's Spectre hardening
+    /// and its extra instructions, and 64-bit arithmetic, which needs no
+    /// zero-extension on x86_64 or arm64.
+    pub fn most_patched_slots(&self) -> usize {
+        match *self {
+            Insn::Call(BpfHelperFunction::Loop) => 32,
+            Insn::Call(_) => 16,
+            Insn::Alu64 {
+                op: AluOp::Div | AluOp::Mod,
+                src: Operand::Reg(_),
+                ..
+            } => 8,
+            Insn::Load { .. } => 2,
+            _ => self.slots(),
+        }
+    }
+
     /// Appends instruction's bytes to `out` program text in LE order
     pub fn encode(&self, out: &mut Vec<u8>) {
         match *self {
