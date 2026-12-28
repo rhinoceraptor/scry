@@ -940,6 +940,9 @@ impl Parser<'_> {
     // `struct NAME` can stand for a type.
     fn type_args(&mut self) -> Result<(Vec<Expr>, Span), Diagnostic> {
         let mut args = Vec::new();
+        if self.peek()?.kind == TokenKind::RParen {
+            return Ok((args, self.bump()?.span));
+        }
         loop {
             let struct_type = matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "struct")
                 && matches!(self.peek2()?.kind, TokenKind::Ident(_));

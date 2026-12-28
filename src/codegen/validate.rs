@@ -590,7 +590,21 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
                 most_patched: if by_register { 8 } else { 1 },
             })
         }
-        // BPF_ALU and BPF_JMP32: codegen only does 64-bit arithmetic.
+        // BPF_ALU: only a byte swap to big-endian, of 16, 32 or 64 bits.
+        // Codegen does all other arithmetic in 64 bits.
+        0x04 => {
+            if code != 0xdc {
+                return Err(unknown());
+            }
+            unused("src", src.into())?;
+            unused("off", off.into())?;
+            if !matches!(imm, 16 | 32 | 64) {
+                return Err(format!("swaps {imm} bits, not 16, 32 or 64"));
+            }
+            writes(dst)?;
+            done(1, Flow::Next)
+        }
+        // BPF_JMP32: codegen only compares 64-bit values.
         _ => Err(unknown()),
     }
 }

@@ -12,7 +12,7 @@
 //! - Failed map updates are counted per map in the `errors` map, so a full
 //!   map never loses data silently.
 
-use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
+use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size, SwapWidth};
 use super::{Callback, MapDef, MapType, Object, Program, validate};
 use crate::ir::{Builder, Label};
 use crate::protocol::Process;
@@ -982,7 +982,9 @@ fn compare_depth(expr: &TypedExpr) -> u32 {
             inner + u32::from(!lhs.ty.is_int())
         }
         TypedExprKind::StrNcmp { lhs, rhs, .. } => compare_depth(lhs).max(compare_depth(rhs)) + 1,
-        TypedExprKind::Unary { operand, .. } => compare_depth(operand),
+        TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
+            compare_depth(operand)
+        }
         TypedExprKind::Cond {
             cond,
             then,
@@ -3391,6 +3393,18 @@ impl Lower<'_> {
                         self.set_if(JmpOp::Eq, Reg::R1, Operand::Imm(0));
                     }
                 }
+            }
+            TypedExprKind::Swap { operand, width } => {
+                self.expr(operand)?;
+                let width = match width {
+                    2 => SwapWidth::U16,
+                    4 => SwapWidth::U32,
+                    _ => SwapWidth::U64,
+                };
+                self.b.emit(Insn::Swap {
+                    dst: Reg::R0,
+                    width,
+                });
             }
             TypedExprKind::Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, expr.span)?,
         }

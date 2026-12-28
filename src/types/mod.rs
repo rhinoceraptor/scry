@@ -946,6 +946,12 @@ pub enum TypedExprKind {
         op: UnaryOp,
         operand: Box<TypedExpr>,
     },
+    /// `bswap(x)`: the low `width` bytes of `operand` in reverse order, 2,
+    /// 4 or 8 of them.
+    Swap {
+        operand: Box<TypedExpr>,
+        width: u32,
+    },
     /// Comparisons and `&&`/`||` give 0 or 1.
     /// `join(ptr)`: the strings an array of pointers at `ptr` points to,
     /// read from user memory if `user`.
@@ -1088,7 +1094,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 30] = [
+pub const FUNCTIONS: [&str; 36] = [
     // Aggregates.
     "count",
     "sum",
@@ -1122,6 +1128,12 @@ pub const FUNCTIONS: [&str; 30] = [
     "strncmp",
     "len",
     "has_key",
+    "bswap",
+    "sizeof",
+    "offsetof",
+    "container_of",
+    "is_err",
+    "pton",
 ];
 
 /// Functions that only appear inside `print()`: `print(open(PAIR))`.
@@ -1314,6 +1326,11 @@ fn misplaced_type(expr: &ast::Expr) -> Diagnostic {
             format!("`struct {name}` is a type, not a value"),
         )
         .with_note("types go in `sizeof()`, `offsetof()`, `container_of()` and casts"),
+        ExprKind::Call { name, .. } if name == "is_err" => Diagnostic::new(
+            Code::WrongArgCount,
+            expr.span,
+            "`is_err()` takes one pointer",
+        ),
         _ => Diagnostic::new(
             Code::WrongArgCount,
             expr.span,
@@ -1911,7 +1928,9 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         | TypedExprKind::HasKey { keys, .. }
         | TypedExprKind::OpenStart { keys, .. }
         | TypedExprKind::Tuple(keys) => keys.iter().collect(),
-        TypedExprKind::Unary { operand, .. } => vec![&**operand],
+        TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
+            vec![&**operand]
+        }
         TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
             vec![&**lhs, &**rhs]
         }
@@ -1947,7 +1966,9 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         | TypedExprKind::HasKey { keys, .. }
         | TypedExprKind::OpenStart { keys, .. }
         | TypedExprKind::Tuple(keys) => keys.iter_mut().collect(),
-        TypedExprKind::Unary { operand, .. } => vec![&mut **operand],
+        TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
+            vec![&mut **operand]
+        }
         TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
             vec![&mut **lhs, &mut **rhs]
         }
@@ -4121,6 +4142,47 @@ impl Checker<'_> {
         Ok((TypedExprKind::Builtin(builtin), Type::U64))
     }
 
+    // `bswap(x)`: `x` with its bytes in reverse order, as many as its type
+    // has: a cast's, a tracepoint field's or a kernel member's width, else
+    // 8.
+    #[inline(never)]
+    fn bswap(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`bswap()` takes one integer",
+            ));
+        };
+        let operand = self.int_expr(arg, "`bswap()`'s argument")?;
+        let width = match (&arg.kind, &operand.kind) {
+            (
+                ExprKind::Cast {
+                    to: ast::CastType::Int { size, .. },
+                    ..
+                },
+                _,
+            ) => *size,
+            (_, TypedExprKind::Arg { size, .. } | TypedExprKind::Load { size, .. }) => *size,
+            _ => 8,
+        };
+        let ty = Type::Int { signed: false };
+        if width == 1 {
+            return Ok((operand.kind, ty));
+        }
+        Ok((
+            TypedExprKind::Swap {
+                operand: Box::new(operand),
+                width,
+            },
+            ty,
+        ))
+    }
+
     // `sizeof(struct NAME)`, `sizeof(u32)` or `sizeof(EXPR)`: the bytes the
     // type takes, from the kernel's types for a struct or a kernel value.
     #[inline(never)]
@@ -4696,6 +4758,7 @@ impl Checker<'_> {
             }
             ExprKind::Call { name, args } if name == "kglobal" => self.kglobal(args, expr.span)?,
             ExprKind::Call { name, args } if name == "len" => self.map_len(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "bswap" => self.bswap(args, expr.span)?,
             ExprKind::Call { name, args } if name == "sizeof" => (
                 TypedExprKind::Int(self.size_of(args, expr.span)?),
                 Type::U64,
@@ -4707,7 +4770,7 @@ impl Checker<'_> {
             ExprKind::Call { name, args } if name == "pton" => {
                 (TypedExprKind::Int(pton(args, expr.span)?), Type::U64)
             }
-            ExprKind::Call { name, .. } if name == "container_of" => {
+            ExprKind::Call { name, .. } if name == "container_of" || name == "is_err" => {
                 return Err(misplaced_type(expr));
             }
             ExprKind::StructType(_) => return Err(misplaced_type(expr)),
@@ -5083,7 +5146,9 @@ pub const MAX_LHIST_BUCKETS: u64 = 1000;
 fn is_constant(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::Int(_) => true,
-        TypedExprKind::Unary { operand, .. } => is_constant(operand),
+        TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
+            is_constant(operand)
+        }
         TypedExprKind::Binary { lhs, rhs, .. } => is_constant(lhs) && is_constant(rhs),
         TypedExprKind::Cond {
             cond,

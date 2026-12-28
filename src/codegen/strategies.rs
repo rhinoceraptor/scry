@@ -310,10 +310,14 @@ pub fn arithmetic() -> impl Strategy<Value = String> {
         ]);
         let unary = prop::sample::select(vec![
             "-", "!", "~", "(u8)", "(u16)", "(u32)", "(u64)", "(s8)", "(s16)", "(s32)", "(s64)",
+            "bswap",
         ]);
+        // `bswap()` of each width a cast gives it.
+        let swap = prop::sample::select(vec!["(u16)", "(s16)", "(u32)", "(s32)", "(u8)"]);
         prop_oneof![
             3 => (int.clone(), binary, int.clone()).prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             2 => (unary, int.clone()).prop_map(|(op, a)| format!("{op}({a})")),
+            1 => (swap, int.clone()).prop_map(|(cast, a)| format!("bswap({cast}({a}))")),
             1 => (int.clone(), int.clone(), int)
                 .prop_map(|(a, b, c)| format!("({a} ? {b} : {c})")),
         ]

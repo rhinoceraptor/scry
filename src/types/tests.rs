@@ -1443,6 +1443,31 @@ fn reads_ids_in_a_pid_namespace() {
 }
 
 #[test]
+fn swaps_bytes_at_the_width_of_the_value() {
+    let swapped = |text: &str| {
+        let script = check_ok(&format!("BEGIN {{ printf(\"%d\\n\", {text}); }}"));
+        let TypedStmt::Printf { args, .. } = &script.blocks[0].stmts[0] else {
+            panic!()
+        };
+        evaluate(&args[0], &[])
+    };
+    assert_eq!(swapped("bswap(0x0102)"), 0x0201_0000_0000_0000);
+    assert_eq!(swapped("bswap((u16)0x0102)"), 0x0201);
+    assert_eq!(swapped("bswap((u32)0xaabb0102)"), 0x0201_bbaa);
+    assert_eq!(swapped("bswap((u8)0x1234)"), 0x34);
+    // A tracepoint field has the width of its type.
+    let script = check_ok(&format!("{SYS_ENTER} {{ @[bswap(args.id)] = count(); }}"));
+    assert!(
+        matches!(
+            first_key(&script).kind,
+            TypedExprKind::Swap { width: 8, .. }
+        ),
+        "{:?}",
+        first_key(&script)
+    );
+}
+
+#[test]
 fn works_out_sizes_offsets_and_addresses() {
     let constant = |text: &str| {
         let script = check_ok(&format!("{SYS_ENTER} {{ @[{text}] = count(); }}"));

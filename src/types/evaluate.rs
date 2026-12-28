@@ -60,6 +60,10 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
                 UnaryOp::Not => u64::from(value == 0),
             }
         }
+        TypedExprKind::Swap { operand, width } => {
+            let value = evaluate(operand, vars);
+            value.swap_bytes() >> (64 - 8 * width)
+        }
         TypedExprKind::StrNcmp { lhs, rhs, len } => {
             let prefix = |bytes: &[u8]| {
                 let mut bytes = bytes[..bytes.len().min(*len)].to_vec();

@@ -156,6 +156,25 @@ pub enum JmpOp {
     Sle,
 }
 
+/// How many bytes [`Insn::Swap`] reverses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub enum SwapWidth {
+    U16,
+    U32,
+    U64,
+}
+
+impl SwapWidth {
+    pub fn bits(self) -> i32 {
+        match self {
+            SwapWidth::U16 => 16,
+            SwapWidth::U32 => 32,
+            SwapWidth::U64 => 64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Insn {
@@ -163,6 +182,10 @@ pub enum Insn {
     Alu64 { op: AluOp, dst: Reg, src: Operand },
     /// `dst = -dst`
     Neg64 { dst: Reg },
+    /// Reverses the order of the low `width` bytes of `dst` and clears the
+    /// rest: `BPF_END` to big-endian, which swaps on our little-endian
+    /// targets.
+    Swap { dst: Reg, width: SwapWidth },
     /// `dst = imm`, for constants that don't fit a sign-extended 32-bit immediate. Two slots.
     LoadImm64 { dst: Reg, imm: u64 },
     /// `dst = *(size *)(src + off)`
@@ -226,6 +249,10 @@ const BPF_STX: u8 = 0x03;
 const BPF_JMP: u8 = 0x05;
 /// 64 bit arithmetic operations
 const BPF_ALU64: u8 = 0x07;
+/// 32 bit arithmetic operations, and byte swaps
+const BPF_ALU: u8 = 0x04;
+/// A byte swap, to big-endian
+const BPF_END_TO_BE: u8 = 0xd8;
 
 // Instruction source operand locations:
 /// use 32 bit immediate value as source operand
@@ -426,6 +453,9 @@ impl Insn {
             Insn::Neg64 { dst } => {
                 out.extend(raw(BPF_ALU64 | BPF_NEG, dst, Reg::R0, 0, 0));
             }
+            Insn::Swap { dst, width } => {
+                out.extend(raw(BPF_ALU | BPF_END_TO_BE, dst, Reg::R0, 0, width.bits()));
+            }
             Insn::LoadImm64 { dst, imm } => {
                 // The low 32 bits go in the first slot's immediate, the high 32 bits in the
                 // second's.
@@ -515,6 +545,7 @@ impl fmt::Display for Insn {
         match *self {
             Insn::Alu64 { op, dst, src } => write!(f, "{dst} {} {src}", op.symbol()),
             Insn::Neg64 { dst } => write!(f, "{dst} = -{dst}"),
+            Insn::Swap { dst, width } => write!(f, "{dst} = be{} {dst}", width.bits()),
             Insn::LoadImm64 { dst, imm } => write!(f, "{dst} = {imm:#x} ll"),
             Insn::Load {
                 size,
@@ -584,6 +615,7 @@ mod proofs {
                 (BPF_ALU64, dst, src, 0, imm)
             }
             Insn::Neg64 { dst } => (BPF_ALU64, dst, Reg::R0, 0, 0),
+            Insn::Swap { dst, width } => (BPF_ALU, dst, Reg::R0, 0, width.bits()),
             Insn::LoadImm64 { dst, imm } => {
                 let high = i32::from_le_bytes([out[12], out[13], out[14], out[15]]);
                 assert_eq!(high, (imm >> 32) as u32 as i32);
@@ -964,6 +996,11 @@ mod tests {
             prop_oneof![
                 (alu, reg(), operand()).prop_map(|(op, dst, src)| Insn::Alu64 { op, dst, src }),
                 reg().prop_map(|dst| Insn::Neg64 { dst }),
+                (
+                    reg(),
+                    prop::sample::select(vec![SwapWidth::U16, SwapWidth::U32, SwapWidth::U64])
+                )
+                    .prop_map(|(dst, width)| Insn::Swap { dst, width }),
                 (reg(), any::<u64>()).prop_map(|(dst, imm)| Insn::LoadImm64 { dst, imm }),
                 (size(), reg(), reg(), any::<i16>()).prop_map(|(size, dst, src, off)| Insn::Load {
                     size,
@@ -1019,6 +1056,7 @@ mod tests {
                     (BPF_ALU64, dst, src, 0, imm)
                 }
                 Insn::Neg64 { dst } => (BPF_ALU64, dst, Reg::R0, 0, 0),
+                Insn::Swap { dst, width } => (BPF_ALU, dst, Reg::R0, 0, width.bits()),
                 Insn::LoadImm64 { dst, imm } => (BPF_LD, dst, Reg::R0, 0, imm as i32),
                 Insn::LoadMap { dst, .. } | Insn::LoadFunc { dst, .. } => {
                     (BPF_LD, dst, Reg::R0, 0, 0)
