@@ -2348,6 +2348,92 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    // The local kernel's tracepoints, with `bpf_loop` or as if it lacked
+    // it, so one kernel's verifier sees loops lowered both ways.
+    struct Kernel {
+        bpf_loop: bool,
+    }
+
+    impl Target for Kernel {
+        fn tracepoint(&self, category: &str, name: &str) -> Lookup {
+            LocalTarget.tracepoint(category, name)
+        }
+
+        fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
+            LocalTarget.tracepoints()
+        }
+
+        fn has_bpf_loop(&self) -> bool {
+            self.bpf_loop && LocalTarget.has_bpf_loop()
+        }
+    }
+
+    // Needs root. Loads scripts from the codegen property test's generator
+    // on `openat`, so the kernel's verifier judges the branches, loops and
+    // callbacks that `codegen::validate` can't. The verifier giving up on
+    // too many paths is a limit scripts can hit, which scry explains, so
+    // it's counted rather than failed. `SCRY_GENERATED_SCRIPTS` sets how
+    // many to try.
+    #[test]
+    #[ignore]
+    fn generated_scripts_pass_the_verifier() {
+        use proptest::prelude::*;
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::TestRunner;
+
+        use crate::codegen::strategies::{OPENAT, script};
+
+        let cases: usize = std::env::var("SCRY_GENERATED_SCRIPTS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(200);
+        let strategy = (script(&OPENAT), any::<bool>());
+        let mut runner = TestRunner::deterministic();
+        let (mut loaded, mut refused, mut too_complex, mut callbacks) = (0, 0, 0, 0);
+        let mut failures = Vec::new();
+        for _ in 0..cases {
+            let (text, bpf_loop) = strategy.new_tree(&mut runner).unwrap().current();
+            let source = Source::new("-e", text.as_str()).unwrap();
+            let compiled = parse(&source)
+                .and_then(|script| check(&source, &script, &Kernel { bpf_loop }))
+                .and_then(|checked| compile(&checked.script, 128, &[], None));
+            let Ok(compiled) = compiled else {
+                refused += 1;
+                continue;
+            };
+            match load(&compiled, monotonic_ns()) {
+                Ok(_) => {
+                    loaded += 1;
+                    if compiled
+                        .object
+                        .programs
+                        .iter()
+                        .any(|p| !p.callbacks.is_empty())
+                    {
+                        callbacks += 1;
+                    }
+                }
+                Err(err) => match err.downcast_ref::<VerifierRejected>() {
+                    Some(rejected) if rejected.log.contains("is too complex") => {
+                        too_complex += 1;
+                    }
+                    Some(rejected) => {
+                        let lines: Vec<&str> = rejected.log.lines().collect();
+                        let tail = lines[lines.len().saturating_sub(15)..].join("\n");
+                        failures.push(format!("{text}\n{}: {tail}", rejected.error));
+                    }
+                    None => failures.push(format!("{text}\n{err:#}")),
+                },
+            }
+        }
+        eprintln!(
+            "{loaded} of {cases} generated scripts loaded, {callbacks} with callbacks; \
+             {refused} refused with a diagnostic, {too_complex} too complex for the verifier"
+        );
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+        assert!(loaded > cases / 2, "too few scripts loaded to mean much");
+    }
+
     // Needs root. Codegen counts each instruction a jump spans at the most
     // the kernel may grow it to after verifying it. For statements dense in
     // what grows, map lookups, helpers and division by a register, finds

@@ -1,5 +1,7 @@
 pub mod insn;
 pub mod lower;
+#[cfg(test)]
+pub(crate) mod strategies;
 pub mod validate;
 
 use insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size};
