@@ -7,6 +7,7 @@
 //! static scry and runs them; see README.md.
 
 mod commands;
+mod kills;
 mod language;
 mod probes;
 mod remote;

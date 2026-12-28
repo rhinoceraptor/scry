@@ -144,12 +144,21 @@ impl Vm {
     }
 
     /// What scry has left on the VM, one line each: a process, a temp copy,
-    /// a loaded program of ours, or anything pinned.
+    /// a loaded program or map of ours, a kprobe or uprobe made through
+    /// tracefs, or anything pinned.
     pub fn leftovers(&self) -> Vec<String> {
         let code = r#"
             pgrep -a -x scry
             ls -d /tmp/scry.* /var/tmp/scry.* /dev/shm/scry.* 2>/dev/null
-            if [ -x /usr/sbin/bpftool ]; then sudo /usr/sbin/bpftool prog show | grep -E "name p[0-9]+ "; else echo "(no bpftool, so programs are not checked)" >&2; fi
+            if [ -x /usr/sbin/bpftool ]; then
+                sudo /usr/sbin/bpftool prog show | grep -E "name p[0-9]+ "
+                sudo /usr/sbin/bpftool map show | grep -E "name (m[0-9]+|pair[0-9]+|errors|events|start|stopped|stacks|scratch) "
+            else
+                echo "(no bpftool, so programs and maps are not checked)" >&2
+            fi
+            for events in kprobe_events uprobe_events; do
+                sudo cat /sys/kernel/tracing/$events 2>/dev/null || sudo cat /sys/kernel/debug/tracing/$events 2>/dev/null
+            done
             sudo find /sys/fs/bpf -mindepth 1"#;
         String::from_utf8_lossy(&self.sh(code).stdout)
             .lines()

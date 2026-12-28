@@ -62,6 +62,7 @@ for another isn't instrumented.
 
 | Suite | What it covers | How it runs |
 |---|---|---|
+| `kills` | scry killed with SIGKILL at random moments, spread over loading, attaching, the run and detaching, for many kprobes, many tracepoints, `fentry`, uprobes, events and pairs, and `-c`; `SCRY_KILLS` (default 8 per kind) and `SCRY_KILL_SEED` choose them | on the VM |
 | `language` | aggregates, map values, tuples, conditionals, loops, operators, strings, indexes, builtins, comments, `BEGIN`/`END`/`interval`, casts, `printf` formatting | on the VM, `--json` |
 | `probes` | tracepoints, kprobes, fentry/fexit, uprobes, USDT, profile, stacks, `ntop()`, pairs (keys on each side, handlers, kept pointers, losses), every example | on the VM, `--json` |
 | `commands` | `check`, `--approved`, `probes`, `doctor`, errors, limits, how runs stop, `-c`, `-p`, self-exclusion, escaping | on the VM |

@@ -29,7 +29,6 @@ scripts and arbitrary file reads are out of scope.
 - [ ] CI: run `nix flake check` on every push, and the VM tests where a runner allows KVM.
 - [ ] Kernel matrix: VM tests on 5.8 itself (the oldest supported; the oldest test VM is 5.15) and on a 16 KiB page arm64 kernel.
 - [ ] Integration tests of remote mode on arm64, which need an arm64 machine to run from.
-- [ ] Verify nothing is left behind when scry is killed at a random moment during load, attach, the run or detach, not only at the fixed points the integration tests use.
 - [ ] Mutation testing with `cargo-mutants` on `codegen::validate`, `output` and protocol decoding, to find changes no test notices.
 - [ ] Measure probe overhead (per event, per map update, per ring buffer record) to ground the busy-probe warnings and docs.
 - [ ] Split the largest files: root tests out of `runtime.rs`, and `codegen/lower.rs` and `types/mod.rs` by feature.
