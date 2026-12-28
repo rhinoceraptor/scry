@@ -129,6 +129,8 @@ pub enum StmtKind {
     Break,
     /// `continue`: goes on to the next pass of the innermost `for` loop.
     Continue,
+    /// `return`: leaves the probe block, or a pair's `NAME:end` block.
+    Return,
     /// Records the start of pair number `pair`. Made by the type checker for
     /// the pair's start probe; scripts can't write it.
     PairStart { pair: usize },

@@ -205,6 +205,12 @@ impl Compiled {
 }
 
 /// Every statement in `stmts`, with those in pair handlers, outer first.
+// Why a `bpf_loop` callback stopped early, in the flag it sets for the
+// program.
+const STOP_BREAK: i32 = 1;
+const STOP_EXIT: i32 = 2;
+const STOP_RETURN: i32 = 3;
+
 fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
     let mut all = Vec::new();
     for stmt in stmts {
@@ -757,6 +763,7 @@ pub fn compile_in(
                 callback_temps: 0,
                 breaks: Vec::new(),
                 continues: Vec::new(),
+                returns: Vec::new(),
                 callbacks: Vec::new(),
                 cut_loops_index: cut_loops_index(maps.len(), pairs.len()),
             }
@@ -956,6 +963,7 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
             | TypedStmt::Pass { .. }
             | TypedStmt::Break { .. }
             | TypedStmt::Continue { .. }
+            | TypedStmt::Return { .. }
             | TypedStmt::Exit { .. }
             | TypedStmt::Print { .. }
             | TypedStmt::PrintOpen { .. }
@@ -1046,6 +1054,9 @@ struct Lower<'a> {
     // Where each loop's next pass starts, for `continue`, and whether a
     // `continue` jumps there.
     continues: Vec<(Label, bool)>,
+    // Where `return` jumps: the end of the block or pair handler being
+    // lowered, and whether a `return` jumps there.
+    returns: Vec<(Label, bool)>,
     // The errors map index that counts loops stopped after their most
     // passes.
     cut_loops_index: u32,
@@ -1144,7 +1155,9 @@ impl Lower<'_> {
                 TypedStmt::If { .. }
                 | TypedStmt::Loop { counter: None, .. }
                 | TypedStmt::Pass { .. } => false,
-                TypedStmt::Break { .. } | TypedStmt::Continue { .. } => false,
+                TypedStmt::Break { .. } | TypedStmt::Continue { .. } | TypedStmt::Return { .. } => {
+                    false
+                }
                 // The counter is a variable.
                 TypedStmt::Loop {
                     counter: Some(_), ..
@@ -1172,7 +1185,9 @@ impl Lower<'_> {
             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), exit);
         }
 
+        self.returns.push((exit, false));
         self.stmts(&block.stmts, exit)?;
+        self.returns.pop();
 
         self.b.set_span(block.span);
         self.b.bind(exit);
@@ -1186,11 +1201,14 @@ impl Lower<'_> {
         let maps = self.maps;
         for stmt in stmts {
             match stmt {
-                TypedStmt::Break { span } | TypedStmt::Continue { span } => {
+                TypedStmt::Break { span }
+                | TypedStmt::Continue { span }
+                | TypedStmt::Return { span } => {
                     let previous = self.b.set_span(*span);
                     let targets = match stmt {
                         TypedStmt::Break { .. } => &mut self.breaks,
-                        _ => &mut self.continues,
+                        TypedStmt::Continue { .. } => &mut self.continues,
+                        _ => &mut self.returns,
                     };
                     let (target, used) = targets
                         .last_mut()
@@ -1278,11 +1296,14 @@ impl Lower<'_> {
                             self.expr(predicate)?;
                             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), next);
                         }
-                        let exited = self.stmts(&handler.stmts, exit)?;
+                        // A `return` leaves only this handler.
+                        self.returns.push((next, false));
+                        let ended = self.stmts(&handler.stmts, exit);
+                        let (_, returned) = self.returns.pop().expect("pushed above");
                         self.b.bind(next);
                         // Code after an unconditional exit() can't be
                         // reached, and the kernel refuses that.
-                        if exited && handler.predicate.is_none() {
+                        if ended? && !returned && handler.predicate.is_none() {
                             return Ok(true);
                         }
                     }
@@ -1424,7 +1445,7 @@ impl Lower<'_> {
     // A loop run through `bpf_loop`: the body is a callback, which the
     // verifier checks once however many passes it runs. The program passes
     // it two stack slots: the context, and a flag the callback sets to say
-    // why it stopped early, 1 for `break` and 2 for `exit()`. The counter
+    // why it stopped early: `STOP_BREAK`, `STOP_EXIT` or `STOP_RETURN`. The counter
     // and the end are scratch variables, which the callback reaches through
     // r7, as the program does.
     fn callback_loop(
@@ -1434,8 +1455,6 @@ impl Lower<'_> {
         exit: Label,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        const STOP_BREAK: i32 = 1;
-        const STOP_EXIT: i32 = 2;
         let previous = self.b.set_span(span);
         self.set_var(counter.var, &counter.start, span)?;
         self.set_var(counter.end_var, &counter.end, span)?;
@@ -1470,10 +1489,10 @@ impl Lower<'_> {
         self.mov(Reg::R1, Operand::Reg(Reg::R2));
 
         let func = self.callbacks.len();
-        let has_exit = all_stmts(body)
-            .iter()
-            .any(|s| matches!(s, TypedStmt::Exit { .. }));
-        let callback = self.lower_callback(counter, body, span, STOP_BREAK, STOP_EXIT)?;
+        let has = |kind: fn(&TypedStmt) -> bool| all_stmts(body).into_iter().any(kind);
+        let has_exit = has(|s| matches!(s, TypedStmt::Exit { .. }));
+        let has_return = has(|s| matches!(s, TypedStmt::Return { .. }));
+        let callback = self.lower_callback(counter, body, span)?;
         self.callbacks.push(callback);
 
         self.b.emit(Insn::LoadFunc { dst: Reg::R2, func });
@@ -1493,6 +1512,13 @@ impl Lower<'_> {
         if has_exit {
             self.b
                 .jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(STOP_EXIT), exit);
+        }
+        if has_return {
+            let (end, used) = self.returns.last_mut().expect("blocks set where to return");
+            *used = true;
+            let end = *end;
+            self.b
+                .jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(STOP_RETURN), end);
         }
         // A loop that stopped early wasn't cut short.
         self.b.jump_if(JmpOp::Ne, Reg::R1, Operand::Imm(0), done);
@@ -1518,17 +1544,17 @@ impl Lower<'_> {
         counter: &Counter,
         body: &[TypedStmt],
         span: Span,
-        stop_break: i32,
-        stop_exit: i32,
     ) -> Result<Callback, Diagnostic> {
         let program = std::mem::replace(&mut self.b, Builder::new(span));
         let temps = std::mem::replace(&mut self.temps, 0);
         let most_temps = std::mem::replace(&mut self.most_temps, 0);
         let breaks = std::mem::take(&mut self.breaks);
         let continues = std::mem::take(&mut self.continues);
-        let lowered = self.callback_body(counter, body, span, stop_break, stop_exit);
+        let returns = std::mem::take(&mut self.returns);
+        let lowered = self.callback_body(counter, body, span);
         self.breaks = breaks;
         self.continues = continues;
+        self.returns = returns;
         self.temps = temps;
         self.callback_temps = self.callback_temps.max(self.most_temps);
         self.most_temps = most_temps;
@@ -1546,8 +1572,6 @@ impl Lower<'_> {
         counter: &Counter,
         body: &[TypedStmt],
         span: Span,
-        stop_break: i32,
-        stop_exit: i32,
     ) -> Result<(), Diagnostic> {
         let slots = self.push_temp(span)?;
         self.store_u64(Reg::R10, slots, Reg::R2);
@@ -1558,11 +1582,14 @@ impl Lower<'_> {
         self.mov(Reg::R7, Operand::Reg(Reg::R0));
 
         let (broke, exited, next) = (self.b.label(), self.b.label(), self.b.label());
+        let returned = self.b.label();
         self.breaks.push((broke, false));
         self.continues.push((next, false));
+        self.returns.push((returned, false));
         let ended = self.stmts(body, exited)?;
         let (_, used_break) = self.breaks.pop().expect("pushed above");
         let (_, continued) = self.continues.pop().expect("pushed above");
+        let (_, used_return) = self.returns.pop().expect("pushed above");
         let has_exit = all_stmts(body)
             .iter()
             .any(|s| matches!(s, TypedStmt::Exit { .. }));
@@ -1579,8 +1606,9 @@ impl Lower<'_> {
             self.b.emit(Insn::Exit);
         }
         for (used, label, why) in [
-            (used_break, broke, stop_break),
-            (has_exit, exited, stop_exit),
+            (used_break, broke, STOP_BREAK),
+            (has_exit, exited, STOP_EXIT),
+            (used_return, returned, STOP_RETURN),
         ] {
             if used {
                 self.b.bind(label);
@@ -3678,6 +3706,23 @@ mod tests {
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
             .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
+    }
+
+    #[test]
+    fn returns_from_one_pair_handler_only() {
+        let length = |handlers: &str| {
+            let compiled = compile_ok(&format!(
+                "pair io[tid] = tracepoint:a:start -> tracepoint:a:end\n{handlers}"
+            ));
+            let end = compiled.object.programs.last().unwrap();
+            listing(end).lines().count()
+        };
+        let one = length("io:end { return; }");
+        let two = length("io:end { return; } io:end { @n = count(); }");
+        assert!(two > one + 5, "{one} {two}");
+        // After `exit()`, the next handler can't be reached, and isn't kept.
+        let exits = length("io:end { exit(); } io:end { @n = count(); }");
+        assert_eq!(exits, length("io:end { exit(); }"));
     }
 
     #[test]

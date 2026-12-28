@@ -773,6 +773,8 @@ pub enum TypedStmt {
     /// `continue`: goes to the end of the innermost [`TypedStmt::Pass`], or
     /// on to the next value of a counted [`TypedStmt::Loop`].
     Continue { span: Span },
+    /// `return`: leaves the block, or a pair's handler.
+    Return { span: Span },
     /// Records when pair `pair` started for `keys`, with the values it
     /// keeps. Made for the pair's start probe.
     PairStart {
@@ -1656,8 +1658,26 @@ pub fn always_exits(stmt: &TypedStmt) -> bool {
     }
 }
 
-/// Whether no more of the loop `stmt` is in runs: it always calls `exit()`
-/// or `break`s.
+/// Whether no more of the block `stmt` is in runs: it always calls `exit()`
+/// or `return`.
+pub fn always_ends(stmt: &TypedStmt) -> bool {
+    match stmt {
+        TypedStmt::Exit { .. } | TypedStmt::Return { .. } => true,
+        TypedStmt::If {
+            then, otherwise, ..
+        } => then.iter().any(always_ends) && otherwise.iter().any(always_ends),
+        TypedStmt::Loop {
+            counter: None,
+            body,
+            ..
+        } => body.iter().any(always_ends) && !breaks_out(body),
+        TypedStmt::Pass { body, .. } => body.iter().any(always_ends),
+        _ => false,
+    }
+}
+
+/// Whether no more of the loop `stmt` is in runs: it always calls `exit()`,
+/// `return` or `break`.
 pub fn always_stops(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Break { .. } => true,
@@ -1665,12 +1685,12 @@ pub fn always_stops(stmt: &TypedStmt) -> bool {
             then, otherwise, ..
         } => then.iter().any(always_stops) && otherwise.iter().any(always_stops),
         TypedStmt::Pass { body, .. } => body.iter().any(always_stops),
-        _ => always_exits(stmt),
+        _ => always_ends(stmt),
     }
 }
 
-/// Whether nothing after `stmt` runs: it always calls `exit()`, or leaves
-/// the pass of the loop it is in with `break` or `continue`.
+/// Whether nothing after `stmt` runs: it always calls `exit()` or `return`,
+/// or leaves the pass of the loop it is in with `break` or `continue`.
 pub fn always_leaves(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Continue { .. } => true,
@@ -1909,6 +1929,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
             TypedStmt::Exit { .. }
             | TypedStmt::Break { .. }
             | TypedStmt::Continue { .. }
+            | TypedStmt::Return { .. }
             | TypedStmt::Print { .. }
             | TypedStmt::PrintOpen { .. }
             | TypedStmt::Clear { .. }
@@ -2137,6 +2158,7 @@ impl Checker<'_> {
                 } => self.for_loop(var, start, end, body, stmt.span)?,
                 StmtKind::Break => vec![TypedStmt::Break { span: stmt.span }],
                 StmtKind::Continue => vec![TypedStmt::Continue { span: stmt.span }],
+                StmtKind::Return => vec![TypedStmt::Return { span: stmt.span }],
                 _ => vec![self.stmt(stmt)?],
             };
             if !reachable {
@@ -2150,6 +2172,8 @@ impl Checker<'_> {
             if i + 1 < stmts.len() {
                 let first = if always_exits(last) {
                     "`exit()`"
+                } else if always_ends(last) {
+                    "`return`"
                 } else if always_stops(last) {
                     "`break`"
                 } else {
@@ -2413,7 +2437,7 @@ impl Checker<'_> {
                 return self.pair_end(*pair, handlers, stmt.span);
             }
             StmtKind::Assign { target, op, value } => (target, op, value),
-            StmtKind::For { .. } | StmtKind::Break | StmtKind::Continue => {
+            StmtKind::For { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Return => {
                 unreachable!("stmts() checks these")
             }
             StmtKind::If {

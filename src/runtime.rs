@@ -394,6 +394,8 @@ enum Flow {
     Break,
     // On to the innermost loop's next pass.
     Continue,
+    // Out of the block.
+    Return,
     Stop(StopReason),
 }
 
@@ -460,7 +462,7 @@ impl Session<'_> {
         let mut vars: Vec<Value> = Vec::new();
         Ok(match self.run_stmts(stmts, &mut vars, emit)? {
             Flow::Stop(reason) => Some(reason),
-            Flow::Next | Flow::Break | Flow::Continue => None,
+            Flow::Next | Flow::Break | Flow::Continue | Flow::Return => None,
         })
     }
 
@@ -499,6 +501,7 @@ impl Session<'_> {
                 }
                 TypedStmt::Break { .. } => return Ok(Flow::Break),
                 TypedStmt::Continue { .. } => return Ok(Flow::Continue),
+                TypedStmt::Return { .. } => return Ok(Flow::Return),
                 TypedStmt::Pass { body, .. } => match self.run_stmts(body, vars, emit)? {
                     Flow::Next | Flow::Continue => {}
                     flow => return Ok(flow),
@@ -4501,6 +4504,8 @@ mod tests {
                 r#"BEGIN {{
                     for $i in 0..nsecs {{ if ($i == 1) {{ continue; }} if ($i == 3) {{ break; }} printf("%d\n", $i); }}
                     for $j in 0..nsecs {{ }}
+                    if (nsecs > 0) {{ return; }}
+                    printf("never\n");
                 }}
                 tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek} && args.args[2] == 5/ {{
                     {long}
@@ -4523,6 +4528,16 @@ mod tests {
                         if ($j < 4) {{ continue; }}
                         @tail[$n] = count();
                     }}
+                }}
+                tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek}/ {{
+                    $n = args.args[2];
+                    for $j in 0..3 {{ if ($j == $n) {{ return; }} }}
+                    @unrolled_on[$n] = count();
+                    for $i in 0..$n {{
+                        if ($i == 3) {{ return; }}
+                        @returning[$n] = count();
+                    }}
+                    @loop_on[$n] = count();
                 }}"#,
                 lseek = libc::SYS_lseek,
             ),
@@ -4595,6 +4610,21 @@ mod tests {
         let tail = entries("@tail");
         assert_eq!(tail.len(), 3, "{tail:?}");
         assert!(tail.iter().all(|(_, n)| *n == 2), "{tail:?}");
+        // `return` from an unrolled loop, and from one run as a loop.
+        let keys = |map: &str| {
+            let mut keys: Vec<_> = entries(map).into_iter().map(|(k, _)| k).collect();
+            keys.sort();
+            keys
+        };
+        let n = |n: u64| vec![Value::Uint(n)];
+        assert_eq!(keys("@unrolled_on"), [n(5), n(50_000)]);
+        assert_eq!(keys("@returning"), [n(5), n(50_000)]);
+        // Each pass of `@loop_on`'s block returns before it.
+        assert!(
+            maps.iter()
+                .find(|m| m.name == "@loop_on")
+                .is_none_or(|m| m.entries.is_empty())
+        );
         // The kernel's two loops to 50000, and BEGIN's to nsecs.
         let cut = messages.iter().find_map(|m| match m {
             Message::Finished { cut_loops, .. } => Some(*cut_loops),

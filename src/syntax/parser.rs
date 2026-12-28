@@ -481,6 +481,15 @@ impl Parser<'_> {
                 span: token.span,
             });
         }
+        if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "return")
+            && matches!(self.peek2()?.kind, TokenKind::Semi | TokenKind::RBrace)
+        {
+            let span = self.bump()?.span;
+            return Ok(Stmt {
+                kind: StmtKind::Return,
+                span,
+            });
+        }
         let expr = self.expr()?;
         let Some(op) = assign_op(&self.peek()?.kind) else {
             let span = expr.span;
@@ -1259,6 +1268,7 @@ mod tests {
             ),
             StmtKind::Break => "break".to_string(),
             StmtKind::Continue => "continue".to_string(),
+            StmtKind::Return => "return".to_string(),
             StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
                 unreachable!("the parser doesn't make these")
             }
@@ -1678,6 +1688,7 @@ mod tests {
             text.contains("(for $i 0 2 [(if $i [continue]) break])"),
             "{text}"
         );
+        assert_eq!(parse_ok("BEGIN { return; 1 }"), "(probe [BEGIN] return 1)");
         assert_eq!(
             parse_err("BEGIN { continue }").message,
             "`continue` goes on to the next pass of a `for` loop, but this isn't in one"

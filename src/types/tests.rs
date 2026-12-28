@@ -3325,6 +3325,40 @@ fn continues_loops() {
 }
 
 #[test]
+fn returns_from_blocks() {
+    let checked = check_with(
+        &format!("{SYS_ENTER} {{ if (pid == 1) {{ return; }} $x = 1; return; @n = count(); }}"),
+        &FakeTarget::new(),
+    )
+    .unwrap();
+    let stmts = &checked.script.blocks[0].stmts;
+    assert!(
+        matches!(
+            stmts[..],
+            [
+                TypedStmt::If { .. },
+                TypedStmt::Let { .. },
+                TypedStmt::Return { .. }
+            ]
+        ),
+        "{stmts:?}"
+    );
+    assert!(
+        checked.warnings[0].message.contains("`return` comes first"),
+        "{}",
+        checked.warnings[0].message
+    );
+    // A side of an `if` that returns doesn't count against a variable set
+    // on the other.
+    check_ok(&format!(
+        "{SYS_ENTER} {{ if (pid == 1) {{ return; }} else {{ $x = 1; }} @n[$x] = count(); }}"
+    ));
+    // A pass that returns is the last of an unrolled loop.
+    let script = check_ok("BEGIN { for $i in 0..3 { printf(\"%d\", $i); return; } }");
+    assert_eq!(script.blocks[0].stmts.len(), 2);
+}
+
+#[test]
 fn indexes_arrays_and_pointers() {
     // A tracepoint's `unsigned long args[6]`, at offset 16.
     let script = check_ok(&format!(
