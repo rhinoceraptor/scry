@@ -98,6 +98,13 @@ pub const ALLOWED_HELPERS: &[(i32, &str)] = &[
     (181, "bpf_loop"),
 ];
 
+// Whether helper number `number` is on the allowlist.
+fn is_allowed(number: i32) -> bool {
+    ALLOWED_HELPERS
+        .iter()
+        .any(|&(allowed, _)| allowed == number)
+}
+
 /// Something in an object that codegen should never have emitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
@@ -514,7 +521,7 @@ fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
                 // or a kfunc, not to a helper.
                 unused("src", src.into())?;
                 unused("off", off.into())?;
-                if !ALLOWED_HELPERS.iter().any(|&(number, _)| number == imm) {
+                if !is_allowed(imm) {
                     return Err(format!("calls helper {imm}, which isn't on the allowlist"));
                 }
                 // The kernel may inline the helper: a map lookup takes about
@@ -616,6 +623,69 @@ fn stack(off: i16, width: i64) -> Result<i64, String> {
         ));
     }
     Ok(off)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Formatting error messages from symbolic bytes is far too slow for
+    // Kani, so the proofs make every message empty. The unit tests cover the
+    // messages; these cover the checking.
+    fn no_message(_: fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    // Whatever an instruction's bytes, and the slot after it, decoding
+    // gives an answer rather than panicking.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, no_message)]
+    #[kani::unwind(20)]
+    fn decode_never_panics() {
+        let insn: [u8; INSN_SIZE] = kani::any();
+        let next: [u8; INSN_SIZE] = kani::any();
+        let next = kani::any::<bool>().then(|| Slot::new(&next));
+        let _ = decode(Slot::new(&insn), next);
+    }
+
+    // Any answer the allowlist could give, so the proofs of whole functions
+    // don't search it on every path. `decode_never_panics` uses the real one.
+    fn any_answer(_: i32) -> bool {
+        kani::any()
+    }
+
+    // A function of `N` slots, each with an opcode the check accepts and
+    // every other field arbitrary, so it gets past decoding to the jumps,
+    // reachability and the stack. Checking it gives an answer rather than
+    // panicking, and what it accepts ends in `exit` or a jump. One slot
+    // takes about a minute; two take more memory than a workstation has, so
+    // longer functions are left to the property tests.
+    fn known_opcodes_never_panic<const N: usize>() {
+        const CODES: [u8; 12] = [
+            0x07, 0x3f, 0xbf, 0x87, 0x18, 0x00, 0x61, 0x7b, 0x05, 0x15, 0x85, 0x95,
+        ];
+        let mut bytes = [0u8; 3 * INSN_SIZE];
+        for slot in 0..N {
+            let fields: [u8; INSN_SIZE] = kani::any();
+            let code: usize = kani::any();
+            kani::assume(code < CODES.len());
+            bytes[slot * INSN_SIZE] = CODES[code];
+            bytes[slot * INSN_SIZE + 1..(slot + 1) * INSN_SIZE].copy_from_slice(&fields[1..]);
+        }
+        let bytes = &bytes[..N * INSN_SIZE];
+        if bytecode(bytes).is_ok() {
+            let last = bytes[bytes.len() - INSN_SIZE];
+            assert!(last == 0x95 || last == 0x05 || last == 0x00);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, no_message)]
+    #[kani::stub(is_allowed, any_answer)]
+    #[kani::unwind(3)]
+    fn one_slot_never_panics() {
+        known_opcodes_never_panic::<1>();
+    }
 }
 
 #[cfg(test)]

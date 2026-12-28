@@ -10,6 +10,7 @@ use std::fmt;
 
 /// BPF's ISA registers
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 #[repr(u8)]
 pub enum Reg {
     /// R0: func call retval, and exit value for eBPF programs
@@ -35,6 +36,7 @@ pub enum Reg {
 
 /// memory access widths - how many bytes a load/store moves
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Size {
     U8,
     U16,
@@ -46,6 +48,7 @@ pub enum Size {
 /// number defined in the kernel UAPI. This serves as an allowlist for code generation to enforce
 /// our safety constraint, so that we cannot emit helper functions that change system behavior
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 #[repr(i32)]
 pub enum BpfHelperFunction {
     MapLookupElem = 1,
@@ -99,11 +102,13 @@ impl BpfHelperFunction {
 /// An index into the eBPF program's list of maps. The ELF builder turns each reference into a
 /// relocation, and aya replaces it with the map's fd at load time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct MapId(pub usize);
 
 /// The second operand of an ALU or jump instruction: a register, or a 32-bit immediate that the
 /// CPU sign-extends to 64 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Operand {
     Reg(Reg),
     Imm(i32),
@@ -111,6 +116,7 @@ pub enum Operand {
 
 /// 64-bit ALU operations. Division, modulo and right shift are unsigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum AluOp {
     Add,
     Sub,
@@ -130,6 +136,7 @@ pub enum AluOp {
 /// Conditional jump comparisons. `Gt` to `Le` compare unsigned, and `Sgt` to
 /// `Sle` signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum JmpOp {
     Eq,
     Ne,
@@ -144,6 +151,7 @@ pub enum JmpOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Insn {
     /// `dst op= src`, or `dst = src` for [`AluOp::Mov`]
     Alu64 { op: AluOp, dst: Reg, src: Operand },
@@ -542,6 +550,61 @@ fn raw(code: u8, dst: Reg, src: Reg, off: i16, imm: i32) -> [u8; INSN_SIZE] {
     let off = off.to_le_bytes();
     let imm = imm.to_le_bytes();
     [code, regs, off[0], off[1], imm[0], imm[1], imm[2], imm[3]]
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Every instruction encodes to its slots, with the class, registers,
+    // offset and immediate where the eBPF instruction format puts them,
+    // worked out here rather than taken from `encode`. The property test
+    // samples instructions; this covers them all.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn puts_each_field_in_its_place() {
+        let insn: Insn = kani::any();
+        let mut out = Vec::new();
+        insn.encode(&mut out);
+        assert_eq!(out.len(), insn.slots() * INSN_SIZE);
+        let operand = |src| match src {
+            Operand::Reg(reg) => (reg, 0, BPF_X),
+            Operand::Imm(imm) => (Reg::R0, imm, BPF_K),
+        };
+        let (class, dst, src, off, imm) = match insn {
+            Insn::Alu64 { dst, src, .. } => {
+                let (src, imm, source) = operand(src);
+                assert_eq!(out[0] & BPF_X, source);
+                (BPF_ALU64, dst, src, 0, imm)
+            }
+            Insn::Neg64 { dst } => (BPF_ALU64, dst, Reg::R0, 0, 0),
+            Insn::LoadImm64 { dst, imm } => {
+                let high = i32::from_le_bytes([out[12], out[13], out[14], out[15]]);
+                assert_eq!(high, (imm >> 32) as u32 as i32);
+                assert_eq!(&out[8..12], &[0; 4]);
+                (BPF_LD, dst, Reg::R0, 0, imm as i32)
+            }
+            Insn::LoadMap { dst, .. } | Insn::LoadFunc { dst, .. } => {
+                assert_eq!(&out[8..16], &[0; 8]);
+                (BPF_LD, dst, Reg::R0, 0, 0)
+            }
+            Insn::Load { dst, src, off, .. } => (BPF_LDX, dst, src, off, 0),
+            Insn::Store { dst, off, src, .. } => (BPF_STX, dst, src, off, 0),
+            Insn::StoreImm { dst, off, imm, .. } => (BPF_ST, dst, Reg::R0, off, imm),
+            Insn::Ja { off } => (BPF_JMP, Reg::R0, Reg::R0, off, 0),
+            Insn::Jmp { dst, src, off, .. } => {
+                let (src, imm, source) = operand(src);
+                assert_eq!(out[0] & BPF_X, source);
+                (BPF_JMP, dst, src, off, imm)
+            }
+            Insn::Call(helper) => (BPF_JMP, Reg::R0, Reg::R0, 0, helper as i32),
+            Insn::Exit => (BPF_JMP, Reg::R0, Reg::R0, 0, 0),
+        };
+        assert_eq!(out[0] & 0x07, class);
+        assert_eq!(out[1], (src as u8) << 4 | dst as u8);
+        assert_eq!(i16::from_le_bytes([out[2], out[3]]), off);
+        assert_eq!(i32::from_le_bytes([out[4], out[5], out[6], out[7]]), imm);
+    }
 }
 
 #[cfg(test)]

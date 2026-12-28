@@ -29,7 +29,7 @@ scripts and arbitrary file reads are out of scope.
 - [ ] CI: run `nix flake check` on every push, and the VM tests where a runner allows KVM.
 - [ ] Kernel matrix: VM tests on 5.8 itself (the oldest supported; the oldest test VM is 5.15) and on a 16 KiB page arm64 kernel.
 - [ ] Integration tests of remote mode on arm64, which need an arm64 machine to run from.
-- [ ] Prove the arithmetic the verifier relies on with Kani: the index masking in `places::element_address`, protocol and wire decoding, and instruction encoding.
+- [ ] Widen the generated scripts in the codegen property tests and root tests beyond tracepoints: kprobes, fentry and BTF struct access.
 - [ ] Fuzz the lexer, parser and checker: scripts may come from an AI agent, so they must never panic or hang.
 - [ ] Measure probe overhead (per event, per map update, per ring buffer record) to ground the busy-probe warnings and docs.
 - [ ] Split the largest files: root tests out of `runtime.rs`, and `codegen/lower.rs` and `types/mod.rs` by feature.
