@@ -1420,6 +1420,29 @@ fn fills_in_the_commands_process_id() {
 }
 
 #[test]
+fn reads_ids_in_a_pid_namespace() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @[pid(curr_ns), tid(curr_ns), pid(init), tid(init)] = count(); }}"
+    ));
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    let kinds: Vec<_> = keys.iter().map(|k| k.kind.clone()).collect();
+    assert_eq!(
+        kinds,
+        [Builtin::NsPid, Builtin::NsTid, Builtin::Pid, Builtin::Tid].map(TypedExprKind::Builtin)
+    );
+    for text in ["pid(1)", "tid(curr)", "pid(init, init)"] {
+        let err = check_err(&format!("{SYS_ENTER} {{ @[{text}] = count(); }}"));
+        assert_eq!(err.code, Code::TypeMismatch, "{text}");
+    }
+    assert_eq!(
+        check_err("BEGIN { printf(\"%d\\n\", pid(curr_ns)); }").code,
+        Code::Unsupported
+    );
+}
+
+#[test]
 fn reads_helpers_and_the_number_of_cpus() {
     let script = check_ok(
         "tracepoint:raw_syscalls:sys_enter { @[rand, numaid, jiffies, ncpus] = count(); }",

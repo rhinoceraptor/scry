@@ -211,6 +211,7 @@ Tuples keep several of them together.
 |---|---|
 | `pid` | The process ID (thread group ID) of the task that hit the probe |
 | `tid` | Its thread ID |
+| `pid(curr_ns)`, `tid(curr_ns)` | The same IDs as scry's own PID namespace sees them, as inside a container scry runs in, or 0 for a task outside it. `pid(init)` and `tid(init)` are `pid` and `tid` |
 | `ppid` | Its parent's process ID |
 | `pcomm` | Its parent's name |
 | `leader_tid`, `leader_comm` | The thread ID and name of its thread group's leader, the process's first thread |

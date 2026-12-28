@@ -1025,6 +1025,10 @@ pub enum Builtin {
     NumaId,
     /// The kernel's `jiffies`, ticks since boot.
     Jiffies,
+    /// `pid(curr_ns)` and `tid(curr_ns)`: the process and thread IDs in
+    /// scry's own PID namespace, or 0 for a task outside it.
+    NsPid,
+    NsTid,
     /// The process ID of the command `-c` started. [`fill_cpid`] replaces
     /// it with a constant once the command has one.
     Cpid,
@@ -4014,6 +4018,49 @@ impl Checker<'_> {
 
     // `$name = value`, or `$name += value` and the like, which mean
     // `$name = $name + value`.
+    // `pid(init)` or `pid(curr_ns)`, and the same for `tid`: an ID in the
+    // initial PID namespace, as `pid` is, or in scry's own.
+    #[inline(never)]
+    fn id_in_namespace(
+        &self,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let namespace = match args {
+            [arg] => match &arg.kind {
+                ExprKind::Ident(ns) if ns == "init" || ns == "curr_ns" => ns.as_str(),
+                _ => "",
+            },
+            _ => "",
+        };
+        let builtin = match (name, namespace) {
+            ("pid", "init") => Builtin::Pid,
+            ("tid", "init") => Builtin::Tid,
+            ("pid", "curr_ns") => Builtin::NsPid,
+            ("tid", "curr_ns") => Builtin::NsTid,
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!(
+                        "`{name}()` takes `init` or `curr_ns`, the PID namespace to give the ID in"
+                    ),
+                ));
+            }
+        };
+        if self.context.in_userspace() {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                span,
+                format!(
+                    "`{name}` describes the traced event, so BEGIN, END and interval blocks don't have it"
+                ),
+            ));
+        }
+        Ok((TypedExprKind::Builtin(builtin), Type::U64))
+    }
+
     // How many CPUs the target could have, for `ncpus`. Kept out of
     // `expr`, whose frame every level of an expression adds to the stack.
     #[inline(never)]
@@ -4482,6 +4529,9 @@ impl Checker<'_> {
             }
             ExprKind::Call { name, args } if name == "kglobal" => self.kglobal(args, expr.span)?,
             ExprKind::Call { name, args } if name == "len" => self.map_len(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "pid" || name == "tid" => {
+                self.id_in_namespace(name, args, expr.span)?
+            }
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
             ExprKind::Cast {
                 to: ast::CastType::Int { size, signed },

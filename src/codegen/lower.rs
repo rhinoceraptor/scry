@@ -1629,6 +1629,52 @@ impl Lower<'_> {
         Ok(())
     }
 
+    // Leaves the current task's process ID, if `process`, else its thread
+    // ID, in r0, as scry's PID namespace sees it: 0 for a task outside it.
+    // In the initial namespace, these are `pid` and `tid`.
+    fn id_in_namespace(&mut self, process: bool, span: Span) -> Result<(), Diagnostic> {
+        let Some(namespace) = self.namespace else {
+            self.b
+                .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
+            if process {
+                self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            } else {
+                self.alu(AluOp::Lsh, Reg::R0, Operand::Imm(32));
+                self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
+            }
+            return Ok(());
+        };
+        // `struct bpf_pidns_info`: the thread's ID, then the process's.
+        let info = self.push_temp(span)?;
+        self.b.emit(Insn::LoadImm64 {
+            dst: Reg::R1,
+            imm: namespace.dev,
+        });
+        self.b.emit(Insn::LoadImm64 {
+            dst: Reg::R2,
+            imm: namespace.ino,
+        });
+        self.mov(Reg::R3, Operand::Reg(Reg::R10));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(info.into()));
+        self.mov(Reg::R4, Operand::Imm(8));
+        self.b
+            .emit(Insn::Call(BpfHelperFunction::GetNsCurrentPidTgid));
+        let (outside, done) = (self.b.label(), self.b.label());
+        self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), outside);
+        self.b.emit(Insn::Load {
+            size: Size::U32,
+            dst: Reg::R0,
+            src: Reg::R10,
+            off: info + if process { 4 } else { 0 },
+        });
+        self.b.jump(done);
+        self.b.bind(outside);
+        self.mov(Reg::R0, Operand::Imm(0));
+        self.b.bind(done);
+        self.temps -= 1;
+        Ok(())
+    }
+
     // Adds 1 to a slot of the errors map.
     fn count_error(&mut self, index: u32) {
         let done = self.b.label();
@@ -3249,6 +3295,9 @@ impl Lower<'_> {
             TypedExprKind::Builtin(Builtin::Func) => {
                 unreachable!("the checker replaces func with a string")
             }
+            TypedExprKind::Builtin(builtin @ (Builtin::NsPid | Builtin::NsTid)) => {
+                self.id_in_namespace(*builtin == Builtin::NsPid, expr.span)?
+            }
             TypedExprKind::Builtin(Builtin::Cpid) => {
                 unreachable!("fill_cpid replaces cpid with the command's process ID")
             }
@@ -3718,6 +3767,35 @@ mod tests {
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
             .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
+    }
+
+    #[test]
+    fn reads_ids_in_scrys_pid_namespace() {
+        let text = "tracepoint:a:b { @[pid(curr_ns), tid(curr_ns), pid(init)] = count(); }";
+        let source = Source::new("-e", text).unwrap();
+        let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
+        let calls = |namespace| {
+            let compiled = compile_in(
+                &checked.script,
+                DEFAULT_MAP_ENTRIES,
+                &[],
+                None,
+                namespace,
+                false,
+            )
+            .unwrap();
+            let listing = listing(&compiled.object.programs[0]);
+            listing.matches("call bpf_get_ns_current_pid_tgid").count()
+        };
+        // In the initial namespace they are `pid` and `tid`.
+        assert_eq!(calls(None), 0);
+        assert_eq!(
+            calls(Some(PidNamespace {
+                dev: 4,
+                ino: 0xf000_0001
+            })),
+            2
+        );
     }
 
     #[test]

@@ -402,6 +402,22 @@ fn c_and_self_exclusion_in_a_pid_namespace() {
     );
     run.assert_ok();
     assert_eq!(run.value("@n")["count"], 5, "dd's reads");
+    // `cpid` and `pid(curr_ns)` are the namespace's IDs, and `pid` isn't.
+    let run = in_namespace(
+        &ctx,
+        &[
+            "-c",
+            "dd if=/dev/zero of=/dev/null bs=777 count=5 status=none",
+            "-e",
+            "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                @ns[pid(curr_ns) == cpid, tid(curr_ns) == cpid, pid == cpid] = count();
+            }",
+        ],
+    );
+    run.assert_ok();
+    let ns = run.value("@ns");
+    assert_eq!(ns["key"], serde_json::json!([1, 1, 0]), "{ns}");
+    assert_eq!(ns["count"], 5, "{ns}");
     let run = in_namespace(
         &ctx,
         &[

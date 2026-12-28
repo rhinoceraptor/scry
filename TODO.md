@@ -16,7 +16,7 @@ Small items, no new runtime machinery:
 - [x] Compound bit operators `<<= >>= &= |= ^=`.
 - [x] Literals: `true`/`false`, `1_000` separators, duration suffixes `ns us ms s m h d` (as nanoseconds), and `\xNN`/`\0NN` string escapes.
 - [x] Positional parameters in probe names, such as `uprobe:$1:malloc`, substituted before probe resolution.
-- [ ] Builtins `rand` (helper 7), `numaid` (42), `jiffies` (118), `ncpus` (possible CPUs, from the target), `cpid` (the `-c` child's PID, patched in like `-p`), `pcomm`, `leader_comm`, `leader_tid` (`curtask` BTF reads) and `pid(curr_ns)`/`tid(curr_ns)`.
+- [x] Builtins `rand` (helper 7), `numaid` (42), `jiffies` (118), `ncpus` (possible CPUs, from the target), `cpid` (the `-c` child's PID, patched in like `-p`), `pcomm`, `leader_comm`, `leader_tid` (`curtask` BTF reads) and `pid(curr_ns)`/`tid(curr_ns)`.
 - [ ] Integer utilities: `bswap`, `sizeof` and `offsetof` (BTF constants), `is_err`, `container_of(ptr, struct X, field)` and `pton("1.2.3.4")`.
 - [ ] `print(value)` for a scalar, string or tuple, as one ring-buffer event with an implicit format.
 - [ ] `printf` `%rx` and `%rh` buffer formats, and `%s` of an enum printing its name from BTF.
