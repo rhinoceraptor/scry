@@ -1,62 +1,144 @@
 //! Proptest strategies for whole scripts, for the codegen property tests
 //! and for the root test that loads generated scripts into a real kernel.
 //!
-//! The scripts use one set of tracepoints and fields, given as [`Fields`]:
-//! [`FAKE`] for `EveryTracepoint`, or [`OPENAT`] for a real kernel.
+//! The scripts use one set of probes and what each can read, given as
+//! [`Fields`]: [`FAKE`] for `FakeKernel`, or [`KERNEL`] for a real kernel.
 
 use proptest::prelude::*;
 
-/// The tracepoints a generated script attaches to, and the fields it reads.
+/// Probes a block can attach to, and the block that gives every map its type.
 pub struct Fields {
-    /// The probes a block can attach to.
-    pub probes: &'static [&'static str],
+    pub probes: &'static [Probe],
     /// The probe of the block that gives every map its type.
     pub prelude: &'static str,
-    /// Four integer fields, as `args.NAME`.
-    pub ints: [&'static str; 4],
-    /// A field holding a pointer to a string, as `args.NAME`.
-    pub path: &'static str,
 }
 
-/// `EveryTracepoint`'s tracepoints, with integers of several widths and
-/// signs.
+/// One or more probes of a block, and what they can read besides the
+/// builtins.
+#[derive(Clone, Copy)]
+pub struct Probe {
+    pub attach: &'static str,
+    /// Integer expressions: fields, arguments, struct members.
+    pub ints: &'static [&'static str],
+    /// String expressions.
+    pub strings: &'static [&'static str],
+}
+
+// `vfs_read` and `vfs_write`'s arguments, as fake BTF and Linux have them:
+// struct members through pointers, nested structs, the members of an
+// anonymous union, and a pointer indexed by a variable.
+const VFS_INTS: &[&str] = &[
+    "args.count",
+    "args.file->f_flags",
+    "args.file->f_mode",
+    "args.file->f_inode->i_ino",
+    "args.file->f_path.dentry->d_name.len",
+    "args.file->f_path.dentry->d_name.name[$y]",
+];
+const VFS_STRINGS: &[&str] = &["str(args.file->f_path.dentry->d_name.name)"];
+
+const KPROBES: [Probe; 5] = [
+    Probe {
+        attach: "kprobe:vfs_read",
+        ints: VFS_INTS,
+        strings: VFS_STRINGS,
+    },
+    Probe {
+        attach: "kprobe:vfs_read, kprobe:vfs_write",
+        ints: VFS_INTS,
+        strings: VFS_STRINGS,
+    },
+    Probe {
+        attach: "kretprobe:vfs_read",
+        ints: &["retval"],
+        strings: &[],
+    },
+    Probe {
+        attach: "fentry:vfs_read",
+        ints: VFS_INTS,
+        strings: VFS_STRINGS,
+    },
+    Probe {
+        attach: "fexit:vfs_read",
+        ints: &[
+            "retval",
+            "args.count",
+            "args.file->f_inode->i_ino",
+            "args.file->f_path.dentry->d_name.name[$y]",
+        ],
+        strings: VFS_STRINGS,
+    },
+];
+
+const FAKE_INTS: &[&str] = &["args.a", "args.b", "args.c", "args.big"];
+const FAKE_STRINGS: &[&str] = &["str(args.path)", "args.name"];
+
+/// `FakeKernel`'s tracepoints, with integers of several widths and signs,
+/// and its BTF's `vfs_read` and `vfs_write`.
 pub const FAKE: Fields = Fields {
     probes: &[
-        "tracepoint:a:b",
-        "tracepoint:a:*",
-        "tracepoint:a:b, tracepoint:other:b",
+        Probe {
+            attach: "tracepoint:a:b",
+            ints: FAKE_INTS,
+            strings: FAKE_STRINGS,
+        },
+        Probe {
+            attach: "tracepoint:a:*",
+            ints: FAKE_INTS,
+            strings: FAKE_STRINGS,
+        },
+        Probe {
+            attach: "tracepoint:a:b, tracepoint:other:b",
+            ints: FAKE_INTS,
+            strings: FAKE_STRINGS,
+        },
+        KPROBES[0],
+        KPROBES[1],
+        KPROBES[2],
+        KPROBES[3],
+        KPROBES[4],
     ],
     prelude: "tracepoint:a:c",
-    ints: ["args.a", "args.b", "args.c", "args.big"],
-    path: "args.path",
 };
 
-/// `openat` on a real kernel, on x86_64 and arm64 alike.
-pub const OPENAT: Fields = Fields {
-    probes: &["tracepoint:syscalls:sys_enter_openat"],
+/// `openat`, `vfs_read` and `vfs_write` on a real kernel, on x86_64 and
+/// arm64 alike.
+pub const KERNEL: Fields = Fields {
+    probes: &[
+        Probe {
+            attach: "tracepoint:syscalls:sys_enter_openat",
+            ints: &["args.dfd", "args.flags", "args.mode", "args.__syscall_nr"],
+            strings: &["str(args.filename)"],
+        },
+        KPROBES[0],
+        KPROBES[1],
+        KPROBES[2],
+        KPROBES[3],
+        KPROBES[4],
+    ],
     prelude: "tracepoint:syscalls:sys_enter_close",
-    ints: ["args.dfd", "args.flags", "args.mode", "args.__syscall_nr"],
-    path: "args.filename",
 };
 
 /// A script of one to three blocks on `fields`' probes, with branches,
 /// loops, maps and `printf`, after a block that gives every map its type,
 /// and perhaps an `END` or `interval` block.
 pub fn script(fields: &'static Fields) -> impl Strategy<Value = String> {
-    let probe = prop::sample::select(fields.probes);
-    // A filter runs before the block sets any variable.
-    let filter = prop_oneof![
-        Just(String::new()),
-        int_expr(fields).prop_map(|e| format!("/{}/", e.replace("$x", "pid").replace("$y", "tid"))),
-    ];
-    let block = (
-        probe,
-        filter,
-        prop::collection::vec(statement(fields), 0..4),
-    )
-        .prop_map(|(probe, filter, body)| {
-            format!("{probe} {filter} {{ $x = 1; $y = 2; {} }}", body.join(" "))
-        });
+    let block = (0..fields.probes.len()).prop_flat_map(move |i| {
+        let probe = &fields.probes[i];
+        // A filter runs before the block sets any variable.
+        let filter = prop_oneof![
+            Just(String::new()),
+            int_expr(probe)
+                .prop_map(|e| format!("/{}/", e.replace("$x", "pid").replace("$y", "tid"))),
+        ];
+        (filter, prop::collection::vec(statement(probe), 0..4)).prop_map(move |(filter, body)| {
+            format!(
+                "{} {filter} {{ $x = 1; $y = 2; {} }}",
+                probe.attach,
+                body.join(" ")
+            )
+        })
+    });
     let end = prop::sample::select(vec![
         "",
         "END { print(@m); clear(@m); }",
@@ -70,10 +152,11 @@ pub fn script(fields: &'static Fields) -> impl Strategy<Value = String> {
         .prop_map(move |(blocks, end)| format!("{prelude}\n{}\n{end}", blocks.join("\n")))
 }
 
-// Integer expressions over `fields` and the builtins, with the odd integer
+// Integer expressions over `probe`'s fields, the builtins and the current
+// task's struct, with the odd integer
 // at the edge of its type. Each map keeps one type, as `script`'s first
 // block sets it.
-fn int_expr(fields: &'static Fields) -> impl Strategy<Value = String> {
+fn int_expr(probe: &'static Probe) -> impl Strategy<Value = String> {
     let mut leaves = vec![
         "0",
         "1",
@@ -93,8 +176,13 @@ fn int_expr(fields: &'static Fields) -> impl Strategy<Value = String> {
         "@m[pid]",
         "@n[comm, 1]",
         "self->t",
+        "ppid",
+        "curtask->tgid",
+        "curtask->real_parent->pid",
+        "curtask->comm[$x]",
+        "curtask->comm[3]",
     ];
-    leaves.extend(fields.ints);
+    leaves.extend(probe.ints);
     let leaf = prop::sample::select(leaves).prop_map(String::from);
     leaf.prop_recursive(3, 24, 3, move |int| {
         let op = prop::sample::select(vec![
@@ -108,9 +196,9 @@ fn int_expr(fields: &'static Fields) -> impl Strategy<Value = String> {
             (int.clone(), int.clone(), int.clone())
                 .prop_map(|(a, b, c)| format!("({a} ? {b} : {c})")),
             (
-                str_expr(fields),
+                str_expr(probe),
                 prop::sample::select(vec!["==", "!="]),
-                str_expr(fields)
+                str_expr(probe)
             )
                 .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
             int.prop_map(|a| format!("@m[{a}]")),
@@ -118,19 +206,15 @@ fn int_expr(fields: &'static Fields) -> impl Strategy<Value = String> {
     })
 }
 
-fn str_expr(fields: &'static Fields) -> impl Strategy<Value = String> {
-    let read = format!("str({})", fields.path);
-    prop::sample::select(vec![
-        "comm".to_string(),
-        "\"text\"".into(),
-        "\"\"".into(),
-        read,
-    ])
+fn str_expr(probe: &'static Probe) -> impl Strategy<Value = String> {
+    let mut strings = vec!["comm", "\"text\"", "\"\"", "curtask->comm"];
+    strings.extend(probe.strings);
+    prop::sample::select(strings).prop_map(String::from)
 }
 
-fn statement(fields: &'static Fields) -> impl Strategy<Value = String> {
-    let int_expr = move || int_expr(fields);
-    let str_expr = move || str_expr(fields);
+fn statement(probe: &'static Probe) -> impl Strategy<Value = String> {
+    let int_expr = move || int_expr(probe);
+    let str_expr = move || str_expr(probe);
     let simple = prop_oneof![
         int_expr().prop_map(|e| format!("@v = {e};")),
         (int_expr(), int_expr()).prop_map(|(k, v)| format!("@m[{k}] = {v};")),
@@ -153,7 +237,7 @@ fn statement(fields: &'static Fields) -> impl Strategy<Value = String> {
         let block = prop::collection::vec(inner, 0..3).prop_map(|s| s.join(" "));
         let branch = (int_expr(), block.clone(), block.clone())
             .prop_map(|(cond, then, other)| format!("if ({cond}) {{ {then} }} else {{ {other} }}"));
-        prop_oneof![branch, for_loop(fields, block)]
+        prop_oneof![branch, for_loop(probe, block)]
     })
 }
 
@@ -162,20 +246,20 @@ fn statement(fields: &'static Fields) -> impl Strategy<Value = String> {
 // through `bpf_loop` on a target that has it. The body may leave early, and
 // uses its counter.
 fn for_loop(
-    fields: &'static Fields,
+    probe: &'static Probe,
     block: impl Strategy<Value = String>,
 ) -> impl Strategy<Value = String> {
     let var = prop::sample::select(vec!["$i", "$j"]);
     let bound = prop_oneof![
         prop::sample::select(vec!["0", "1", "3", "40", "101", "20000"]).prop_map(String::from),
-        int_expr(fields),
+        int_expr(probe),
     ];
     let leave = prop_oneof![
         Just(String::new()),
-        int_expr(fields).prop_map(|cond| format!("if ({cond}) {{ break; }}")),
+        int_expr(probe).prop_map(|cond| format!("if ({cond}) {{ break; }}")),
     ];
     let start = prop::sample::select(vec!["0", "2"]);
-    (var, start, bound, leave, block, int_expr(fields)).prop_map(
+    (var, start, bound, leave, block, int_expr(probe)).prop_map(
         |(var, start, end, leave, body, value)| {
             format!("for {var} in {start}..{end} {{ {leave} @m[{var}] = {value}; {body} }}")
         },

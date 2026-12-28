@@ -3753,29 +3753,17 @@ mod tests {
         out
     }
 
-    // `EveryTracepoint` on a kernel with `bpf_loop`.
-    struct WithBpfLoop;
-
-    impl crate::types::target::Target for WithBpfLoop {
-        fn tracepoint(&self, category: &str, name: &str) -> crate::types::target::Lookup {
-            EveryTracepoint.tracepoint(category, name)
-        }
-
-        fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
-            EveryTracepoint.tracepoints()
-        }
-
-        fn has_bpf_loop(&self) -> bool {
-            true
-        }
-    }
-
     #[test]
     fn runs_long_loops_as_callbacks() {
         let text =
             "tracepoint:a:b { for $i in 0..args.a { @n = count(); if ($i == 3) { break; } } }";
         let source = Source::new("-e", text).unwrap();
-        let checked = types::check(&source, &parse(&source).unwrap(), &WithBpfLoop).unwrap();
+        let checked = types::check(
+            &source,
+            &parse(&source).unwrap(),
+            &crate::types::target::FakeKernel { bpf_loop: true },
+        )
+        .unwrap();
         let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap();
         let program = &compiled.object.programs[0];
         assert_eq!(program.callbacks.len(), 1);
@@ -3813,7 +3801,12 @@ mod tests {
             let text =
                 format!("tracepoint:a:b /({expr}) > 0/ {{ for $i in 0..pid {{ @c = count(); }} }}");
             let source = Source::new("-e", text).unwrap();
-            let checked = types::check(&source, &parse(&source).unwrap(), &WithBpfLoop).unwrap();
+            let checked = types::check(
+                &source,
+                &parse(&source).unwrap(),
+                &crate::types::target::FakeKernel { bpf_loop: true },
+            )
+            .unwrap();
             compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None)
         };
         // 480 bytes for the program, and 32 for the callback.
@@ -4501,10 +4494,9 @@ mod tests {
             #[test]
             fn compiles_any_script_or_says_why(text in script(&FAKE), bpf_loop in any::<bool>()) {
                 let source = Source::new("-e", text.as_str()).unwrap();
-                let target: &dyn crate::types::target::Target =
-                    if bpf_loop { &WithBpfLoop } else { &EveryTracepoint };
+                let target = crate::types::target::FakeKernel { bpf_loop };
                 let result = parse(&source)
-                    .and_then(|script| types::check(&source, &script, target))
+                    .and_then(|script| types::check(&source, &script, &target))
                     .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
                 let compiled = match result {
                     Ok(compiled) => compiled,

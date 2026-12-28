@@ -44,124 +44,6 @@ fn fake_modules(base: &'static crate::btf::Btf) -> Vec<(&'static str, &'static c
     ]
 }
 
-// A few kernel functions, with types as Linux has them, shortened.
-fn fake_btf() -> crate::btf::Btf {
-    let mut b = crate::btf::builder::Builder::new();
-    let int = b.int("int", 4, true);
-    let long = b.int("long", 8, true);
-    let ulong = b.int("long unsigned int", 8, false);
-    let char = b.int("char", 1, true);
-    let bool = b.int("_Bool", 1, false);
-    let size_t = b.typedef("size_t", ulong);
-    let ssize_t = b.typedef("ssize_t", long);
-    let loff_t = b.typedef("loff_t", long);
-    let u32_ = b.int("unsigned int", 4, false);
-    let u16_ = b.int("unsigned short", 2, false);
-    let u64_ = b.int("long long unsigned int", 8, false);
-    let uchar = b.int("unsigned char", 1, false);
-    let uchar_ptr = b.ptr(uchar);
-    let cchar_ptr = b.ptr(uchar_ptr);
-    let _ = cchar_ptr;
-    // struct qstr { union { struct { u32 hash; u32 len; }; u64 hash_len; };
-    //               const unsigned char *name; }
-    let hash_len = b.composite("", 8, false, &[("hash", u32_, 0, 0), ("len", u32_, 32, 0)]);
-    let anon = b.composite(
-        "",
-        8,
-        true,
-        &[("", hash_len, 0, 0), ("hash_len", u64_, 0, 0)],
-    );
-    let qstr = b.composite(
-        "qstr",
-        16,
-        false,
-        &[("", anon, 0, 0), ("name", uchar_ptr, 64, 0)],
-    );
-    let iname = b.array(uchar, 32);
-    let dentry = b.composite(
-        "dentry",
-        96,
-        false,
-        &[
-            ("d_flags", u32_, 0, 0),
-            ("d_name", qstr, 256, 0),
-            ("d_iname", iname, 448, 0),
-        ],
-    );
-    let dentry_ptr = b.ptr(dentry);
-    let vfsmount = b.fwd("vfsmount");
-    let vfsmount_ptr = b.ptr(vfsmount);
-    let path = b.composite(
-        "path",
-        16,
-        false,
-        &[("mnt", vfsmount_ptr, 0, 0), ("dentry", dentry_ptr, 64, 0)],
-    );
-    let inode = b.composite(
-        "inode",
-        72,
-        false,
-        &[("i_mode", u16_, 0, 0), ("i_ino", ulong, 512, 0)],
-    );
-    let inode_ptr = b.ptr(inode);
-    let ops = b.fwd("file_operations");
-    let ops_ptr = b.ptr(ops);
-    let file = b.composite(
-        "file",
-        48,
-        false,
-        &[
-            ("f_flags", int, 0, 0),
-            ("f_path", path, 64, 0),
-            ("f_inode", inode_ptr, 192, 0),
-            ("f_op", ops_ptr, 256, 0),
-            ("f_mode", u32_, 320, 3),
-            ("f_sbits", int, 323, 6),
-        ],
-    );
-    let file_ptr = b.ptr(file);
-    b.function("get_file", &[("fd", int)], file_ptr);
-    let char_ptr = b.ptr(char);
-    let loff_ptr = b.ptr(loff_t);
-    let rw = [
-        ("file", file_ptr),
-        ("buf", char_ptr),
-        ("count", size_t),
-        ("pos", loff_ptr),
-    ];
-    b.function("vfs_read", &rw, ssize_t);
-    b.function("vfs_write", &rw, ssize_t);
-    b.function("do_exit", &[("code", long)], 0);
-    let many: Vec<(&str, u32)> = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
-        .iter()
-        .map(|n| (*n, int))
-        .collect();
-    b.function("many_args", &many, int);
-    let ts = b.composite(
-        "timespec64",
-        16,
-        false,
-        &[("tv_sec", long, 0, 0), ("tv_nsec", long, 64, 0)],
-    );
-    b.function("by_value", &[("ts", ts)], bool);
-    b.function("unnamed", &[("", int)], int);
-    // task_struct points to itself, so its pointer comes first.
-    let pid_t = b.typedef("pid_t", int);
-    let task_ptr = b.next_id() + 1;
-    let task_ptr = b.ptr(task_ptr);
-    b.composite(
-        "task_struct",
-        32,
-        false,
-        &[
-            ("pid", pid_t, 0, 0),
-            ("tgid", pid_t, 32, 0),
-            ("real_parent", task_ptr, 64, 0),
-        ],
-    );
-    crate::btf::Btf::parse(&b.build()).unwrap()
-}
-
 impl FakeTarget {
     fn new() -> FakeTarget {
         FakeTarget {
@@ -177,7 +59,7 @@ impl FakeTarget {
             unknown: false,
             bpf_loop: false,
             lookups: RefCell::new(Vec::new()),
-            btf: Box::leak(Box::new(fake_btf())),
+            btf: crate::types::target::fake_btf(),
             modules: Vec::new(),
         }
     }

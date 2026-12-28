@@ -2370,14 +2370,31 @@ mod tests {
             LocalTarget.tracepoints()
         }
 
+        fn btf(&self) -> Result<&crate::btf::Btf, String> {
+            LocalTarget.btf()
+        }
+
+        fn kernel_functions(&self) -> Result<Vec<String>, String> {
+            LocalTarget.kernel_functions()
+        }
+
+        fn function_module(&self, function: &str) -> Option<String> {
+            LocalTarget.function_module(function)
+        }
+
+        fn module_btf(&self, module: &str) -> Result<&crate::btf::Btf, String> {
+            LocalTarget.module_btf(module)
+        }
+
         fn has_bpf_loop(&self) -> bool {
             self.bpf_loop && LocalTarget.has_bpf_loop()
         }
     }
 
     // Needs root. Loads scripts from the codegen property test's generator
-    // on `openat`, so the kernel's verifier judges the branches, loops and
-    // callbacks that `codegen::validate` can't. The verifier giving up on
+    // on `openat`, and kprobes, fentry and fexit on `vfs_read` reading its
+    // structs, so the kernel's verifier judges the branches, loops,
+    // callbacks and struct reads that `codegen::validate` can't. The verifier giving up on
     // too many paths is a limit scripts can hit, which scry explains, so
     // it's counted rather than failed. `SCRY_GENERATED_SCRIPTS` sets how
     // many to try.
@@ -2388,15 +2405,16 @@ mod tests {
         use proptest::strategy::ValueTree;
         use proptest::test_runner::TestRunner;
 
-        use crate::codegen::strategies::{OPENAT, script};
+        use crate::codegen::strategies::{KERNEL, script};
 
         let cases: usize = std::env::var("SCRY_GENERATED_SCRIPTS")
             .ok()
             .and_then(|n| n.parse().ok())
             .unwrap_or(200);
-        let strategy = (script(&OPENAT), any::<bool>());
+        let strategy = (script(&KERNEL), any::<bool>());
         let mut runner = TestRunner::deterministic();
         let (mut loaded, mut refused, mut too_complex, mut callbacks) = (0, 0, 0, 0);
+        let mut by_probe = vec![0; KERNEL.probes.len()];
         let mut failures = Vec::new();
         for _ in 0..cases {
             let (text, bpf_loop) = strategy.new_tree(&mut runner).unwrap().current();
@@ -2411,6 +2429,12 @@ mod tests {
             match load(&compiled, monotonic_ns()) {
                 Ok(_) => {
                     loaded += 1;
+                    for (probe, count) in KERNEL.probes.iter().zip(&mut by_probe) {
+                        let block = format!("{} ", probe.attach);
+                        if text.lines().any(|line| line.starts_with(&block)) {
+                            *count += 1;
+                        }
+                    }
                     if compiled
                         .object
                         .programs
@@ -2421,7 +2445,7 @@ mod tests {
                     }
                 }
                 Err(err) => match err.downcast_ref::<VerifierRejected>() {
-                    Some(rejected) if rejected.log.contains("is too complex") => {
+                    Some(rejected) if rejected.too_complex() => {
                         too_complex += 1;
                     }
                     Some(rejected) => {
@@ -2437,8 +2461,15 @@ mod tests {
             "{loaded} of {cases} generated scripts loaded, {callbacks} with callbacks; \
              {refused} refused with a diagnostic, {too_complex} too complex for the verifier"
         );
+        for (probe, count) in KERNEL.probes.iter().zip(&by_probe) {
+            eprintln!("{count:5} with a block on {}", probe.attach);
+        }
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
         assert!(loaded > cases / 2, "too few scripts loaded to mean much");
+        assert!(
+            by_probe.iter().all(|&count| count > 0),
+            "some probes never loaded"
+        );
     }
 
     // Needs root. Codegen counts each instruction a jump spans at the most
