@@ -1052,8 +1052,7 @@ pub fn is_builtin_name(name: &str) -> bool {
         )
 }
 
-/// Every function a script can call. Editors' syntax files are checked
-/// against this, and the builtins, probe kinds and keywords below.
+/// Every function a script can call.
 pub const FUNCTIONS: [&str; 30] = [
     // Aggregates.
     "count",
@@ -1092,24 +1091,6 @@ pub const FUNCTIONS: [&str; 30] = [
 
 /// Functions that only appear inside `print()`: `print(open(PAIR))`.
 pub const PAIR_FUNCTIONS: [&str; 1] = ["open"];
-
-/// The words the parser gives a meaning of its own.
-pub const KEYWORDS: [&str; 10] = [
-    "if", "else", "for", "in", "break", "pair", "nested", "with", "probeset", "filter",
-];
-
-/// The names `BUILTINS` holds, and those the checker resolves itself.
-pub fn builtin_names() -> impl Iterator<Item = &'static str> {
-    BUILTINS
-        .iter()
-        .map(|(name, ..)| *name)
-        .chain(["args", "retval", "curtask", "ppid"])
-}
-
-/// The probe kinds a script can use.
-pub fn probe_kinds() -> &'static [&'static str] {
-    &PROBE_KINDS
-}
 
 // Names we plan to support, so they get "isn't supported yet" instead of
 // "unknown".

@@ -31,9 +31,6 @@
             openssh
             # script and setsid, for the remote integration tests.
             util-linux
-            # For the grammar in editors/tree-sitter-scry.
-            tree-sitter
-            nodejs
             # llvm and bpftools are development dependencies only!!!
             llvm
             bpftools

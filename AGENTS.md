@@ -31,5 +31,5 @@ Use `nix flake check` for the full unprivileged checks and `nix build .#static` 
 
 - [Build, VM and test guide](docs/development.md) · [Integration tests](tests/integration/README.md). Run `just vm-test ubuntu-26` before committing runtime changes. Use `just vm-run` for scripts and `just itest` for integration tests.
 - [Compiler and verifier](docs/ebpf.md). Codegen must pass the real verifier in at least an x86_64 VM. Read the full rejection log and explain the cause before editing. If blocked, report what remains unverified and the exact command to run.
-- [Language](docs/language.md) · [Editor and example checks](docs/development.md#language-and-editor-changes). Keep Vim and tree-sitter in sync with syntax changes.
+- [Language](docs/language.md) · [Example checks](docs/development.md#language-changes).
 - [Architecture and source map](docs/architecture.md) · [Remote mode](docs/remote.md).

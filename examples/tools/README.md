@@ -62,5 +62,5 @@ one device can also overlap. Check the pair counters when interpreting results.
 
 `syscount` assumes the native syscall ABI. `threadsnoop` falls back to
 addresses when a process exits before symbolization or lacks symbols.
-The [development guide](../../docs/development.md#language-and-editor-changes)
+The [development guide](../../docs/development.md#language-changes)
 describes the parser and VM checks.

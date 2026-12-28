@@ -7,7 +7,7 @@ package managers. Build as a normal user. Never run `sudo cargo`.
 
 The dev shell comes from `flake.nix`. `.envrc` loads it through direnv: run `direnv allow` once, or use `nix develop`.
 
-The flake follows [rust-nix-template](https://github.com/srid/rust-nix-template): `flake-parts`, with one module per part in `nix/modules` (`rust.nix` for the packages, `devshell.nix`, `pre-commit.nix`, `tree-sitter.nix`). [rust-flake](https://github.com/juspay/rust-flake) builds the crate with crane. The toolchain comes from rust-overlay and is pinned in `rust-toolchain.toml`, which also lists the two musl targets and `llvm-tools-preview`. Change the Rust version there, and run `nix flake update rust-overlay` if rust-overlay doesn't have that version yet. The dev shell holds everything the checks, VM tests and integration tests need (Lima, QEMU, OpenSSH, util-linux, tree-sitter), so CI can run them with `nix develop -c`. Entering the shell installs a git pre-commit hook that runs rustfmt and nixfmt.
+The flake follows [rust-nix-template](https://github.com/srid/rust-nix-template): `flake-parts`, with one module per part in `nix/modules` (`rust.nix` for the packages, `devshell.nix`, `pre-commit.nix`). [rust-flake](https://github.com/juspay/rust-flake) builds the crate with crane. The toolchain comes from rust-overlay and is pinned in `rust-toolchain.toml`, which also lists the two musl targets and `llvm-tools-preview`. Change the Rust version there, and run `nix flake update rust-overlay` if rust-overlay doesn't have that version yet. The dev shell holds everything the checks, VM tests and integration tests need (Lima, QEMU, OpenSSH, util-linux), so CI can run them with `nix develop -c`. Entering the shell installs a git pre-commit hook that runs rustfmt and nixfmt.
 
 ```sh
 cargo build
@@ -17,9 +17,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt
 nix build .#static          # static musl release binary in result/bin/scry
 nix build .#static-aarch64  # cross-built for arm64 (from x86_64)
-nix flake check             # build, tests, clippy, docs, fmt, static build, tree-sitter grammar
+nix flake check             # build, tests, clippy, docs, fmt, static build
 nix build .#coverage        # unprivileged test coverage as lcov, for CI
-just tree-sitter            # regenerate the tree-sitter grammar, test it, parse the examples
 just vm-test VM             # root tests in a Lima VM, for its architecture
 just itest VM               # integration tests against a Lima VM
 just itest-coverage VM      # the same, with coverage of scry on the VM and over SSH
@@ -84,11 +83,8 @@ Testing pitfalls:
 - Root tests that wait a fixed time for a workload fail on the emulated arm64 VM, where loading is slow. Let the workload run until the run ends.
 - In integration tests, remember that `-c` with shell syntax traces only the shell. They copy scry to the VM, so it must be a musl build: `just itest` passes `--target`, and the tests refuse a dynamically linked binary.
 
-## Language and editor changes
+## Language changes
 
-Keep [the language reference](language.md) and both editors in sync with syntax changes.
+Keep [the language reference](language.md) in sync with syntax changes.
 
-- Update [Vim syntax](../editors/vim/syntax/scry.vim) and the [tree-sitter grammar](../editors/tree-sitter-scry/grammar.js), corpus and highlight queries. The external scanner in `src/scanner.c` mirrors `probe_spec` and the closing slash rule for predicates.
-- Avoid overlapping highlight captures. Neovim uses the last match and Helix uses the first.
-- Run `just tree-sitter` and commit the generated files. The flake checks that they match the grammar. The Rust tests `vim_syntax_knows_every_name` and `tree_sitter_highlights_know_every_name` check functions, keywords, builtins and probe kinds.
 - Register portable top-level `examples/*.scry` in `EXAMPLES` in [runtime.rs](../src/runtime.rs). The parser test checks the list and the ignored root test loads every entry. [Tool ports](../examples/tools/README.md) have target-specific requirements and live in `TOOLS` in the same file. The ignored `tool_examples_attach` test checks and attaches them where prerequisites are available. Use `just vm-test ubuntu-26 tool_examples_attach --nocapture` to see skips.

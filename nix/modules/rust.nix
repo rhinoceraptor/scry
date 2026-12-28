@@ -29,8 +29,6 @@
           ../../src
           ../../tests
           ../../examples
-          ../../editors/vim/syntax
-          ../../editors/tree-sitter-scry/queries
         ];
       };
 
