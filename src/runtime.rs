@@ -2598,6 +2598,224 @@ mod tests {
         assert!(refused.len() < scripts / 4, "too many scripts refused");
     }
 
+    // Needs root. Struct reads in every kind of kernel function probe give
+    // what the test knows from userspace: the reading thread's IDs and name,
+    // and the file's inode, mode, size, flags and name. Indexes are offset by
+    // `$z`, which is 0 but not a constant, so they are masked at runtime
+    // rather than checked when compiling, and run past each array's end.
+    #[test]
+    #[ignore]
+    fn struct_reads_match_userspace() {
+        use std::io::{Read, Seek};
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+
+        const COUNT: usize = 333;
+        let pid = std::process::id();
+        let name = format!("scry-struct-{pid}");
+        let path = std::env::temp_dir().join(&name);
+        std::fs::write(&path, [7u8; 1000]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let metadata = file.metadata().unwrap();
+        // SAFETY: the file descriptor is open.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        // SAFETY: getppid can't fail.
+        let ppid = unsafe { libc::getppid() };
+
+        // The thread that reads, which waits for the probes to attach.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tid_sender, tid) = std::sync::mpsc::channel();
+        let reader = {
+            let done = std::sync::Arc::clone(&done);
+            let mut file = file;
+            thread::Builder::new()
+                .name("scry-rd".to_string())
+                .spawn(move || {
+                    // SAFETY: gettid can't fail.
+                    tid_sender
+                        .send(unsafe { libc::syscall(libc::SYS_gettid) })
+                        .unwrap();
+                    wait_for_attach();
+                    let mut buf = [0u8; COUNT];
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        file.rewind().unwrap();
+                        file.read_exact(&mut buf).unwrap();
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                })
+                .unwrap()
+        };
+        let tid = tid.recv().unwrap();
+
+        // What each check prints, and what it should print. Strings are
+        // expected as bytes, integers as numbers whatever their sign.
+        enum Expect {
+            Int(i128),
+            Str(Vec<u8>),
+        }
+        // A check's name, the expression it prints, and what it should be.
+        type Check = (String, String, Expect);
+        let comm = b"scry-rd";
+        let mut comm_bytes = comm.to_vec();
+        comm_bytes.resize(16, 0);
+        let mut task: Vec<Check> = vec![
+            (
+                "tgid".into(),
+                "curtask->tgid".into(),
+                Expect::Int(pid.into()),
+            ),
+            ("pid".into(), "curtask->pid".into(), Expect::Int(tid.into())),
+            ("ppid".into(), "ppid".into(), Expect::Int(ppid.into())),
+            (
+                "parent".into(),
+                "curtask->real_parent->tgid".into(),
+                Expect::Int(ppid.into()),
+            ),
+            (
+                "comm".into(),
+                "curtask->comm".into(),
+                Expect::Str(comm.to_vec()),
+            ),
+        ];
+        // Past the end of `comm`, and far past it, reads 0.
+        for k in [0u64, 3, 6, 7, 15, 16, 17, 100, 1 << 32, u64::MAX] {
+            let byte = usize::try_from(k).ok().and_then(|k| comm_bytes.get(k));
+            task.push((
+                format!("comm[{k}]"),
+                format!("curtask->comm[$z + {k}]"),
+                Expect::Int(byte.copied().unwrap_or(0).into()),
+            ));
+        }
+        let dentry = "args.file->f_path.dentry";
+        let mut file_checks: Vec<Check> = vec![
+            (
+                "count".into(),
+                "args.count".into(),
+                Expect::Int(COUNT as i128),
+            ),
+            (
+                "ino".into(),
+                "args.file->f_inode->i_ino".into(),
+                Expect::Int(metadata.ino().into()),
+            ),
+            (
+                "cast".into(),
+                "((struct file *)(u64)args.file)->f_inode->i_ino".into(),
+                Expect::Int(metadata.ino().into()),
+            ),
+            (
+                "mode".into(),
+                "args.file->f_inode->i_mode".into(),
+                Expect::Int(metadata.mode().into()),
+            ),
+            (
+                "size".into(),
+                "args.file->f_inode->i_size".into(),
+                Expect::Int(1000),
+            ),
+            (
+                "flags".into(),
+                "args.file->f_flags".into(),
+                Expect::Int(flags.into()),
+            ),
+            // FMODE_READ, for a file opened to read.
+            (
+                "read".into(),
+                "args.file->f_mode & 1".into(),
+                Expect::Int(1),
+            ),
+            (
+                "name".into(),
+                format!("str({dentry}->d_name.name)"),
+                Expect::Str(name.clone().into_bytes()),
+            ),
+            (
+                "len".into(),
+                format!("{dentry}->d_name.len"),
+                Expect::Int(name.len() as i128),
+            ),
+        ];
+        // Through a pointer, as C does, up to the name's NUL.
+        for (k, byte) in name.bytes().chain([0]).enumerate() {
+            file_checks.push((
+                format!("name[{k}]"),
+                format!("{dentry}->d_name.name[$z + {k}]"),
+                Expect::Int(byte.into()),
+            ));
+        }
+        let retval = (
+            "retval".to_string(),
+            "retval".to_string(),
+            Expect::Int(COUNT as i128),
+        );
+        let probes: [(&str, Vec<&Check>); 4] = [
+            ("kprobe", task.iter().chain(&file_checks).collect()),
+            ("fentry", task.iter().chain(&file_checks).collect()),
+            (
+                "fexit",
+                task.iter().chain(&file_checks).chain([&retval]).collect(),
+            ),
+            ("kretprobe", task.iter().chain([&retval]).collect()),
+        ];
+        let mut text = String::new();
+        for (kind, checks) in &probes {
+            text.push_str(&format!(
+                "{kind}:vfs_read /pid == {pid} && comm == \"scry-rd\"/ {{ $z = (curtask->tgid != {pid}); "
+            ));
+            for (check, expr, expect) in checks {
+                let format = match expect {
+                    Expect::Int(_) => "%d",
+                    Expect::Str(_) => "%s",
+                };
+                text.push_str(&format!(
+                    "printf(\"%s %s {format}\\n\", \"{kind}\", \"{check}\", {expr}); "
+                ));
+            }
+            text.push_str("}\n");
+        }
+        let compiled = compile_with(&text, &LocalTarget, DEFAULT_MAP_ENTRIES);
+
+        let mut messages = Vec::new();
+        let result = run(&compiled, &limits(Duration::from_millis(500)), &mut |m| {
+            messages.push(m)
+        });
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader.join().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        result.unwrap_or_else(|err| panic!("{err:#}"));
+
+        // The first value each probe printed for each check.
+        let mut printed = std::collections::HashMap::new();
+        for args in printfs(&messages) {
+            let [Value::Str(kind), Value::Str(check), value] = args else {
+                panic!("{args:?}");
+            };
+            printed
+                .entry((kind.clone(), check.clone()))
+                .or_insert(value);
+        }
+        let mut failures = Vec::new();
+        for (kind, checks) in &probes {
+            for (check, expr, expect) in checks {
+                let value = printed.get(&(kind.as_bytes().to_vec(), check.as_bytes().to_vec()));
+                let matches = match (expect, value) {
+                    (Expect::Int(n), Some(Value::Int(v))) => i128::from(*v) == *n,
+                    (Expect::Int(n), Some(Value::Uint(v))) => i128::from(*v) == *n,
+                    (Expect::Str(s), Some(Value::Str(v))) => v == s,
+                    _ => false,
+                };
+                if !matches {
+                    let expected = match expect {
+                        Expect::Int(n) => n.to_string(),
+                        Expect::Str(s) => String::from_utf8_lossy(s).into_owned(),
+                    };
+                    failures.push(format!("{kind}: {expr} gave {value:?}, not {expected}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     // Needs root. Codegen counts each instruction a jump spans at the most
     // the kernel may grow it to after verifying it. For statements dense in
     // what grows, map lookups, helpers and division by a register, finds
