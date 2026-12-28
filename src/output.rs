@@ -972,8 +972,6 @@ fn entry_name(map: &str, entry: &MapEntry) -> String {
     format!("{map}[{}]", parts.join(", "))
 }
 
-/// Makes traced bytes safe to print to a terminal. Control characters,
-/// backslashes, and invisible or reordering Unicode characters become escapes,
 /// Escapes the control and invisible characters in text such as an error
 /// message or a `printf` format, but keeps newlines, tabs and backslashes,
 /// which such text uses as it is. For text that came from another host.
@@ -991,6 +989,8 @@ pub fn escape_text(text: &str) -> String {
     out
 }
 
+/// Makes traced bytes safe to print to a terminal. Control characters,
+/// backslashes, and invisible or reordering Unicode characters become escapes,
 /// and bytes that aren't UTF-8 become `\xNN`.
 pub fn escape(bytes: &[u8]) -> String {
     let mut out = String::new();
