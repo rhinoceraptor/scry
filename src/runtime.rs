@@ -2833,6 +2833,148 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    // Needs root. Every event is printed or reported lost, even when far
+    // more come than the ring buffer holds: a thread makes system calls,
+    // each printing a large record, and `count()`, which can't be lost,
+    // counts them in the kernel too. The calls either end before the run
+    // does, or are still coming when the time limit stops it, so events are
+    // left in the ring buffer as the probes detach.
+    #[test]
+    #[ignore]
+    fn reports_every_event_it_loses() {
+        const CALLS: u64 = 1_000_000;
+        for (calls, duration) in [
+            (Some(CALLS), Duration::from_secs(5)),
+            (None, Duration::from_millis(500)),
+        ] {
+            let pid = std::process::id();
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tid_sender, tid) = std::sync::mpsc::channel();
+            let caller = {
+                let done = std::sync::Arc::clone(&done);
+                thread::spawn(move || {
+                    // SAFETY: gettid can't fail.
+                    tid_sender
+                        .send(unsafe { libc::syscall(libc::SYS_gettid) })
+                        .unwrap();
+                    wait_for_attach();
+                    let mut made = 0;
+                    while calls.is_none_or(|calls| made < calls)
+                        && !done.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        // SAFETY: getppid can't fail.
+                        unsafe { libc::getppid() };
+                        made += 1;
+                    }
+                    made
+                })
+            };
+            let tid = tid.recv().unwrap();
+            let compiled = compile_with(
+                &format!(
+                    "tracepoint:syscalls:sys_enter_getppid /pid == {pid} && tid == {tid}/ {{
+                        @fired = count();
+                        printf(\"%s %s %s %s\\n\", comm, comm, comm, comm);
+                    }}"
+                ),
+                &LocalTarget,
+                DEFAULT_MAP_ENTRIES,
+            );
+            let limits = Limits {
+                max_events: u64::MAX,
+                ..limits(duration)
+            };
+            // Millions of events can come: count them rather than keep them.
+            let (mut messages, mut printed) = (Vec::new(), 0u64);
+            let result = run(&compiled, &limits, &mut |m| match m {
+                Message::Printf { .. } => printed += 1,
+                other => messages.push(other),
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let made = caller.join().unwrap();
+            result.unwrap_or_else(|err| panic!("{err:#}"));
+
+            // However fast events come, the run gets back to its time limit.
+            let (reason, elapsed, lost) = finished(&messages);
+            assert_eq!(*reason, StopReason::TimeLimit);
+            assert!(
+                elapsed < duration + Duration::from_secs(1),
+                "ran for {elapsed:?}"
+            );
+            let fired = snapshots(&messages)
+                .into_iter()
+                .find(|m| m.name == "@fired")
+                .map(|m| m.entries[0].value.magnitude())
+                .unwrap_or(0);
+            eprintln!(
+                "{made} calls in {elapsed:?}: {fired} counted, {printed} printed, {lost} reported lost"
+            );
+            if calls.is_some() {
+                assert_eq!(fired, i128::from(made), "the probe missed calls");
+            }
+            assert!(lost > 0, "nothing was lost, so this tested nothing");
+            assert_eq!(
+                i128::from(printed + lost),
+                fired,
+                "{} events were neither printed nor reported lost",
+                fired - i128::from(printed + lost)
+            );
+        }
+    }
+
+    // Needs root. The estimate `--max-map-memory` is checked against is
+    // never below what the kernel charges for a map, `memlock:` in its
+    // fdinfo: for every kind of map scry makes, with small and large keys
+    // and values, and few and many entries.
+    #[test]
+    #[ignore]
+    fn estimates_at_least_the_map_memory_the_kernel_charges() {
+        let text = r#"
+            kprobe:vfs_read {
+                @count[comm] = count();
+                @sum[pid, tid] = sum(args.count);
+                @avg = avg(args.count);
+                @hist[str(args.file->f_path.dentry->d_name.name)] = hist(args.count);
+                @lhist = lhist(args.count, 0, 1000, 10);
+                @max[cpu] = max(args.count);
+                @value[tid] = args.count;
+                @text[tid] = comm;
+                @stacks[kstack] = count();
+                self->start = nsecs;
+                printf("%d\n", pid);
+            }
+            pair read[tid] = kprobe:vfs_write -> kretprobe:vfs_write
+            read:end { @write_ns = hist(read.ns); }
+        "#;
+        let cpus = nr_cpus().unwrap().get() as u32;
+        let mut failures = Vec::new();
+        for entries in [128, DEFAULT_MAP_ENTRIES, 65536] {
+            let compiled = compile_with(text, &LocalTarget, entries);
+            let loaded = load(&compiled, monotonic_ns()).unwrap_or_else(|err| panic!("{err:#}"));
+            for map in &compiled.object.maps {
+                let fd = trampoline::map_fd(loaded.ebpf.map(&map.name).unwrap()).unwrap();
+                let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+                let charged: u64 = info
+                    .lines()
+                    .find_map(|line| line.strip_prefix("memlock:"))
+                    .and_then(|n| n.trim().parse().ok())
+                    .unwrap_or_else(|| panic!("no memlock in {info}"));
+                let estimated = map.estimated_memory(cpus);
+                eprintln!(
+                    "{entries:>6} entries, {:>12} {:?} key {} value {} x {}: estimated {estimated}, charged {charged}",
+                    map.name, map.kind, map.key_size, map.value_size, map.max_entries
+                );
+                if estimated < charged {
+                    failures.push(format!(
+                        "{} ({:?}, {entries} entries): estimated {estimated}, charged {charged}",
+                        map.name, map.kind
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     // Needs root. Codegen counts each instruction a jump spans at the most
     // the kernel may grow it to after verifying it. For statements dense in
     // what grows, map lookups, helpers and division by a register, finds

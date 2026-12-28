@@ -61,35 +61,44 @@ impl Object {
     /// Estimates the kernel memory the maps will take on a host with `cpus`
     /// possible CPUs, in bytes. Erring high is fine: this decides whether a
     /// run is allowed, before anything is loaded.
+    pub fn estimated_memory(&self, cpus: u32) -> u64 {
+        self.maps.iter().map(|map| map.estimated_memory(cpus)).sum()
+    }
+}
+
+/// What a map's own kernel struct is counted as, whatever its kind. It is a
+/// few hundred bytes, and its size differs between kernels.
+const MAP_STRUCT: u64 = 4 << 10;
+
+impl MapDef {
+    /// Estimates the kernel memory this map will take on a host with `cpus`
+    /// possible CPUs, in bytes, erring high. The root test
+    /// `estimates_at_least_the_map_memory_the_kernel_charges` compares it
+    /// with what the kernel charges.
     ///
     /// Hash maps are preallocated: every entry is allocated up front, with a
     /// per-CPU copy of its value. Each entry also carries a kernel header,
     /// counted here as 64 bytes, and each bucket (one per entry, rounded up to
-    /// a power of two) is 16 bytes.
+    /// a power of two) is 16 bytes. A hash map shared by all CPUs has an
+    /// extra entry for each CPU, and a per-CPU array a pointer for each
+    /// entry.
     pub fn estimated_memory(&self, cpus: u32) -> u64 {
-        self.maps
-            .iter()
-            .map(|map| {
-                let entries = u64::from(map.max_entries);
-                let key = u64::from(map.key_size).next_multiple_of(8);
-                let per_cpu = u64::from(map.value_size).next_multiple_of(8) * u64::from(cpus);
-                match map.kind {
-                    MapType::PerCpuHash => {
-                        entries * (64 + key + per_cpu) + entries.next_power_of_two() * 16
-                    }
-                    MapType::PerCpuArray => entries * per_cpu,
-                    MapType::Array => entries * u64::from(map.value_size).next_multiple_of(8),
-                    // The data pages, plus a page each for the consumer and
-                    // producer positions (counted as 64 KiB, the largest
-                    // page size, to err high).
-                    MapType::RingBuf => entries + 2 * (64 << 10),
-                    MapType::Hash => {
-                        let value = u64::from(map.value_size).next_multiple_of(8);
-                        entries * (64 + key + value) + entries.next_power_of_two() * 16
-                    }
-                }
-            })
-            .sum()
+        let entries = u64::from(self.max_entries);
+        let key = u64::from(self.key_size).next_multiple_of(8);
+        let value = u64::from(self.value_size).next_multiple_of(8);
+        let per_cpu = value * u64::from(cpus);
+        let buckets = entries.next_power_of_two() * 16;
+        MAP_STRUCT
+            + match self.kind {
+                MapType::PerCpuHash => entries * (64 + key + per_cpu) + buckets,
+                MapType::PerCpuArray => entries * (8 + per_cpu),
+                MapType::Array => entries * value,
+                // The data pages, plus a page each for the consumer and
+                // producer positions (counted as 64 KiB, the largest page
+                // size, to err high).
+                MapType::RingBuf => entries + 2 * (64 << 10),
+                MapType::Hash => (entries + u64::from(cpus)) * (64 + key + value) + buckets,
+            }
     }
 }
 
@@ -239,7 +248,11 @@ mod tests {
                 map(MapType::PerCpuArray, 4, 1),
             ],
         };
-        // Hash: 1000 × (64 + 24 + 8 × 4) + 1024 × 16. Array: 1 × 8 × 4.
-        assert_eq!(object.estimated_memory(4), 120_000 + 16_384 + 32);
+        // Hash: 1000 × (64 + 24 + 8 × 4) + 1024 × 16. Array: 1 × (8 + 8 ×
+        // 4). And each map's struct.
+        assert_eq!(
+            object.estimated_memory(4),
+            120_000 + 16_384 + 40 + 2 * MAP_STRUCT
+        );
     }
 }
