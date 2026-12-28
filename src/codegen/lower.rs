@@ -4571,12 +4571,42 @@ mod tests {
                 int_expr().prop_map(|e| format!("delete(@m[{e}]);")),
                 Just("exit();".to_string()),
             ];
-            simple.prop_recursive(2, 8, 4, |inner| {
+            simple.prop_recursive(3, 12, 4, |inner| {
                 let block = prop::collection::vec(inner, 0..3).prop_map(|s| s.join(" "));
-                (int_expr(), block.clone(), block).prop_map(|(cond, then, other)| {
-                    format!("if ({cond}) {{ {then} }} else {{ {other} }}")
-                })
+                let branch =
+                    (int_expr(), block.clone(), block.clone()).prop_map(|(cond, then, other)| {
+                        format!("if ({cond}) {{ {then} }} else {{ {other} }}")
+                    });
+                prop_oneof![branch, for_loop(block)]
             })
+        }
+
+        // A `for` loop around `block`. Constant bounds of up to 100 passes
+        // are unrolled; longer ones, and bounds that aren't constants, run
+        // as loops, through `bpf_loop` on a target that has it. The body
+        // may leave early, and uses its counter.
+        fn for_loop(block: impl Strategy<Value = String>) -> impl Strategy<Value = String> {
+            let var = prop::sample::select(vec!["$i", "$j"]);
+            let bound = prop_oneof![
+                prop::sample::select(vec!["0", "1", "3", "40", "101", "20000"])
+                    .prop_map(String::from),
+                int_expr(),
+            ];
+            let leave = prop_oneof![
+                Just(String::new()),
+                int_expr().prop_map(|cond| format!("if ({cond}) {{ break; }}")),
+            ];
+            (
+                var,
+                prop::sample::select(vec!["0", "2"]),
+                bound,
+                leave,
+                block,
+                int_expr(),
+            )
+                .prop_map(|(var, start, end, leave, body, value)| {
+                    format!("for {var} in {start}..{end} {{ {leave} @m[{var}] = {value}; {body} }}")
+                })
         }
 
         // Sets every map and thread variable the statements use, so they
@@ -4612,10 +4642,12 @@ mod tests {
 
         proptest! {
             #[test]
-            fn compiles_any_script_or_says_why(text in script()) {
+            fn compiles_any_script_or_says_why(text in script(), bpf_loop in any::<bool>()) {
                 let source = Source::new("-e", text.as_str()).unwrap();
+                let target: &dyn crate::types::target::Target =
+                    if bpf_loop { &WithBpfLoop } else { &EveryTracepoint };
                 let result = parse(&source)
-                    .and_then(|script| types::check(&source, &script, &EveryTracepoint))
+                    .and_then(|script| types::check(&source, &script, target))
                     .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
                 let compiled = match result {
                     Ok(compiled) => compiled,
