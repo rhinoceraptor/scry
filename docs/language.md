@@ -886,6 +886,7 @@ again before their end, and the starts the full map couldn't keep:
 |---|---|
 | `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r` for `buf()`, with flags, widths and precision. Up to 16 arguments |
 | `print(@map)` | Prints a map now |
+| `print(value)` | Prints one value and a newline, as `printf` would with `%d` or `%u` for an integer, `%s` for a string, a tuple or text such as `ksym()`, and `%r` for a buffer. `print(@map)` with no key prints the whole map |
 | `printa(format, @map)` | Prints a line per entry through a `printf` format: the key's parts fill its conversions in order, and the value goes where `%@` marks, as in `printa("%-16s %@8d\n", @calls)`, or last if no conversion has `@`. Entries come in the order `print()` shows them, largest last. For maps holding one number per entry: `count()`, `sum()`, `min()`, `max()`, `avg()` and assigned values. Counts as one event |
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map |

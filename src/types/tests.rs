@@ -2163,6 +2163,21 @@ fn map_keys_become_signed_if_any_use_is() {
 }
 
 #[test]
+fn prints_a_value_through_the_format_its_type_needs() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ print(pid); print(-1); print(comm); print((1, \"a\")); print(buf(args.args)); @x = 1; print(@x); }}"
+    ));
+    let texts: Vec<_> = script.formats.iter().map(|f| f.text.as_str()).collect();
+    assert_eq!(texts, ["%u\n", "%d\n", "%s\n", "%s\n", "%r\n"]);
+    assert!(
+        matches!(script.blocks[0].stmts.last(), Some(TypedStmt::Print { .. })),
+        "a whole map is still printed as a map"
+    );
+    let err = check_err(&format!("{SYS_ENTER} {{ print(kstack); }}"));
+    assert!(err.message.contains("can only be a map key"), "{err:?}");
+}
+
+#[test]
 fn checks_printf_formats_and_arguments() {
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ printf(\"%s %d\\n\", comm, pid); printf(\"hi\"); exit(); }}"
@@ -2308,7 +2323,7 @@ fn checks_begin_and_end_blocks() {
             Code::UnknownName,
             "unknown map `@nope`",
         ),
-        ("BEGIN { print(1); }", Code::TypeMismatch, "takes a map"),
+        ("BEGIN { print(1, 2); }", Code::TypeMismatch, "takes a map"),
         ("BEGIN { clear(); }", Code::WrongArgCount, "takes one map"),
         (
             "BEGIN, END { }",

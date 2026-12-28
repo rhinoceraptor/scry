@@ -1007,6 +1007,17 @@ fn operators() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn print_of_values() {
+    let ctx = setup();
+    let script = r#"BEGIN { print(-3); print((1, "a")); }
+    tracepoint:syscalls:sys_enter_read /args.count == 777/ { print(args.count); print(comm); exit(); }"#;
+    let run = ctx.trace(script).command(dd(1)).run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["-3\n", "(1, a)\n", "777\n", "dd\n"]);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn printf_conversions_and_flags() {
     let ctx = setup();
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {

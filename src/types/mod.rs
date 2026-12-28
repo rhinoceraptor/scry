@@ -3152,15 +3152,49 @@ impl Checker<'_> {
             }
             typed.push(arg);
         }
+        Ok(self.push_printf(text.clone(), typed, span))
+    }
+
+    fn push_printf(&mut self, text: String, args: Vec<TypedExpr>, span: Span) -> TypedStmt {
         self.formats.push(FormatInfo {
-            text: text.clone(),
-            args: typed.iter().map(|a| a.ty).collect(),
+            text,
+            args: args.iter().map(|a| a.ty).collect(),
         });
-        Ok(TypedStmt::Printf {
+        TypedStmt::Printf {
             format: self.formats.len() - 1,
-            args: typed,
+            args,
             span,
-        })
+        }
+    }
+
+    // `print(value)`: a `printf` of one value, with the conversion its type
+    // needs and a newline.
+    #[inline(never)]
+    fn print_value(&mut self, arg: &ast::Expr, span: Span) -> Result<TypedStmt, Diagnostic> {
+        let typed = self.expr(arg)?;
+        let conversion = match typed.ty {
+            Type::Int { signed: true } => "%d",
+            Type::Int { signed: false } => "%u",
+            Type::Bytes { address: false, .. } | Type::Prefix { .. } => "%r",
+            Type::Stack { .. } => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    typed.span,
+                    format!(
+                        "{} can only be a map key, as in `@[{}] = count()`",
+                        typed.ty.describe(),
+                        typed.ty.name()
+                    ),
+                ));
+            }
+            Type::Str { .. }
+            | Type::Formatted(_)
+            | Type::UserSymbol
+            | Type::Joined
+            | Type::Bytes { address: true, .. }
+            | Type::Tuple(_) => "%s",
+        };
+        Ok(self.push_printf(format!("{conversion}\n"), vec![typed], span))
     }
 
     // An argument that must be a constant, such as `lhist()`'s step.
@@ -3399,7 +3433,7 @@ impl Checker<'_> {
                 return Err(Diagnostic::new(
                     Code::WrongArgCount,
                     span,
-                    "`print()` takes a map, and how many of its largest entries to show, as in `print(@name)` or `print(@name, 10)`",
+                    "`print()` takes a value, or a map and how many of its largest entries to show, as in `print(@name)` or `print(@name, 10)`",
                 ));
             }
             _ => {
@@ -3415,6 +3449,10 @@ impl Checker<'_> {
             && action == "print"
         {
             return self.print_open(args, span);
+        }
+        let whole_map = matches!(&arg.kind, ExprKind::Map { keys, .. } if keys.is_empty());
+        if action == "print" && top.is_none() && !whole_map {
+            return self.print_value(arg, span);
         }
         let ExprKind::Map { name, keys } = &arg.kind else {
             return Err(Diagnostic::new(

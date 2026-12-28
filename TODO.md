@@ -18,7 +18,7 @@ Small items, no new runtime machinery:
 - [x] Positional parameters in probe names, such as `uprobe:$1:malloc`, substituted before probe resolution.
 - [x] Builtins `rand` (helper 7), `numaid` (42), `jiffies` (118), `ncpus` (possible CPUs, from the target), `cpid` (the `-c` child's PID, patched in like `-p`), `pcomm`, `leader_comm`, `leader_tid` (`curtask` BTF reads) and `pid(curr_ns)`/`tid(curr_ns)`.
 - [x] Integer utilities: `bswap`, `sizeof` and `offsetof` (BTF constants), `is_err`, `container_of(ptr, struct X, field)` and `pton("1.2.3.4")`.
-- [ ] `print(value)` for a scalar, string or tuple, as one ring-buffer event with an implicit format.
+- [x] `print(value)` for a scalar, string or tuple, as one ring-buffer event with an implicit format.
 - [ ] `printf` `%rx` and `%rh` buffer formats, and `%s` of an enum printing its name from BTF.
 
 Values shown as text, symbols and addresses:
