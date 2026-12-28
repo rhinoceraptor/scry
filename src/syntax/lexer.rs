@@ -276,8 +276,16 @@ impl<'a> Lexer<'a> {
         if self.peek().is_none() {
             return Ok(self.token(TokenKind::Eof, start));
         }
-        // `->` ends a probe, as in `pair x = kprobe:a->kretprobe:a`.
-        while self.peek().is_some_and(is_probe_char) && !self.text[self.pos..].starts_with("->") {
+        // `->` ends a probe, as in `pair x = kprobe:a->kretprobe:a`. A
+        // script argument such as `$1` can be part of one.
+        loop {
+            let argument =
+                self.peek() == Some(b'$') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit());
+            if !(argument || self.peek().is_some_and(is_probe_char))
+                || self.text[self.pos..].starts_with("->")
+            {
+                break;
+            }
             self.pos += 1;
         }
         // User probes name a file, so their names can have `/` in them, but
@@ -573,7 +581,7 @@ const USER_PROBES: [&str; 3] = ["uprobe", "uretprobe", "usdt"];
 
 const ESCAPES: &str = r#"the escapes are \n, \t, \r, \\, \", \xHH with up to two hex digits, and \OOO with up to three octal digits"#;
 
-fn is_probe_char(c: u8) -> bool {
+pub(crate) fn is_probe_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'*' | b'?' | b'+' | b'-')
 }
 
@@ -803,6 +811,11 @@ mod tests {
         );
         assert_eq!(probes("kprobe:foo/pid/"), ["kprobe:foo"]);
         assert_eq!(probes("BEGIN{"), ["BEGIN"]);
+        assert_eq!(
+            probes("uprobe:$1:malloc, u:$10:$2 $x"),
+            ["uprobe:$1:malloc", "u:$10:$2"]
+        );
+        assert_eq!(probes("kprobe:a$x"), ["kprobe:a"]);
         assert_eq!(probes("  // nothing\n"), Vec::<String>::new());
     }
 

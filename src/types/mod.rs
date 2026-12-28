@@ -1274,6 +1274,27 @@ pub fn usdt_field(index: usize, arg: &crate::usdt::Arg) -> Field {
 }
 
 // Whether `$name` is a script argument: `$1` and on, or `$#`.
+// The script argument `$N` in `params`, which must have been given.
+fn param<'p>(params: &'p [String], name: &str, span: Span) -> Result<&'p str, Diagnostic> {
+    let index: usize = name.parse().unwrap_or(0);
+    match index.checked_sub(1).and_then(|i| params.get(i)) {
+        Some(param) => Ok(param),
+        None => Err(Diagnostic::new(
+            Code::MissingArgument,
+            span,
+            format!(
+                "the script uses `${name}`, but {} given",
+                match params.len() {
+                    0 => "no arguments were".to_string(),
+                    1 => "only 1 argument was".to_string(),
+                    n => format!("only {n} arguments were"),
+                }
+            ),
+        )
+        .with_note("arguments follow the script's file, or all come after -e SCRIPT")),
+    }
+}
+
 fn is_param(name: &str) -> bool {
     name == "#" || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -1426,6 +1447,8 @@ pub fn check_with_params(
     target: &dyn Target,
     params: &[String],
 ) -> Result<Checked, Diagnostic> {
+    let substituted = probes::with_params(script, params)?;
+    let script = substituted.as_ref().unwrap_or(script);
     // A `delete()` above the map's first assignment can't be checked until
     // the map is known, so the first pass passes over it. If there was one,
     // a second pass checks it against the maps the first found.
@@ -3944,23 +3967,7 @@ impl Checker<'_> {
     // `$name = $name + value`.
     // The script argument `$N`, which must have been given.
     fn param(&self, name: &str, span: Span) -> Result<&str, Diagnostic> {
-        let index: usize = name.parse().unwrap_or(0);
-        match index.checked_sub(1).and_then(|i| self.params.get(i)) {
-            Some(param) => Ok(param),
-            None => Err(Diagnostic::new(
-                Code::MissingArgument,
-                span,
-                format!(
-                    "the script uses `${name}`, but {} given",
-                    match self.params.len() {
-                        0 => "no arguments were".to_string(),
-                        1 => "only 1 argument was".to_string(),
-                        n => format!("only {n} arguments were"),
-                    }
-                ),
-            )
-            .with_note("arguments follow the script's file, or all come after -e SCRIPT")),
-        }
+        param(self.params, name, span)
     }
 
     // `$N` as an integer, or `$#`, the number of arguments.

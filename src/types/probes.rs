@@ -2,6 +2,74 @@
 
 use super::*;
 
+/// `script` with its arguments put into probe names, as in
+/// `uprobe:$1:malloc`, or `None` if no probe names one.
+pub(super) fn with_params(
+    script: &ast::Script,
+    params: &[String],
+) -> Result<Option<ast::Script>, Diagnostic> {
+    let named = |probes: &[ast::Probe]| {
+        probes
+            .iter()
+            .any(|p| p.parts.iter().any(|part| part.contains('$')))
+    };
+    if !script.probes.iter().any(|b| named(&b.probes))
+        && !script
+            .pairs
+            .iter()
+            .any(|p| named(&p.start.probes) || named(&p.end.probes))
+    {
+        return Ok(None);
+    }
+    let mut script = script.clone();
+    let blocks = script.probes.iter_mut().map(|b| &mut b.probes);
+    let pairs = script
+        .pairs
+        .iter_mut()
+        .flat_map(|p| [&mut p.start.probes, &mut p.end.probes]);
+    for probe in blocks.chain(pairs).flatten() {
+        substitute(probe, params)?;
+    }
+    Ok(Some(script))
+}
+
+// Puts each `$N` in `probe` in its place. An argument can hold colons, as
+// in `$1` = `sched:sched_switch`, but only characters a probe could hold.
+fn substitute(probe: &mut ast::Probe, params: &[String]) -> Result<(), Diagnostic> {
+    let spec = probe.parts.join(":");
+    if !spec.contains('$') {
+        return Ok(());
+    }
+    let mut out = String::new();
+    let mut rest = spec.as_str();
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let digits = rest[at + 1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(rest.len(), |n| at + 1 + n);
+        let name = &rest[at + 1..digits];
+        let text = param(params, name, probe.span)?;
+        let fits = |c: u8| crate::syntax::lexer::is_probe_char(c) || c == b'/';
+        if text.is_empty() || !text.bytes().all(fits) {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`${name}` is {text:?}, which can't be part of a probe"),
+            )
+            .with_note(
+                "a probe can hold letters, digits, `_`, `/`, `.`, `:`, `+`, `-`, `*` and `?`",
+            ));
+        }
+        out.push_str(text);
+        rest = &rest[digits..];
+    }
+    out.push_str(rest);
+    let mut parts: Vec<String> = out.split(':').map(str::to_string).collect();
+    parts[0] = ast::probe_kind(&parts[0]).to_string();
+    probe.parts = parts;
+    Ok(())
+}
+
 // `BEGIN`, `END` or an `interval` probe alone makes a userspace block.
 // Mixing them with other probes is an error the checker reports. An
 // interval's period is filled in by `Checker::block`.

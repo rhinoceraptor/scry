@@ -989,11 +989,67 @@ fn substitutes_script_arguments() {
             Code::TypeMismatch,
             "can't be set",
         ),
+        (
+            "tracepoint:$1:x { }",
+            &[][..],
+            Code::MissingArgument,
+            "no arguments were given",
+        ),
+        (
+            "tracepoint:$1:x { }",
+            &["a b"][..],
+            Code::InvalidProbe,
+            "\"a b\", which can't be part of a probe",
+        ),
+        (
+            "tracepoint:$1:x { }",
+            &["\u{1b}[2J"][..],
+            Code::InvalidProbe,
+            "\"\\u{1b}[2J\"",
+        ),
     ] {
         let err = check_params(text, params).unwrap_err();
         assert_eq!(err.code, code, "{text}");
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
+}
+
+#[test]
+fn puts_script_arguments_in_probe_names() {
+    let check_params = |text: &str, params: &[&str]| {
+        let source = Source::new("-e", text).unwrap();
+        let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+        check_with_params(
+            &source,
+            &parse(&source).unwrap(),
+            &FakeTarget::new(),
+            &params,
+        )
+        .unwrap_or_else(|d| panic!("{}", d.render(&source)))
+    };
+    let probes = |checked: &Checked| -> Vec<String> {
+        checked
+            .script
+            .blocks
+            .iter()
+            .flat_map(|b| &b.attach)
+            .map(|a| a.name())
+            .collect()
+    };
+    let checked = check_params(
+        "tracepoint:raw_syscalls:$1, t:$2 { @[probe] = count(); }",
+        &["sys_enter", "sched:sched_switch"],
+    );
+    assert_eq!(
+        probes(&checked),
+        [
+            "tracepoint:raw_syscalls:sys_enter",
+            "tracepoint:sched:sched_switch"
+        ]
+    );
+    // A whole probe, kind and all.
+    let checked = check_params("$1 { }", &["t:raw_syscalls:sys_enter"]);
+    assert_eq!(probes(&checked), ["tracepoint:raw_syscalls:sys_enter"]);
 }
 
 #[test]

@@ -604,6 +604,11 @@ rather than reading it as 0 or empty. Arguments are part of the plan that
 `check` hashes, so `--approved` refuses a run with different arguments.
 With a script piped on stdin, give `-` as the file: `scry run - 1234`.
 
+An argument can be part of a probe's name, as in `uprobe:$1:malloc` or
+`tracepoint:syscalls:$1`, and can even be a whole probe. It can hold only
+what a probe name can: letters, digits, `_`, `/`, `.`, `:`, `+`, `-`, `*`
+and `?`. `check` shows the probe with the argument in place.
+
 ## Scratch variables
 
 `$name = expression` sets a variable for the rest of the block's run. It
