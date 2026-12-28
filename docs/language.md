@@ -603,8 +603,8 @@ With a script piped on stdin, give `-` as the file: `scry run - 1234`.
 ## Scratch variables
 
 `$name = expression` sets a variable for the rest of the block's run. It
-starts unset each time the block runs. `+=`, `-=`, `*=`, `/=` and `%=` work
-too. A variable keeps one type: it can't switch between integer, string and
+starts unset each time the block runs. `+=`, `-=`, `*=`, `/=`, `%=`,
+`<<=`, `>>=`, `&=`, `|=` and `^=` work too. A variable keeps one type: it can't switch between integer, string and
 tuple.
 
 ```

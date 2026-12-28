@@ -2369,6 +2369,19 @@ fn checks_scratch_variables() {
     let mut vars = vec![Value::Int(6)];
     vars[0] = Value::Int(evaluate(value, &vars) as i64);
     assert_eq!(evaluate(&args[0], &vars), 42);
+
+    // And the bit operators.
+    let script = check_ok(
+        "BEGIN { $n = 6; $n <<= 4; $n >>= 1; $n |= 1; $n &= 0x31; $n ^= 2; printf(\"%d\\n\", $n); }",
+    );
+    let mut vars = vec![Value::Int(6)];
+    for stmt in &script.blocks[0].stmts[1..6] {
+        let TypedStmt::Let { value, .. } = stmt else {
+            panic!("{stmt:?}")
+        };
+        vars[0] = Value::Int(evaluate(value, &vars) as i64);
+    }
+    assert_eq!(vars[0], Value::Int(((6 << 4 >> 1) | 1) & 0x31 ^ 2));
 }
 
 #[test]

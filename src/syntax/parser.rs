@@ -1102,6 +1102,11 @@ fn assign_op(kind: &TokenKind) -> Option<AssignOp> {
         TokenKind::StarAssign => AssignOp::Mul,
         TokenKind::SlashAssign => AssignOp::Div,
         TokenKind::PercentAssign => AssignOp::Mod,
+        TokenKind::ShlAssign => AssignOp::Shl,
+        TokenKind::ShrAssign => AssignOp::Shr,
+        TokenKind::AmpAssign => AssignOp::BitAnd,
+        TokenKind::PipeAssign => AssignOp::BitOr,
+        TokenKind::CaretAssign => AssignOp::BitXor,
         _ => return None,
     })
 }
@@ -1361,6 +1366,10 @@ mod tests {
         assert_eq!(
             parse_ok("BEGIN { 1 }\nkprobe:a, kprobe:b* { @x += 2; $y = @x; }"),
             "(probe [BEGIN] 1)(probe [kprobe:a kprobe:b*] (Add @x 2) (Assign $y @x))"
+        );
+        assert_eq!(
+            parse_ok("BEGIN { $a <<= 1; $a >>= 2; $a &= 3; $a |= 4; $a ^= 5; }"),
+            "(probe [BEGIN] (Shl $a 1) (Shr $a 2) (BitAnd $a 3) (BitOr $a 4) (BitXor $a 5))"
         );
     }
 
@@ -1922,6 +1931,7 @@ mod tests {
                 "BEGIN",
                 "END",
                 "tracepoint:a:b",
+                "k:vfs_read",
                 "kprobe:vfs_read",
                 "uprobe:/bin/sh:main",
                 "pair",
@@ -1931,6 +1941,9 @@ mod tests {
                 "else",
                 "while",
                 "for",
+                "break",
+                "continue",
+                "return",
                 "unroll",
                 "{",
                 "}",
@@ -1966,6 +1979,8 @@ mod tests {
                 ">=",
                 "=",
                 "+=",
+                "<<=",
+                "|=",
                 "++",
                 "--",
                 "@",

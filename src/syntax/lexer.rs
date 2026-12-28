@@ -63,6 +63,11 @@ pub enum TokenKind {
     StarAssign,
     SlashAssign,
     PercentAssign,
+    ShlAssign,
+    ShrAssign,
+    AmpAssign,
+    PipeAssign,
+    CaretAssign,
     PlusPlus,
     MinusMinus,
 
@@ -128,6 +133,11 @@ impl TokenKind {
             TokenKind::StarAssign => "*=",
             TokenKind::SlashAssign => "/=",
             TokenKind::PercentAssign => "%=",
+            TokenKind::ShlAssign => "<<=",
+            TokenKind::ShrAssign => ">>=",
+            TokenKind::AmpAssign => "&=",
+            TokenKind::PipeAssign => "|=",
+            TokenKind::CaretAssign => "^=",
             TokenKind::PlusPlus => "++",
             TokenKind::MinusMinus => "--",
             TokenKind::Ident(_)
@@ -205,6 +215,8 @@ impl<'a> Lexer<'a> {
         }
 
         let (kind, len) = match (c, self.peek_at(1), self.peek_at(2)) {
+            (b'<', Some(b'<'), Some(b'=')) => (TokenKind::ShlAssign, 3),
+            (b'>', Some(b'>'), Some(b'=')) => (TokenKind::ShrAssign, 3),
             (b'<', Some(b'<'), _) => (TokenKind::Shl, 2),
             (b'>', Some(b'>'), _) => (TokenKind::Shr, 2),
             (b'<', Some(b'='), _) => (TokenKind::Le, 2),
@@ -222,6 +234,9 @@ impl<'a> Lexer<'a> {
             (b'*', Some(b'='), _) => (TokenKind::StarAssign, 2),
             (b'/', Some(b'='), _) => (TokenKind::SlashAssign, 2),
             (b'%', Some(b'='), _) => (TokenKind::PercentAssign, 2),
+            (b'&', Some(b'='), _) => (TokenKind::AmpAssign, 2),
+            (b'|', Some(b'='), _) => (TokenKind::PipeAssign, 2),
+            (b'^', Some(b'='), _) => (TokenKind::CaretAssign, 2),
             (b'{', _, _) => (TokenKind::LBrace, 1),
             (b'}', _, _) => (TokenKind::RBrace, 1),
             (b'(', _, _) => (TokenKind::LParen, 1),
@@ -559,11 +574,10 @@ mod tests {
     #[test]
     fn operators_take_the_longest_match() {
         assert_eq!(
-            lex("a<<=b->c != !d ++ +").unwrap(),
+            lex("a<<=b->c != !d ++ + &= |= ^= >>= &").unwrap(),
             [
                 ident("a"),
-                Shl,
-                Assign,
+                ShlAssign,
                 ident("b"),
                 Arrow,
                 ident("c"),
@@ -572,6 +586,11 @@ mod tests {
                 ident("d"),
                 PlusPlus,
                 Plus,
+                AmpAssign,
+                PipeAssign,
+                CaretAssign,
+                ShrAssign,
+                Amp,
             ]
         );
     }
