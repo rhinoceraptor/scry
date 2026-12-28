@@ -326,7 +326,7 @@ impl Parser<'_> {
 
     // The probes a probe token stands for: a group's, or itself.
     fn probes_of(&self, token: Token) -> Result<Vec<Probe>, Diagnostic> {
-        let probe = probe(token);
+        let probe = probe(token, &self.names);
         if let [name] = probe.parts.as_slice() {
             if let Some(probes) = self.groups.get(name) {
                 return Ok(probes.clone());
@@ -1044,14 +1044,17 @@ impl Place {
     }
 }
 
-fn probe(token: Token) -> Probe {
+// The probe a probe token names. `names` holds the declared names, so a
+// pair called `s` keeps its name in `s:end` rather than reading as a short
+// kind.
+fn probe(token: Token, names: &HashMap<String, Span>) -> Probe {
     let TokenKind::Probe(spec) = token.kind else {
         unreachable!("probe_spec returned {:?}", token.kind);
     };
     let mut parts: Vec<String> = spec.split(':').map(str::to_string).collect();
     // A short kind such as `k` only counts before a `:`, so a probe group
-    // or pair called `k` keeps its name.
-    if parts.len() > 1 {
+    // called `k` keeps its name.
+    if parts.len() > 1 && !names.contains_key(&parts[0]) {
         parts[0] = probe_kind(&parts[0]).to_string();
     }
     Probe {
@@ -1398,11 +1401,13 @@ mod tests {
             parse_ok("f:a, fr:a, ur:libc:malloc, p:hz:99 {} i:s:1 {}"),
             "(probe [fentry:a fexit:a uretprobe:libc:malloc profile:hz:99])(probe [interval:s:1])"
         );
-        // Only a kind is short: a probe group called `k` keeps its name.
+        // Only a kind is short: a probe group or pair called `k` keeps its
+        // name.
         assert_eq!(
             parse_ok("probeset k = t:a:b\nk {}"),
             "(probe [tracepoint:a:b])"
         );
+        assert!(parse_ok("pair s[tid] = t:a:b -> t:a:c\ns:end {}").ends_with("(probe [s:end])"));
     }
 
     #[test]

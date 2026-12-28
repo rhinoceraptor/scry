@@ -65,7 +65,11 @@ fn substitute(probe: &mut ast::Probe, params: &[String]) -> Result<(), Diagnosti
     }
     out.push_str(rest);
     let mut parts: Vec<String> = out.split(':').map(str::to_string).collect();
-    parts[0] = ast::probe_kind(&parts[0]).to_string();
+    // A kind the argument gave may be short. One written in the script
+    // already isn't, unless it is a pair's name.
+    if probe.parts[0].contains('$') {
+        parts[0] = ast::probe_kind(&parts[0]).to_string();
+    }
     probe.parts = parts;
     Ok(())
 }
