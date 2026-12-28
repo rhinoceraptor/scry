@@ -546,6 +546,8 @@ fn build_fake_btf() -> crate::btf::Btf {
             ("group_leader", task_ptr, 256, 0),
         ],
     );
+    let state = b.enum_with("state", 4, &[("STATE_ON", 1), ("STATE_OFF", 2)]);
+    b.function("set_state", &[("to", state)], int);
     crate::btf::Btf::parse(&b.build()).unwrap()
 }
 

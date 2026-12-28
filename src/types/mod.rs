@@ -41,6 +41,9 @@ pub struct TypedScript {
     pub formats: Vec<FormatInfo>,
     /// Every `strftime()` format. [`Formatted::Time`] indexes into this.
     pub time_formats: Vec<String>,
+    /// The names of every enum `printf`'s `%s` shows. [`Formatted::Enum`]
+    /// indexes into this.
+    pub enums: Vec<EnumNames>,
     /// Every pair. [`TypedStmt::PairStart`] and [`TypedStmt::PairEnd`]
     /// index into this.
     pub pairs: Vec<PairInfo>,
@@ -594,7 +597,14 @@ pub enum Formatted {
     /// A `nsecs` time, as `strftime()` formats it with the format at this
     /// index in [`TypedScript::time_formats`].
     Time { format: u32 },
+    /// A kernel enum's value, as its name in [`TypedScript::enums`] at
+    /// this index.
+    Enum { names: u32 },
 }
+
+/// The names a kernel enum gives its values. A signed enum's values are
+/// sign-extended, as a load of one is.
+pub type EnumNames = Vec<(u64, String)>;
 
 impl Type {
     pub const I64: Type = Type::Int { signed: true };
@@ -616,6 +626,7 @@ impl Type {
             }
             Type::Bytes { address: false, .. } | Type::Prefix { .. } => "buf".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "strftime".to_string(),
+            Type::Formatted(Formatted::Enum { .. }) => "enum".to_string(),
             Type::Joined => "join".to_string(),
             Type::Tuple(elements) => {
                 let names: Vec<String> = elements.iter().map(|e| e.name()).collect();
@@ -688,6 +699,7 @@ impl Type {
             Type::Formatted(Formatted::User) => "a user name".to_string(),
             Type::Formatted(Formatted::Ipv4) => "an IP address".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "a formatted time".to_string(),
+            Type::Formatted(Formatted::Enum { .. }) => "an enum's name".to_string(),
             Type::Joined => "joined strings".to_string(),
             Type::Bytes { address: true, .. } => "an IP address".to_string(),
             Type::Prefix { max } => format!("a buffer of up to {max} bytes"),
@@ -1588,6 +1600,7 @@ fn check_pass(
         maps: Vec::new(),
         formats: Vec::new(),
         time_formats: Vec::new(),
+        enums: Vec::new(),
         warnings: Vec::new(),
         context: BlockKind::Probe,
         probes: Vec::new(),
@@ -1664,6 +1677,7 @@ fn check_pass(
             maps: checker.maps,
             formats: checker.formats,
             time_formats: checker.time_formats,
+            enums: checker.enums,
             pairs: checker
                 .pairs
                 .into_iter()
@@ -2107,6 +2121,7 @@ struct Checker<'a> {
     maps: Vec<MapInfo>,
     formats: Vec<FormatInfo>,
     time_formats: Vec<String>,
+    enums: Vec<EnumNames>,
     warnings: Vec<Diagnostic>,
     // The kind of block being checked.
     context: BlockKind,
@@ -3128,7 +3143,14 @@ impl Checker<'_> {
         }
         let mut typed = Vec::new();
         for (arg, conversion) in rest.iter().zip(conversions) {
-            let arg = self.expr(arg)?;
+            let named = match conversion.kind {
+                format::Kind::Str => self.enum_name(arg)?,
+                _ => None,
+            };
+            let arg = match named {
+                Some(named) => named,
+                None => self.expr(arg)?,
+            };
             if !matches!(
                 arg.ty,
                 Type::Formatted(_)
@@ -3167,11 +3189,46 @@ impl Checker<'_> {
         }
     }
 
+    // A kernel value whose type is an enum, typed to show as the name the
+    // enum gives it, for `%s`. `None` for anything else.
+    #[inline(never)]
+    fn enum_name(&mut self, arg: &ast::Expr) -> Result<Option<TypedExpr>, Diagnostic> {
+        let Some(place) = self.kernel_place(arg)? else {
+            return Ok(None);
+        };
+        let btf = self.btf(arg.span)?;
+        let crate::btf::Kind::Enum { values, .. } = btf.kind(btf.resolve(place.ty)) else {
+            return Ok(None);
+        };
+        let names: EnumNames = btf
+            .enum_values(*values)
+            .iter()
+            .map(|v| (v.value, btf.name(v.name).to_string()))
+            .collect();
+        let typed = self.expr(arg)?;
+        let index = match self.enums.iter().position(|e| *e == names) {
+            Some(index) => index,
+            None => {
+                self.enums.push(names);
+                self.enums.len() - 1
+            }
+        };
+        Ok(Some(TypedExpr {
+            ty: Type::Formatted(Formatted::Enum {
+                names: index as u32,
+            }),
+            ..typed
+        }))
+    }
+
     // `print(value)`: a `printf` of one value, with the conversion its type
     // needs and a newline.
     #[inline(never)]
     fn print_value(&mut self, arg: &ast::Expr, span: Span) -> Result<TypedStmt, Diagnostic> {
-        let typed = self.expr(arg)?;
+        let typed = match self.enum_name(arg)? {
+            Some(named) => named,
+            None => self.expr(arg)?,
+        };
         let conversion = match typed.ty {
             Type::Int { signed: true } => "%d",
             Type::Int { signed: false } => "%u",

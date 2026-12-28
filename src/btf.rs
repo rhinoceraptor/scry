@@ -45,11 +45,13 @@ pub struct Btf {
     first_string: u32,
     first_member: u32,
     first_param: u32,
+    first_value: u32,
     strings: Vec<u8>,
     // Without a base, index 0 is `void`, so a type's ID is its index.
     types: Vec<Kind>,
     members: Vec<Member>,
     params: Vec<Param>,
+    values: Vec<EnumValue>,
     // This BTF's own functions.
     functions: OnceLock<HashMap<String, TypeId>>,
 }
@@ -79,6 +81,8 @@ pub enum Kind {
         name: u32,
         size: u32,
         signed: bool,
+        /// The range of its values, for [`Btf::enum_values`].
+        values: (u32, u32),
     },
     /// A struct or union declared but not defined here.
     Fwd {
@@ -129,6 +133,13 @@ pub struct Member {
     pub bit_offset: u32,
     /// Non-zero for a bitfield.
     pub bitfield_size: u32,
+}
+
+/// A name an enum gives a value. A signed enum's values are sign-extended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnumValue {
+    pub name: u32,
+    pub value: u64,
 }
 
 /// A function parameter. Its name is 0 when the BTF doesn't give one.
@@ -247,6 +258,7 @@ impl Btf {
             first_string: base.map_or(0, |b| b.first_string + b.strings.len() as u32),
             first_member: base.map_or(0, |b| b.first_member + b.members.len() as u32),
             first_param: base.map_or(0, |b| b.first_param + b.params.len() as u32),
+            first_value: base.map_or(0, |b| b.first_value + b.values.len() as u32),
             strings,
             // Split BTF has no `void` of its own: its first type follows
             // the base's last.
@@ -257,6 +269,7 @@ impl Btf {
             },
             members: Vec::new(),
             params: Vec::new(),
+            values: Vec::new(),
             functions: OnceLock::new(),
         };
         let mut reader = Reader {
@@ -323,15 +336,24 @@ impl Btf {
                 }
             }
             kind @ (6 | 19) => {
-                // The values aren't needed, only the size.
-                let words = if kind == 6 { 2 } else { 3 };
-                for _ in 0..vlen * words {
-                    r.u32()?;
+                let start = self.first_value + self.values.len() as u32;
+                for _ in 0..vlen {
+                    let name = r.u32()?;
+                    let low = r.u32()?;
+                    let value = if kind == 19 {
+                        u64::from(low) | u64::from(r.u32()?) << 32
+                    } else if kind_flag {
+                        low as i32 as i64 as u64
+                    } else {
+                        u64::from(low)
+                    };
+                    self.values.push(EnumValue { name, value });
                 }
                 Kind::Enum {
                     name,
                     size: size_or_type,
                     signed: kind_flag,
+                    values: (start, self.first_value + self.values.len() as u32),
                 }
             }
             7 => Kind::Fwd {
@@ -444,6 +466,18 @@ impl Btf {
                 .get(own as usize..(end - self.first_member) as usize)
                 .unwrap_or(&[]),
             (None, Some(base)) => base.members(composite),
+            (None, None) => &[],
+        }
+    }
+
+    /// The values an enum names, in the range its [`Kind::Enum`] gives.
+    pub fn enum_values(&self, (start, end): (u32, u32)) -> &[EnumValue] {
+        match (start.checked_sub(self.first_value), self.base) {
+            (Some(own), _) => self
+                .values
+                .get(own as usize..(end - self.first_value) as usize)
+                .unwrap_or(&[]),
+            (None, Some(base)) => base.enum_values((start, end)),
             (None, None) => &[],
         }
     }
@@ -774,10 +808,18 @@ pub mod builder {
         }
 
         pub fn enumeration(&mut self, name: &str, size: u32) -> TypeId {
-            let id = self.record(name, 6, 1, false, size);
-            let value = self.string("VALUE");
-            self.word(value);
-            self.word(1);
+            self.enum_with(name, size, &[("VALUE", 1)])
+        }
+
+        /// An enum with these names and values, signed if any is negative.
+        pub fn enum_with(&mut self, name: &str, size: u32, values: &[(&str, i64)]) -> TypeId {
+            let signed = values.iter().any(|&(_, v)| v < 0);
+            let id = self.record(name, 6, values.len() as u32, signed, size);
+            for &(name, value) in values {
+                let name = self.string(name);
+                self.word(name);
+                self.word(value as u32);
+            }
             id
         }
 
@@ -843,6 +885,30 @@ mod tests {
         b.function("do_thing", &[("t", task_ptr), ("len", size_t)], int);
         b.function("noop", &[], 0);
         (Btf::parse(&b.build()).unwrap(), task, task_ptr)
+    }
+
+    #[test]
+    fn reads_enum_values() {
+        let mut b = Builder::new();
+        let state = b.enum_with("state", 4, &[("ON", 1), ("OFF", 2)]);
+        let sign = b.enum_with("sign", 4, &[("MINUS", -1)]);
+        let btf: &'static Btf = Box::leak(Box::new(Btf::parse(&b.build()).unwrap()));
+        let mut module = Builder::split(btf);
+        let own = module.enum_with("own", 1, &[("X", 7)]);
+        let module = Btf::parse_split(&module.build(), btf).unwrap();
+        let values = |id| {
+            let Kind::Enum { values, .. } = module.kind(id) else {
+                panic!("not an enum")
+            };
+            module
+                .enum_values(*values)
+                .iter()
+                .map(|v| (module.name(v.name).to_string(), v.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(state), [("ON".into(), 1), ("OFF".into(), 2)]);
+        assert_eq!(values(sign), [("MINUS".into(), u64::MAX)]);
+        assert_eq!(values(own), [("X".into(), 7)]);
     }
 
     #[test]

@@ -329,6 +329,10 @@ fentry:vfs_open {
 
 - Integer and enum members keep their size and signedness. Pointers are
   addresses, which can be compared with 0 or passed to `str()`.
+- An enum is a number, but `printf`'s `%s` and `print()` show the name the
+  enum gives its value, as in `printf("%s\n", args.mode)` showing
+  `HRTIMER_MODE_REL` in `kprobe:hrtimer_nanosleep`. A value the enum
+  doesn't name, such as flags combined, shows as the number.
 - `char` arrays are strings.
 - `x[i]` reads element `i` of an array, or through a pointer as C does,
   as in `args.file->f_path.dentry->d_name.name[0]`. A constant index is
@@ -887,7 +891,7 @@ again before their end, and the starts the full map couldn't keep:
 
 | Action | Does |
 |---|---|
-| `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r`, `%rx` or `%rh` for `buf()`, with flags, widths and precision. Up to 16 arguments |
+| `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r`, `%rx` or `%rh` for `buf()`. `%s` also shows a kernel enum by name. Flags, widths and precision work as in C. Up to 16 arguments |
 | `print(@map)` | Prints a map now |
 | `print(value)` | Prints one value and a newline, as `printf` would with `%d` or `%u` for an integer, `%s` for a string, a tuple or text such as `username`, and `%r` for a buffer. `print(@map)` with no key prints the whole map |
 | `printa(format, @map)` | Prints a line per entry through a `printf` format: the key's parts fill its conversions in order, and the value goes where `%@` marks, as in `printa("%-16s %@8d\n", @calls)`, or last if no conversion has `@`. Entries come in the order `print()` shows them, largest last. For maps holding one number per entry: `count()`, `sum()`, `min()`, `max()`, `avg()` and assigned values. Counts as one event |

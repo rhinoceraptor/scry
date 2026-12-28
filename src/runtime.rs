@@ -169,7 +169,7 @@ pub fn run_command(
         cut_loops: 0,
         start_ns,
         pair_maps,
-        shown: shown::Shown::new(compiled.time_formats.clone()),
+        shown: shown::Shown::new(compiled.time_formats.clone(), compiled.enums.clone()),
         divisors: vec![1; compiled.maps.len()],
     };
     let started = Instant::now();

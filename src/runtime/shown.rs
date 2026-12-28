@@ -1,7 +1,7 @@
 //! Shows [`Type::Formatted`] values as text: user IDs as names, IPv4
-//! addresses in dotted form, and times as `strftime()` formats them. This
-//! happens on the traced host, so names come from its `/etc/passwd`, times
-//! from its clock and time zone.
+//! addresses in dotted form, times as `strftime()` formats them, and kernel
+//! enums' values as their names. This happens on the traced host, so names
+//! come from its `/etc/passwd`, times from its clock and time zone.
 //!
 //! [`Type::Formatted`]: crate::types::Type::Formatted
 
@@ -11,7 +11,7 @@ use std::io::Read;
 
 use crate::protocol::Value;
 use crate::timefmt::{self, Moment};
-use crate::types::Formatted;
+use crate::types::{EnumNames, Formatted};
 
 /// The most of `/etc/passwd` read to find user names.
 const MAX_PASSWD_BYTES: u64 = 4 << 20;
@@ -20,6 +20,7 @@ const MAX_PASSWD_BYTES: u64 = 4 << 20;
 pub struct Shown {
     pub(super) symbols: super::stacks::UserSymbols,
     time_formats: Vec<String>,
+    enums: Vec<EnumNames>,
     /// Added to a `CLOCK_MONOTONIC` time, such as `nsecs`, gives nanoseconds
     /// since the Unix epoch.
     wall_offset: i128,
@@ -28,10 +29,11 @@ pub struct Shown {
 }
 
 impl Shown {
-    pub fn new(time_formats: Vec<String>) -> Shown {
+    pub fn new(time_formats: Vec<String>, enums: Vec<EnumNames>) -> Shown {
         Shown {
             symbols: Default::default(),
             time_formats,
+            enums,
             wall_offset: i128::from(clock_ns(libc::CLOCK_REALTIME))
                 - i128::from(clock_ns(libc::CLOCK_MONOTONIC)),
             users: OnceCell::new(),
@@ -64,6 +66,15 @@ impl Shown {
                 match (format, Moment::local(wall)) {
                     (Some(format), Some(moment)) => timefmt::format(format, &moment),
                     _ => value.to_string(),
+                }
+            }
+            // A value the enum doesn't name, such as flags combined, shows
+            // as the number.
+            Formatted::Enum { names } => {
+                let names = self.enums.get(names as usize).map_or(&[][..], |n| &n[..]);
+                match names.iter().find(|(v, _)| *v == value) {
+                    Some((_, name)) => name.clone(),
+                    None => (value as i64).to_string(),
                 }
             }
         };
@@ -148,6 +159,24 @@ mod tests {
             shown.show(Formatted::User, 4242),
             Value::Str(b"4242".to_vec())
         );
+    }
+
+    #[test]
+    fn shows_enum_values_by_name() {
+        let shown = Shown::new(
+            Vec::new(),
+            vec![vec![(1, "ON".to_string()), (u64::MAX, "MINUS".to_string())]],
+        );
+        let show = |value| shown.show(Formatted::Enum { names: 0 }, value);
+        assert_eq!(show(1), Value::Str(b"ON".to_vec()));
+        assert_eq!(show(u64::MAX), Value::Str(b"MINUS".to_vec()));
+        assert_eq!(
+            show(3),
+            Value::Str(b"3".to_vec()),
+            "a value it doesn't name"
+        );
+        let other = shown.show(Formatted::Enum { names: 1 }, 1);
+        assert_eq!(other, Value::Str(b"1".to_vec()), "names it doesn't have");
     }
 
     #[test]

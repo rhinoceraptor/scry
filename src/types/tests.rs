@@ -2178,6 +2178,29 @@ fn prints_a_value_through_the_format_its_type_needs() {
 }
 
 #[test]
+fn shows_an_enum_by_name_with_s() {
+    let script = check_ok(
+        "kprobe:set_state { printf(\"%s %d\\n\", args.to, args.to); print(args.to); @[args.to] = count(); }",
+    );
+    let named = Type::Formatted(Formatted::Enum { names: 0 });
+    assert_eq!(script.formats[0].args, [named, Type::U64]);
+    assert_eq!(
+        script.formats[1].args,
+        [named],
+        "print() shows the name too"
+    );
+    assert_eq!(
+        script.enums,
+        [vec![
+            (1, "STATE_ON".to_string()),
+            (2, "STATE_OFF".to_string())
+        ]],
+        "kept once"
+    );
+    assert_eq!(script.maps[0].key, [Type::U64], "a map key stays a number");
+}
+
+#[test]
 fn checks_printf_formats_and_arguments() {
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ printf(\"%s %d\\n\", comm, pid); printf(\"hi\"); exit(); }}"

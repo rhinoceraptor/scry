@@ -1018,6 +1018,27 @@ fn print_of_values() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn enums_by_name_and_buffers_in_hex() {
+    let ctx = setup();
+    // `sleep` asks for a relative time, so the mode is HRTIMER_MODE_REL, 1.
+    let script = r#"kprobe:hrtimer_nanosleep /comm == "sleep"/ {
+        printf("%s %d %rh %rx\n", args.mode, args.mode, buf(curtask->comm, 2), buf(curtask->comm, 2));
+        print(args.mode);
+        exit();
+    }"#;
+    let run = ctx.trace(script).command("sleep 0.1").run();
+    run.assert_ok();
+    assert_eq!(
+        run.printed,
+        [
+            "HRTIMER_MODE_REL 1 73 6c \\x73\\x6c\n",
+            "HRTIMER_MODE_REL\n"
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn printf_conversions_and_flags() {
     let ctx = setup();
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {

@@ -113,6 +113,8 @@ pub struct Compiled {
     pub formats: Vec<CompiledFormat>,
     /// Every `strftime()` format, as [`TypedScript::time_formats`].
     pub time_formats: Vec<String>,
+    /// Every enum's names, as [`TypedScript::enums`].
+    pub enums: Vec<crate::types::EnumNames>,
     /// The ring buffer that carries `printf` and `exit()` from the kernel,
     /// if any kernel probe uses them.
     pub ring: Option<MapId>,
@@ -798,6 +800,7 @@ pub fn compile_in(
         errors,
         formats,
         time_formats: script.time_formats.clone(),
+        enums: script.enums.clone(),
         ring,
         stacks,
         build_ids,
