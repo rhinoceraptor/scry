@@ -38,3 +38,7 @@ object = { version = "0.40", default-features = false, features = ["std", "elf",
 predicates = "3.1.4"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 regex = "1.13.2"
+
+# The Kani proofs are behind #[cfg(kani)], which `cargo kani` sets.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

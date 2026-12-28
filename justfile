@@ -31,6 +31,21 @@ fmt:
 check:
     nix flake check
 
+# Kani proofs (the `proofs` modules behind #[cfg(kani)]), with Kani from the
+# dev shell. Arguments go to `cargo kani`, for example `just kani --harness
+# validate`. A proof that grows too big can take all the memory, and Kani has
+# no limit of its own, so with a systemd user session it runs in a scope
+# capped at KANI_MEMORY (8G).
+kani *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    kani=(cargo kani --lib -Z stubbing -Z unstable-options --harness-timeout 5m --output-format terse {{args}})
+    if systemctl --user is-system-running --quiet 2>/dev/null || [ "$(systemctl --user is-system-running 2>/dev/null)" = degraded ]; then
+        exec systemd-run --user --scope --quiet -p MemoryMax="${KANI_MEMORY:-8G}" -p MemorySwapMax=0 "${kani[@]}"
+    fi
+    echo "no systemd user session: running Kani without a memory limit" >&2
+    exec "${kani[@]}"
+
 # Regenerate the tree-sitter grammar, run its tests and parse the examples
 tree-sitter:
     cd editors/tree-sitter-scry && tree-sitter generate && tree-sitter test && tree-sitter parse --quiet ../../examples/*.scry ../../examples/tools/*.scry
