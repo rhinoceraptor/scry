@@ -3249,6 +3249,9 @@ impl Lower<'_> {
             TypedExprKind::Builtin(Builtin::Func) => {
                 unreachable!("the checker replaces func with a string")
             }
+            TypedExprKind::Builtin(Builtin::Cpid) => {
+                unreachable!("fill_cpid replaces cpid with the command's process ID")
+            }
             TypedExprKind::Builtin(Builtin::Tid) => {
                 // The kernel's pid is in the lower 32 bits. Shift up and back
                 // down to clear the rest, because an `and` immediate of

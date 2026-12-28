@@ -1,6 +1,7 @@
 //! The language, run on the VM. Workloads run with `-c`, so only they are
 //! traced and the counts are exact.
 
+use predicates::str::contains;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -34,6 +35,24 @@ fn predicates_and_printf() {
         .run();
     run.assert_ok();
     assert_eq!(run.printed, ["read 777 from fd 0\n"; 3]);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn cpid_is_the_commands_process() {
+    let ctx = setup();
+    let script = r#"BEGIN { printf("%d\n", cpid); }
+        tracepoint:syscalls:sys_enter_read /args.count == 777 && pid == cpid/ { @n = count(); }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    let cpid: u32 = run.printed[0].trim().parse().expect("a process ID");
+    assert!(cpid > 1, "{:?}", run.printed);
+    assert_eq!(run.value("@n")["count"], 3, "dd's reads, as cpid");
+    // Without a command there's no cpid.
+    ctx.on(["check", "-e", script])
+        .assert()
+        .failure()
+        .stderr(contains("`cpid` is the process ID of the command"));
 }
 
 #[test]

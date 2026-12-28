@@ -228,6 +228,7 @@ Tuples keep several of them together.
 | `numaid` | The NUMA node of that CPU |
 | `ncpus` | How many CPUs the host could have, counting those offline: a constant, so `BEGIN`, `END` and `interval` blocks have it too |
 | `jiffies` | The kernel's clock ticks since boot. Linux 5.10 and later |
+| `cpid` | The process ID of the command `run -c` started, in every block. A script that uses it needs `-c` |
 | `rand` | A pseudo-random number from 0 to 2^32 - 1, not for anything secret |
 | `kstack` | The kernel stack, as a map key |
 | `ustack` | The user stack, as a map key |
@@ -251,7 +252,8 @@ them, which differs from the IDs inside a container. `ppid`, `pcomm`,
 `leader_tid`, `leader_comm` and `curtask` need the kernel's BTF. When scry itself runs in a container, `-p` takes
 an ID as the container sees it, and only processes in the container's
 PID namespace can match it (not those of a container nested in it);
-`-c` and leaving out scry's own processes work the same way.
+`-c` and leaving out scry's own processes work the same way. So does `cpid`,
+which is then the ID inside the container, unlike `pid`.
 
 `BEGIN`, `END` and `interval` blocks run in scry itself, not for a
 traced task, so of the builtins they have only `probe`, `nsecs` and

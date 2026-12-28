@@ -1025,6 +1025,9 @@ pub enum Builtin {
     NumaId,
     /// The kernel's `jiffies`, ticks since boot.
     Jiffies,
+    /// The process ID of the command `-c` started. [`fill_cpid`] replaces
+    /// it with a constant once the command has one.
+    Cpid,
     /// The probe that fired, as the script would name it, such as
     /// `tracepoint:sched:sched_switch`. The checker replaces it with a
     /// string constant, splitting a block with several probes into one per
@@ -1039,7 +1042,7 @@ pub const PROBE_LEN: usize = 64;
 /// The length of `comm`, the kernel's `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
 
-const BUILTINS: [(&str, Builtin, Type); 17] = [
+const BUILTINS: [(&str, Builtin, Type); 18] = [
     ("pid", Builtin::Pid, Type::U64),
     ("username", Builtin::Uid, Type::Formatted(Formatted::User)),
     ("nsecs", Builtin::Nsecs, Type::U64),
@@ -1057,6 +1060,7 @@ const BUILTINS: [(&str, Builtin, Type); 17] = [
     ("rand", Builtin::Rand, Type::U64),
     ("numaid", Builtin::NumaId, Type::U64),
     ("jiffies", Builtin::Jiffies, Type::U64),
+    ("cpid", Builtin::Cpid, Type::U64),
 ];
 
 /// Builtins read from `curtask` through the kernel's types: each name, and
@@ -1766,6 +1770,32 @@ pub fn continues(stmts: &[TypedStmt]) -> bool {
         } => continues(then) || continues(otherwise),
         _ => false,
     })
+}
+
+/// Puts the process ID of the command `-c` started in place of `cpid`, or
+/// refuses a script that uses it when there is no command. `command` is
+/// `Some(0)` for a command not started yet, as when checking.
+pub fn fill_cpid(script: &mut TypedScript, command: Option<u32>) -> Result<(), Diagnostic> {
+    let mut unfilled = None;
+    for block in &mut script.blocks {
+        for_each_expr(block, &mut |e| {
+            if e.kind == TypedExprKind::Builtin(Builtin::Cpid) {
+                match command {
+                    Some(pid) => e.kind = TypedExprKind::Int(pid.into()),
+                    None => unfilled = unfilled.or(Some(e.span)),
+                }
+            }
+        });
+    }
+    match unfilled {
+        Some(span) => Err(Diagnostic::new(
+            Code::Unsupported,
+            span,
+            "`cpid` is the process ID of the command `-c` starts, but there is none",
+        )
+        .with_note("give one, as in `scry run -c 'CMD' SCRIPT`")),
+        None => Ok(()),
+    }
 }
 
 /// Calls `f` on every expression in `stmts` and `predicate`, outer ones
@@ -4497,8 +4527,10 @@ impl Checker<'_> {
                     .with_note("the builtins are pid, tid, ppid, uid, gid, comm, pcomm, leader_comm, leader_tid, cpu, ncpus, numaid, cgroup, nsecs, elapsed, jiffies, rand, probe, func, retval, curtask, kstack and ustack"));
                 };
                 // The runtime gives userspace blocks the time when they run.
-                let timeless =
-                    matches!(builtin, Builtin::Probe | Builtin::Nsecs | Builtin::Elapsed);
+                let timeless = matches!(
+                    builtin,
+                    Builtin::Probe | Builtin::Nsecs | Builtin::Elapsed | Builtin::Cpid
+                );
                 if self.context.in_userspace() && !timeless {
                     return Err(Diagnostic::new(
                         Code::Unsupported,

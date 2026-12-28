@@ -137,8 +137,11 @@ fn prepare_here(
     let (params, limits) = (&request.params, &request.limits);
     let filtered = request.command.is_some();
     let script = parse(source).map_err(|d| script_error(d, emit))?;
-    let checked = types::check_with_params(source, &script, &LocalTarget, params)
+    let mut checked = types::check_with_params(source, &script, &LocalTarget, params)
         .map_err(|d| script_error(d, emit))?;
+    // The command isn't started for `check`, so its ID isn't known there.
+    let command = filtered.then(|| pid.unwrap_or(0));
+    types::fill_cpid(&mut checked.script, command).map_err(|d| script_error(d, emit))?;
     for warning in &checked.warnings {
         emit(Reply::Diagnostic(warning.clone()));
     }

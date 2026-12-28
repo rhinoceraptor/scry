@@ -1403,6 +1403,23 @@ fn reads_ppid_and_curtask_members_through_btf() {
 }
 
 #[test]
+fn fills_in_the_commands_process_id() {
+    let mut script = check_ok(
+        "BEGIN { printf(\"%d\\n\", cpid); } tracepoint:raw_syscalls:sys_enter /pid == cpid/ { }",
+    );
+    let mut without = script.clone();
+    fill_cpid(&mut script, Some(4321)).unwrap();
+    let mut found = Vec::new();
+    visit_exprs(&[], script.blocks[1].predicate.as_ref(), &mut |e| {
+        found.push(e.kind.clone())
+    });
+    assert!(found.contains(&TypedExprKind::Int(4321)), "{found:?}");
+    let err = fill_cpid(&mut without, None).unwrap_err();
+    assert_eq!(err.code, Code::Unsupported);
+    assert_eq!(err.span, Span::new(23, 27));
+}
+
+#[test]
 fn reads_helpers_and_the_number_of_cpus() {
     let script = check_ok(
         "tracepoint:raw_syscalls:sys_enter { @[rand, numaid, jiffies, ncpus] = count(); }",
