@@ -872,6 +872,9 @@ impl Parser<'_> {
                     format!("`{name}` is a probe group, not a value"),
                 ));
             }
+            TokenKind::Ident(name) if name == "true" || name == "false" => {
+                (ExprKind::Int(u64::from(name == "true")), token.span)
+            }
             TokenKind::Ident(name) => (ExprKind::Ident(name), token.span),
             TokenKind::Map(name) if self.peek()?.kind == TokenKind::LBracket => {
                 self.bump()?;
@@ -1416,6 +1419,15 @@ mod tests {
         // for the checker to explain.
         assert_eq!(parse_expr("delete(@m[1], 2)"), "(delete @m[1] 2)");
         assert_eq!(parse_expr("count(@m, 2)"), "(count @m 2)");
+    }
+
+    #[test]
+    fn reads_true_and_false_as_integers() {
+        assert_eq!(parse_expr("true && !false"), "(&& 1 (Not 0))");
+        assert_eq!(
+            parse_err("filter true = pid > 1\nk:a /true/ {}").code,
+            Code::DuplicateName
+        );
     }
 
     #[test]

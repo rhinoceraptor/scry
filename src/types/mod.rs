@@ -1056,7 +1056,7 @@ pub fn is_builtin_name(name: &str) -> bool {
     BUILTINS.iter().any(|(n, ..)| *n == name)
         || matches!(
             name,
-            "args" | "retval" | "curtask" | "ppid" | "BEGIN" | "END"
+            "args" | "retval" | "curtask" | "ppid" | "BEGIN" | "END" | "true" | "false"
         )
 }
 

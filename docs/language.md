@@ -194,10 +194,14 @@ read:end /pg/ { @us = hist(read.ns / 1000); }
 There are two types: 64-bit integers, signed or unsigned, and strings.
 Tuples keep several of them together.
 
-- Integer literals: `42`, `0x2a`. A literal is signed unless it is too large
-  for a signed 64-bit integer.
-- String literals: `"text"`, with the escapes `\n`, `\t`, `\r`, `\\`
-  and `\"`.
+- Integer literals: `42`, `0x2a`, `1_000_000`. A literal is signed unless
+  it is too large for a signed 64-bit integer. `true` is 1 and `false` is 0.
+- Times: a decimal number with a unit, `ns`, `us`, `ms`, `s`, `m`, `h` or
+  `d`, is that many nanoseconds, as in `nsecs - @start[tid] > 10ms`.
+- String literals: `"text"`, with the escapes `\n`, `\t`, `\r`, `\\`,
+  `\"`, `\x41` (one or two hex digits) and `\101` or `\0` (one to three
+  octal digits). Strings hold text, so an escape must be ASCII, at most
+  `\x7f`.
 - Strings can be compared with `==` and `!=`, and used as map keys and
   `printf` arguments.
 

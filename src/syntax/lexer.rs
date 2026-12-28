@@ -354,7 +354,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// Reads a decimal or `0x` hex integer. `_` may separate digits, as in
-    /// `1_000_000`.
+    /// `1_000_000`. A decimal one may end in a unit of time, `ns`, `us`,
+    /// `ms`, `s`, `m`, `h` or `d`, and is then that many nanoseconds.
     fn integer(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
         let radix = if self.text[start..].starts_with("0x") || self.text[start..].starts_with("0X")
@@ -376,24 +377,45 @@ impl<'a> Lexer<'a> {
             .filter(|&c| c != '_')
             .collect();
 
-        // A letter straight after the digits is an error, not a separate token, so
-        // `10ms` fails now and time suffixes can be added later without changing
-        // what existing scripts mean.
-        if digits.is_empty() || self.peek().is_some_and(is_ident_continue) {
-            while self.peek().is_some_and(is_ident_continue) {
-                self.pos += 1;
-            }
+        // A letter straight after the digits is a unit of time or an error,
+        // never a separate token.
+        let suffix_start = self.pos;
+        while self.peek().is_some_and(is_ident_continue) {
+            self.pos += 1;
+        }
+        let suffix = &self.text[suffix_start..self.pos];
+        let unit = match suffix {
+            "" => Some(1),
+            _ if radix == 16 => None,
+            "ns" => Some(1),
+            "us" => Some(1_000),
+            "ms" => Some(1_000_000),
+            "s" => Some(1_000_000_000),
+            "m" => Some(60 * 1_000_000_000),
+            "h" => Some(3_600 * 1_000_000_000),
+            "d" => Some(86_400 * 1_000_000_000),
+            _ => None,
+        };
+        let Some(unit) = unit.filter(|_| !digits.is_empty()) else {
             let span = Span::new(start, self.pos);
-            return Err(Diagnostic::new(
+            let error = Diagnostic::new(
                 Code::InvalidInteger,
                 span,
                 format!("invalid integer {:?}", &self.text[span.range()]),
-            ));
-        }
+            );
+            return Err(if radix == 10 && !digits.is_empty() {
+                error.with_note("a unit of time after a number is one of ns, us, ms, s, m, h and d")
+            } else {
+                error
+            });
+        };
 
-        match u64::from_str_radix(&digits, radix) {
-            Ok(value) => Ok(self.token(TokenKind::Int(value), start)),
-            Err(_) => Err(Diagnostic::new(
+        match u64::from_str_radix(&digits, radix)
+            .ok()
+            .and_then(|n| n.checked_mul(unit))
+        {
+            Some(value) => Ok(self.token(TokenKind::Int(value), start)),
+            None => Err(Diagnostic::new(
                 Code::IntegerTooLarge,
                 Span::new(start, self.pos),
                 "integer doesn't fit in 64 bits",
@@ -428,16 +450,22 @@ impl<'a> Lexer<'a> {
                         'n' => '\n',
                         't' => '\t',
                         'r' => '\r',
-                        '0' => '\0',
                         '\\' => '\\',
                         '"' => '"',
+                        // `\x41`, one or two hex digits, and `\101` or
+                        // `\0`, one to three octal digits.
+                        'x' => self.numeric_escape(escape_start, 16, 2)?,
+                        '0'..='7' => {
+                            self.pos -= 1;
+                            self.numeric_escape(escape_start, 8, 3)?
+                        }
                         _ => {
                             return Err(Diagnostic::new(
                                 Code::InvalidEscape,
                                 Span::new(escape_start, self.pos),
                                 format!("unknown escape sequence {:?}", format!("\\{escaped}")),
                             )
-                            .with_note(r#"the escapes are \n, \t, \r, \0, \\ and \""#));
+                            .with_note(ESCAPES));
                         }
                     });
                 }
@@ -446,6 +474,42 @@ impl<'a> Lexer<'a> {
                     value.push(c);
                 }
             }
+        }
+    }
+
+    // The character of a `\x` or octal escape, whose up to `most` digits
+    // in `radix` start here.
+    fn numeric_escape(
+        &mut self,
+        escape_start: usize,
+        radix: u32,
+        most: usize,
+    ) -> Result<char, Diagnostic> {
+        let digits_start = self.pos;
+        while self.pos - digits_start < most
+            && self.peek().is_some_and(|c| (c as char).is_digit(radix))
+        {
+            self.pos += 1;
+        }
+        let span = Span::new(escape_start, self.pos);
+        let value = u32::from_str_radix(&self.text[digits_start..self.pos], radix);
+        match value {
+            // Strings hold text, so a byte past ASCII has no character.
+            Ok(value) if value < 0x80 => Ok(char::from(value as u8)),
+            Ok(_) => Err(Diagnostic::new(
+                Code::InvalidEscape,
+                span,
+                format!(
+                    "{:?} is past ASCII, which strings can't hold yet",
+                    &self.text[span.range()]
+                ),
+            )),
+            Err(_) => Err(Diagnostic::new(
+                Code::InvalidEscape,
+                span,
+                "`\\x` must be followed by one or two hex digits, as in `\\x41`",
+            )
+            .with_note(ESCAPES)),
         }
     }
 
@@ -506,6 +570,8 @@ fn is_ident_continue(c: u8) -> bool {
 /// like `+0x10`.
 // Probes whose second part is a file's path.
 const USER_PROBES: [&str; 3] = ["uprobe", "uretprobe", "usdt"];
+
+const ESCAPES: &str = r#"the escapes are \n, \t, \r, \\, \", \xHH with up to two hex digits, and \OOO with up to three octal digits"#;
 
 fn is_probe_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'*' | b'?' | b'+' | b'-')
@@ -602,11 +668,31 @@ mod tests {
             [Int(0), Int(42), Int(1000), Int(31), Int(255), Int(u64::MAX)]
         );
         assert_eq!(lex_err("18446744073709551616").code, Code::IntegerTooLarge);
-        let err = lex_err("x = 10ms");
+        let err = lex_err("x = 10mins");
         assert_eq!(err.code, Code::InvalidInteger);
-        assert_eq!(err.span, Span::new(4, 8));
+        assert_eq!(err.span, Span::new(4, 10));
+        assert_eq!(lex_err("0x10s").code, Code::InvalidInteger);
         assert_eq!(lex_err("0x").code, Code::InvalidInteger);
         assert_eq!(lex_err("0xfg").code, Code::InvalidInteger);
+    }
+
+    #[test]
+    fn lexes_units_of_time_as_nanoseconds() {
+        assert_eq!(
+            lex("5ns 5us 5ms 1_000ms 5s 2m 1h 1d 0x1d").unwrap(),
+            [
+                Int(5),
+                Int(5_000),
+                Int(5_000_000),
+                Int(1_000_000_000),
+                Int(5_000_000_000),
+                Int(120_000_000_000),
+                Int(3_600_000_000_000),
+                Int(86_400_000_000_000),
+                Int(0x1d),
+            ]
+        );
+        assert_eq!(lex_err("1000000d").code, Code::IntegerTooLarge);
     }
 
     #[test]
@@ -616,6 +702,10 @@ mod tests {
             [Str("a\tb\n\"q\" \\ é".to_string())]
         );
         assert_eq!(lex(r#""""#).unwrap(), [Str(String::new())]);
+        assert_eq!(
+            lex(r#""\x41\x7f\x9z\0\0101\101\7\1234""#).unwrap(),
+            [Str("A\x7f\x09z\0\x081A\x07S4".to_string())]
+        );
     }
 
     #[test]
@@ -629,6 +719,12 @@ mod tests {
         let err = lex_err(r#""a\qb""#);
         assert_eq!(err.code, Code::InvalidEscape);
         assert_eq!(err.span, Span::new(2, 4));
+        let err = lex_err(r#""a\xg""#);
+        assert_eq!(err.code, Code::InvalidEscape);
+        assert_eq!(err.span, Span::new(2, 4));
+        // Past ASCII, which a string can't hold as one byte.
+        assert_eq!(lex_err(r#""\x80""#).code, Code::InvalidEscape);
+        assert_eq!(lex_err(r#""\377""#).code, Code::InvalidEscape);
     }
 
     #[test]
