@@ -3342,7 +3342,7 @@ fn breaks_out_of_loops() {
         panic!("{:?}", script.blocks[0].stmts)
     };
     assert_eq!(body.len(), 6);
-    // Without one, the passes are statements of the block, as before.
+    // Without one, the passes are statements of the block.
     let script = check_ok("BEGIN { for $i in 0..3 { printf(\"%d\", $i); } }");
     assert_eq!(script.blocks[0].stmts.len(), 3);
 
