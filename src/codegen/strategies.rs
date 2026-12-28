@@ -257,6 +257,7 @@ fn for_loop(
     let leave = prop_oneof![
         Just(String::new()),
         int_expr(probe).prop_map(|cond| format!("if ({cond}) {{ break; }}")),
+        int_expr(probe).prop_map(|cond| format!("if ({cond}) {{ continue; }}")),
     ];
     let start = prop::sample::select(vec!["0", "2"]);
     (var, start, bound, leave, block, int_expr(probe)).prop_map(

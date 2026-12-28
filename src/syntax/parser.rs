@@ -458,20 +458,27 @@ impl Parser<'_> {
         {
             return self.for_stmt();
         }
-        if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "break")
+        if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "break" || w == "continue")
             && matches!(self.peek2()?.kind, TokenKind::Semi | TokenKind::RBrace)
         {
-            let span = self.bump()?.span;
+            let token = self.bump()?;
+            let (kind, does) = match &token.kind {
+                TokenKind::Ident(w) if w == "break" => (StmtKind::Break, "leaves"),
+                _ => (StmtKind::Continue, "goes on to the next pass of"),
+            };
             if self.loops == 0 {
                 return Err(Diagnostic::new(
                     Code::UnexpectedToken,
-                    span,
-                    "`break` leaves a `for` loop, but this isn't in one",
+                    token.span,
+                    format!(
+                        "{} {does} a `for` loop, but this isn't in one",
+                        token.kind.describe()
+                    ),
                 ));
             }
             return Ok(Stmt {
-                kind: StmtKind::Break,
-                span,
+                kind,
+                span: token.span,
             });
         }
         let expr = self.expr()?;
@@ -1251,6 +1258,7 @@ mod tests {
                 block(body)
             ),
             StmtKind::Break => "break".to_string(),
+            StmtKind::Continue => "continue".to_string(),
             StmtKind::PairStart { .. } | StmtKind::PairEnd { .. } => {
                 unreachable!("the parser doesn't make these")
             }
@@ -1665,10 +1673,14 @@ mod tests {
 
     #[test]
     fn parses_for_loops() {
-        let text = parse_ok("BEGIN { for $i in 0..2 { if ($i) { break; } break } }");
+        let text = parse_ok("BEGIN { for $i in 0..2 { if ($i) { continue; } break } }");
         assert!(
-            text.contains("(for $i 0 2 [(if $i [break]) break])"),
+            text.contains("(for $i 0 2 [(if $i [continue]) break])"),
             "{text}"
+        );
+        assert_eq!(
+            parse_err("BEGIN { continue }").message,
+            "`continue` goes on to the next pass of a `for` loop, but this isn't in one"
         );
         let err = parse_err("BEGIN { for $i in 0..2 { } break; }");
         assert_eq!(

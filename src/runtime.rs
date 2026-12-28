@@ -392,6 +392,8 @@ enum Flow {
     Next,
     // Out of the innermost loop.
     Break,
+    // On to the innermost loop's next pass.
+    Continue,
     Stop(StopReason),
 }
 
@@ -458,7 +460,7 @@ impl Session<'_> {
         let mut vars: Vec<Value> = Vec::new();
         Ok(match self.run_stmts(stmts, &mut vars, emit)? {
             Flow::Stop(reason) => Some(reason),
-            Flow::Next | Flow::Break => None,
+            Flow::Next | Flow::Break | Flow::Continue => None,
         })
     }
 
@@ -496,6 +498,11 @@ impl Session<'_> {
                     }
                 }
                 TypedStmt::Break { .. } => return Ok(Flow::Break),
+                TypedStmt::Continue { .. } => return Ok(Flow::Continue),
+                TypedStmt::Pass { body, .. } => match self.run_stmts(body, vars, emit)? {
+                    Flow::Next | Flow::Continue => {}
+                    flow => return Ok(flow),
+                },
                 TypedStmt::Loop {
                     counter: None,
                     body,
@@ -536,7 +543,7 @@ impl Session<'_> {
                         }
                         set(vars, counter.var, value(i));
                         match self.run_stmts(body, vars, emit)? {
-                            Flow::Next => {}
+                            Flow::Next | Flow::Continue => {}
                             Flow::Break => break,
                             flow => return Ok(flow),
                         }
@@ -4367,9 +4374,6 @@ mod tests {
         );
     }
 
-    // Needs root. Loops run as loops in the kernel, bounded by a syscall's
-    // argument, with `break`, and one stopped after its most passes; an
-    // unrolled loop with `break`; and loops in a userspace block.
     #[test]
     #[ignore]
     fn keeps_tuples_in_maps_and_variables() {
@@ -4476,6 +4480,10 @@ mod tests {
         );
     }
 
+    // Needs root. Loops run as loops in the kernel, bounded by a syscall's
+    // argument, with `break` and `continue`, and one stopped after its most
+    // passes; unrolled loops with `break` and `continue`; and loops in a
+    // userspace block.
     #[test]
     #[ignore = "needs root"]
     fn runs_loops_in_the_kernel() {
@@ -4491,7 +4499,7 @@ mod tests {
         let compiled = compile_with(
             &format!(
                 r#"BEGIN {{
-                    for $i in 0..nsecs {{ if ($i == 2) {{ break; }} printf("%d\n", $i); }}
+                    for $i in 0..nsecs {{ if ($i == 1) {{ continue; }} if ($i == 3) {{ break; }} printf("%d\n", $i); }}
                     for $j in 0..nsecs {{ }}
                 }}
                 tracepoint:raw_syscalls:sys_enter /pid == {pid} && args.id == {lseek} && args.args[2] == 5/ {{
@@ -4506,6 +4514,14 @@ mod tests {
                     }}
                     for $j in 0..6 {{
                         if (args.args[$j] == 12345) {{ @found[$n] = max($j); break; }}
+                    }}
+                    for $i in 0..$n {{
+                        if ($i % 2 == 1) {{ continue; }}
+                        @even[$n] = count();
+                    }}
+                    for $j in 0..6 {{
+                        if ($j < 4) {{ continue; }}
+                        @tail[$n] = count();
                     }}
                 }}"#,
                 lseek = libc::SYS_lseek,
@@ -4527,7 +4543,7 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(
             printfs(&messages),
-            [[Value::Int(0)].as_slice(), [Value::Int(1)].as_slice()]
+            [[Value::Int(0)].as_slice(), [Value::Int(2)].as_slice()]
         );
         let maps = snapshots(&messages);
         let entries = |map: &str| -> Vec<(Vec<Value>, i128)> {
@@ -4565,12 +4581,26 @@ mod tests {
         let found = entries("@found");
         assert_eq!(found.len(), 3, "{found:?}");
         assert!(found.iter().all(|(_, j)| *j == 1), "{found:?}");
-        // The kernel's loop to 50000, and BEGIN's to nsecs.
+        // `continue` in a loop run as a loop, and in an unrolled one.
+        let mut even = entries("@even");
+        even.sort();
+        assert_eq!(
+            even,
+            [
+                (vec![Value::Uint(2)], 1),
+                (vec![Value::Uint(5)], 3),
+                (vec![Value::Uint(50_000)], most / 2),
+            ]
+        );
+        let tail = entries("@tail");
+        assert_eq!(tail.len(), 3, "{tail:?}");
+        assert!(tail.iter().all(|(_, n)| *n == 2), "{tail:?}");
+        // The kernel's two loops to 50000, and BEGIN's to nsecs.
         let cut = messages.iter().find_map(|m| match m {
             Message::Finished { cut_loops, .. } => Some(*cut_loops),
             _ => None,
         });
-        assert_eq!(cut, Some(2));
+        assert_eq!(cut, Some(3));
     }
 
     // Needs root. Run it in a VM with `just vm-test`.

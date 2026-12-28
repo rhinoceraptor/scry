@@ -141,9 +141,10 @@ tracepoint:raw_syscalls:sys_enter /args.id == 0/ {
 }
 ```
 
-`break` leaves the innermost loop. A variable set in a loop can't be read
-after it if the loop has a `break`, or if its bounds aren't constants,
-since it might run no passes. The verifier can still give up on a loop with
+`break` leaves the innermost loop, and `continue` goes on to its next
+pass. A variable set in a loop can't be read after it if the loop has a
+`break`, or if its bounds aren't constants, since it might run no passes.
+One set after a `continue` can't be read after the pass it is set in. The verifier can still give up on a loop with
 a long body, especially one that compares many strings: scry then says so,
 and a shorter loop or a simpler body helps.
 

@@ -221,7 +221,9 @@ fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
                 all.extend(all_stmts(then));
                 all.extend(all_stmts(otherwise));
             }
-            TypedStmt::Loop { body, .. } => all.extend(all_stmts(body)),
+            TypedStmt::Loop { body, .. } | TypedStmt::Pass { body, .. } => {
+                all.extend(all_stmts(body))
+            }
             _ => {}
         }
     }
@@ -754,6 +756,7 @@ pub fn compile_in(
                 most_temps: 0,
                 callback_temps: 0,
                 breaks: Vec::new(),
+                continues: Vec::new(),
                 callbacks: Vec::new(),
                 cut_loops_index: cut_loops_index(maps.len(), pairs.len()),
             }
@@ -950,7 +953,9 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
                 ..
             } => exprs.extend([&counter.start, &counter.end]),
             TypedStmt::Loop { counter: None, .. }
+            | TypedStmt::Pass { .. }
             | TypedStmt::Break { .. }
+            | TypedStmt::Continue { .. }
             | TypedStmt::Exit { .. }
             | TypedStmt::Print { .. }
             | TypedStmt::PrintOpen { .. }
@@ -1038,6 +1043,9 @@ struct Lower<'a> {
     // Where each loop around the code being lowered ends, for `break`, and
     // whether a `break` jumps there.
     breaks: Vec<(Label, bool)>,
+    // Where each loop's next pass starts, for `continue`, and whether a
+    // `continue` jumps there.
+    continues: Vec<(Label, bool)>,
     // The errors map index that counts loops stopped after their most
     // passes.
     cut_loops_index: u32,
@@ -1133,8 +1141,10 @@ impl Lower<'_> {
             || all_stmts(&block.stmts).iter().any(|stmt| match stmt {
                 TypedStmt::Update { map, .. } => !maps[map.0].is_array(),
                 // Their statements are in the list too.
-                TypedStmt::If { .. } | TypedStmt::Loop { counter: None, .. } => false,
-                TypedStmt::Break { .. } => false,
+                TypedStmt::If { .. }
+                | TypedStmt::Loop { counter: None, .. }
+                | TypedStmt::Pass { .. } => false,
+                TypedStmt::Break { .. } | TypedStmt::Continue { .. } => false,
                 // The counter is a variable.
                 TypedStmt::Loop {
                     counter: Some(_), ..
@@ -1176,17 +1186,31 @@ impl Lower<'_> {
         let maps = self.maps;
         for stmt in stmts {
             match stmt {
-                TypedStmt::Break { span } => {
+                TypedStmt::Break { span } | TypedStmt::Continue { span } => {
                     let previous = self.b.set_span(*span);
-                    let (end, used) = self
-                        .breaks
+                    let targets = match stmt {
+                        TypedStmt::Break { .. } => &mut self.breaks,
+                        _ => &mut self.continues,
+                    };
+                    let (target, used) = targets
                         .last_mut()
-                        .expect("the parser keeps `break` in loops");
+                        .expect("the parser keeps `break` and `continue` in loops");
                     *used = true;
-                    let end = *end;
-                    self.b.jump(end);
+                    let target = *target;
+                    self.b.jump(target);
                     self.b.set_span(previous);
                     return Ok(true);
+                }
+                TypedStmt::Pass { body, .. } => {
+                    // One pass of an unrolled loop: a `continue` jumps past it.
+                    let end = self.b.label();
+                    self.continues.push((end, false));
+                    let ended = self.stmts(body, exit);
+                    let (_, used) = self.continues.pop().expect("pushed above");
+                    self.b.bind(end);
+                    if ended? && !used {
+                        return Ok(true);
+                    }
                 }
                 TypedStmt::Loop {
                     counter: None,
@@ -1370,13 +1394,17 @@ impl Lower<'_> {
             Operand::Imm(counter.max_passes as i32),
             cut,
         );
+        let next = self.b.label();
         self.breaks.push((end, false));
+        self.continues.push((next, false));
         let ended = self.stmts(body, exit);
         self.breaks.pop();
+        let (_, continued) = self.continues.pop().expect("pushed above");
         self.b.set_span(span);
-        // A body that always leaves never comes back for another pass, and
-        // the kernel refuses code that can't be reached.
-        if !ended? {
+        // A body that always leaves without `continue` never comes back for
+        // another pass, and the kernel refuses code that can't be reached.
+        if !ended? || continued {
+            self.b.bind(next);
             self.load_u64(Reg::R0, Reg::R10, passes);
             self.alu(AluOp::Add, Reg::R0, Operand::Imm(1));
             self.store_u64(Reg::R10, passes, Reg::R0);
@@ -1497,8 +1525,10 @@ impl Lower<'_> {
         let temps = std::mem::replace(&mut self.temps, 0);
         let most_temps = std::mem::replace(&mut self.most_temps, 0);
         let breaks = std::mem::take(&mut self.breaks);
+        let continues = std::mem::take(&mut self.continues);
         let lowered = self.callback_body(counter, body, span, stop_break, stop_exit);
         self.breaks = breaks;
+        self.continues = continues;
         self.temps = temps;
         self.callback_temps = self.callback_temps.max(self.most_temps);
         self.most_temps = most_temps;
@@ -1527,17 +1557,20 @@ impl Lower<'_> {
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), failed);
         self.mov(Reg::R7, Operand::Reg(Reg::R0));
 
-        let (broke, exited) = (self.b.label(), self.b.label());
+        let (broke, exited, next) = (self.b.label(), self.b.label(), self.b.label());
         self.breaks.push((broke, false));
+        self.continues.push((next, false));
         let ended = self.stmts(body, exited)?;
         let (_, used_break) = self.breaks.pop().expect("pushed above");
+        let (_, continued) = self.continues.pop().expect("pushed above");
         let has_exit = all_stmts(body)
             .iter()
             .any(|s| matches!(s, TypedStmt::Exit { .. }));
         self.b.set_span(span);
-        // A body that always leaves never comes back for another pass, and
-        // the kernel refuses code that can't be reached.
-        if !ended {
+        // A body that always leaves without `continue` never comes back for
+        // another pass, and the kernel refuses code that can't be reached.
+        if !ended || continued {
+            self.b.bind(next);
             let var = self.vars[counter.var];
             self.load_u64(Reg::R0, Reg::R7, var);
             self.alu(AluOp::Add, Reg::R0, Operand::Imm(1));

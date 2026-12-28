@@ -3274,6 +3274,57 @@ fn breaks_out_of_loops() {
 }
 
 #[test]
+fn continues_loops() {
+    // Each pass of an unrolled loop with a `continue` is kept apart, for the
+    // `continue` to jump past.
+    let script =
+        check_ok("BEGIN { for $i in 0..3 { if ($i == nsecs) { continue; } printf(\"%d\", $i); } }");
+    let stmts = &script.blocks[0].stmts;
+    assert_eq!(stmts.len(), 3);
+    assert!(
+        stmts
+            .iter()
+            .all(|s| matches!(s, TypedStmt::Pass { body, .. } if body.len() == 2)),
+        "{stmts:?}"
+    );
+    // A pass that always continues doesn't end the loop, and the code after
+    // the `continue` is left out with a warning.
+    let checked = check_with(
+        "BEGIN { for $i in 0..3 { printf(\"%d\", $i); continue; printf(\"no\"); } printf(\"after\"); }",
+        &FakeTarget::new(),
+    )
+    .unwrap();
+    let stmts = &checked.script.blocks[0].stmts;
+    assert_eq!(stmts.len(), 4, "{stmts:?}");
+    assert!(
+        checked.warnings[0]
+            .message
+            .contains("`continue` comes first"),
+        "{}",
+        checked.warnings[0].message
+    );
+    // A variable set after a `continue` might not be set after its pass.
+    let err = check_err(
+        "BEGIN { for $i in 0..3 { if ($i == nsecs) { continue; } $x = 1; } printf(\"%d\", $x); }",
+    );
+    assert_eq!(err.code, Code::UnsetVariable);
+    check_ok(
+        "BEGIN { for $i in 0..3 { if ($i == nsecs) { continue; } else { $x = 1; } printf(\"%d\", $x); } }",
+    );
+    // `continue` and `break` in a loop that runs as a loop.
+    let script = check_ok(
+        "BEGIN { for $i in 0..nsecs { if ($i == 2) { continue; } if ($i == 5) { break; } } }",
+    );
+    assert!(matches!(
+        script.blocks[0].stmts[0],
+        TypedStmt::Loop {
+            counter: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn indexes_arrays_and_pointers() {
     // A tracepoint's `unsigned long args[6]`, at offset 16.
     let script = check_ok(&format!(

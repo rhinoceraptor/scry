@@ -11,7 +11,7 @@ Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear al
 Small items, no new runtime machinery:
 - [x] Probe short names `k kr f fr t rt u ur U p i s h it`, normalized after the lexer's `probe_spec` so `check` shows canonical names.
 - [x] `has_key(@m, k...)` and `delete(@m, k...)`, desugared in the parser to `has_key(@m[k])` and `delete(@m[k])`.
-- [ ] `continue` in `for`: jump to the step label, return 0 from a `bpf_loop` callback, or go to the next unrolled pass. Treat it like `break` for variable flow.
+- [x] `continue` in `for`: jump to the step label, return 0 from a `bpf_loop` callback, or go to the next unrolled pass. Treat it like `break` for variable flow.
 - [ ] `return` to leave a probe block (jump to the epilogue, or stop evaluating a userspace block), reusing the reachability checks for `exit()` and `break`.
 - [ ] Compound bit operators `<<= >>= &= |= ^=`.
 - [ ] Literals: `true`/`false`, `1_000` separators, duration suffixes `ns us ms s m h d` (as nanoseconds), and `\xNN`/`\0NN` string escapes.

@@ -765,8 +765,14 @@ pub enum TypedStmt {
         body: Vec<TypedStmt>,
         span: Span,
     },
+    /// One pass of a loop unrolled by the checker, whose `continue` jumps
+    /// to its end.
+    Pass { body: Vec<TypedStmt>, span: Span },
     /// `break`: leaves the innermost [`TypedStmt::Loop`].
     Break { span: Span },
+    /// `continue`: goes to the end of the innermost [`TypedStmt::Pass`], or
+    /// on to the next value of a counted [`TypedStmt::Loop`].
+    Continue { span: Span },
     /// Records when pair `pair` started for `keys`, with the values it
     /// keeps. Made for the pair's start probe.
     PairStart {
@@ -1632,7 +1638,8 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
 }
 
 /// Whether `stmt` always ends the run: `exit()`, an `if` whose sides both
-/// always do, or an unrolled loop that always does without a `break`.
+/// always do, or an unrolled loop or pass that always does without a
+/// `break` or `continue`.
 pub fn always_exits(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Exit { .. } => true,
@@ -1644,19 +1651,33 @@ pub fn always_exits(stmt: &TypedStmt) -> bool {
             body,
             ..
         } => body.iter().any(always_exits) && !breaks_out(body),
+        TypedStmt::Pass { body, .. } => body.iter().any(always_exits),
         _ => false,
     }
 }
 
-/// Whether nothing after `stmt` runs: it always calls `exit()` or leaves
-/// the loop it is in with `break`.
-pub fn always_leaves(stmt: &TypedStmt) -> bool {
+/// Whether no more of the loop `stmt` is in runs: it always calls `exit()`
+/// or `break`s.
+pub fn always_stops(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Break { .. } => true,
         TypedStmt::If {
             then, otherwise, ..
-        } => then.iter().any(always_leaves) && otherwise.iter().any(always_leaves),
+        } => then.iter().any(always_stops) && otherwise.iter().any(always_stops),
+        TypedStmt::Pass { body, .. } => body.iter().any(always_stops),
         _ => always_exits(stmt),
+    }
+}
+
+/// Whether nothing after `stmt` runs: it always calls `exit()`, or leaves
+/// the pass of the loop it is in with `break` or `continue`.
+pub fn always_leaves(stmt: &TypedStmt) -> bool {
+    match stmt {
+        TypedStmt::Continue { .. } => true,
+        TypedStmt::If {
+            then, otherwise, ..
+        } => then.iter().any(always_leaves) && otherwise.iter().any(always_leaves),
+        _ => always_stops(stmt),
     }
 }
 
@@ -1668,6 +1689,19 @@ pub fn breaks_out(stmts: &[TypedStmt]) -> bool {
         TypedStmt::If {
             then, otherwise, ..
         } => breaks_out(then) || breaks_out(otherwise),
+        TypedStmt::Pass { body, .. } => breaks_out(body),
+        _ => false,
+    })
+}
+
+/// Whether `stmts` can `continue` the loop they are in: a `continue` that
+/// isn't in a loop or pass of its own.
+pub fn continues(stmts: &[TypedStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        TypedStmt::Continue { .. } => true,
+        TypedStmt::If {
+            then, otherwise, ..
+        } => continues(then) || continues(otherwise),
         _ => false,
     })
 }
@@ -1859,8 +1893,22 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                     handler.stmts = inner.stmts;
                 }
             }
+            TypedStmt::Pass { body, .. } => {
+                let mut inner = TypedBlock {
+                    kind: BlockKind::Probe,
+                    attach: Vec::new(),
+                    predicate: None,
+                    stmts: std::mem::take(body),
+                    vars: Vec::new(),
+                    var_types: Vec::new(),
+                    span: Span::new(0, 0),
+                };
+                for_each_expr(&mut inner, f);
+                *body = inner.stmts;
+            }
             TypedStmt::Exit { .. }
             | TypedStmt::Break { .. }
+            | TypedStmt::Continue { .. }
             | TypedStmt::Print { .. }
             | TypedStmt::PrintOpen { .. }
             | TypedStmt::Clear { .. }
@@ -2088,6 +2136,7 @@ impl Checker<'_> {
                     body,
                 } => self.for_loop(var, start, end, body, stmt.span)?,
                 StmtKind::Break => vec![TypedStmt::Break { span: stmt.span }],
+                StmtKind::Continue => vec![TypedStmt::Continue { span: stmt.span }],
                 _ => vec![self.stmt(stmt)?],
             };
             if !reachable {
@@ -2101,8 +2150,10 @@ impl Checker<'_> {
             if i + 1 < stmts.len() {
                 let first = if always_exits(last) {
                     "`exit()`"
-                } else {
+                } else if always_stops(last) {
                     "`break`"
+                } else {
+                    "`continue`"
                 };
                 self.warnings.push(Diagnostic::warning(
                     Code::UnreachableCode,
@@ -2259,17 +2310,26 @@ impl Checker<'_> {
         for value in first..last.max(first) {
             self.counters
                 .push((var.to_string(), LoopCounter::Constant(value as u64)));
+            let pass_before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
             let pass = self.stmts(&body.stmts);
             self.counters.pop();
             match pass {
+                // A `continue` jumps to the end of its pass, so the pass is
+                // kept apart, and what it sets may not be set after it.
+                Ok(pass) if continues(&pass) => {
+                    for (i, var) in self.vars.iter_mut().enumerate() {
+                        var.set = pass_before.get(i).copied().unwrap_or(false);
+                    }
+                    typed.push(TypedStmt::Pass { body: pass, span });
+                }
                 Ok(pass) => typed.extend(pass),
                 Err(err) => {
                     result = Err(err);
                     break;
                 }
             }
-            // The passes after one that always leaves can't be reached.
-            if typed.iter().any(always_leaves) {
+            // The passes after one that always stops can't be reached.
+            if typed.iter().any(always_stops) {
                 break;
             }
         }
@@ -2353,7 +2413,9 @@ impl Checker<'_> {
                 return self.pair_end(*pair, handlers, stmt.span);
             }
             StmtKind::Assign { target, op, value } => (target, op, value),
-            StmtKind::For { .. } | StmtKind::Break => unreachable!("stmts() checks these"),
+            StmtKind::For { .. } | StmtKind::Break | StmtKind::Continue => {
+                unreachable!("stmts() checks these")
+            }
             StmtKind::If {
                 cond,
                 then,
