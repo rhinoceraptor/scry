@@ -17,7 +17,7 @@ mod strings;
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size, SwapWidth};
 use super::{Callback, CallbackKind, MapDef, MapType, Object, Program, validate};
 use crate::ir::{Builder, Label};
-use crate::protocol::Process;
+use crate::protocol::{Process, Report};
 use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
@@ -249,6 +249,8 @@ impl Compiled {
 pub struct CompiledFormat {
     pub text: String,
     pub args: KeyLayout,
+    /// See [`crate::types::FormatInfo::report`].
+    pub report: Option<Report>,
 }
 
 /// One of the script's maps, and how to decode its keys.
@@ -520,6 +522,7 @@ pub fn compile_in(
         .map(|f| CompiledFormat {
             text: f.text.clone(),
             args: KeyLayout::new(&f.args),
+            report: f.report.clone(),
         })
         .collect();
     let kernel_blocks = || script.blocks.iter().filter(|b| b.kind == BlockKind::Probe);

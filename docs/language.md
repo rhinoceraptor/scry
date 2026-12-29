@@ -1272,6 +1272,7 @@ again before their end, and the starts the full map couldn't keep:
 | Action | Does |
 |---|---|
 | `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r`, `%rx` or `%rh` for `buf()`. `%s` also shows a kernel enum by name. Flags, widths and precision work as in C. Up to 16 arguments |
+| `errorf(format, args...)`, `warnf(format, args...)` | Like `printf()`, but on stderr as an error or a warning, with its place in the script: `slow.scry:3: error: ...`. The run goes on, and its exit status stays the same. In `--json` output their type is `errorf` or `warnf`, since `error` and `warning` are scry's own |
 | `print(@map)` | Prints a map now |
 | `print(value)` | Prints one value and a newline, as `printf` would with `%d` or `%u` for an integer, `%s` for a string, a tuple or text such as `username`, and `%r` for a buffer. `print(@map)` with no key prints the whole map |
 | `printa(format, @map)` | Prints a line per entry through a `printf` format: the key's parts fill its conversions in order, and the value goes where `%@` marks, as in `printa("%-16s %@8d\n", @calls)`, or last if no conversion has `@`. Entries come in the order `print()` shows them, largest last. For maps holding one number per entry: `count()`, `sum()`, `min()`, `max()`, `avg()` and assigned values. Counts as one event |
@@ -1301,7 +1302,7 @@ Every run is bounded. The limits are shown by `check`, and can be raised:
 | Flag | Default |
 |---|---|
 | `--duration` | None: the run lasts until Ctrl-C, `exit()` or another limit |
-| `--max-events` | 10,000 `printf` and `print` events |
+| `--max-events` | 10,000 `printf`, `errorf`, `warnf` and `print` events |
 | `--map-entries` | 4096 keys per map, other than [declared](#declaring-a-maps-size) ones |
 | `--max-map-memory` | 64M of kernel memory for all maps |
 | `--max-probes` | 100 probes |

@@ -13,10 +13,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::syntax::diagnostic::Diagnostic;
+use crate::syntax::diagnostic::{Diagnostic, Severity};
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -45,6 +45,13 @@ pub enum Message {
     /// A `printf` ran in the kernel. `format` indexes the formats in
     /// [`Message::Started`], and there is one value per conversion.
     Printf { format: u32, args: Vec<Value> },
+    /// An `errorf()` or `warnf()` ran: like [`Message::Printf`], for the
+    /// user to see apart from the results. The run goes on.
+    Report {
+        report: Report,
+        format: u32,
+        args: Vec<Value>,
+    },
     /// The probes are being detached, which takes the kernel a moment for
     /// each. Only sent when there are enough of them for the wait to show.
     Detaching { probes: u32 },
@@ -65,6 +72,14 @@ pub enum Message {
         /// Loops stopped after their most passes, short of their end.
         cut_loops: u64,
     },
+}
+
+/// Where an `errorf()` or `warnf()` is in the script, and which it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub severity: Severity,
+    pub file: String,
+    pub line: u32,
 }
 
 /// What a pair counted that didn't become a duration.

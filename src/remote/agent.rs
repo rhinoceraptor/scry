@@ -126,14 +126,14 @@ fn serve_blocked(
 
     // Replies go through a bounded queue to a writer thread, so a slow
     // connection can't hold up the run: when the queue is full, printf
-    // events are dropped and counted. Everything else waits for room.
+    // and similar events are dropped and counted. Everything else waits for room.
     let (queue, replies) = mpsc::sync_channel::<Reply>(REPLY_QUEUE);
     let written = thread::scope(|scope| {
         let writer = scope.spawn(move || write_replies(replies, output));
         let mut dropped = 0;
         session::execute(&request, &mut |mut reply| {
             match &mut reply {
-                Reply::Message(Message::Printf { .. }) => {
+                Reply::Message(Message::Printf { .. } | Message::Report { .. }) => {
                     if let Err(mpsc::TrySendError::Full(_)) = queue.try_send(reply) {
                         dropped += 1;
                     }

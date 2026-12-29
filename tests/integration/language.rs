@@ -668,6 +668,34 @@ fn numbers_of_stats() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn errorf_and_warnf() {
+    let ctx = setup();
+    let script = r#"BEGIN { warnf("starting\n"); }
+    tracepoint:syscalls:sys_enter_read /args.count == 777/ { errorf("%s read %d", comm, args.count); }"#;
+    let run = ctx.trace(script).command(dd(2)).run();
+    run.assert_ok();
+    assert!(run.printed.is_empty());
+    let warnings: Vec<_> = run.messages_of("warnf").collect();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["line"], 1);
+    let errors: Vec<_> = run.messages_of("errorf").collect();
+    assert_eq!(errors.len(), 2);
+    assert_eq!(
+        (&errors[0]["text"], &errors[0]["line"], &errors[0]["args"]),
+        (&json!("dd read 777"), &json!(2), &json!(["dd", 777]))
+    );
+
+    // They count toward the event limit, like printf().
+    let run = ctx
+        .trace(script)
+        .command(dd(5))
+        .flags(["--max-events", "3"])
+        .run();
+    assert_eq!(run.finished()["reason"], "event_limit");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn named_options() {
     let ctx = setup();
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == getopt("count", 1)/ {

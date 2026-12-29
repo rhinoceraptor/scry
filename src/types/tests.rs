@@ -2622,10 +2622,12 @@ fn checks_printf_formats_and_arguments() {
             FormatInfo {
                 text: "%s %d\n".to_string(),
                 args: vec![Type::Str { len: COMM_LEN }, Type::U64],
+                report: None,
             },
             FormatInfo {
                 text: "hi".to_string(),
                 args: vec![],
+                report: None,
             },
         ]
     );
@@ -5514,6 +5516,35 @@ fn loops_through_maps_in_userspace() {
         script.blocks[1].var_types[..3],
         [Type::Str { len: COMM_LEN }, Type::U64, Type::U64]
     );
+}
+
+#[test]
+fn errorf_and_warnf_say_where_they_are() {
+    let checked = check_ok(
+        "BEGIN { printf(\"a\"); }\nkprobe:vfs_read {\n  errorf(\"%d\", pid);\n  warnf(\"b\"); }",
+    );
+    let reports: Vec<_> = checked
+        .formats
+        .iter()
+        .map(|f| f.report.as_ref().map(|r| (r.severity, r.line)))
+        .collect();
+    // Probes are checked before BEGIN.
+    assert_eq!(
+        reports,
+        [
+            Some((Severity::Error, 3)),
+            Some((Severity::Warning, 4)),
+            None
+        ]
+    );
+    for (script, message) in [
+        ("BEGIN { errorf(); }", "`errorf()` needs a format"),
+        ("BEGIN { warnf(\"%d\", comm); }", ""),
+        ("BEGIN { $x = warnf(\"a\"); }", "`warnf()` gives no value"),
+    ] {
+        let err = check_err(script);
+        assert!(err.message.contains(message), "{}", err.message);
+    }
 }
 
 #[test]

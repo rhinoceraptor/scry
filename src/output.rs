@@ -18,7 +18,7 @@ use crate::protocol::{
     PairMeta, Plan, ProbeInfo, StopReason, Value,
 };
 use crate::runtime::format_bytes;
-use crate::syntax::diagnostic::Diagnostic;
+use crate::syntax::diagnostic::{Diagnostic, Severity};
 use crate::syntax::span::Source;
 
 mod folded;
@@ -392,6 +392,21 @@ impl<'a> Output<'a> {
                 Some(text) => self.results().write_all(text.as_bytes()),
                 None => writeln!(self.results(), "(an event with unknown format {format})"),
             },
+            Message::Report {
+                report,
+                format,
+                args,
+            } => {
+                let text = self.render_printf(*format, args).unwrap_or_default();
+                writeln!(
+                    self.status,
+                    "{}:{}: {}: {}",
+                    escape_text(&report.file),
+                    report.line,
+                    report.severity.as_str(),
+                    text.strip_suffix('\n').unwrap_or(&text)
+                )
+            }
             Message::Map(snapshot) => self.human_map(snapshot),
             Message::Pair(stats) => {
                 let mut parts = Vec::new();
@@ -695,6 +710,22 @@ impl Output<'_> {
             // their own fields, so a reader never has to parse them out of it.
             Message::Printf { format, args } => json!({
                 "type": "printf",
+                "format": format,
+                "text": self.render_printf(*format, args),
+                "args": args.iter().map(json_value).collect::<Vec<_>>(),
+            }),
+            // Not `error` or `warning`, which are scry's own.
+            Message::Report {
+                report,
+                format,
+                args,
+            } => json!({
+                "type": match report.severity {
+                    Severity::Error => "errorf",
+                    Severity::Warning => "warnf",
+                },
+                "source": report.file,
+                "line": report.line,
                 "format": format,
                 "text": self.render_printf(*format, args),
                 "args": args.iter().map(json_value).collect::<Vec<_>>(),
@@ -1172,7 +1203,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::LogLinear;
-    use crate::protocol::Process;
+    use crate::protocol::{Process, Report};
     use crate::syntax::diagnostic::Code;
     use crate::syntax::span::Span;
 
@@ -1277,6 +1308,43 @@ mod tests {
         assert!(
             status.ends_with("(the script called exit()).\n"),
             "{status}"
+        );
+    }
+
+    #[test]
+    fn reports_errorf_and_warnf_apart_from_results() {
+        let report = |severity| Message::Report {
+            report: Report {
+                severity,
+                file: "slow.scry".to_string(),
+                line: 3,
+            },
+            format: 0,
+            args: vec![Value::Str(b"a\x1b[31m\n".to_vec()), Value::Int(7)],
+        };
+        let messages = [
+            started(),
+            report(Severity::Error),
+            report(Severity::Warning),
+        ];
+        for format in [Format::Human, Format::Folded] {
+            let (out, status) = render(format, &messages);
+            assert_eq!(out, "");
+            assert!(
+                status.ends_with(
+                    "slow.scry:3: error: a\\x1b[31m\\n: 7\nslow.scry:3: warning: a\\x1b[31m\\n: 7\n"
+                ),
+                "{status}"
+            );
+        }
+        let (out, _) = render(Format::Json, &messages);
+        let line: Json = serde_json::from_str(out.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(
+            line,
+            json!({
+                "schema": 1, "type": "errorf", "source": "slow.scry", "line": 3, "format": 0,
+                "text": "a\\x1b[31m\\n: 7\n", "args": ["a\u{1b}[31m\n", 7],
+            })
         );
     }
 

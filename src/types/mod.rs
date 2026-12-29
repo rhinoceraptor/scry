@@ -20,9 +20,9 @@ pub mod tracepoint;
 use std::time::Duration;
 
 use crate::format;
-use crate::protocol::{LogLinear, Value};
+use crate::protocol::{LogLinear, Report, Value};
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, HashKind, Place, StmtKind, UnaryOp};
-use crate::syntax::diagnostic::{Code, Diagnostic};
+use crate::syntax::diagnostic::{Code, Diagnostic, Severity};
 use crate::syntax::macros::{is_script_arg, shown_var};
 use crate::syntax::span::{Source, Span};
 pub use busy::busy_probe_warnings;
@@ -92,6 +92,8 @@ pub struct FormatInfo {
     /// The format string as written, after escapes.
     pub text: String,
     pub args: Vec<Type>,
+    /// For `errorf()` and `warnf()`, how to report what they print.
+    pub report: Option<Report>,
 }
 
 // What a format conversion needs, if a value of type `ty` doesn't fit it.
@@ -1376,7 +1378,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 56] = [
+pub const FUNCTIONS: [&str; 58] = [
     // Aggregates.
     "count",
     "sum",
@@ -1389,6 +1391,8 @@ pub const FUNCTIONS: [&str; 56] = [
     "llhist",
     // Actions.
     "printf",
+    "errorf",
+    "warnf",
     "print",
     "printa",
     "clear",
@@ -1445,7 +1449,9 @@ pub const PAIR_FUNCTIONS: [&str; 1] = ["open"];
 // "unknown".
 const LATER_BUILTINS: [&str; 0] = [];
 // Functions that are statements of their own, and give no value.
-const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
+const STATEMENTS: [&str; 7] = [
+    "printf", "errorf", "warnf", "print", "clear", "delete", "exit",
+];
 
 /// How many bytes `str()` reads unless told otherwise, and the most it can
 /// be told to read.
@@ -3314,7 +3320,9 @@ impl Checker<'_> {
             StmtKind::Expr(expr) => {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     match name.as_str() {
-                        "printf" => return self.printf(args, stmt.span),
+                        "printf" | "errorf" | "warnf" => {
+                            return self.printf(name, args, stmt.span);
+                        }
                         "printa" => return self.printa(args, stmt.span),
                         "print" | "clear" | "zero" | "trunc" | "normalize" => {
                             return self.map_action(name, args, stmt.span);
@@ -3859,14 +3867,19 @@ impl Checker<'_> {
         Ok((TypedExprKind::MapLen { map: MapId(index) }, Type::U64))
     }
 
-    // `printf("format", args...)`: the format must be a string literal, and
+    // `printf("format", args...)`, `errorf()` or `warnf()`: the format must be a string literal, and
     // each argument must suit its conversion.
-    fn printf(&mut self, args: &[ast::Expr], span: Span) -> Result<TypedStmt, Diagnostic> {
+    fn printf(
+        &mut self,
+        function: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<TypedStmt, Diagnostic> {
         let Some((first, rest)) = args.split_first() else {
             return Err(Diagnostic::new(
                 Code::WrongArgCount,
                 span,
-                "`printf()` needs a format string",
+                format!("`{function}()` needs a format string"),
             ));
         };
         let ExprKind::Str(text) = &first.kind else {
@@ -3900,14 +3913,18 @@ impl Checker<'_> {
             return Err(Diagnostic::new(
                 Code::WrongArgCount,
                 span,
-                format!("`printf()` takes at most {MAX_PRINTF_ARGS} arguments after the format"),
+                format!(
+                    "`{function}()` takes at most {MAX_PRINTF_ARGS} arguments after the format"
+                ),
             ));
         }
         if conversions.iter().any(|c| c.value) {
             return Err(Diagnostic::new(
                 Code::InvalidFormat,
                 first.span,
-                "`%@` marks where `printa()` shows each value, so `printf()` can't use it",
+                format!(
+                    "`%@` marks where `printa()` shows each value, so `{function}()` can't use it"
+                ),
             ));
         }
         let mut typed = Vec::new();
@@ -3943,13 +3960,29 @@ impl Checker<'_> {
             }
             typed.push(arg);
         }
-        Ok(self.push_printf(text.clone(), typed, span))
+        let severity = match function {
+            "errorf" => Some(Severity::Error),
+            "warnf" => Some(Severity::Warning),
+            _ => None,
+        };
+        let stmt = self.push_printf(text.clone(), typed, span);
+        if let Some(severity) = severity
+            && let Some(format) = self.formats.last_mut()
+        {
+            format.report = Some(Report {
+                severity,
+                file: self.source.file_name(span).to_string(),
+                line: self.source.line_col(span).0 as u32,
+            });
+        }
+        Ok(stmt)
     }
 
     fn push_printf(&mut self, text: String, args: Vec<TypedExpr>, span: Span) -> TypedStmt {
         self.formats.push(FormatInfo {
             text,
             args: args.iter().map(|a| a.ty).collect(),
+            report: None,
         });
         TypedStmt::Printf {
             format: self.formats.len() - 1,
@@ -4221,6 +4254,7 @@ impl Checker<'_> {
         self.formats.push(FormatInfo {
             text: text.clone(),
             args: types,
+            report: None,
         });
         Ok(TypedStmt::Printa {
             map: MapId(index),

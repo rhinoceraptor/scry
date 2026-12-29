@@ -823,7 +823,15 @@ impl Session<'_> {
         args: Vec<Value>,
         emit: &mut dyn FnMut(Message),
     ) -> Option<StopReason> {
-        emit(Message::Printf { format, args });
+        let report = self.compiled.formats[format as usize].report.clone();
+        emit(match report {
+            Some(report) => Message::Report {
+                report,
+                format,
+                args,
+            },
+            None => Message::Printf { format, args },
+        });
         self.printed += 1;
         (self.printed >= self.limits.max_events).then_some(StopReason::EventLimit)
     }
@@ -2204,6 +2212,7 @@ mod tests {
                 Message::Started { .. } => "started".to_string(),
                 Message::Detaching { .. } => "detaching".to_string(),
                 Message::Printf { format, .. } => format!("printf {format}"),
+                Message::Report { format, .. } => format!("report {format}"),
                 Message::Map(snapshot) => format!("map {}", snapshot.name),
                 Message::Pair(stats) => format!("pair {}", stats.name),
                 Message::Finished { .. } => "finished".to_string(),
