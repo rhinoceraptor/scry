@@ -8,19 +8,6 @@ scripts and arbitrary file reads are out of scope.
 
 Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear aliases (the probe short names and the map-call spellings below), and keep scry's own `for $i in`, `self->` and the rest: no `while`, `unroll`, `++`/`--` or scratch `let`. New helpers go into the `BpfHelperFunction` allowlist.
 
-Small items, no new runtime machinery:
-- [x] Probe short names `k kr f fr t rt u ur U p i s h it`, normalized after the lexer's `probe_spec` so `check` shows canonical names.
-- [x] `has_key(@m, k...)` and `delete(@m, k...)`, desugared in the parser to `has_key(@m[k])` and `delete(@m[k])`.
-- [x] `continue` in `for`: jump to the step label, return 0 from a `bpf_loop` callback, or go to the next unrolled pass. Treat it like `break` for variable flow.
-- [x] `return` to leave a probe block (jump to the epilogue, or stop evaluating a userspace block), reusing the reachability checks for `exit()` and `break`.
-- [x] Compound bit operators `<<= >>= &= |= ^=`.
-- [x] Literals: `true`/`false`, `1_000` separators, duration suffixes `ns us ms s m h d` (as nanoseconds), and `\xNN`/`\0NN` string escapes.
-- [x] Positional parameters in probe names, such as `uprobe:$1:malloc`, substituted before probe resolution.
-- [x] Builtins `rand` (helper 7), `numaid` (42), `jiffies` (118), `ncpus` (possible CPUs, from the target), `cpid` (the `-c` child's PID, patched in like `-p`), `pcomm`, `leader_comm`, `leader_tid` (`curtask` BTF reads) and `pid(curr_ns)`/`tid(curr_ns)`.
-- [x] Integer utilities: `bswap`, `sizeof` and `offsetof` (BTF constants), `is_err`, `container_of(ptr, struct X, field)` and `pton("1.2.3.4")`.
-- [x] `print(value)` for a scalar, string or tuple, as one ring-buffer event with an implicit format.
-- [x] `printf` `%rx` and `%rh` buffer formats, and `%s` of an enum printing its name from BTF.
-
 Values shown as text, symbols and addresses:
 - [ ] `ksym(addr)`, resolved on the host from kallsyms with the kernel-frame symbolizer.
 - [ ] `kaddr("sym")`, a kallsyms constant at check time (a new `Target` method).
