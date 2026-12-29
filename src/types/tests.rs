@@ -4310,7 +4310,7 @@ fn checks_errors_signals_and_mac_addresses() {
             "tracepoint:sock:inet_sock_set_state { print(macaddr(args.daddr)); }",
             "takes 6 bytes, but this is 4",
         ),
-        ("BEGIN { print(macaddr(1)); }", "pointer arguments"),
+        ("BEGIN { print(macaddr(1)); }", "can't read"),
         ("BEGIN { print(macaddr()); }", "takes an array or pointer"),
         ("BEGIN { print(strerror(\"x\")); }", "must be an integer"),
         (
@@ -4435,4 +4435,23 @@ fn checks_stack_frames() {
     assert_eq!(err.code, Code::MapKeyMismatch);
     let err = check_err("BEGIN { @[kstack(3)] = 1; }");
     assert_eq!(err.code, Code::Unsupported);
+}
+
+#[test]
+fn refuses_memory_reads_in_userspace_blocks() {
+    // These blocks run in scry, with nothing to read kernel memory with.
+    for text in [
+        "print(((struct task_struct *)1)->pid)",
+        "print(((struct task_struct *)1)->comm)",
+        "print(buf(((struct task_struct *)1)->comm))",
+        "print(str(((struct file *)1)->f_path.dentry->d_name.name))",
+        "$x = ((struct file *)1)->f_mode",
+    ] {
+        for block in ["BEGIN", "END", "interval:s:1"] {
+            let err = check_err(&format!("{block} {{ {text}; }}"));
+            assert_eq!(err.code, Code::Unsupported, "{text}");
+            assert!(err.message.contains("can't read"), "{}", err.message);
+        }
+    }
+    check_ok("BEGIN { print(sizeof(((struct task_struct *)1)->comm)); }");
 }

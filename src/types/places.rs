@@ -744,6 +744,18 @@ impl Checker<'_> {
         }
     }
 
+    // BEGIN, END and interval blocks run in scry itself, not in the kernel,
+    // so they have no memory to read through a pointer.
+    pub(super) fn refuse_reads_in_userspace(&self, span: Span) -> Result<(), Diagnostic> {
+        if self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "BEGIN, END and interval blocks can't read the kernel's or a process's memory; read it in a probe",
+            ));
+        }
+        Ok(())
+    }
+
     // Reads the value at `place`: an integer, a pointer (as an address) or
     // a `char` array (as a string).
     pub(super) fn finish_place(
@@ -752,6 +764,9 @@ impl Checker<'_> {
         span: Span,
     ) -> Result<(TypedExprKind, Type), Diagnostic> {
         use crate::btf::Kind;
+        if !matches!(place.place, Location::Value(_)) {
+            self.refuse_reads_in_userspace(span)?;
+        }
         let btf = self.btf(span)?;
         let ty = btf.resolve(place.ty);
         if let Location::Bits {

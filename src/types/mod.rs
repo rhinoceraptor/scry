@@ -4084,6 +4084,7 @@ impl Checker<'_> {
                 btf.kind(ty),
                 Kind::Array { .. } | Kind::Struct(_) | Kind::Union(_)
             ) {
+                self.refuse_reads_in_userspace(expr.span)?;
                 let len = btf.size(ty).unwrap_or(0) as usize;
                 let places::Location::Memory { ptr, offset } = place.place else {
                     return Err(unsupported(
@@ -4135,6 +4136,7 @@ impl Checker<'_> {
         ptr: &ast::Expr,
         function: &str,
     ) -> Result<(TypedExpr, bool), Diagnostic> {
+        self.refuse_reads_in_userspace(ptr.span)?;
         // Keep the address space of the pointer when copying a byte
         // range that starts partway into a buffer.
         if function == "buf"
