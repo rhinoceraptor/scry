@@ -5519,6 +5519,47 @@ fn loops_through_maps_in_userspace() {
 }
 
 #[test]
+fn keeps_a_time_series() {
+    let script = check_ok(
+        "kprobe:vfs_read {
+            @last = tseries(args.count, 100ms, 20);
+            @min[comm] = tseries(-1, 1s, 60, \"min\");
+        }",
+    );
+    let names: Vec<String> = script.maps.iter().map(|m| m.value.name()).collect();
+    assert_eq!(
+        names,
+        [
+            "tseries(uint, 100000000, 20, last)",
+            "tseries(int, 1000000000, 60, min)"
+        ]
+    );
+    // Its values are divided, unlike a histogram's counts.
+    check_ok("kprobe:vfs_read { @t = tseries(1, 1s, 5); } END { normalize(@t, 2); }");
+}
+
+#[test]
+fn refuses_a_time_series_with_bad_limits() {
+    for (body, message) in [
+        ("@ = tseries(pid, 1s)", "takes a value, then the interval"),
+        ("@ = tseries(pid, 100, 5)", "at least 1ms"),
+        ("@ = tseries(pid, pid, 5)", "must be a constant"),
+        ("@ = tseries(pid, 1s, 0)", "from 1 to 1000 intervals"),
+        ("@ = tseries(pid, 1s, 1001)", "from 1 to 1000 intervals"),
+        ("@ = tseries(pid, 1s, 5, \"avg\")", "keeps the \"last\""),
+        (
+            "@ = tseries(pid, 1s, 5); @ = tseries(pid, 2s, 5)",
+            "`tseries()`",
+        ),
+    ] {
+        let err = check_err(&format!("kprobe:vfs_read {{ {body}; }}"));
+        assert!(err.message.contains(message), "{body}: {}", err.message);
+    }
+    let err = check_err("kprobe:vfs_read { @t = tseries(1, 1s, 5); } END { print(@t + 1); }");
+    assert!(err.message.contains("aren't one number"), "{}", err.message);
+}
+
+#[test]
 fn errorf_and_warnf_say_where_they_are() {
     let checked = check_ok(
         "BEGIN { printf(\"a\"); }\nkprobe:vfs_read {\n  errorf(\"%d\", pid);\n  warnf(\"b\"); }",

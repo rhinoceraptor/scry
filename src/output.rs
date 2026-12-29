@@ -15,7 +15,7 @@ use serde_json::{Value as Json, json};
 use crate::format;
 use crate::protocol::{
     Aggregate, Bucket, CheckStatus, DoctorCheck, Limits, MapEntry, MapMeta, MapSnapshot, Message,
-    PairMeta, Plan, ProbeInfo, StopReason, Value,
+    PairMeta, Plan, Point, ProbeInfo, StopReason, Value,
 };
 use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::{Diagnostic, Severity};
@@ -555,11 +555,15 @@ impl<'a> Output<'a> {
         }
         for (printed, entry) in entries[hidden..].iter().enumerate() {
             let name = entry_name(&snapshot.name, entry);
-            // A blank line between histograms keeps each key's buckets apart.
+            // A blank line between histograms or series keeps each key's
+            // lines apart.
             // The blank line after the map follows the last one.
             let drawn = matches!(
                 entry.value,
-                Aggregate::Hist(_) | Aggregate::Lhist { .. } | Aggregate::Llhist { .. }
+                Aggregate::Hist(_)
+                    | Aggregate::Lhist { .. }
+                    | Aggregate::Llhist { .. }
+                    | Aggregate::Tseries { .. }
             );
             if drawn && printed > 0 {
                 writeln!(self.results())?;
@@ -584,6 +588,12 @@ impl<'a> Output<'a> {
                     writeln!(self.results(), "{name}:")?;
                     self.results()
                         .write_all(histogram(buckets, bucket_label).as_bytes())?;
+                    continue;
+                }
+                Aggregate::Tseries { interval, points } => {
+                    writeln!(self.results(), "{name}:")?;
+                    self.results()
+                        .write_all(series(*interval, points).as_bytes())?;
                     continue;
                 }
                 Aggregate::Lhist { linear, buckets } => {
@@ -867,6 +877,13 @@ fn json_entry(entry: &MapEntry) -> Json {
                 .collect::<Vec<_>>();
             json!({ "key": key, "hist": buckets })
         }
+        Aggregate::Tseries { interval, points } => {
+            let points = points
+                .iter()
+                .map(|p| json!({ "start_ns": p.start, "time": p.time, "value": json_value(&p.value) }))
+                .collect::<Vec<_>>();
+            json!({ "key": key, "interval_ns": interval, "tseries": points })
+        }
         Aggregate::Lhist { linear, buckets } => {
             let buckets = buckets
                 .iter()
@@ -920,6 +937,44 @@ fn histogram(buckets: &[Bucket], bucket_label: impl Fn(u32) -> String) -> String
         let bar = "@".repeat(marks as usize);
         text.push_str(&format!(
             "{label:<16} {count:>8} |{bar:<width$}|\n",
+            width = BAR_WIDTH as usize
+        ));
+    }
+    text
+}
+
+/// Draws a time series, one line per interval that has a value, with bars
+/// scaled to the value furthest from 0 and drawn with `-` below it. A line
+/// says how many intervals had no value where some didn't.
+fn series(interval: u64, points: &[Point]) -> String {
+    let number = |point: &Point| match point.value {
+        Value::Int(n) => i128::from(n),
+        Value::Uint(n) => i128::from(n),
+        _ => 0,
+    };
+    let largest = points
+        .iter()
+        .map(|p| number(p).unsigned_abs())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let mut text = String::new();
+    let mut previous: Option<&Point> = None;
+    for point in points {
+        if let Some(previous) = previous {
+            let passed = point.start.saturating_sub(previous.start) / interval.max(1);
+            if passed > 1 {
+                text.push_str(&format!("{:<16} {:>8}\n", "...", passed - 1));
+            }
+        }
+        previous = Some(point);
+        let value = number(point);
+        let marks = (value.unsigned_abs() * u128::from(BAR_WIDTH)).div_ceil(largest);
+        let mark = if value < 0 { "-" } else { "@" };
+        text.push_str(&format!(
+            "{:<16} {value:>8} |{:<width$}|\n",
+            escape_text(&point.time),
+            mark.repeat(marks as usize),
             width = BAR_WIDTH as usize
         ));
     }
@@ -1308,6 +1363,59 @@ mod tests {
         assert!(
             status.ends_with("(the script called exit()).\n"),
             "{status}"
+        );
+    }
+
+    #[test]
+    fn draws_a_time_series() {
+        let point = |start, time: &str, value| Point {
+            start,
+            time: time.to_string(),
+            value: Value::Int(value),
+        };
+        let map = Message::Map(MapSnapshot {
+            name: "@t".to_string(),
+            entries: vec![MapEntry {
+                key: vec![],
+                value: Aggregate::Tseries {
+                    interval: 1_000,
+                    points: vec![
+                        point(5_000, "10:00:05.000", 20),
+                        point(6_000, "10:00:06.000", -10),
+                        point(9_000, "\u{1b}[31m", 1),
+                    ],
+                },
+            }],
+            failed_updates: 0,
+            evicted: false,
+            divided_by: None,
+        });
+        let (out, _) = render(Format::Human, std::slice::from_ref(&map));
+        let bar = |marks: &str| format!("|{marks:<40}|");
+        assert_eq!(
+            out,
+            format!(
+                "@t:\n{:<16} {:>8} {}\n{:<16} {:>8} {}\n{:<16} {:>8}\n{:<16} {:>8} {}\n\n",
+                "10:00:05.000",
+                20,
+                bar(&"@".repeat(40)),
+                "10:00:06.000",
+                -10,
+                bar(&"-".repeat(20)),
+                "...",
+                2,
+                "\\x1b[31m",
+                1,
+                bar("@@"),
+            )
+        );
+        let (out, _) = render(Format::Json, &[map]);
+        let line: Json = serde_json::from_str(&out).unwrap();
+        let entry = &line["entries"][0];
+        assert_eq!(entry["interval_ns"], 1_000);
+        assert_eq!(
+            entry["tseries"][1],
+            json!({"start_ns": 6_000, "time": "10:00:06.000", "value": -10})
         );
     }
 

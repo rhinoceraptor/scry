@@ -668,6 +668,58 @@ fn numbers_of_stats() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn time_series() {
+    let ctx = setup();
+    // The shell waits for each sleep, so it has something to count every 0.3s
+    // for a second and a half. @few keeps only the last two intervals of
+    // 100ms, so its buckets are used again.
+    let script = r#"tracepoint:syscalls:sys_enter_wait4 {
+        @n = count();
+        @sum[comm] = tseries(1, 100ms, 100, "sum");
+        @last = tseries(777, 100ms, 100);
+        @min = tseries(-(777 + cpu), 100ms, 100, "min");
+        @max = tseries(777, 100ms, 100, "max");
+        @few = tseries(1, 100ms, 2, "sum");
+    }"#;
+    let run = ctx
+        .trace(script)
+        .command("for i in 1 2 3 4 5; do sleep 0.3; done")
+        .run();
+    run.assert_ok();
+    let total = run.count("@n") as i64;
+    let points = |map: &str| -> Vec<(u64, i64)> {
+        let entry = run.value(map);
+        assert_eq!(entry["interval_ns"], 100_000_000);
+        let points = entry["tseries"].as_array().expect("a series");
+        points
+            .iter()
+            .map(|p| {
+                (
+                    p["start_ns"].as_u64().unwrap(),
+                    p["value"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let sums = points("@sum");
+    assert!(sums.len() >= 5, "a point for each sleep: {sums:?}");
+    assert_eq!(sums.iter().map(|(_, n)| n).sum::<i64>(), total);
+    for pair in sums.windows(2) {
+        let apart = pair[1].0 - pair[0].0;
+        assert!(apart > 0 && apart.is_multiple_of(100_000_000), "{sums:?}");
+    }
+    assert!(points("@last").iter().all(|&(_, n)| n == 777));
+    assert!(points("@max").iter().all(|&(_, n)| n == 777));
+    assert!(points("@min").iter().all(|&(_, n)| n <= -777));
+    let few: i64 = points("@few").iter().map(|(_, n)| n).sum();
+    assert!(
+        (1..total).contains(&few),
+        "only the last of {total}, not {few}"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn errorf_and_warnf() {
     let ctx = setup();
     let script = r#"BEGIN { warnf("starting\n"); }

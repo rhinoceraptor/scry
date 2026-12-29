@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::{Diagnostic, Severity};
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -187,6 +187,12 @@ pub enum Aggregate {
         log: LogLinear,
         buckets: Vec<Bucket>,
     },
+    /// The intervals of a time series that have values, in order.
+    Tseries {
+        /// How long each is, in nanoseconds.
+        interval: u64,
+        points: Vec<Point>,
+    },
     /// The value last assigned.
     Value(Value),
     /// How long ago something started, in nanoseconds: an open pair.
@@ -212,6 +218,16 @@ impl Bucket {
             k => (1i128 << (k - 2), (1i128 << (k - 1)) - 1),
         }
     }
+}
+
+/// The value of one interval of a `tseries()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Point {
+    /// When the interval starts, in nanoseconds since the Unix epoch.
+    pub start: u64,
+    /// The same, as the traced host's local time.
+    pub time: String,
+    pub value: Value,
 }
 
 /// A linear histogram's bounds: buckets `step` wide from `min` up to `max`,
@@ -347,6 +363,16 @@ impl Aggregate {
                 average: divide(average),
                 total: divide(total),
             },
+            Aggregate::Tseries { interval, points } => Aggregate::Tseries {
+                interval,
+                points: points
+                    .into_iter()
+                    .map(|point| Point {
+                        value: divide(point.value),
+                        ..point
+                    })
+                    .collect(),
+            },
             other @ (Aggregate::Hist(_)
             | Aggregate::Lhist { .. }
             | Aggregate::Llhist { .. }
@@ -379,6 +405,10 @@ impl Aggregate {
             Aggregate::Sum(v) | Aggregate::Min(v) | Aggregate::Max(v) | Aggregate::Value(v) => v,
             Aggregate::Avg { average, .. } => average,
             Aggregate::Stats { total, .. } => total,
+            Aggregate::Tseries { points, .. } => match points.last() {
+                Some(point) => &point.value,
+                None => return 0,
+            },
         };
         match value {
             Value::Int(n) => i128::from(*n),
@@ -702,6 +732,17 @@ pub(crate) mod strategies {
                 }
             }),
             buckets().prop_map(Aggregate::Hist),
+            (
+                any::<u64>(),
+                prop::collection::vec((any::<u64>(), any::<String>(), value()), 0..4)
+            )
+                .prop_map(|(interval, points)| Aggregate::Tseries {
+                    interval,
+                    points: points
+                        .into_iter()
+                        .map(|(start, time, value)| Point { start, time, value })
+                        .collect(),
+                }),
             (any::<(i64, i64, i64)>(), buckets()).prop_map(|((min, max, step), buckets)| {
                 Aggregate::Lhist {
                     linear: Linear { min, max, step },

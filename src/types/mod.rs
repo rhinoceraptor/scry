@@ -488,6 +488,17 @@ pub enum MapValue {
     /// bucket `i` holding the values below [`LogLinear::bounds`]`[i]` and
     /// at or above the bound before it.
     Llhist { signed: bool, log: LogLinear },
+    /// One value for each of the last `intervals` stretches of `interval`
+    /// nanoseconds, from `tseries(x, interval, intervals)`. Kept like
+    /// `hist()`, with a bucket for each interval, used again once
+    /// `intervals` more have passed. A bucket says when it was last updated,
+    /// so one left from an earlier interval can be told apart.
+    Tseries {
+        signed: bool,
+        interval: u64,
+        intervals: u32,
+        keeps: SeriesValue,
+    },
     /// The value last assigned, as in `@start[tid] = nsecs`. Unlike the
     /// aggregates, it is shared by all CPUs, so a probe can read it back.
     Value { signed: bool },
@@ -496,6 +507,34 @@ pub enum MapValue {
     Str { len: usize },
     /// A tuple, last assigned, shared by all CPUs like a plain value.
     Tuple(&'static [Type]),
+}
+
+/// What a `tseries()` keeps of the values in one interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesValue {
+    Last,
+    Sum,
+    Min,
+    Max,
+}
+
+impl SeriesValue {
+    const ALL: [SeriesValue; 4] = [
+        SeriesValue::Last,
+        SeriesValue::Sum,
+        SeriesValue::Min,
+        SeriesValue::Max,
+    ];
+
+    /// How a script asks for it.
+    fn name(self) -> &'static str {
+        match self {
+            SeriesValue::Last => "last",
+            SeriesValue::Sum => "sum",
+            SeriesValue::Min => "min",
+            SeriesValue::Max => "max",
+        }
+    }
 }
 
 impl MapValue {
@@ -535,6 +574,15 @@ impl MapValue {
                     log.factor, log.low, log.high, log.steps
                 );
             }
+            MapValue::Tseries {
+                signed,
+                interval,
+                intervals,
+                keeps,
+            } => {
+                let ty = Type::Int { signed }.name();
+                return format!("tseries({ty}, {interval}, {intervals}, {})", keeps.name());
+            }
             MapValue::Value { signed } => return Type::Int { signed }.name().to_string(),
             MapValue::Str { len } => return Type::Str { len }.name(),
             MapValue::Tuple(elements) => return Type::Tuple(elements).name(),
@@ -554,6 +602,7 @@ impl MapValue {
             | MapValue::Hist { signed }
             | MapValue::Lhist { signed, .. }
             | MapValue::Llhist { signed, .. }
+            | MapValue::Tseries { signed, .. }
             | MapValue::Value { signed } => signed,
         }
     }
@@ -563,7 +612,12 @@ impl MapValue {
         ((max as i128 - min as i128) as u128).div_ceil(step as u128) as u64
     }
 
-    /// Whether the map is a histogram, keyed by bucket as well.
+    /// Whether the map is keyed by bucket as well: a histogram or a series.
+    pub fn has_buckets(self) -> bool {
+        self.is_hist() || matches!(self, MapValue::Tseries { .. })
+    }
+
+    /// Whether the map is a histogram.
     pub fn is_hist(self) -> bool {
         matches!(
             self,
@@ -610,6 +664,25 @@ impl MapValue {
             ) if log == log2 => Llhist {
                 signed: a || b,
                 log,
+            },
+            (
+                Tseries {
+                    signed: a,
+                    interval,
+                    intervals,
+                    keeps,
+                },
+                Tseries {
+                    signed: b,
+                    interval: interval2,
+                    intervals: intervals2,
+                    keeps: keeps2,
+                },
+            ) if (interval, intervals, keeps) == (interval2, intervals2, keeps2) => Tseries {
+                signed: a || b,
+                interval,
+                intervals,
+                keeps,
             },
             (Value { signed: a }, Value { signed: b }) => Value { signed: a || b },
             (Str { len: a }, Str { len: b }) => Str { len: a.max(b) },
@@ -1378,7 +1451,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 58] = [
+pub const FUNCTIONS: [&str; 59] = [
     // Aggregates.
     "count",
     "sum",
@@ -1389,6 +1462,7 @@ pub const FUNCTIONS: [&str; 58] = [
     "hist",
     "lhist",
     "llhist",
+    "tseries",
     // Actions.
     "printf",
     "errorf",
@@ -3412,6 +3486,16 @@ impl Checker<'_> {
                     "`llhist()` takes a value, then the factor, the lowest and highest powers of it, and the buckets per power, as in `llhist(x, 10, 0, 6, 10)`",
                 ));
             }
+            ("tseries", [value, limits @ ..]) if (2..=3).contains(&limits.len()) => {
+                (std::slice::from_ref(value), limits)
+            }
+            ("tseries", _) => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    value.span,
+                    "`tseries()` takes a value, then the interval and how many of them to keep, as in `tseries(x, 1s, 60)`",
+                ));
+            }
             _ => (args.as_slice(), &[][..]),
         };
         match (wants_value, args) {
@@ -3455,6 +3539,7 @@ impl Checker<'_> {
             "stats" => MapValue::Stats { signed },
             "hist" => MapValue::Hist { signed },
             "llhist" => self.llhist(signed, limits)?,
+            "tseries" => self.tseries(signed, limits)?,
             "lhist" => {
                 let [min, max, step] = limits else {
                     unreachable!("lhist has three limits")
@@ -3814,10 +3899,10 @@ impl Checker<'_> {
                 "`has_key()` needs a map with keys, and a key",
             ));
         }
-        if value.is_hist() {
+        if value.has_buckets() {
             return Err(unsupported(
                 span,
-                "`has_key()` can't look in a histogram yet",
+                "`has_key()` can't look in a histogram or a series yet",
             ));
         }
         let keys = self.read_keys(keys)?;
@@ -4140,6 +4225,50 @@ impl Checker<'_> {
             );
         }
         Ok(MapValue::Llhist { signed, log })
+    }
+
+    // The shape of `tseries(x, interval, intervals, keeps)`, from what
+    // follows the value.
+    fn tseries(&mut self, signed: bool, limits: &[ast::Expr]) -> Result<MapValue, Diagnostic> {
+        let (interval, intervals) = (&limits[0], &limits[1]);
+        let interval_value = self.constant(interval, "`tseries()`'s interval")?;
+        if interval_value < MIN_SERIES_INTERVAL {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                interval.span,
+                "`tseries()`'s interval must be at least 1ms",
+            )
+            .with_note("a plain number is nanoseconds; write `100ms` or `1s`"));
+        }
+        let intervals_value = self.constant(intervals, "`tseries()`'s number of intervals")?;
+        if !(1..=MAX_LHIST_BUCKETS as i64).contains(&intervals_value) {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                intervals.span,
+                format!("`tseries()` keeps from 1 to {MAX_LHIST_BUCKETS} intervals"),
+            ));
+        }
+        let keeps = match limits.get(2) {
+            None => SeriesValue::Last,
+            Some(expr) => {
+                let named = SeriesValue::ALL
+                    .into_iter()
+                    .find(|k| matches!(&expr.kind, ExprKind::Str(text) if text == k.name()));
+                named.ok_or_else(|| {
+                    Diagnostic::new(
+                        Code::TypeMismatch,
+                        expr.span,
+                        "`tseries()` keeps the \"last\", \"sum\", \"min\" or \"max\" of each interval",
+                    )
+                })?
+            }
+        };
+        Ok(MapValue::Tseries {
+            signed,
+            interval: interval_value as u64,
+            intervals: intervals_value as u32,
+            keeps,
+        })
     }
 
     // `printa(format, @map)`: a line per entry, with the key's parts and
@@ -6145,13 +6274,17 @@ fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
 }
 
 // The functions whose results only a map can hold.
-const AGGREGATES: [&str; 9] = [
-    "count", "sum", "min", "max", "avg", "stats", "hist", "lhist", "llhist",
+const AGGREGATES: [&str; 10] = [
+    "count", "sum", "min", "max", "avg", "stats", "hist", "lhist", "llhist", "tseries",
 ];
 
 /// The most buckets an `lhist()` can have between its smallest and largest
 /// values.
 pub const MAX_LHIST_BUCKETS: u64 = 1000;
+
+/// The shortest `tseries()` interval, in nanoseconds. Times are shown to the
+/// millisecond.
+const MIN_SERIES_INTERVAL: i64 = 1_000_000;
 
 // Whether an expression is the same every time: literals, script
 // arguments and operations on them.
@@ -6192,6 +6325,7 @@ fn aggregate_name(value: MapValue) -> &'static str {
         MapValue::Hist { .. } => "`hist()`",
         MapValue::Lhist { .. } => "`lhist()`",
         MapValue::Llhist { .. } => "`llhist()`",
+        MapValue::Tseries { .. } => "`tseries()`",
         MapValue::Value { .. } => "assigned",
         MapValue::Str { .. } => "string",
         MapValue::Tuple(_) => "tuple",

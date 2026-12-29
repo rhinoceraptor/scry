@@ -24,8 +24,9 @@ use crate::syntax::span::Span;
 use crate::types::AttachPoint;
 use crate::types::{
     BlockKind, Builtin, BytesFrom, Counter, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_LONG_LOOP_PASSES,
-    MAX_NESTING, MAX_STR_LEN, MapInfo, MapValue, PairInfo, StartPart, Type, TypedBlock, TypedExpr,
-    TypedExprKind, TypedScript, TypedStmt, all_stmts, operation_is_signed, reads_var,
+    MAX_NESTING, MAX_STR_LEN, MapInfo, MapValue, PairInfo, SeriesValue, StartPart, Type,
+    TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt, all_stmts, operation_is_signed,
+    reads_var,
 };
 use std::time::Duration;
 
@@ -269,8 +270,9 @@ pub struct CompiledMap {
 }
 
 impl CompiledMap {
-    pub fn is_hist(&self) -> bool {
-        self.info.value.is_hist()
+    /// See [`MapValue::has_buckets`].
+    pub fn has_buckets(&self) -> bool {
+        self.info.value.has_buckets()
     }
 
     /// Whether the map holds assigned values, which all CPUs share, rather
@@ -301,15 +303,15 @@ impl CompiledMap {
     }
 
     /// Whether the map is a one-entry array: a map with no key, other than a
-    /// histogram, which is keyed by bucket.
+    /// histogram or series, which is keyed by bucket.
     pub fn is_array(&self) -> bool {
-        self.key.size == 0 && !self.is_hist()
+        self.key.size == 0 && !self.has_buckets()
     }
 
     /// The size of the key in the kernel: the script's key, plus a `u64`
-    /// bucket index for a histogram.
+    /// bucket index for a histogram or series.
     pub fn kernel_key_size(&self) -> u32 {
-        self.key.size + if self.is_hist() { 8 } else { 0 }
+        self.key.size + if self.has_buckets() { 8 } else { 0 }
     }
 }
 
@@ -352,7 +354,8 @@ impl KeyLayout {
 /// The bytes of one CPU's value for a map. `count()` and `sum()` keep a
 /// `u64`. `min()` and `max()` keep the value and a flag saying it is set,
 /// since a per-CPU entry created on one CPU reads as zero on the others.
-/// `avg()` keeps the sum and the count.
+/// `avg()` keeps the sum and the count. `tseries()` keeps the value and when
+/// it was last updated, by `bpf_ktime_get_ns`, which is never 0.
 pub fn value_size(value: MapValue) -> u32 {
     match value {
         MapValue::Count
@@ -366,7 +369,8 @@ pub fn value_size(value: MapValue) -> u32 {
         MapValue::Min { .. }
         | MapValue::Max { .. }
         | MapValue::Avg { .. }
-        | MapValue::Stats { .. } => 16,
+        | MapValue::Stats { .. }
+        | MapValue::Tseries { .. } => 16,
     }
 }
 
@@ -419,7 +423,7 @@ pub fn compile_in(
     for (index, info) in script.maps.iter().enumerate() {
         let mut key = KeyLayout::new(&info.key);
         let raw = matches!(info.value, MapValue::Str { .. } | MapValue::Tuple(_));
-        if info.key.is_empty() && (info.deleted || raw) && !info.value.is_hist() {
+        if info.key.is_empty() && (info.deleted || raw) && !info.value.has_buckets() {
             // A one-entry hash under a key of 8 zero bytes, so a delete
             // empties it on every CPU, and a string or a tuple, which an
             // array can't be read as, is read like any other key's.
@@ -436,8 +440,8 @@ pub fn compile_in(
         };
         let key_size = map.kernel_key_size();
         if key_size > MAX_KEY_SIZE {
-            let note = if map.is_hist() {
-                "integers take 8 bytes, `comm` takes 16, and a histogram's bucket takes 8"
+            let note = if map.has_buckets() {
+                "integers take 8 bytes, `comm` takes 16, and the bucket of a histogram or series takes 8"
             } else {
                 "integers take 8 bytes and `comm` takes 16"
             };
@@ -2200,6 +2204,11 @@ impl Lower<'_> {
             MapValue::Llhist { signed, log } => {
                 self.llhist_bucket(map.key.size as i16, signed, &log.bounds())
             }
+            MapValue::Tseries {
+                interval,
+                intervals,
+                ..
+            } => self.tseries_bucket(map.key.size as i16, interval, intervals),
             _ => {}
         }
 
@@ -2225,7 +2234,8 @@ impl Lower<'_> {
             | MapValue::Hist { .. }
             | MapValue::Lhist { .. }
             | MapValue::Llhist { .. } => (Some(1), None),
-            MapValue::Sum { .. } => (None, None),
+            // `tseries_bucket` has stored the time after the argument.
+            MapValue::Sum { .. } | MapValue::Tseries { .. } => (None, None),
             MapValue::Min { .. }
             | MapValue::Max { .. }
             | MapValue::Avg { .. }
@@ -2569,6 +2579,58 @@ impl Lower<'_> {
         self.store_u64(Reg::R7, off, bucket);
     }
 
+    // Stores the `tseries()` bucket of the current time at r7+off, and the
+    // time itself at `UPDATE + 8`, the second word of a new entry.
+    fn tseries_bucket(&mut self, off: i16, interval: u64, intervals: u32) {
+        self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
+        self.store_u64(Reg::R10, UPDATE + 8, Reg::R0);
+        self.load_const(Reg::R1, interval);
+        self.alu(AluOp::Div, Reg::R0, Operand::Reg(Reg::R1));
+        self.load_const(Reg::R1, u64::from(intervals));
+        self.alu(AluOp::Mod, Reg::R0, Operand::Reg(Reg::R1));
+        self.store_u64(Reg::R7, off, Reg::R0);
+    }
+
+    // Updates the bucket of a `tseries()` that r0 points to, with the
+    // argument and the time from the stack. Clobbers r1 to r4.
+    fn apply_tseries(&mut self, signed: bool, interval: u64, keeps: SeriesValue) {
+        let (current, new) = (Reg::R1, Reg::R2);
+        let replace = self.b.label();
+        self.load_u64(new, Reg::R10, UPDATE);
+        self.load_u64(Reg::R4, Reg::R10, UPDATE + 8);
+        // A bucket from an earlier interval starts again, and so does one
+        // this CPU has never updated, whose time is 0.
+        if keeps != SeriesValue::Last {
+            self.load_u64(current, Reg::R0, 8);
+            self.b.jump_if(JmpOp::Eq, current, Operand::Imm(0), replace);
+            self.load_const(Reg::R3, interval);
+            self.alu(AluOp::Div, current, Operand::Reg(Reg::R3));
+            self.alu(AluOp::Div, Reg::R4, Operand::Reg(Reg::R3));
+            self.b
+                .jump_if(JmpOp::Ne, current, Operand::Reg(Reg::R4), replace);
+            self.load_u64(current, Reg::R0, 0);
+        }
+        let better = match (keeps, signed) {
+            (SeriesValue::Last, _) => None,
+            (SeriesValue::Sum, _) => {
+                self.alu(AluOp::Add, new, Operand::Reg(current));
+                None
+            }
+            (SeriesValue::Min, false) => Some(JmpOp::Lt),
+            (SeriesValue::Min, true) => Some(JmpOp::Slt),
+            (SeriesValue::Max, false) => Some(JmpOp::Gt),
+            (SeriesValue::Max, true) => Some(JmpOp::Sgt),
+        };
+        if let Some(better) = better {
+            self.b.jump_if(better, new, Operand::Reg(current), replace);
+            self.mov(new, Operand::Reg(current));
+        }
+        self.b.bind(replace);
+        self.store_u64(Reg::R0, 0, new);
+        self.load_u64(Reg::R1, Reg::R10, UPDATE + 8);
+        self.store_u64(Reg::R0, 8, Reg::R1);
+    }
+
     // Sets r0 to the bucket of r1, known to be from `low` to `high`, then
     // jumps to `store`, unless this is the tree's last leaf, which falls
     // through to it. Clobbers r2.
@@ -2600,7 +2662,7 @@ impl Lower<'_> {
     }
 
     // Updates the value r0 points to, with the argument from the stack.
-    // Clobbers r1 and r2.
+    // Clobbers r1 to r4.
     fn apply(&mut self, aggregate: MapValue, done: Label) {
         let load = |b: &mut Builder, dst, src, off| {
             b.emit(Insn::Load {
@@ -2624,6 +2686,12 @@ impl Lower<'_> {
                 self.alu(AluOp::Add, Reg::R1, Operand::Reg(Reg::R2));
                 self.store_u64(Reg::R0, 0, Reg::R1);
             }
+            MapValue::Tseries {
+                signed,
+                interval,
+                keeps,
+                ..
+            } => self.apply_tseries(signed, interval, keeps),
             MapValue::Avg { .. } | MapValue::Stats { .. } => {
                 load(&mut self.b, Reg::R1, Reg::R0, 0);
                 load(&mut self.b, Reg::R2, Reg::R10, UPDATE);
@@ -2732,13 +2800,14 @@ impl Lower<'_> {
         let previous = self.b.set_span(span);
         self.zero_scratch(map.kernel_key_size());
         self.write_values(0, &map.key, keys, span)?;
-        // A histogram's entry is a key per bucket, after the script's key.
+        // An entry of a histogram or series is a key per bucket, after the script's key.
         let buckets = match map.info.value {
             MapValue::Hist { .. } => Some(u64::from(hist_bucket(u64::MAX, false)) + 1),
             MapValue::Lhist { min, max, step, .. } => {
                 Some(MapValue::lhist_buckets(min, max, step) + 2)
             }
             MapValue::Llhist { log, .. } => Some(log.bounds().len() as u64 + 1),
+            MapValue::Tseries { intervals, .. } => Some(u64::from(intervals)),
             _ => None,
         };
         for bucket in 0..buckets.unwrap_or(1) {
@@ -4686,7 +4755,7 @@ mod tests {
         let compiled = compile_ok(
             "tracepoint:raw_syscalls:sys_enter { @h = hist(pid); @k[comm] = hist(args.a); }",
         );
-        assert!(compiled.maps.iter().all(CompiledMap::is_hist));
+        assert!(compiled.maps.iter().all(CompiledMap::has_buckets));
         assert_eq!(compiled.maps[0].kernel_key_size(), 8);
         assert_eq!(compiled.maps[1].kernel_key_size(), 24);
         let listing = listing(&compiled.object.programs[0]);

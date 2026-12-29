@@ -977,12 +977,41 @@ read. Probes can't read them back.
 | `hist(x)` | A power-of-two histogram of `x` |
 | `lhist(x, min, max, step)` | A histogram of `x` in buckets `step` wide from `min` to `max`, plus one below and one above. The bounds must be constants, with at most 1000 buckets between them |
 | `llhist(x, factor, low, high, steps)` | A log-linear histogram, like DTrace's `llquantize`: each power of `factor` from `factor^low` up to `factor^(high+1)` is split into buckets `factor^(m+1)/steps` wide, plus one below and one above. `llhist(us, 10, 0, 5, 10)` counts 1 to 9 one at a time, 10 to 90 in tens, and so on up to a million, so both fast and slow operations keep detail. `steps` must divide `factor^(low+1)`, and the buckets below each power are left out. At most 1000 buckets. Constants only |
+| `tseries(x, interval, n)` | One value of `x` for each `interval`, such as `100ms`, for the last `n` of them: see [Time series](#time-series) |
 
 Each map keeps one aggregate, and the same key types, wherever it is used.
 Maps hold 4096 keys unless `--map-entries` says otherwise; a full map counts
 the updates it refused and prints the count with its results.
 
 Every map with entries is printed when the run ends, largest values last.
+
+### Time series
+
+`tseries(x, interval, n)` shows how a value changes over time:
+
+```
+tracepoint:block:block_rq_issue { @bytes = tseries(args.bytes, 1s, 60, "sum"); }
+```
+
+```
+@bytes:
+14:03:07.512       45056 |@@@@@@@@@@@@@@@@@@@@@@@                 |
+14:03:08.512       81920 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+...                    3
+14:03:12.512        4096 |@@                                      |
+```
+
+- Each interval keeps its last value, or with a fourth argument the `"sum"`,
+  `"min"` or `"max"` of its values. `tseries(1, 1s, 60, "sum")` counts events
+  per second. There is no average: keep a sum and a count, in two maps.
+- Each key keeps the `n` intervals up to its latest value, and older ones make
+  way for new ones. `n` is at most 1000 and `interval` at least `1ms`; both are
+  constants.
+- `...` says how many intervals had no value. Times are the traced host's local
+  time when each interval starts, and `--json` adds `start_ns`, nanoseconds
+  since the Unix epoch. Bars below zero are drawn with `-`.
+- Like a histogram, a series takes an entry for each interval of each key, out
+  of `--map-entries`.
 
 ### Declaring a map's size
 
@@ -1039,7 +1068,7 @@ inside another that runs as a loop.
 - In `BEGIN`, `END` and `interval` blocks, the map is read once when the
   loop starts, merged across CPUs, and goes from the smallest value to the
   largest, as `print()` shows it. Its values must be one number, a string or
-  a tuple, so not `hist()` or `lhist()`. For `stats()`, the variable's numbers
+  a tuple, so not `hist()`, `lhist()` or `tseries()`. For `stats()`, the variable's numbers
   are [`$s.count`, `$s.avg` and `$s.total`](#looking-in-maps). The loop goes through
   every entry, however many. Values are as recorded, without
   `normalize()`.
@@ -1281,7 +1310,7 @@ again before their end, and the starts the full map couldn't keep:
 | `zero(@map)` | Sets every value to zero and keeps the keys, so a quiet key still shows. Entries of `avg()`, `stats()`, `min()`, `max()` and histograms then hold nothing, so they aren't shown until they are updated again |
 | `normalize(@map, N)` | From now on, shows the map's values divided by `N`, rounded toward zero, as in `normalize(@bytes, 1024)` for KiB, or a count per second in an `interval:s:5` block with `normalize(@calls, 5)`. The output says what it divided by. Not for histograms. An `avg()` or `stats()` keeps its count of values as it is |
 | `trunc(@map, N)` | Keeps the map's `N` largest entries, the ones `print(@map, N)` shows, and removes the rest. `trunc(@map)` empties it like `clear()` |
-| `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map with no key. For a histogram it removes every bucket of the entry: 66 deletes for `hist()`, and one per bucket for `lhist()` and `llhist()`, so it costs more |
+| `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map with no key. For a histogram or series it removes every bucket of the entry: 66 deletes for `hist()`, and one per bucket for `lhist()`, `llhist()` and `tseries()`, so it costs more |
 | `exit()` | Stops the run, as Ctrl-C would |
 
 `printf` events are sent from the kernel through a ring buffer and formatted

@@ -55,6 +55,21 @@ impl Shown {
         }
     }
 
+    /// A `CLOCK_MONOTONIC` time as nanoseconds since the Unix epoch, and as
+    /// local time to the millisecond.
+    pub fn wall_time(&self, monotonic: u64) -> (u64, String) {
+        let wall = i128::from(monotonic) + self.wall_offset;
+        let text = match Moment::local(wall) {
+            Some(moment) => format!(
+                "{}.{:03}",
+                timefmt::format("%T", &moment),
+                moment.nanos / 1_000_000
+            ),
+            None => wall.to_string(),
+        };
+        (u64::try_from(wall).unwrap_or(0), text)
+    }
+
     /// `value` as text. A user with no name, or a time libc can't break
     /// down, shows as the number.
     pub fn show(&self, how: Formatted, value: u64) -> Value {

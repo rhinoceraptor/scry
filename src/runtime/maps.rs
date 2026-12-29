@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use super::raw;
 use super::shown::Shown;
 use super::stacks::Image;
-use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Value};
-use crate::types::{Frames, JOIN_ARG_LEN, JOIN_ARGS, MapValue, Type};
+use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Point, Value};
+use crate::types::{Frames, JOIN_ARG_LEN, JOIN_ARGS, MapValue, SeriesValue, Type};
 
 /// One CPU's value: one `u64`, or two for `min`, `max` and `avg`.
 trait Slot: Pod {
@@ -75,7 +75,19 @@ pub fn read_map(
             .collect());
     }
     let raw = read_raw(compiled, map)?;
-    if compiled.is_hist() {
+    if let MapValue::Tseries { interval, .. } = compiled.info.value {
+        return Ok(merge_tseries(compiled, &raw)
+            .into_iter()
+            .map(|(key, values)| MapEntry {
+                key: decode_key(&compiled.key, &key, stacks, shown),
+                value: Aggregate::Tseries {
+                    interval,
+                    points: series_points(compiled.info.value, interval, &values, shown),
+                },
+            })
+            .collect());
+    }
+    if compiled.has_buckets() {
         return Ok(merge_hist(compiled, raw, stacks, shown));
     }
     Ok(raw
@@ -425,20 +437,29 @@ pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<u
         return Ok(0);
     }
     let raw = read_raw(compiled, map)?;
+    // A series is as large as its latest value, as `print()` ranks it.
+    let series = matches!(compiled.info.value, MapValue::Tseries { .. })
+        .then(|| merge_tseries(compiled, &raw));
     // Each entry's raw keys (several for a histogram), in key order.
     let key_size = compiled.key.size as usize;
     let mut entries: BTreeMap<Vec<u8>, (i128, Vec<Vec<u8>>)> = BTreeMap::new();
     for (key, cpus) in raw {
-        let size = if compiled.is_hist() {
+        let prefix = key[..key_size.min(key.len())].to_vec();
+        let size = if let Some(series) = &series {
+            let latest = series
+                .get(&prefix)
+                .and_then(|values| values.last_key_value());
+            latest.map_or(i128::MIN, |(_, value)| {
+                Aggregate::Value(int(value[0], compiled.info.value.is_signed())).magnitude()
+            })
+        } else if compiled.has_buckets() {
             cpus.iter().fold(0i128, |t, v| t + i128::from(v[0]))
         } else {
             // An entry with nothing in it isn't shown, so it ranks last.
             merge(compiled.info.value, &cpus).map_or(i128::MIN, |a| a.magnitude())
         };
-        let entry = entries
-            .entry(key[..key_size.min(key.len())].to_vec())
-            .or_insert((0, Vec::new()));
-        entry.0 = if compiled.is_hist() {
+        let entry = entries.entry(prefix).or_insert((0, Vec::new()));
+        entry.0 = if compiled.info.value.is_hist() {
             entry.0 + size
         } else {
             size
@@ -453,6 +474,75 @@ pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<u
         removed += usize::from(raw::delete(map, &key)?);
     }
     Ok(removed)
+}
+
+/// A series' values by interval, each `[value, time last updated]`, under how
+/// many intervals after boot it is.
+type Series = BTreeMap<u64, [u64; 2]>;
+
+/// Gathers the buckets of each key's series, merging the CPUs' values for each
+/// interval. A bucket that was last used too long ago, by some CPU or by all,
+/// is left out: only as many intervals as the script asked for are kept, up to
+/// the key's latest.
+fn merge_tseries(compiled: &CompiledMap, raw: &Raw) -> BTreeMap<Vec<u8>, Series> {
+    let MapValue::Tseries {
+        signed,
+        interval,
+        intervals,
+        keeps,
+    } = compiled.info.value
+    else {
+        unreachable!("only called for a series")
+    };
+    let mut keys: BTreeMap<Vec<u8>, Series> = BTreeMap::new();
+    for (key, cpus) in raw {
+        for &[value, at] in cpus.iter().filter(|[_, at]| *at != 0) {
+            let series = keys
+                .entry(key[..compiled.key.size as usize].to_vec())
+                .or_default();
+            let Some(merged) = series.get_mut(&(at / interval)) else {
+                series.insert(at / interval, [value, at]);
+                continue;
+            };
+            merged[0] = match keeps {
+                SeriesValue::Last if at > merged[1] => value,
+                SeriesValue::Last => merged[0],
+                SeriesValue::Sum => merged[0].wrapping_add(value),
+                SeriesValue::Min if signed => (merged[0] as i64).min(value as i64) as u64,
+                SeriesValue::Min => merged[0].min(value),
+                SeriesValue::Max if signed => (merged[0] as i64).max(value as i64) as u64,
+                SeriesValue::Max => merged[0].max(value),
+            };
+            merged[1] = merged[1].max(at);
+        }
+    }
+    for series in keys.values_mut() {
+        let latest = series.last_key_value().map_or(0, |(&number, _)| number);
+        series.retain(|&number, _| latest - number < u64::from(intervals));
+    }
+    keys
+}
+
+fn series_points(value: MapValue, interval: u64, series: &Series, shown: &Shown) -> Vec<Point> {
+    series
+        .iter()
+        .map(|(number, &[n, _])| {
+            let (start, time) = shown.wall_time(number * interval);
+            Point {
+                start,
+                time,
+                value: int(n, value.is_signed()),
+            }
+        })
+        .collect()
+}
+
+fn int(n: u64, signed: bool) -> Value {
+    if signed {
+        Value::Int(n as i64)
+    } else {
+        Value::Uint(n)
+    }
 }
 
 /// Gathers a histogram's entries, one per key and bucket, into one entry per
@@ -502,18 +592,12 @@ fn merge_hist(
 /// Merges one entry's per-CPU values. Returns `None` for an entry with
 /// nothing in it: a `min` or `max` no CPU has set, or an `avg` of nothing.
 fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
-    let int = |n: u64, signed: bool| {
-        if signed {
-            Value::Int(n as i64)
-        } else {
-            Value::Uint(n)
-        }
-    };
     let total = |word: usize| cpus.iter().fold(0u64, |t, v| t.wrapping_add(v[word]));
     Some(match value {
         MapValue::Hist { .. } | MapValue::Lhist { .. } | MapValue::Llhist { .. } => {
             unreachable!("histograms are merged by merge_hist")
         }
+        MapValue::Tseries { .. } => unreachable!("series are merged by merge_tseries"),
         MapValue::Str { .. } | MapValue::Tuple(_) => {
             unreachable!("strings and tuples are read by read_raw_values")
         }
@@ -739,6 +823,82 @@ mod tests {
                     Bucket { index: 4, count: 3 },
                 ]),
             }]
+        );
+    }
+
+    // The points `merge_tseries` finds under one key, as each interval's
+    // number and value.
+    fn merged_series(keeps: SeriesValue, signed: bool, raw: Raw) -> Vec<(u64, u64)> {
+        use crate::syntax::span::Span;
+        use crate::types::MapInfo;
+        let compiled = CompiledMap {
+            info: MapInfo {
+                name: Some("t".to_string()),
+                key: vec![Type::U64],
+                value: MapValue::Tseries {
+                    signed,
+                    interval: 100,
+                    intervals: 3,
+                    keeps,
+                },
+                span: Span::new(0, 0),
+                deleted: false,
+                declared: None,
+            },
+            map: crate::codegen::insn::MapId(0),
+            key: KeyLayout::new(&[Type::U64]),
+            stored: None,
+        };
+        let keys = merge_tseries(&compiled, &raw);
+        assert_eq!(keys.len(), 1);
+        keys.into_values()
+            .flatten()
+            .map(|(number, [value, _])| (number, value))
+            .collect()
+    }
+
+    // Three buckets of one key, on three CPUs, at intervals 10, 11 and 12.
+    // Bucket 1 is still at interval 7 on the second CPU, which hasn't updated
+    // it since, and no CPU has updated bucket 2 since interval 8.
+    fn series_buckets() -> Raw {
+        let key = |bucket: u64| [7u64.to_le_bytes(), bucket.to_le_bytes()].concat();
+        vec![
+            (key(1), vec![[5, 1010], [99, 710], [3, 1050]]),
+            (key(2), vec![[88, 810], [0, 0], [0, 0]]),
+            (key(0), vec![[4, 1200], [0, 0], [-6i64 as u64, 1299]]),
+        ]
+    }
+
+    #[test]
+    fn merges_the_last_value_of_each_interval() {
+        assert_eq!(
+            merged_series(SeriesValue::Last, true, series_buckets()),
+            [(10, 3), (12, -6i64 as u64)]
+        );
+    }
+
+    #[test]
+    fn merges_the_sum_of_each_interval() {
+        assert_eq!(
+            merged_series(SeriesValue::Sum, true, series_buckets()),
+            [(10, 8), (12, -2i64 as u64)]
+        );
+    }
+
+    #[test]
+    fn merges_the_extremes_of_each_interval() {
+        assert_eq!(
+            merged_series(SeriesValue::Min, true, series_buckets()),
+            [(10, 3), (12, -6i64 as u64)]
+        );
+        assert_eq!(
+            merged_series(SeriesValue::Max, true, series_buckets()),
+            [(10, 5), (12, 4)]
+        );
+        // The same bits are the largest value when unsigned.
+        assert_eq!(
+            merged_series(SeriesValue::Max, false, series_buckets()),
+            [(10, 5), (12, -6i64 as u64)]
         );
     }
 
