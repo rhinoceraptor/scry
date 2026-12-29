@@ -1038,6 +1038,7 @@ impl Session<'_> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // One exists at a time.
 enum Record {
     Printf {
         format: u32,

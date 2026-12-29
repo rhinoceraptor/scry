@@ -22,6 +22,7 @@ use crate::format;
 use crate::protocol::{LogLinear, Value};
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, HashKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
+use crate::syntax::macros::{is_script_arg, shown_var};
 use crate::syntax::span::{Source, Span};
 pub use busy::busy_probe_warnings;
 pub use evaluate::{evaluate, evaluate_str};
@@ -1676,10 +1677,6 @@ fn param<'p>(params: &'p [String], name: &str, span: Span) -> Result<&'p str, Di
     }
 }
 
-fn is_param(name: &str) -> bool {
-    name == "#" || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
-}
-
 // A script argument as an integer: decimal or 0x hex, with an optional `-`.
 fn parse_int_param(text: &str) -> Option<i64> {
     let (negative, digits) = match text.strip_prefix('-') {
@@ -2847,14 +2844,17 @@ impl Checker<'_> {
 
     // Refuses a loop's variable that is a script argument, or in use.
     fn loop_var_is_new(&self, var: &str, span: Span, what: &str) -> Result<(), Diagnostic> {
-        if is_param(var)
+        if is_script_arg(var)
             || self.vars.iter().any(|v| v.name == var)
             || self.counters.iter().any(|(name, _)| name == var)
         {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
                 span,
-                format!("`${var}` is already in use; name {what} something else"),
+                format!(
+                    "`${}` is already in use; name {what} something else",
+                    shown_var(var)
+                ),
             ));
         }
         Ok(())
@@ -2985,7 +2985,7 @@ impl Checker<'_> {
                 return Err(Diagnostic::new(
                     Code::DuplicateName,
                     *at,
-                    format!("this loop already has a `${var}`"),
+                    format!("this loop already has a `${}`", shown_var(var)),
                 ));
             }
             // Its own variable in each loop, since maps' types differ.
@@ -3263,7 +3263,10 @@ impl Checker<'_> {
                 return Err(Diagnostic::new(
                     Code::TypeMismatch,
                     *span,
-                    format!("`${name}` counts the loop's passes, so it can't be set"),
+                    format!(
+                        "`${}` is set by the loop, so it can't be set here",
+                        shown_var(name)
+                    ),
                 ));
             }
             Place::Var { name, span } => return self.set_var(name, *span, *op, value, stmt.span),
@@ -4441,7 +4444,7 @@ impl Checker<'_> {
         // str($1) is the argument as a string.
         if let [arg] = args
             && let ExprKind::Var(name) = &arg.kind
-            && is_param(name)
+            && is_script_arg(name)
             && name != "#"
         {
             let text = self.param(name, arg.span)?.to_string();
@@ -5125,7 +5128,7 @@ impl Checker<'_> {
         value: &ast::Expr,
         stmt_span: Span,
     ) -> Result<TypedStmt, Diagnostic> {
-        if is_param(name) {
+        if is_script_arg(name) {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
                 span,
@@ -5178,7 +5181,7 @@ impl Checker<'_> {
                 if self.in_loop && id < self.loop_vars && strings::appends_to(&value, id) {
                     return Err(unsupported(
                         value.span,
-                        format!("`${name}` would get longer with each pass of this loop"),
+                        format!("`${}` would get longer with each pass of this loop", shown_var(name)),
                     )
                     .with_note("only a loop with constant bounds, of few enough passes to unroll, can build up a string"));
                 }
@@ -5863,7 +5866,7 @@ impl Checker<'_> {
                     ty,
                 )
             }
-            ExprKind::Var(name) if is_param(name) => {
+            ExprKind::Var(name) if is_script_arg(name) => {
                 let value = self.param_int(name, expr.span)?;
                 return self
                     .expr(&ast::Expr {
@@ -5894,7 +5897,7 @@ impl Checker<'_> {
                     return Err(Diagnostic::new(
                         Code::UnsetVariable,
                         expr.span,
-                        format!("`${name}` might not be set here"),
+                        format!("`${}` might not be set here", shown_var(name)),
                     )
                     .with_note(
                         "an `if` above sets it on one side only; set it before the `if` too",
@@ -5905,7 +5908,7 @@ impl Checker<'_> {
                     return Err(Diagnostic::new(
                         Code::UnsetVariable,
                         expr.span,
-                        format!("`${name}` is used before it is set"),
+                        format!("`${}` is used before it is set", shown_var(name)),
                     )
                     .with_note("scratch variables start unset each time their block runs"));
                 }

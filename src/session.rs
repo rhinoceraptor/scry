@@ -10,7 +10,9 @@ use crate::approval::{self, PlanIdentity};
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, PidNamespace, compile_in};
 use crate::protocol::{Action, CheckStatus, PairMeta, Plan, Process, Reply, Request};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected, map_metas};
+use crate::syntax::ast::Script;
 use crate::syntax::diagnostic::{Code, Diagnostic};
+use crate::syntax::macros::{MacroUse, explain};
 use crate::syntax::parser::parse;
 use crate::syntax::span::Source;
 use crate::types::target::LocalTarget;
@@ -85,7 +87,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
         ),
         _ => None,
     };
-    let compiled = prepare(
+    let (compiled, uses) = prepare(
         &source,
         request,
         request.pid.or(command.as_ref().map(|c| c.pid())),
@@ -97,7 +99,12 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
             emit(Reply::Plan(plan(&compiled, request)?));
             Ok(())
         }
-        Action::Run => run(&compiled, request, command.as_mut(), emit),
+        Action::Run => run(&compiled, request, command.as_mut(), &mut |reply| {
+            emit(match reply {
+                Reply::Diagnostic(d) => Reply::Diagnostic(explain(&uses, &source, d)),
+                reply => reply,
+            });
+        }),
     }
 }
 
@@ -111,10 +118,19 @@ fn prepare(
     request: &Request,
     pid: Option<u32>,
     emit: &mut dyn FnMut(Reply),
-) -> Result<Compiled, Failure> {
+) -> Result<(Compiled, Vec<MacroUse>), Failure> {
     let mut replies = Vec::new();
     let result = crate::syntax::on_script_stack(|| {
-        prepare_here(source, request, pid, &mut |reply| replies.push(reply))
+        let script = parse(source).map_err(|d| script_error(d, &mut |r| replies.push(r)))?;
+        // Errors in what a macro stands for say where it was used.
+        let mut emit = |reply| {
+            replies.push(match reply {
+                Reply::Diagnostic(d) => Reply::Diagnostic(explain(&script.uses, source, d)),
+                reply => reply,
+            });
+        };
+        let compiled = prepare_here(source, &script, request, pid, &mut emit)?;
+        Ok((compiled, script.uses))
     })
     .map_err(|err| {
         Failure::new(
@@ -130,16 +146,16 @@ fn prepare(
 
 fn prepare_here(
     source: &Source,
+    script: &Script,
     request: &Request,
     pid: Option<u32>,
     emit: &mut dyn FnMut(Reply),
 ) -> Result<Compiled, Failure> {
     let (params, limits) = (&request.params, &request.limits);
     let filtered = request.command.is_some();
-    let script = parse(source).map_err(|d| script_error(d, emit))?;
     // Not the command's process, which hasn't run its program yet.
     let running = request.pid;
-    let mut checked = types::check_with_params(source, &script, &LocalTarget, params, running)
+    let mut checked = types::check_with_params(source, script, &LocalTarget, params, running)
         .map_err(|d| script_error(d, emit))?;
     // The command isn't started for `check`, so its ID isn't known there.
     let command = filtered.then(|| pid.unwrap_or(0));

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use super::ast::*;
 use super::diagnostic::{Code, Diagnostic};
 use super::lexer::{Lexer, Token, TokenKind};
+use super::macros::children;
 use super::span::{Source, Span};
 
 /// How deeply parentheses, unary operators, casts, `?:` and blocks may
@@ -139,6 +140,7 @@ impl Parser<'_> {
             probes,
             pairs,
             maps,
+            uses: Vec::new(),
         })
     }
 
@@ -1341,26 +1343,7 @@ fn tree_depth(expr: &Expr) -> usize {
     let mut stack = vec![(expr, 1)];
     while let Some((expr, level)) = stack.pop() {
         deepest = deepest.max(level);
-        let children: Vec<&Expr> = match &expr.kind {
-            ExprKind::Int(_)
-            | ExprKind::Str(_)
-            | ExprKind::Ident(_)
-            | ExprKind::Var(_)
-            | ExprKind::StructType(_) => Vec::new(),
-            ExprKind::Map { keys: list, .. }
-            | ExprKind::Call { args: list, .. }
-            | ExprKind::Tuple(list) => list.iter().collect(),
-            ExprKind::Field { base, .. } | ExprKind::TupleElement { base, .. } => vec![base],
-            ExprKind::Index { base, index } => std::iter::once(&**base).chain(index).collect(),
-            ExprKind::Unary { operand, .. } | ExprKind::Cast { operand, .. } => vec![operand],
-            ExprKind::Cond {
-                cond,
-                then,
-                otherwise,
-            } => vec![cond, then, otherwise],
-            ExprKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
-        };
-        stack.extend(children.into_iter().map(|child| (child, level + 1)));
+        stack.extend(children(expr).into_iter().map(|child| (child, level + 1)));
     }
     deepest
 }

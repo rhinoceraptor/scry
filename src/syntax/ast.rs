@@ -4,6 +4,7 @@
 //! checker decides whether a probe exists, a builtin is known, or a function
 //! got the right arguments.
 
+use super::macros::MacroUse;
 use super::span::Span;
 
 /// A whole script: one or more probe blocks, in source order.
@@ -13,6 +14,8 @@ pub struct Script {
     pub pairs: Vec<Pair>,
     /// `let @name = hash(N);` and the like.
     pub maps: Vec<MapDecl>,
+    /// Every use of a macro, which [`Span::expansion`] refers to.
+    pub uses: Vec<MacroUse>,
 }
 
 /// `let @name = KIND(N);`: how the kernel keeps a map, and how many entries

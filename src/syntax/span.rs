@@ -15,6 +15,11 @@ pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 pub struct Span {
     pub start: u32,
     pub end: u32,
+    /// Which use of a macro this is a copy for, counting from 1, or 0 for
+    /// the script as written. Only for the process that parsed the script:
+    /// see [`explain`](super::macros::explain).
+    #[serde(skip)]
+    pub expansion: u32,
 }
 
 impl Span {
@@ -24,6 +29,7 @@ impl Span {
         Span {
             start: start as u32,
             end: end as u32,
+            expansion: 0,
         }
     }
 
@@ -33,6 +39,7 @@ impl Span {
         Span {
             start: self.start.min(other.start),
             end: self.end.max(other.end),
+            expansion: self.expansion,
         }
     }
 
