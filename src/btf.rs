@@ -576,6 +576,14 @@ impl Btf {
         self.function_index().get(name).copied()
     }
 
+    /// The name of the function with this type ID, if it is a function's.
+    pub fn function_name(&self, id: TypeId) -> Option<&str> {
+        match self.kind(id) {
+            Kind::Func { name, .. } => Some(self.name(*name)),
+            _ => None,
+        }
+    }
+
     /// A function's parameters and return type, if this BTF describes it
     /// itself.
     pub fn function(&self, name: &str) -> Option<Signature> {

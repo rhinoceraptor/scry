@@ -26,6 +26,7 @@ starting with `#!` is ignored, so scripts can be made executable.
 | `kprobe:FUNCTION` | When a kernel function is called. `kprobe:MODULE:FUNCTION` names its [module](#kernel-functions), here and in the next two |
 | `kretprobe:FUNCTION` | When a kernel function returns |
 | `fentry:FUNCTION`, `fexit:FUNCTION` | The same, through a BPF trampoline: cheaper, and `fexit` sees the arguments as well as the return value |
+| `fentry:bpf:NAME`, `fexit:bpf:NAME` | When a BPF program that is loaded already runs or returns: see [BPF programs](#bpf-programs) |
 | `uprobe:FILE:FUNCTION` | When a function in a program or library is called |
 | `uretprobe:FILE:FUNCTION` | When it returns |
 | `kprobe:FUNCTION+OFFSET`, `uprobe:FILE:FUNCTION+OFFSET`, `uprobe:FILE:0xADDRESS` | When the code there runs: see [Inside functions](#inside-functions) |
@@ -419,6 +420,27 @@ isn't loaded or has no such function. `scry probes 'kprobe:nf_conntrack:*'`
 lists them.
 
 A pair keeps a pointer to one of a module's own structs as a plain number.
+
+### BPF programs
+
+`fentry:bpf:NAME` and `fexit:bpf:NAME` trace the BPF programs other tools have
+loaded, such as how often a network filter runs and how long it takes:
+
+```
+pair filter[cpu] = fentry:bpf:xdp_filter -> fexit:bpf:xdp_filter
+filter:end { @ns = hist(filter.ns); }
+```
+
+- `NAME` is a function's name in the program's source, which can be a function
+  the program calls, and can have wildcards. `fentry:bpf:ID:NAME` names one
+  program by its ID, and `probe` shows the ID. `scry probes 'fentry:bpf:*'`
+  lists them, as root.
+- Programs are found when the run starts: one loaded later isn't traced.
+- Only programs with BTF have names to attach to. The kernel doesn't let
+  a tracing program (fentry, fexit, iterators and some raw tracepoints) trace
+  another.
+- There is no `args` or `retval`: the kernel passes a program's arguments in one
+  of two ways and doesn't say which.
 
 ### Kernel structs
 

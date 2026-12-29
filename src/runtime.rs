@@ -6,6 +6,7 @@
 pub mod command;
 mod maps;
 mod memlock;
+pub mod programs;
 mod raw;
 mod refcount;
 mod shown;
@@ -19,6 +20,7 @@ use crate::protocol::PairStats;
 use crate::types::events::EventKind;
 use crate::types::{Builtin, FunctionProbe, TypedExprKind};
 use std::fmt;
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 use trampoline::AttachType;
 
@@ -1216,9 +1218,10 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
     let mut uprobes = Vec::new();
     let mut iterators = Vec::new();
     for program in &compiled.object.programs {
-        // A trampoline on a module function, or a raw tracepoint in a
-        // module, is loaded with the module's BTF, which aya can't do.
-        if let Some((attach_type, module, name)) = in_module(program) {
+        // A trampoline on a module function or a BPF program, or a raw
+        // tracepoint in a module, is loaded with the module's BTF or the
+        // program, which aya can't do.
+        let on = if let Some((attach_type, module, name)) = in_module(program) {
             use crate::types::target::{LocalTarget, Target};
             let btf = LocalTarget.module_btf(module).map_err(anyhow::Error::msg)?;
             let btf_id = match attach_type {
@@ -1226,6 +1229,28 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                 AttachType::Fentry | AttachType::Fexit => btf.function_id(name),
             }
             .with_context(|| format!("module `{module}`'s BTF doesn't describe `{name}`"))?;
+            Some((attach_type, trampoline::module_btf(module)?, btf_id))
+        } else if let [
+            AttachPoint::BpfProgram {
+                program: id,
+                type_id,
+                ret,
+                ..
+            },
+        ] = program.attach.as_slice()
+        {
+            let attach_type = if *ret {
+                AttachType::Fexit
+            } else {
+                AttachType::Fentry
+            };
+            let target = programs::open(*id)
+                .with_context(|| format!("BPF program {id} can't be opened; it may be gone"))?;
+            Some((attach_type, target, *type_id))
+        } else {
+            None
+        };
+        if let Some((attach_type, target, btf_id)) = on {
             let map_fd = |index: usize| {
                 let name = &compiled.object.maps[index].name;
                 trampoline::map_fd(
@@ -1233,7 +1258,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                         .with_context(|| format!("map {name:?} is missing from the object"))?,
                 )
             };
-            match trampoline::attach(program, attach_type, module, btf_id, &map_fd)
+            match trampoline::attach(program, attach_type, target.as_fd(), btf_id, &map_fd)
                 .with_context(|| format!("attaching to {} failed", program.attach[0].name()))?
             {
                 Ok(link) => uprobes.push(link),

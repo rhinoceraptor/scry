@@ -9,7 +9,7 @@ use predicates::str::contains;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::support::{Ctx, Trace, VM_BIN, dd, quote, setup, skip};
+use crate::support::{Ctx, Job, Trace, VM_BIN, dd, quote, setup, skip};
 
 /// A shell loop that keeps a CPU busy for a while, in the traced process
 /// itself: dash runs builtins without forking.
@@ -85,6 +85,57 @@ fn fentry_and_fexit_with_struct_members() {
         [json!({"key": [777], "count": 3})],
         "retval"
     );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn bpf_programs() {
+    let ctx = setup();
+    if !ctx.same_arch {
+        skip!("the program this traces runs over SSH");
+    }
+    // A run of scry's own to trace. Its loop through a map makes its program
+    // carry BTF, and is a function of its own.
+    let traced = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+        @m[1] = 1; @m[2] = 1;
+        for ($k, $v) in @m { @loops = count(); }
+    }";
+    let mut command = ctx.local();
+    command
+        .arg("run")
+        .args(ctx.ssh_args("ssh"))
+        .args(["--duration", "20s", "-e", traced]);
+    let job = Job::start(command);
+    job.wait_for("Attached");
+    let listed = ctx
+        .on(["probes", "fentry:bpf:*"])
+        .output()
+        .expect("ssh runs");
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let program = listed
+        .lines()
+        .find_map(|line| line.strip_suffix(":scry_program"))
+        .unwrap_or_else(|| panic!("scry's program isn't listed:\n{listed}"));
+
+    let script = format!(
+        "fentry:bpf:scry_program /comm == \"dd\"/ {{ @runs[probe, func] = count(); self->start = nsecs; }}
+        fexit:bpf:scry_program /self->start/ {{ @took = max(nsecs - self->start); }}
+        {program}:scry_map_element /comm == \"dd\"/ {{ @loops = count(); }}"
+    );
+    let run = ctx.trace(&script).command(dd(3)).run();
+    run.assert_ok();
+    let runs = run.value("@runs");
+    assert_eq!(
+        runs["key"],
+        json!([format!("{program}:scry_program"), "scry_program"])
+    );
+    // The traced program runs for every read, and dd reads its libraries too.
+    assert!(runs["count"].as_u64() >= Some(3), "{runs}");
+    assert_eq!(run.value("@loops")["count"], 3 * 2);
+    assert!(run.value("@took")["max"].as_u64() > Some(0));
+
+    job.signal(libc::SIGINT);
+    job.finish();
 }
 
 #[test]

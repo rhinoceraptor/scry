@@ -5,7 +5,7 @@ use crate::types::FunctionProbe;
 use crate::types::events::EventKind;
 use crate::types::iterators::IteratorKind;
 use crate::types::pattern::{Pattern, glob};
-use crate::types::target::{KERNEL, LocalTarget, Lookup, Target};
+use crate::types::target::{BPF, KERNEL, LocalTarget, Lookup, Target};
 use crate::types::tracepoint::{Field, FieldKind, parse_format};
 
 /// The most probes one search returns, as a bound on the reply.
@@ -249,6 +249,12 @@ fn kernel_functions(
     with_args: bool,
     found: &mut Vec<ProbeInfo>,
 ) -> Result<(), String> {
+    if module_ok
+        && kind.one_function_per_program()
+        && let Some((BPF, pattern)) = text.split_once(':')
+    {
+        return bpf_functions(pattern, kind, found);
+    }
     let (module, text) = match text.split_once(':') {
         Some((module, text)) if module_ok && !text.contains(':') => (Some(module), text),
         Some(_) => return Ok(()),
@@ -297,6 +303,41 @@ fn kernel_functions(
             },
             args,
             retval,
+        });
+    }
+    Ok(())
+}
+
+// `fentry:bpf:PATTERN` or `fentry:bpf:ID:PATTERN`: the functions of loaded BPF
+// programs.
+fn bpf_functions(
+    text: &str,
+    kind: FunctionProbe,
+    found: &mut Vec<ProbeInfo>,
+) -> Result<(), String> {
+    let (program, text) = match text.split_once(':') {
+        Some((program, text)) => (program, text),
+        None => ("*", text),
+    };
+    let pattern = if text.contains(['*', '?']) {
+        text.to_string()
+    } else {
+        format!("*{text}*")
+    };
+    let functions = LocalTarget
+        .bpf_functions()
+        .map_err(|reason| format!("can't list the BPF programs: {reason}"))?;
+    for function in functions {
+        if !glob(program, &function.program.to_string()) || !glob(&pattern, &function.name) {
+            continue;
+        }
+        if found.len() == MAX_PROBES {
+            break;
+        }
+        found.push(ProbeInfo {
+            name: format!("{}:bpf:{}:{}", kind.name(), function.program, function.name),
+            args: None,
+            retval: None,
         });
     }
     Ok(())

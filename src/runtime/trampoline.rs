@@ -1,7 +1,9 @@
-//! fentry, fexit and raw tracepoint programs on kernel modules, loaded
-//! through `bpf(2)` ourselves: the kernel needs the module's BTF object as
+//! fentry, fexit and raw tracepoint programs on kernel modules, and fentry
+//! and fexit programs on other BPF programs, loaded through `bpf(2)`
+//! ourselves. For a module, the kernel needs the module's BTF object as
 //! well as the function's or tracepoint's type ID in it (`attach_btf_obj_fd`), which aya 0.16 only
-//! passes for extension programs.
+//! passes for extension programs. For a BPF program, it needs the program and
+//! the function's type ID in the program's own BTF.
 //!
 //! aya still parses the object and makes the maps; here the program's map
 //! references get their fds, its callbacks are linked in after it, and the
@@ -9,7 +11,7 @@
 //! it.
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use anyhow::{Context, Result, bail};
 
@@ -18,13 +20,13 @@ use crate::codegen::insn::{INSN_SIZE, Insn};
 use crate::elf::{BTF_PROGRAM, LICENSE, callback_btf, function_btf};
 
 const BPF_PROG_LOAD: libc::c_long = 5;
-const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+pub(super) const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BPF_RAW_TRACEPOINT_OPEN: libc::c_long = 17;
 const BPF_BTF_LOAD: libc::c_long = 18;
-const BPF_BTF_GET_FD_BY_ID: libc::c_long = 19;
+pub(super) const BPF_BTF_GET_FD_BY_ID: libc::c_long = 19;
 const BPF_BTF_GET_NEXT_ID: libc::c_long = 23;
 
-const BPF_PROG_TYPE_TRACING: u32 = 26;
+pub(super) const BPF_PROG_TYPE_TRACING: u32 = 26;
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 const BPF_PSEUDO_FUNC: u8 = 4;
 
@@ -46,16 +48,16 @@ pub struct Refused {
 }
 
 /// Loads `program` on the function or tracepoint with type `btf_id` in
-/// `module`'s BTF, and attaches it. `map_fd` gives
-/// the fd of each of the object's maps.
+/// `target`, and attaches it. `target` is a module's BTF object, from
+/// [`module_btf`], or a BPF program. `map_fd` gives the fd of each of the
+/// object's maps.
 pub fn attach(
     program: &Program,
     attach_type: AttachType,
-    module: &str,
+    target: BorrowedFd,
     btf_id: u32,
     map_fd: &dyn Fn(usize) -> Result<RawFd>,
 ) -> Result<std::result::Result<OwnedFd, Refused>> {
-    let module_btf = module_btf(module)?;
     let (insns, callbacks) = link(program, map_fd)?;
     // A program that passes a callback needs BTF describing its functions.
     let program_btf = if callbacks.is_empty() {
@@ -96,7 +98,7 @@ pub fn attach(
         line_info: 0,
         line_info_cnt: 0,
         attach_btf_id: btf_id,
-        attach_btf_obj_fd: module_btf.as_raw_fd() as u32,
+        attach_btf_obj_fd: target.as_raw_fd() as u32,
         core_relo_cnt: 0,
     };
     let program_fd = match bpf(BPF_PROG_LOAD, &attr) {
@@ -157,9 +159,9 @@ fn link(program: &Program, map_fd: &dyn Fn(usize) -> Result<RawFd>) -> Result<(V
     Ok((bytes, starts))
 }
 
-// The kernel's BTF object for `module`, found by name among the loaded
-// BTF objects.
-fn module_btf(module: &str) -> Result<OwnedFd> {
+/// The kernel's BTF object for `module`, found by name among the loaded
+/// BTF objects.
+pub fn module_btf(module: &str) -> Result<OwnedFd> {
     let mut id = 0u32;
     loop {
         let mut attr = GetIdAttr {
@@ -221,7 +223,7 @@ fn load_btf(btf: &[u8]) -> io::Result<OwnedFd> {
 }
 
 // Runs a command that gives a new descriptor.
-fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<OwnedFd> {
+pub(super) fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<OwnedFd> {
     // SAFETY: `attr` is a valid attribute for `cmd`, and the buffers it
     // points to outlive the call.
     let fd = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr as *const T, size_of::<T>()) };
@@ -233,7 +235,7 @@ fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<OwnedFd> {
 }
 
 // Runs a command that writes back into its attribute.
-fn bpf_with<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<()> {
+pub(super) fn bpf_with<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<()> {
     // SAFETY: as for `bpf`.
     let result = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr as *mut T, size_of::<T>()) };
     if result < 0 {
@@ -266,6 +268,8 @@ struct ProgLoadAttr {
     line_info: u64,
     line_info_cnt: u32,
     attach_btf_id: u32,
+    // In a union with `attach_prog_fd`, the only name Linux 5.10 and older
+    // have for it: a BPF program to attach to.
     attach_btf_obj_fd: u32,
     core_relo_cnt: u32,
 }
@@ -288,28 +292,29 @@ struct BtfLoadAttr {
 }
 
 #[repr(C)]
-struct GetIdAttr {
-    start_id: u32,
-    next_id: u32,
-    open_flags: u32,
+pub(super) struct GetIdAttr {
+    pub(super) start_id: u32,
+    pub(super) next_id: u32,
+    pub(super) open_flags: u32,
 }
 
 #[repr(C)]
-struct InfoAttr {
-    bpf_fd: u32,
-    info_len: u32,
-    info: u64,
+pub(super) struct InfoAttr {
+    pub(super) bpf_fd: u32,
+    pub(super) info_len: u32,
+    pub(super) info: u64,
 }
 
 /// `struct bpf_btf_info`.
 #[repr(C)]
-struct BtfInfo {
-    btf: u64,
-    btf_size: u32,
-    id: u32,
-    name: u64,
-    name_len: u32,
-    kernel_btf: u32,
+#[derive(Default)]
+pub(super) struct BtfInfo {
+    pub(super) btf: u64,
+    pub(super) btf_size: u32,
+    pub(super) id: u32,
+    pub(super) name: u64,
+    pub(super) name_len: u32,
+    pub(super) kernel_btf: u32,
 }
 
 /// The fd of one of aya's maps, of the kinds we make.

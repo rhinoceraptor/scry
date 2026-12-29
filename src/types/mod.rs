@@ -192,6 +192,16 @@ pub enum AttachPoint {
         named_module: Option<String>,
         span: Span,
     },
+    /// `fentry:bpf:NAME` or `fexit:bpf:NAME`: a function of a BPF program
+    /// loaded before the run, at its entry, or at its return if `ret`.
+    BpfProgram {
+        function: String,
+        /// The program's ID, and the function's type ID in its BTF.
+        program: u32,
+        type_id: u32,
+        ret: bool,
+        span: Span,
+    },
     /// `usdt:BINARY:PROVIDER:NAME`: one site of a USDT probe, at `offset`
     /// bytes into the file.
     Usdt {
@@ -338,6 +348,9 @@ impl AttachPoint {
                     None => format!("{}:{function}", probe.name()),
                 }
             }
+            AttachPoint::BpfProgram {
+                function, program, ..
+            } => format!("{}:bpf:{program}:{function}", self.kind()),
             AttachPoint::User {
                 binary,
                 symbol,
@@ -388,6 +401,7 @@ impl AttachPoint {
         match self {
             AttachPoint::Function { probe, .. } => probe.one_function_per_program(),
             AttachPoint::Usdt { .. }
+            | AttachPoint::BpfProgram { .. }
             | AttachPoint::RawTracepoint { .. }
             | AttachPoint::Iter { .. } => true,
             _ => false,
@@ -399,6 +413,7 @@ impl AttachPoint {
         match self {
             AttachPoint::Tracepoint { span, .. }
             | AttachPoint::Function { span, .. }
+            | AttachPoint::BpfProgram { span, .. }
             | AttachPoint::User { span, .. }
             | AttachPoint::Usdt { span, .. }
             | AttachPoint::Event { span, .. }
@@ -415,6 +430,8 @@ impl AttachPoint {
         match self {
             AttachPoint::Tracepoint { .. } => "tracepoint",
             AttachPoint::Function { probe, .. } => probe.name(),
+            AttachPoint::BpfProgram { ret: false, .. } => "fentry",
+            AttachPoint::BpfProgram { ret: true, .. } => "fexit",
             AttachPoint::User { ret: false, .. } => "uprobe",
             AttachPoint::User { ret: true, .. } => "uretprobe",
             AttachPoint::Usdt { .. } => "usdt",
@@ -2094,7 +2111,9 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
     }
     // Each probe's function, for `func`.
     let function = |point: &AttachPoint| match point {
-        AttachPoint::Function { function, .. } => Some(function.clone()),
+        AttachPoint::Function { function, .. } | AttachPoint::BpfProgram { function, .. } => {
+            Some(function.clone())
+        }
         AttachPoint::User { symbol, .. } => Some(symbol.clone()),
         _ => None,
     };

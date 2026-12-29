@@ -21,6 +21,18 @@ pub enum Lookup {
     Unknown(String),
 }
 
+/// A function of a BPF program that is loaded on the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BpfFunction {
+    /// The program's ID.
+    pub program: u32,
+    /// The function's type ID in the program's own BTF.
+    pub type_id: u32,
+    /// The name its BTF gives it. It comes from whoever loaded the program,
+    /// but the kernel only accepts a C identifier.
+    pub name: String,
+}
+
 /// Answers questions about the host being traced.
 pub trait Target {
     /// Looks up `tracepoint:category:name`. Callers must only pass names made
@@ -144,6 +156,12 @@ pub trait Target {
         Err("this target can't list a module's functions".to_string())
     }
 
+    /// The functions of loaded BPF programs that `fentry:bpf:NAME` can
+    /// attach to, or why they can't be listed.
+    fn bpf_functions(&self) -> Result<Vec<BpfFunction>, String> {
+        Err("this target can't list BPF programs".to_string())
+    }
+
     /// A kernel module's types: its split BTF, going on from the kernel's.
     fn module_btf(&self, module: &str) -> Result<&Btf, String> {
         Err(format!("this target has no BTF for module `{module}`"))
@@ -189,6 +207,10 @@ pub trait Target {
 /// What a probe calls the kernel itself where it could name a module, as in
 /// `fentry:vmlinux:vfs_read`.
 pub const KERNEL: &str = "vmlinux";
+
+/// What a probe says where it could name a module, to trace a BPF program
+/// instead, as in `fentry:bpf:NAME`.
+pub const BPF: &str = "bpf";
 
 /// Where the kernel's own BTF and its modules' are.
 pub const BTF_DIR: &str = "/sys/kernel/btf";
@@ -325,6 +347,10 @@ impl Target for LocalTarget {
         names.sort();
         names.dedup();
         Ok(names)
+    }
+
+    fn bpf_functions(&self) -> Result<Vec<BpfFunction>, String> {
+        crate::runtime::programs::functions()
     }
 
     // Each module's BTF is read once and kept for the life of the process,

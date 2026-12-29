@@ -574,6 +574,13 @@ impl Checker<'_> {
         ret: FunctionProbe,
         attach: &mut Vec<AttachPoint>,
     ) -> Result<(), Diagnostic> {
+        if ret.one_function_per_program()
+            && let [_, bpf, rest @ ..] = probe.parts.as_slice()
+            && bpf == target::BPF
+            && !rest.is_empty()
+        {
+            return self.bpf_program(probe, rest, ret == FunctionProbe::Fexit, attach);
+        }
         let spec = probe.parts.join(":");
         let kind = &probe.parts[0];
         let (module, function) = match probe.parts.as_slice() {
@@ -1155,6 +1162,90 @@ impl Checker<'_> {
                 )
                 .with_note("the process then runs the code that prepares the probe's arguments, which it skips otherwise; the kernel lowers the semaphore again when the probe detaches"),
             );
+        }
+        Ok(())
+    }
+
+    // `fentry:bpf:NAME` or `fentry:bpf:ID:NAME`, whose parts after `bpf` are
+    // `rest`: every function with that name, or matching it, in the loaded BPF
+    // programs or in the one with that ID.
+    fn bpf_program(
+        &mut self,
+        probe: &ast::Probe,
+        rest: &[String],
+        ret: bool,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let kind = &probe.parts[0];
+        let invalid = || {
+            Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid {kind} of a BPF program"),
+            )
+            .with_note(format!(
+                "it looks like {kind}:bpf:NAME or {kind}:bpf:PROGRAM_ID:NAME"
+            ))
+        };
+        let (program, name) = match rest {
+            [name] => (None, name),
+            [id, name] => (Some(id.parse::<u32>().map_err(|_| invalid())?), name),
+            _ => return Err(invalid()),
+        };
+        // The program's ID is part of the probe, so there is nothing to go on
+        // with if programs can't be listed.
+        let all = self.target.bpf_functions().map_err(|reason| {
+            Diagnostic::new(
+                Code::ProbeUnverified,
+                probe.span,
+                format!("can't list the BPF programs to find `{spec}`: {reason}"),
+            )
+        })?;
+        let matches: Vec<_> = all
+            .into_iter()
+            .filter(|f| program.is_none_or(|id| f.program == id) && pattern::glob(name, &f.name))
+            .collect();
+        if matches.is_empty() {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!("no BPF program loaded on this host has a function matching `{spec}`"),
+            )
+            .with_note(format!(
+                "`scry probes '{kind}:bpf:*'` lists them: only programs with BTF, and not fentry, fexit and other tracing programs, which the kernel doesn't let another trace"
+            )));
+        }
+        for function in matches {
+            let point = AttachPoint::BpfProgram {
+                function: function.name,
+                program: function.program,
+                type_id: function.type_id,
+                ret,
+                span: probe.span,
+            };
+            if attach.iter().any(|a| a.name() == point.name()) {
+                continue;
+            }
+            // The kernel passes a program's own arguments, or five registers
+            // if they don't match its BTF, without saying which. The return
+            // value comes after them, so it can't be placed either.
+            let unknown = |what: &str| {
+                format!(
+                    "the kernel doesn't say how a BPF program's {what} passed, so there is nothing to read"
+                )
+            };
+            self.probes.push(ProbeArgs {
+                what: point.name().replacen(':', " `", 1) + "`",
+                label: point.name(),
+                user_memory: false,
+                registers: false,
+                binary: None,
+                fields: Err(unknown("arguments are")),
+                retval: Err(unknown("return value is")),
+                module: None,
+            });
+            attach.push(point);
         }
         Ok(())
     }

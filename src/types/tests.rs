@@ -2,6 +2,7 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::syntax::parser::parse;
+use crate::types::target::BpfFunction;
 
 // A target with a fixed set of tracepoints, which records each lookup.
 struct FakeTarget {
@@ -110,6 +111,22 @@ fn fake_format(name: &str) -> &'static str {
 impl Target for FakeTarget {
     fn has_bpf_loop(&self) -> bool {
         self.bpf_loop
+    }
+
+    fn bpf_functions(&self) -> Result<Vec<BpfFunction>, String> {
+        if self.unknown {
+            return Err("only root can list them".to_string());
+        }
+        let function = |program, type_id, name: &str| BpfFunction {
+            program,
+            type_id,
+            name: name.to_string(),
+        };
+        Ok(vec![
+            function(7, 3, "xdp_filter"),
+            function(7, 5, "parse_header"),
+            function(9, 3, "xdp_filter"),
+        ])
     }
 
     fn tracepoint(&self, category: &str, name: &str) -> Lookup {
@@ -5516,6 +5533,64 @@ fn loops_through_maps_in_userspace() {
         script.blocks[1].var_types[..3],
         [Type::Str { len: COMM_LEN }, Type::U64, Type::U64]
     );
+}
+
+#[test]
+fn traces_bpf_programs() {
+    let checked = check_ok(
+        "fentry:bpf:xdp_filter { @[probe, func] = count(); }
+        fexit:bpf:7:* { @n = count(); }",
+    );
+    let names: Vec<String> = checked
+        .blocks
+        .iter()
+        .flat_map(|b| &b.attach)
+        .map(AttachPoint::name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "fentry:bpf:7:xdp_filter",
+            "fentry:bpf:9:xdp_filter",
+            "fexit:bpf:7:xdp_filter",
+            "fexit:bpf:7:parse_header",
+        ]
+    );
+}
+
+#[test]
+fn refuses_bpf_programs_it_cant_trace() {
+    for (script, code, message) in [
+        (
+            "fentry:bpf:nope { }",
+            Code::ProbeNotFound,
+            "no BPF program loaded",
+        ),
+        (
+            "fentry:bpf:9:parse_header { }",
+            Code::ProbeNotFound,
+            "no BPF program loaded",
+        ),
+        (
+            "fentry:bpf:x:y { }",
+            Code::InvalidProbe,
+            "isn't a valid fentry of a BPF program",
+        ),
+        (
+            "fentry:bpf:xdp_filter { @ = sum(args.ctx); }",
+            Code::ProbeUnverified,
+            "a BPF program's arguments",
+        ),
+        (
+            "fexit:bpf:xdp_filter { @ = sum(retval); }",
+            Code::Unsupported,
+            "a BPF program's return value",
+        ),
+    ] {
+        let err = check_err(script);
+        assert_eq!(err.code, code, "{script}: {}", err.message);
+        assert!(err.message.contains(message), "{script}: {}", err.message);
+    }
 }
 
 #[test]
