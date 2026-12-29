@@ -2720,6 +2720,10 @@ mod tests {
         fn has_bpf_loop(&self) -> bool {
             self.bpf_loop && LocalTarget.has_bpf_loop()
         }
+
+        fn has_for_each_map_elem(&self) -> bool {
+            LocalTarget.has_for_each_map_elem()
+        }
     }
 
     // Needs root. Loads scripts from the codegen property test's generator
