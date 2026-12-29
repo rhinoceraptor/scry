@@ -5287,6 +5287,142 @@ mod tests {
         assert_eq!(keys("@byte"), [[Value::Uint(b'y'.into())]]);
     }
 
+    // Needs root. The string functions give in the kernel what Rust's give
+    // here: matches within words and across them, at the start and the very
+    // end, near misses, and strings to find that are longer than the other.
+    #[test]
+    #[ignore]
+    fn string_functions_match_userspace() {
+        let pid = std::process::id();
+        let long = "abcdefgh".repeat(7) + "abcdefg!";
+        let cases = [
+            ("", ""),
+            ("", "a"),
+            ("a", ""),
+            ("a", "a"),
+            ("a", "ab"),
+            ("abc", "bc"),
+            ("aab", "ab"),
+            ("1234567", "7"),
+            ("12345678", "8"),
+            ("12345678", "123456789"),
+            ("123456789", "89"),
+            ("123456789", "9"),
+            ("xxabcdefgh", "abcdefgh"),
+            ("abcdefghabcdefghi", "abcdefghi"),
+            ("abcdefgxabcdefgh", "abcdefgh"),
+            ("abcdefghijklmnopq", "hijklmnop"),
+            ("abcdefghijklmnopq", "hijklmnox"),
+            (&long, "gabcdefg!"),
+            (&long, "habcdefghabcdefgh"),
+            (&long, "habcdefghabcdefg!"),
+            (&long, "defgx"),
+            ("caf\u{e9} \u{7f}", "\u{e9} "),
+        ];
+        let body: Vec<String> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (a, b))| {
+                format!(
+                    r#"$a = "{a}"; $b = "{b}";
+                    @i[{i}, strlen($a), strstr($a, $b), strcontains($a, $b), strstr($a, "{b}"),
+                       strcontains($a, "{b}"), strlen(str_concat($a, $b))] = count();
+                    @s[{i}, str_concat($a, $b)] = count();"#
+                )
+            })
+            .collect();
+        let mut ints = Vec::new();
+        let mut strings = Vec::new();
+        // A few to a script, which has a limit on what a jump can span.
+        for body in body.chunks(3) {
+            let script = format!(
+                r#"tracepoint:raw_syscalls:sys_enter /pid == {pid} && comm == "syscaller"/ {{ {} }}"#,
+                body.join("\n")
+            );
+            let messages = run_briefly(&compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES));
+            for map in snapshots(&messages) {
+                let keys = map.entries.iter().map(|e| e.key.clone());
+                match map.name.as_str() {
+                    "@i" => ints.extend(keys),
+                    _ => strings.extend(keys),
+                }
+            }
+        }
+        let index = |key: &Vec<Value>| match key[0] {
+            Value::Int(i) => i,
+            _ => panic!("{key:?}"),
+        };
+        ints.sort_by_key(index);
+        strings.sort_by_key(index);
+        assert_eq!((ints.len(), strings.len()), (cases.len(), cases.len()));
+        for (i, (a, b)) in cases.iter().enumerate() {
+            let found = Value::Int(a.find(b).map_or(-1, |at| at as i64));
+            let contains = Value::Int(a.contains(b).into());
+            assert_eq!(
+                ints[i],
+                [
+                    Value::Int(i as i64),
+                    Value::Uint(a.len() as u64),
+                    found.clone(),
+                    contains.clone(),
+                    found,
+                    contains,
+                    Value::Uint((a.len() + b.len()) as u64),
+                ],
+                "{a:?} {b:?}"
+            );
+            assert_eq!(
+                strings[i][1],
+                Value::Str(format!("{a}{b}").into_bytes()),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+
+    // Needs root. The largest string functions the checker allows load, also
+    // in a loop's callback and nested in each other, and `memcmp()` compares
+    // user memory, kernel memory and strings.
+    #[test]
+    #[ignore]
+    fn string_functions_load_at_their_limits() {
+        let pid = std::process::id();
+        for expr in [
+            "strcontains(str(args.filename, 256), str(args.filename, 64))",
+            "strstr(str(args.filename, 64), str(args.filename, 256))",
+            "strstr(str(args.filename, 256), \"0123456789012345678901234567890123456789012345678901234567890123\")",
+            "strlen(str_concat(str(args.filename, 128), str(args.filename, 128)))",
+            "strstr(str_concat(str(args.filename), str_concat(comm, \"x\")), str_concat(comm, comm))",
+            "memcmp(args.filename, args.filename, 256)",
+        ] {
+            let mut script = format!(
+                "tracepoint:syscalls:sys_enter_openat {{ if ({expr} > 5) {{ @a = count(); }} }}"
+            );
+            // Without `bpf_loop`, the verifier would follow all this code
+            // again for each pass, which is too much for it.
+            if LocalTarget.has_bpf_loop() {
+                script += &format!(
+                    " tracepoint:syscalls:sys_enter_openat {{ for $i in 0..args.dfd {{ if ({expr} > $i) {{ @b = count(); }} }} }}"
+                );
+            }
+            load(&compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES), 0)
+                .unwrap_or_else(|err| panic!("{expr}: {err:#}"));
+        }
+        let script = format!(
+            r#"tracepoint:raw_syscalls:sys_enter /pid == {pid} && comm == "syscaller"/ {{
+                @[memcmp(comm, "syscaller", 10), memcmp(comm, "syscallex", 8), memcmp(comm, "syscallex", 9),
+                  memcmp(curtask->comm, comm, 10), memcmp(kaddr("linux_banner"), kptr(kaddr("linux_banner")), 100),
+                  memcmp(kptr(kaddr("linux_banner") + 1), kaddr("linux_banner"), 100), memcmp(buf(curtask->comm, 9), "syscaller", 9)] = count();
+            }}"#
+        );
+        let messages = run_briefly(&compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES));
+        let keys: Vec<_> = snapshots(&messages)[0]
+            .entries
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
+        assert_eq!(keys, [[0, 0, 1, 0, 0, 1, 0].map(Value::Int)]);
+    }
+
     // Needs root. `self->x` keeps a value per thread from one probe to the
     // next, and isn't printed with the results.
     #[test]

@@ -1078,6 +1078,13 @@ pub enum TypedExprKind {
         lhs: Box<TypedExpr>,
         rhs: Box<TypedExpr>,
     },
+    /// `strstr(haystack, needle)`, where `needle` first is in `haystack` or
+    /// -1, or without `index`, `strcontains()`: 1 if it is there, else 0.
+    StrSearch {
+        haystack: Box<TypedExpr>,
+        needle: Box<TypedExpr>,
+        index: bool,
+    },
     /// `has_key(@map[keys])`: 1 if the map has the key, else 0.
     HasKey {
         map: MapId,
@@ -1206,7 +1213,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 52] = [
+pub const FUNCTIONS: [&str; 54] = [
     // Aggregates.
     "count",
     "sum",
@@ -1252,6 +1259,8 @@ pub const FUNCTIONS: [&str; 52] = [
     "strftime",
     "strncmp",
     "strlen",
+    "strcontains",
+    "strstr",
     "str_concat",
     "memcmp",
     "len",
@@ -2070,7 +2079,12 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         TypedExprKind::StrLen(string) => vec![&**string],
         TypedExprKind::Binary { lhs, rhs, .. }
         | TypedExprKind::StrNcmp { lhs, rhs, .. }
-        | TypedExprKind::StrConcat { lhs, rhs } => vec![&**lhs, &**rhs],
+        | TypedExprKind::StrConcat { lhs, rhs }
+        | TypedExprKind::StrSearch {
+            haystack: lhs,
+            needle: rhs,
+            ..
+        } => vec![&**lhs, &**rhs],
         TypedExprKind::Cond {
             cond,
             then,
@@ -2114,7 +2128,12 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         TypedExprKind::StrLen(string) => vec![&mut **string],
         TypedExprKind::Binary { lhs, rhs, .. }
         | TypedExprKind::StrNcmp { lhs, rhs, .. }
-        | TypedExprKind::StrConcat { lhs, rhs } => vec![&mut **lhs, &mut **rhs],
+        | TypedExprKind::StrConcat { lhs, rhs }
+        | TypedExprKind::StrSearch {
+            haystack: lhs,
+            needle: rhs,
+            ..
+        } => vec![&mut **lhs, &mut **rhs],
         TypedExprKind::Cond {
             cond,
             then,

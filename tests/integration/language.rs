@@ -541,6 +541,21 @@ fn strings() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn string_functions() {
+    let ctx = setup();
+    let script = r#"BEGIN { $s = str_concat("ab", "cd"); printf("%s %d %d\n", $s, strlen($s), strstr($s, "cd")); }
+    tracepoint:syscalls:sys_enter_openat /strcontains(str(args.filename), "hostname")/ {
+        $p = str(args.filename);
+        printf("%s %d %d %d %d\n", str_concat(comm, str_concat(":", $p)), strlen($p), strstr($p, "host"),
+            memcmp(args.filename, "/etc/", 5), memcmp(args.filename, "/usr/", 5));
+    }"#;
+    let run = ctx.trace(script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["abcd 4 2\n", "cat:/etc/hostname 13 5 0 1\n"]);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn data_loc_strings() {
     let ctx = setup();
     let run = ctx

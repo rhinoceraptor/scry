@@ -183,6 +183,7 @@ fn int_expr(probe: &'static Probe) -> impl Strategy<Value = String> {
         "curtask->comm[$x]",
         "curtask->comm[3]",
         "strlen(comm)",
+        "strstr(comm, \"sh\")",
         "curtask->comm[strlen(comm) - 1]",
         "memcmp(comm, \"text\", 4)",
     ];
@@ -205,6 +206,12 @@ fn int_expr(probe: &'static Probe) -> impl Strategy<Value = String> {
                 str_expr(probe)
             )
                 .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
+            (
+                prop::sample::select(vec!["strcontains", "strstr"]),
+                str_expr(probe),
+                str_expr(probe)
+            )
+                .prop_map(|(f, a, b)| format!("{f}({a}, {b})")),
             str_expr(probe).prop_map(|a| format!("strlen({a})")),
             int.prop_map(|a| format!("@m[{a}]")),
         ]

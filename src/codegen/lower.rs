@@ -674,7 +674,15 @@ pub fn compile_in(
         compare_depth = compare_depth.max(depth);
     }
     // A stack's frames are read into scratch after everything else.
-    let stack_base = strings_base + compare_depth * COMPARE_AREA;
+    let mut string_area = COMPARE_AREA;
+    for block in kernel_blocks() {
+        crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
+            if strings::finds_variable(e) {
+                string_area = strings::SEARCH_AREA;
+            }
+        });
+    }
+    let stack_base = strings_base + compare_depth * string_area;
     // The key of a map read goes last, since reads happen while keys and
     // records are being built.
     let lookup_base = stack_base + if uses_stacks { stack_size } else { 0 };
@@ -753,6 +761,7 @@ pub fn compile_in(
                 var_types: &block.var_types,
                 var_sizes: &block.vars,
                 strings_base: strings_base as i16,
+                string_area: string_area as i16,
                 compare_level: 0,
                 maps: &maps,
                 errors,
@@ -975,7 +984,8 @@ fn uses_string_area(expr: &TypedExpr) -> bool {
         TypedExprKind::Binary { lhs, .. } => !lhs.ty.is_int(),
         TypedExprKind::StrNcmp { .. }
         | TypedExprKind::StrLen(_)
-        | TypedExprKind::StrConcat { .. } => true,
+        | TypedExprKind::StrConcat { .. }
+        | TypedExprKind::StrSearch { .. } => true,
         _ => false,
     }
 }
@@ -991,6 +1001,8 @@ struct Lower<'a> {
     // comparisons are under way, one inside another.
     strings_base: i16,
     compare_level: i16,
+    // How much room each of them has.
+    string_area: i16,
     maps: &'a [CompiledMap],
     errors: MapId,
     lost_events_index: i32,
@@ -3070,7 +3082,7 @@ impl Lower<'_> {
     // the caller lowers `compare_level` again: what is worked out before
     // then uses the space after it.
     fn enter_string_area(&mut self) -> i16 {
-        let area = self.strings_base + self.compare_level * COMPARE_AREA as i16;
+        let area = self.strings_base + self.compare_level * self.string_area;
         self.compare_level += 1;
         area
     }
@@ -3220,6 +3232,11 @@ impl Lower<'_> {
                 self.compare_strings(false, lhs, rhs, Some(*len), expr.span)?
             }
             TypedExprKind::StrLen(string) => self.string_length(string, expr.span)?,
+            TypedExprKind::StrSearch {
+                haystack,
+                needle,
+                index,
+            } => self.search(haystack, needle, *index, expr.span)?,
             TypedExprKind::Avenrun(_) => unreachable!("kglobal() is only in userspace blocks"),
             TypedExprKind::MapLen { .. } => unreachable!("len() is only in userspace blocks"),
             TypedExprKind::Builtin(Builtin::Nsecs) => {

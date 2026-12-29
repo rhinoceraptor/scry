@@ -525,10 +525,12 @@ These work on strings, and like `strncmp()` in every kind of block:
 | Function | Value |
 |---|---|
 | `strlen(s)` | How many bytes `s` has, not counting its NUL |
+| `strcontains(s, find)` | 1 if `find` is somewhere in `s`, else 0 |
+| `strstr(s, find)` | Where `find` first is in `s`, counting bytes from 0, or -1 if it isn't there |
 | `str_concat(a, b)` | `a` with `b` after it |
 
 ```
-tracepoint:syscalls:sys_enter_openat {
+tracepoint:syscalls:sys_enter_openat /strcontains(str(args.filename), ".conf")/ {
     printf("%s opens %s\n", str_concat(comm, ":"), str(args.filename));
 }
 ```
@@ -536,7 +538,9 @@ tracepoint:syscalls:sys_enter_openat {
 A string is at most 256 bytes, so `str_concat()` refuses two that could be
 longer together: `str()` counts 64 bytes unless told otherwise, and a literal
 its length and a NUL. In a loop, `$s = str_concat($s, ...)` needs constant
-bounds and at most 100 passes.
+bounds and at most 100 passes. A search compares every place the string to
+find could start, each time the probe fires. The lengths of its two strings
+multiplied can be at most 16,384, as in 64 bytes looked for in 256.
 
 `memcmp(a, b, n)` compares `n` bytes of memory, a constant from 1 to 256.
 Like `strncmp()` it is 0 if they match and 1 if not. Unlike it, it goes on past

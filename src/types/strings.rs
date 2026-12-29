@@ -1,10 +1,16 @@
-//! Functions on strings and memory: `strlen()`, `str_concat()`
-//! and `memcmp()`.
+//! Functions on strings and memory: `strlen()`, `str_concat()`,
+//! `strcontains()`, `strstr()` and `memcmp()`.
 
 use super::*;
 
 /// The functions [`Checker::string_function`] checks.
-pub(super) const STRING_FUNCTIONS: [&str; 3] = ["strlen", "str_concat", "memcmp"];
+pub(super) const STRING_FUNCTIONS: [&str; 5] =
+    ["strlen", "str_concat", "strcontains", "strstr", "memcmp"];
+
+/// The most work a search can be: the length of the string it looks in
+/// times that of the string to find. Each place the string could be is
+/// compared by code of its own.
+pub const MAX_SEARCH: usize = 16 << 10;
 
 impl Checker<'_> {
     #[inline(never)]
@@ -56,6 +62,37 @@ impl Checker<'_> {
                         rhs: Box::new(rhs),
                     },
                     Type::Str { len },
+                ))
+            }
+            "strcontains" | "strstr" => {
+                let [haystack, needle] = args else {
+                    return Err(wrong_count(&format!(
+                        "`{name}()` takes a string to look in and one to find, as in `{name}(comm, \"sql\")`"
+                    )));
+                };
+                let haystack = self.string_arg(name, haystack)?;
+                let needle = self.string_arg(name, needle)?;
+                let (len, find) = match &needle.kind {
+                    TypedExprKind::Str(bytes) => (string_len(&haystack), bytes.len()),
+                    _ => (string_len(&haystack), string_len(&needle)),
+                };
+                if len * find > MAX_SEARCH {
+                    return Err(Diagnostic::new(
+                        Code::ExpressionTooComplex,
+                        span,
+                        format!(
+                            "looking for up to {find} bytes in up to {len} takes too much code: the two multiplied can be at most {MAX_SEARCH}"
+                        ),
+                    )
+                    .with_note("`str(ptr, n)` reads a shorter string"));
+                }
+                Ok((
+                    TypedExprKind::StrSearch {
+                        haystack: Box::new(haystack),
+                        needle: Box::new(needle),
+                        index: name == "strstr",
+                    },
+                    Type::I64,
                 ))
             }
             "memcmp" => {

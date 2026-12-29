@@ -77,6 +77,22 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
             u64::from(prefix(&evaluate_str(lhs, vars)) != prefix(&evaluate_str(rhs, vars)))
         }
         TypedExprKind::StrLen(string) => evaluate_str(string, vars).len() as u64,
+        TypedExprKind::StrSearch {
+            haystack,
+            needle,
+            index,
+        } => {
+            let (haystack, needle) = (evaluate_str(haystack, vars), evaluate_str(needle, vars));
+            let found = match needle.len() {
+                0 => Some(0),
+                len => haystack.windows(len).position(|part| part == &*needle),
+            };
+            match (index, found) {
+                (true, Some(at)) => at as u64,
+                (true, None) => -1i64 as u64,
+                (false, found) => u64::from(found.is_some()),
+            }
+        }
         TypedExprKind::Binary { op, lhs, rhs } => {
             // `&&` and `||` skip the right side when the left decides.
             match op {

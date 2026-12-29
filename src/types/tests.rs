@@ -3267,6 +3267,82 @@ fn checks_strncmp() {
     assert_eq!(results, [0, 1, 1]);
 }
 
+#[test]
+fn checks_string_functions() {
+    let key = |text: &str| {
+        let script = check_ok(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
+        first_key(&script).clone()
+    };
+    // A literal's length is a constant.
+    assert_eq!(key("strlen(\"abc\")").kind, TypedExprKind::Int(3));
+    assert_eq!(key("strlen(comm)").ty, Type::U64);
+    assert_eq!(key("strstr(comm, \"a\")").ty, Type::I64);
+    assert_eq!(key("str_concat(comm, \":\")").ty, Type::Str { len: 18 });
+    // Bytes from memory, from a tracepoint's array, and from a string.
+    key("memcmp(args.buf, args.buf, 256)");
+    key("memcmp(args.file->f_path.dentry->d_iname, \"abc\", 4)");
+    key("memcmp(buf(args.buf, 8), kptr(args.buf), 8)");
+    key("memcmp(comm, \"abc\", 3)");
+    for (text, message) in [
+        ("strlen(1)", "takes strings, not an integer"),
+        ("strlen()", "takes one string"),
+        ("strlen(args.buf)", "takes strings, not an integer"),
+        ("str_concat(comm)", "takes two strings"),
+        (
+            "str_concat(comm, kstack)",
+            "takes strings, not a kernel stack",
+        ),
+        (
+            "str_concat(str(args.buf, 200), str(args.buf))",
+            "200 and 64 bytes, 264 together, over the limit of 256",
+        ),
+        ("strstr(comm)", "a string to look in and one to find"),
+        ("strcontains(1, comm)", "takes strings, not an integer"),
+        (
+            "strcontains(str(args.buf, 256), str(args.buf, 65))",
+            "looking for up to 65 bytes in up to 256 takes too much code",
+        ),
+        ("memcmp(args.buf, \"a\")", "takes two pointers"),
+        ("memcmp(args.buf, \"a\", 3)", "this is 2 bytes long"),
+        (
+            "memcmp(args.buf, comm, args.count)",
+            "a constant from 1 to 256",
+        ),
+        ("memcmp(args.buf, comm, 0)", "a constant from 1 to 256"),
+        ("memcmp(args.buf, comm, 257)", "a constant from 1 to 256"),
+        ("memcmp(args.buf, args.count, 8)", "needs a pointer"),
+        ("memcmp(args.buf, username, 8)", "not a user name"),
+    ] {
+        let err = check_err(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    // Up to the limit.
+    key("strcontains(str(args.buf, 256), str(args.buf, 64))");
+    key("str_concat(str(args.buf, 192), str(args.buf))");
+
+    let script = check_ok(
+        r#"BEGIN {
+            $s = str_concat("abc", "abd");
+            printf("%d %d %d %d %d %d %d %s", strlen($s), strstr($s, "abd"), strstr($s, "x"), strstr($s, ""),
+                strcontains($s, "ca"), strcontains($s, "abcabdx"), memcmp($s, "abca", 4), str_concat($s, $s));
+        }"#,
+    );
+    let [TypedStmt::Let { value, .. }, TypedStmt::Printf { args, .. }] =
+        script.blocks[0].stmts.as_slice()
+    else {
+        panic!()
+    };
+    let vars = [Value::Str(evaluate_str(value, &[]).to_vec())];
+    let results: Vec<i64> = args[..7]
+        .iter()
+        .map(|a| evaluate(a, &vars) as i64)
+        .collect();
+    assert_eq!(results, [6, 3, -1, 0, 1, 0, 0]);
+    assert_eq!(*evaluate_str(&args[7], &vars), *b"abcabdabcabd");
+    let err = check_err("BEGIN { printf(\"%d\", memcmp(kptr(1), kptr(2), 8)); }");
+    assert!(err.message.contains("can't read"), "{}", err.message);
+}
+
 // An unrolled loop checks each pass, with the length the string has by then.
 // A loop with one body has one length for it, so it can't get longer.
 #[test]
