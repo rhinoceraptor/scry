@@ -1283,3 +1283,28 @@ fn user_and_kernel_pointers() {
     run.assert_ok();
     assert_eq!(run.value("@sleep")["key"], json!([250]));
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn user_addresses() {
+    let ctx = setup();
+    let script = r#"uprobe:libc:read { @[usym(uaddr("read"))] = count(); }"#;
+    let run = ctx.trace(script).command("cat /etc/hostname").run();
+    let refused = run.refused();
+    assert_eq!(refused["code"], "probe-unverified");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("-p PID"), "{message}");
+    // A process of its own, reading twice a second.
+    let pid = ctx.vm.out(
+        "nohup sh -c 'while :; do read -r x < /etc/hostname; sleep 0.2; done' > /dev/null 2>&1 & echo $!",
+    );
+    let pid = pid.trim();
+    let run = ctx
+        .trace(script)
+        .flags(["-p", pid, "--duration", "2s"])
+        .run();
+    ctx.vm.sh(&format!("kill {pid}"));
+    run.assert_ok();
+    let symbol = run.value("@")["key"][0].as_str().unwrap().to_string();
+    assert!(symbol.contains("read+0x0 ("), "{symbol}");
+}

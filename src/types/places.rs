@@ -877,16 +877,22 @@ impl Checker<'_> {
     }
 }
 
-// Whether `expr` says it is an address in user memory, with `uptr()`, or
-// the kernel's, with `kptr()` or `kaddr()`. Adding to one, or casting it to
+// Whether the address `name()` gives is in user memory, for the functions
+// that say.
+pub(super) fn address_space_of(name: &str) -> Option<bool> {
+    match name {
+        "uptr" | "uaddr" => Some(true),
+        "kptr" | "kaddr" => Some(false),
+        _ => None,
+    }
+}
+
+// Whether `expr` says it is an address in user memory, or in the kernel's,
+// by the function it comes from. Adding to one, or casting it to
 // an integer as `container_of()` does, keeps it.
 fn address_space(expr: &ast::Expr) -> Option<bool> {
     match &expr.kind {
-        ExprKind::Call { name, .. } => match name.as_str() {
-            "uptr" => Some(true),
-            "kptr" | "kaddr" => Some(false),
-            _ => None,
-        },
+        ExprKind::Call { name, .. } => address_space_of(name),
         ExprKind::Binary {
             op: BinaryOp::Add | BinaryOp::Sub,
             lhs: inner,

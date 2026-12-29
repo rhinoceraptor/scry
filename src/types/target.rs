@@ -84,6 +84,18 @@ pub trait Target {
         Err(format!("the kernel has no symbol `{symbol}`"))
     }
 
+    /// The address of a symbol of `binary`, for `uaddr()`, or why it can't
+    /// be given. One that isn't loaded at a fixed address has one only in
+    /// `process`.
+    fn user_address(
+        &self,
+        binary: &Path,
+        symbol: &str,
+        process: Option<u32>,
+    ) -> Result<u64, String> {
+        crate::addresses::of_symbol(binary, symbol, process)
+    }
+
     /// The ID of the cgroup at `path`, for `cgroupid()`, or why it can't be
     /// given.
     fn cgroup_id(&self, path: &str) -> Result<u64, String> {

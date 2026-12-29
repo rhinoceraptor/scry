@@ -10,7 +10,7 @@ mod raw;
 mod refcount;
 mod shown;
 pub mod signals;
-mod stacks;
+pub(crate) mod stacks;
 pub mod syscall_entry;
 mod trampoline;
 use crate::codegen::lower::PairCounter;
@@ -4063,6 +4063,51 @@ mod tests {
             )
         );
         assert_eq!(entry("@returns"), (vec![Value::Int(42)], 30));
+    }
+
+    #[unsafe(no_mangle)]
+    static SCRY_USER_VARIABLE: [u8; 12] = *b"in the file\0";
+
+    // Needs root. The addresses of this program's symbols, wherever it was
+    // loaded, and memory read through them.
+    #[test]
+    #[ignore]
+    fn finds_user_addresses() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let script = format!(
+            r#"uprobe:{}:scry_uprobe_target /pid == {pid}/ {{
+                @[uaddr("scry_uprobe_target"), str(uaddr("SCRY_USER_VARIABLE")),
+                  usym(uaddr("scry_uprobe_target"))] = count();
+            }}"#,
+            exe.display()
+        );
+        let source = Source::new("-e", &script).unwrap();
+        let checked = parse(&source)
+            .and_then(|script| {
+                crate::types::check_with_params(&source, &script, &LocalTarget, &[], Some(pid))
+            })
+            .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
+        let compiled = checked.unwrap_or_else(|d| panic!("{}", d.render(&source)));
+        let worker = thread::spawn(|| {
+            std::hint::black_box(&SCRY_USER_VARIABLE);
+            let target: extern "C" fn(u64, *const u8) -> u64 =
+                std::hint::black_box(scry_uprobe_target);
+            wait_for_attach();
+            target(1, c"x".as_ptr().cast());
+        });
+        let messages = run_briefly(&compiled);
+        worker.join().unwrap();
+        let key = &snapshots(&messages)[0].entries[0].key;
+        let address = scry_uprobe_target as *const () as u64;
+        assert_eq!(
+            key[..2],
+            [Value::Uint(address), Value::Str(b"in the file".to_vec())]
+        );
+        let Value::Str(symbol) = &key[2] else {
+            panic!("{key:?}")
+        };
+        assert!(symbol.starts_with(b"scry_uprobe_target+0x0 ("), "{key:?}");
     }
 
     #[test]

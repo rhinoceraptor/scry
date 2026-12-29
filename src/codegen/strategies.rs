@@ -32,6 +32,7 @@ const VFS_INTS: &[&str] = &[
     "args.file->f_flags",
     "args.file->f_mode",
     "args.file->f_inode->i_ino",
+    "uptr(args.file)->f_mode",
     "args.file->f_path.dentry->d_name.len",
     "args.file->f_path.dentry->d_name.name[$y]",
 ];
@@ -225,6 +226,8 @@ fn statement(probe: &'static Probe) -> impl Strategy<Value = String> {
         int_expr().prop_map(|e| format!("@l[comm] = lhist({e}, 0, 100, 10);")),
         int_expr().prop_map(|e| format!("@a = avg({e});")),
         int_expr().prop_map(|e| format!("@k[kstack] = max({e});")),
+        int_expr().prop_map(|e| format!("@f[kstack(perf, 5), ksym({e})] = count();")),
+        int_expr().prop_map(|e| format!("@u[str(uptr({e})), strerror({e})] = count();")),
         int_expr().prop_map(|e| format!("$x = {e};")),
         int_expr().prop_map(|e| format!("$y -= {e};")),
         int_expr().prop_map(|e| format!("self->t = {e};")),

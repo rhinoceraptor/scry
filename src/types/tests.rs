@@ -174,6 +174,20 @@ impl Target for FakeTarget {
         }
     }
 
+    fn user_address(
+        &self,
+        binary: &std::path::Path,
+        symbol: &str,
+        process: Option<u32>,
+    ) -> Result<u64, String> {
+        match (binary.to_str().unwrap(), symbol, process) {
+            ("/bin/fake", "version", _) => Ok(0x404010),
+            ("/bin/other", "version", Some(42)) => Ok(0x5555_0000_4010),
+            ("/bin/other", "version", _) => Err("it needs a process".to_string()),
+            _ => Err(format!("it has no `{symbol}`")),
+        }
+    }
+
     fn cgroup_id(&self, path: &str) -> Result<u64, String> {
         match path {
             "/system.slice" => Ok(4242),
@@ -955,6 +969,7 @@ fn substitutes_script_arguments() {
             &parse(&source).unwrap(),
             &FakeTarget::new(),
             &params,
+            None,
         )
     };
     let checked = check_params(
@@ -1038,6 +1053,7 @@ fn puts_script_arguments_in_probe_names() {
             &parse(&source).unwrap(),
             &FakeTarget::new(),
             &params,
+            None,
         )
         .unwrap_or_else(|d| panic!("{}", d.render(&source)))
     };
@@ -4567,6 +4583,61 @@ fn chooses_an_address_space() {
              x:end { print(x.f->f_flags); }",
             Code::Unsupported,
         ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+    }
+}
+
+#[test]
+fn checks_user_addresses() {
+    let with_process = |text: &str, process| {
+        let source = Source::new("-e", text).unwrap();
+        let script = parse(&source).unwrap();
+        check_with_params(&source, &script, &FakeTarget::new(), &[], process)
+    };
+    let script = check_ok(r#"uprobe:fake:main { @ = sum(uaddr("version")); }"#);
+    assert_eq!(first_key(&script).kind, TypedExprKind::Int(0x404010));
+    // It is in the process's memory without being told.
+    for text in [
+        r#"usdt:/bin/fake:app:other { @[str(uaddr("version"))] = count(); }"#,
+        r#"uprobe:fake:main { @[str(uaddr("version"))] = count(); }"#,
+    ] {
+        let script = check_ok(text);
+        assert!(
+            matches!(
+                first_key(&script).kind,
+                TypedExprKind::ReadStr { user: true, .. }
+            ),
+            "{text}"
+        );
+    }
+    let other = r#"uprobe:/bin/other:main { @ = sum(uaddr("version")); }"#;
+    let checked = with_process(other, Some(42)).unwrap();
+    assert_eq!(
+        first_key(&checked.script).kind,
+        TypedExprKind::Int(0x5555_0000_4010)
+    );
+    let err = with_process(other, None).unwrap_err();
+    assert_eq!(err.code, Code::ProbeUnverified);
+    for (text, code) in [
+        (
+            r#"uprobe:fake:main { print(uaddr("nope")); }"#,
+            Code::ProbeUnverified,
+        ),
+        (
+            r#"uprobe:fake:main { print(uaddr(1)); }"#,
+            Code::TypeMismatch,
+        ),
+        (
+            r#"uprobe:/bin/*:main { print(uaddr("version")); }"#,
+            Code::Unsupported,
+        ),
+        (
+            r#"kprobe:vfs_read { print(uaddr("version")); }"#,
+            Code::Unsupported,
+        ),
+        (r#"BEGIN { print(uaddr("version")); }"#, Code::Unsupported),
     ] {
         let err = check_err(text);
         assert_eq!(err.code, code, "{text}: {}", err.message);

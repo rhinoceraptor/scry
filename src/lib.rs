@@ -1,3 +1,4 @@
+mod addresses;
 pub mod approval;
 pub mod arch;
 pub mod btf;

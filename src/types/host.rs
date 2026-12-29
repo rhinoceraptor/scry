@@ -6,7 +6,7 @@
 use super::*;
 
 /// The functions [`Checker::host_function`] checks.
-pub(super) const HOST_FUNCTIONS: [&str; 12] = [
+pub(super) const HOST_FUNCTIONS: [&str; 13] = [
     "ksym",
     "kaddr",
     "strerror",
@@ -19,6 +19,7 @@ pub(super) const HOST_FUNCTIONS: [&str; 12] = [
     "ustack",
     "kptr",
     "uptr",
+    "uaddr",
 ];
 
 const EXAMPLE_REGISTER: &str = if cfg!(target_arch = "x86_64") {
@@ -48,6 +49,7 @@ impl Checker<'_> {
                     .map_err(|why| cant_find(span, name, path, &why))?;
                 Ok((TypedExprKind::Int(id), Type::U64))
             }
+            "uaddr" => self.user_address(args, span),
             "reg" => self.register(args, span),
             "kstack" | "ustack" => self.stack(name, args, span),
             // What reads through the address, such as `str()` or `->`, looks
@@ -93,6 +95,43 @@ impl Checker<'_> {
         };
         let value = self.int_expr(arg, &format!("the argument of `{name}()`"))?;
         Ok((value.kind, Type::Formatted(how)))
+    }
+
+    // `uaddr("main")`: a symbol of the program or library the block's
+    // probes are in.
+    fn user_address(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let symbol = literal("uaddr", "main", args, span)?;
+        let mut binaries: Vec<&str> = self
+            .probes
+            .iter()
+            .map(|p| p.binary.as_deref().unwrap_or(""))
+            .collect();
+        binaries.dedup();
+        let binary = match binaries[..] {
+            [binary] if !binary.is_empty() => binary,
+            [_, _, ..] if !binaries.contains(&"") => {
+                return Err(unsupported(
+                    span,
+                    "this block's probes are in several files, which have their own addresses",
+                )
+                .with_note("write a block for each file"));
+            }
+            _ => {
+                return Err(unsupported(
+                    span,
+                    "`uaddr()` finds a symbol in the file a uprobe, uretprobe or usdt probe is in, so only their blocks have it",
+                ));
+            }
+        };
+        let address = self
+            .target
+            .user_address(std::path::Path::new(binary), symbol, self.process)
+            .map_err(|why| cant_find(span, "uaddr", symbol, &why))?;
+        Ok((TypedExprKind::Int(address), Type::U64))
     }
 
     // `reg("rax")`: a register as the probe found it.

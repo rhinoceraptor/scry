@@ -231,8 +231,8 @@ Tuples keep several of them together.
 | `jiffies` | The kernel's clock ticks since boot. Linux 5.10 and later |
 | `cpid` | The process ID of the command `run -c` started, in every block. A script that uses it needs `-c` |
 | `rand` | A pseudo-random number from 0 to 2^32 - 1, not for anything secret |
-| `kstack` | The kernel stack, as a map key |
-| `ustack` | The user stack, as a map key |
+| `kstack` | The kernel stack, as a map key. `kstack(8)`, `kstack(perf)` and `kstack(raw)` keep fewer frames or show them differently; see [Stacks](#stacks) |
+| `ustack` | The user stack, as a map key, with the same forms |
 
 `run -p PID` (and `check -p PID`) traces only one process: every kernel
 probe returns at once for any other, before doing anything else. It is
@@ -626,6 +626,7 @@ A cast binds like `-x`, so `(u32)x + 1` casts only `x`.
 | `is_err(p)` | 1 if `p` is an error number the kernel returns as a pointer, as its `IS_ERR()` says, else 0 |
 | `kaddr("NAME")` | The address of a kernel function or variable, from `/proc/kallsyms`, as in `((struct task_struct *)kaddr("init_task"))->comm`. A constant. Needs root, and a name only one symbol has. Per-CPU variables are refused |
 | `cgroupid("/PATH")` | The ID of a cgroup v2 directory, to compare with `cgroup`, as in `/cgroup == cgroupid("/system.slice/ssh.service")/`. The path is from the hierarchy's root, or whole, starting `/sys/fs/cgroup`. A constant, for the cgroup itself and not those below it |
+| `uaddr("NAME")` | The address of a function or variable of the file the block's probe is in, in uprobe, uretprobe and usdt blocks, as in `args.arg0 == uaddr("handler")` or `str(uaddr("version"))`. A constant. Libraries and position-independent programs, which most are, load at a different address in each process, so they need the run limited to a running one with `-p`. Refused if several symbols share the name |
 | `reg("NAME")` | A whole 64-bit register as the probe found it, in kprobe, kretprobe, uprobe, uretprobe and usdt blocks. On x86_64 `rax` to `r15`, `rip` and `rflags`; on aarch64 `x0` to `x30`, `sp`, `pc` and `pstate`. Prefer `args` and `retval`, which work on both |
 | `pton("10.1.2.3")` | An IPv4 address as the kernel keeps it, to compare with one such as `sk->__sk_common.skc_daddr`. IPv6 isn't supported yet |
 

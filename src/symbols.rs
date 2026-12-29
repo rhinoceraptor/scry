@@ -54,22 +54,8 @@ impl SymbolTable {
     /// check it is the file it meant before reading it. `path` is only for
     /// messages.
     pub fn read_open(file: std::fs::File, path: &Path) -> Result<SymbolTable, String> {
-        use std::io::Read;
-        let describe =
-            |err: &dyn std::fmt::Display| format!("can't read {}: {err}", path.display());
-        let size = file.metadata().map_err(|e| describe(&e))?.len();
-        if size > MAX_ELF_SIZE {
-            return Err(format!(
-                "{} is larger than {} MiB",
-                path.display(),
-                MAX_ELF_SIZE >> 20
-            ));
-        }
-        let mut data = Vec::new();
-        file.take(MAX_ELF_SIZE)
-            .read_to_end(&mut data)
-            .map_err(|e| describe(&e))?;
-        SymbolTable::parse(&data).map_err(|e| describe(&e))
+        SymbolTable::parse(&read_data(file, path)?)
+            .map_err(|err| format!("can't read {}: {err}", path.display()))
     }
 
     pub fn parse(data: &[u8]) -> Result<SymbolTable, String> {
@@ -198,6 +184,32 @@ impl SymbolTable {
             .find(|(start, _, size)| (*start..start.saturating_add(*size)).contains(&address))
             .and_then(|(start, offset, _)| offset.checked_add(address - start))
     }
+}
+
+/// The contents of the ELF file at `path`.
+pub(crate) fn read_elf(path: &Path) -> Result<Vec<u8>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|err| format!("can't read {}: {err}", path.display()))?;
+    read_data(file, path)
+}
+
+// What an open file holds, if it isn't too large. `path` is for messages.
+fn read_data(file: std::fs::File, path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let describe = |err: std::io::Error| format!("can't read {}: {err}", path.display());
+    let size = file.metadata().map_err(describe)?.len();
+    if size > MAX_ELF_SIZE {
+        return Err(format!(
+            "{} is larger than {} MiB",
+            path.display(),
+            MAX_ELF_SIZE >> 20
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(MAX_ELF_SIZE)
+        .read_to_end(&mut data)
+        .map_err(describe)?;
+    Ok(data)
 }
 
 /// A symbol as a person would write it: Rust and C++ names are demangled,
@@ -406,7 +418,7 @@ fn symbol_address(file: &object::File, name: &str) -> Option<u64> {
 
 // The separate file with `file`'s debug symbols, found by its build ID, if
 // it is installed. Its symbols have the same addresses.
-fn debug_file(file: &object::File) -> Option<Vec<u8>> {
+pub(crate) fn debug_file(file: &object::File) -> Option<Vec<u8>> {
     use std::io::Read;
     let id = file.build_id().ok()??;
     let (first, rest) = id.split_first()?;

@@ -471,25 +471,25 @@ fn lost_reason(errno: u64) -> String {
 
 /// An executable mapping into a process.
 #[derive(Debug)]
-struct Mapping {
-    start: u64,
-    end: u64,
-    offset: u64,
+pub(crate) struct Mapping {
+    pub start: u64,
+    pub end: u64,
+    pub offset: u64,
     /// The file mapped, or `None` for `[vdso]` and anonymous memory.
-    file: Option<FileId>,
-    path: String,
+    pub file: Option<FileId>,
+    pub path: String,
 }
 
 /// A file, by device and inode, as `/proc/PID/maps` shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileId {
+pub(crate) struct FileId {
     major: u32,
     minor: u32,
     inode: u64,
 }
 
 impl FileId {
-    fn of(metadata: &Metadata) -> FileId {
+    pub fn of(metadata: &Metadata) -> FileId {
         // glibc's encoding of `dev_t`, as `major()` and `minor()` read it.
         let dev = metadata.dev();
         FileId {
@@ -530,7 +530,7 @@ fn parse_identity(stat: &str) -> Option<u32> {
     Some(identity(field(22)?, field(26)?))
 }
 
-fn parse_mappings(text: &str) -> Vec<Mapping> {
+pub(crate) fn parse_mappings(text: &str) -> Vec<Mapping> {
     text.lines()
         .filter_map(|line| {
             let mut parts = line.splitn(6, ' ');

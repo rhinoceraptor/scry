@@ -137,7 +137,9 @@ fn prepare_here(
     let (params, limits) = (&request.params, &request.limits);
     let filtered = request.command.is_some();
     let script = parse(source).map_err(|d| script_error(d, emit))?;
-    let mut checked = types::check_with_params(source, &script, &LocalTarget, params)
+    // Not the command's process, which hasn't run its program yet.
+    let running = request.pid;
+    let mut checked = types::check_with_params(source, &script, &LocalTarget, params, running)
         .map_err(|d| script_error(d, emit))?;
     // The command isn't started for `check`, so its ID isn't known there.
     let command = filtered.then(|| pid.unwrap_or(0));

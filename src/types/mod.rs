@@ -1198,7 +1198,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 48] = [
+pub const FUNCTIONS: [&str; 49] = [
     // Aggregates.
     "count",
     "sum",
@@ -1239,6 +1239,7 @@ pub const FUNCTIONS: [&str; 48] = [
     "ustack",
     "kptr",
     "uptr",
+    "uaddr",
     "join",
     "strftime",
     "strncmp",
@@ -1657,27 +1658,30 @@ pub fn check(
     script: &ast::Script,
     target: &dyn Target,
 ) -> Result<Checked, Diagnostic> {
-    check_with_params(source, script, target, &[])
+    check_with_params(source, script, target, &[], None)
 }
 
-/// [`check`], with the script's arguments for `$1`, `str($1)` and `$#`.
+/// [`check`], with the script's arguments for `$1`, `str($1)` and `$#`, and
+/// the process the run is limited to, if it is already running, for
+/// `uaddr()`.
 pub fn check_with_params(
     source: &Source,
     script: &ast::Script,
     target: &dyn Target,
     params: &[String],
+    process: Option<u32>,
 ) -> Result<Checked, Diagnostic> {
     let substituted = probes::with_params(script, params)?;
     let script = substituted.as_ref().unwrap_or(script);
     // A `delete()` above the map's first assignment can't be checked until
     // the map is known, so the first pass passes over it. If there was one,
     // a second pass checks it against the maps the first found.
-    let checked = check_pass(source, script, target, params, None)?;
+    let checked = check_pass(source, script, target, params, process, None)?;
     if !checked.deferred {
         return Ok(checked.checked);
     }
     let maps = checked.checked.script.maps;
-    Ok(check_pass(source, script, target, params, Some(&maps))?.checked)
+    Ok(check_pass(source, script, target, params, process, Some(&maps))?.checked)
 }
 
 // One pass of the checker, and whether it passed over a `delete()` of a map
@@ -1693,6 +1697,7 @@ fn check_pass(
     script: &ast::Script,
     target: &dyn Target,
     params: &[String],
+    process: Option<u32>,
     later: Option<&[MapInfo]>,
 ) -> Result<Pass, Diagnostic> {
     let mut checker = Checker {
@@ -1701,6 +1706,7 @@ fn check_pass(
         source,
         target,
         params,
+        process,
         maps: Vec::new(),
         formats: Vec::new(),
         time_formats: Vec::new(),
@@ -2235,6 +2241,8 @@ struct Checker<'a> {
     vars: Vec<VarInfo>,
     // The script's arguments.
     params: &'a [String],
+    // The one process to trace, from `-p`.
+    process: Option<u32>,
     // The script's pairs, with what checking has learned of them.
     pairs: Vec<PairState>,
     // The pair whose end handlers are being checked, if any.
@@ -2296,6 +2304,8 @@ struct ProbeArgs {
     retval: Result<Field, String>,
     // Whether its context is the registers, for `reg()`.
     registers: bool,
+    // The program or library a user probe is in, for `uaddr()`.
+    binary: Option<String>,
     // The kernel module of a function in one, whose BTF describes its
     // arguments' types.
     module: Option<String>,
@@ -4153,9 +4163,10 @@ impl Checker<'_> {
             let offset = self.int_expr(rhs, "a byte offset")?;
             return Ok((places::element_address(base, offset, 1, None), user));
         }
-        // `uptr(p)` and `kptr(p)` say which memory any address is in.
+        // `uptr(p)` and `kptr(p)` say which memory any address is in, and
+        // `uaddr()` and `kaddr()` give addresses that are in one.
         if let ExprKind::Call { name, args } = &ptr.kind
-            && (name == "uptr" || name == "kptr")
+            && let Some(user) = places::address_space_of(name)
         {
             let (kind, ty) = self.host_function(name, args, ptr.span)?;
             let value = TypedExpr {
@@ -4163,7 +4174,7 @@ impl Checker<'_> {
                 ty,
                 span: ptr.span,
             };
-            return Ok((value, name == "uptr"));
+            return Ok((value, user));
         }
         // A value with a kernel type, such as a kernel function's argument
         // or a member reached from one, is in kernel memory unless `uptr()`
