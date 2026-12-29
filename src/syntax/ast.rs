@@ -96,6 +96,9 @@ pub struct Pair {
     pub end: PairSide,
     /// Values kept at the start, as `NAME = expr`, read as `PAIR.NAME`.
     pub captures: Vec<(String, Expr)>,
+    /// Where it comes among the script's blocks and pairs, imported files'
+    /// included.
+    pub order: u32,
     pub span: Span,
 }
 
@@ -117,6 +120,9 @@ pub struct ProbeBlock {
     pub probes: Vec<Probe>,
     pub predicate: Option<Expr>,
     pub body: Block,
+    /// Where it comes among the script's blocks and pairs, imported files'
+    /// included.
+    pub order: u32,
     pub span: Span,
 }
 

@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod elf;
 pub mod flamegraph;
 pub mod format;
+pub mod imports;
 pub mod input;
 pub mod instructions;
 pub mod ir;

@@ -17,7 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value as Json, json};
 
 use crate::output::{json_limits, json_stop_reason};
-use crate::protocol::{Limits, StopReason};
+use crate::protocol::{Import, Limits, StopReason};
 
 /// The JSON schema of each line.
 const SCHEMA: u32 = 1;
@@ -42,6 +42,7 @@ pub struct RunStart<'a> {
     /// The script's name: `-e`, `stdin` or a path.
     pub source_name: &'a str,
     pub script: &'a str,
+    pub imports: &'a [Import],
     pub params: &'a [String],
     pub pid: Option<u32>,
     pub command: Option<&'a str>,
@@ -93,6 +94,10 @@ impl RunLog {
             "host": run.host,
             "source": run.source_name,
             "script": run.script,
+            "imports": run.imports.iter().map(|i| json!({
+                "source": i.name,
+                "script": i.text,
+            })).collect::<Vec<_>>(),
             "params": run.params,
             "pid": run.pid,
             "command": run.command,
@@ -242,6 +247,7 @@ mod tests {
             host: "web1",
             source_name: "-e",
             script: "BEGIN { exit(); }",
+            imports: &[],
             limits: &LIMITS,
             params: &[],
             pid: None,

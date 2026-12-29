@@ -18,6 +18,16 @@ pub enum ScriptInput<'a> {
     Default,
 }
 
+impl<'a> ScriptInput<'a> {
+    /// The script's file, if it is in one.
+    pub fn path(&self) -> Option<&'a Path> {
+        match self {
+            ScriptInput::File(path) if *path != Path::new("-") => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// Reads the script into a [`Source`], refusing anything over
 /// [`MAX_SOURCE_BYTES`] without reading the rest of it.
 pub fn read_script(input: ScriptInput<'_>) -> Result<Source> {

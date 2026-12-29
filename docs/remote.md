@@ -198,7 +198,7 @@ scry doesn't hide. Expect these traces of a run on the host:
 
 Each `run` adds two lines to a local log,
 `$XDG_STATE_HOME/scry/runs.jsonl` (or `~/.local/state/scry/runs.jsonl`):
-one when it starts (time, user, host, script, limits) and one when it ends
+one when it starts (time, user, host, script, imported files, limits) and one when it ends
 (the outcome). The log is readable by you only, and never holds trace output.
 SSH tunnels may not keep such a record themselves.
 
@@ -206,7 +206,8 @@ SSH tunnels may not keep such a record themselves.
 
 `scry check` compiles the script on the host and shows what a run would
 do: its probes, maps, limits, estimated memory, and a plan hash. The hash
-covers the script, the limits, the probes and the host.
+covers the script, the files it imports, the limits, the probes and the
+host.
 `scry run --approved HASH` with the same arguments refuses to start if any
 of them changed since.
 

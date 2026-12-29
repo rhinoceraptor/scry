@@ -598,6 +598,7 @@ mod tests {
             action,
             source_name: "-e".to_string(),
             script: script.to_string(),
+            imports: Vec::new(),
             params: Vec::new(),
             pid: None,
             command: None,

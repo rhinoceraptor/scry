@@ -235,6 +235,33 @@ How a parameter is written says what it takes:
   block that uses it. Errors point into the macro and say where it was
   used. A macro can use those declared above it, but not itself.
 
+## Importing files
+
+`import "FILE.scry";` outside any block reads another script in its place:
+
+```
+import "lib/disks.scry";
+
+big_reads /slow(args.sector)/ { @[comm] = count(); }
+```
+
+- Everything in the file is used as if it were written there: probe
+  groups, filters, macros, pairs, map declarations and blocks, which run
+  like the script's own. What it declares can be used after the import.
+- The path is relative to the file that has the import, or to the current
+  directory for `-e` and stdin. An imported file can import others, up to
+  64 in all, and together with the script they can be at most 1 MiB.
+- Each file is imported once. A file that is imported again, or that
+  imports itself, is an error.
+- scry may run the script as root, so it refuses a file that any user can
+  write to, or that is in a directory any user can write to, such as
+  `/tmp`. A directory of your own inside `/tmp` is fine.
+- Only `*.scry` files can be imported. C headers aren't needed: scry knows
+  the kernel's types.
+- With `--host`, the files are read on your machine and sent with the
+  script. Errors name the file they are in, and the plan hash covers what
+  the files say.
+
 ## Values
 
 There are two types: 64-bit integers, signed or unsigned, and strings.

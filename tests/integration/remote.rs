@@ -540,3 +540,31 @@ fn agent_killed() {
     result.assert_failure();
     result.assert_says("the agent exited before it finished");
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn sends_imported_files_with_the_script() {
+    let ctx = setup();
+    require_same_arch!(ctx);
+    let dir = ctx.state_home.join("imports");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("main.scry"),
+        "import \"lib.scry\";\nBEGIN { hello(\"main\"); exit(); }",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lib.scry"),
+        "macro hello(who) { printf(\"hello %s\\n\", who); }\nBEGIN { hello(\"lib\"); }",
+    )
+    .unwrap();
+    let main = dir.join("main.scry");
+    let output = ctx.remote("run").arg("--json").arg(&main).output().unwrap();
+    let lines = json_lines(&output.stdout);
+    let printed: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["type"] == "printf")
+        .map(|l| l["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(printed, ["hello lib\n", "hello main\n"], "{output:?}");
+}

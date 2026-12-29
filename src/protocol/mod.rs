@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -456,6 +456,8 @@ pub struct Request {
     /// The name to show for the script in errors: `-e`, `stdin` or a path.
     pub source_name: String,
     pub script: String,
+    /// The files it imports, in the order the parser comes to them.
+    pub imports: Vec<Import>,
     /// The script's arguments, `$1` and on.
     pub params: Vec<String>,
     /// Trace only this process, from `-p`.
@@ -472,6 +474,14 @@ pub struct Request {
     /// For a run: the plan hash from an earlier `check`. The run is refused
     /// unless its own plan hashes the same.
     pub approved: Option<String>,
+}
+
+/// A file that a script imports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Import {
+    /// Its path, as shown in errors. Only the local side reads the file.
+    pub name: String,
+    pub text: String,
 }
 
 /// What to do. Only [`Action::Run`] and [`Action::Check`] use the script.

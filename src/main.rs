@@ -11,11 +11,12 @@ use clap::{Args, Parser, Subcommand};
 use scry::codegen::lower::DEFAULT_MAP_ENTRIES;
 use scry::input::{ScriptInput, read_script};
 use scry::output::{Format, Output, escape_text};
-use scry::protocol::{Action, Limits, Message, Reply, Request, StopReason};
+use scry::protocol::{Action, Import, Limits, Message, Reply, Request, StopReason};
 use scry::runlog::{self, Outcome, RunLog, RunStart};
 use scry::runtime::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_PROBES};
+use scry::syntax::on_script_stack;
 use scry::syntax::span::Source;
-use scry::{remote, session};
+use scry::{imports, remote, session};
 
 /// A bpftrace-like tracer for Linux, in one static binary.
 #[derive(Parser)]
@@ -490,7 +491,17 @@ impl Invocation<'_> {
 // Returns whether it succeeded.
 fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
     let source = match invocation.script {
-        Some(script) => read_script(script.input())?,
+        Some(script) => {
+            let mut source = read_script(script.input())?;
+            let path = script.input().path();
+            let loaded = on_script_stack(|| imports::load(&mut source, path))
+                .context("can't start a thread to read the script on")?;
+            if let Err(diagnostic) = loaded {
+                output.diagnostic(&source, &diagnostic)?;
+                return Ok(false);
+            }
+            source
+        }
         None => Source::new("-", "").expect("an empty script fits"),
     };
     let action = invocation.action.clone();
@@ -498,6 +509,14 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
         action: action.clone(),
         source_name: source.name().to_string(),
         script: source.text().to_string(),
+        imports: source
+            .files()
+            .skip(1)
+            .map(|(name, text)| Import {
+                name: name.to_string(),
+                text: text.to_string(),
+            })
+            .collect(),
         params: invocation
             .script
             .map(ScriptArgs::params)
@@ -570,6 +589,7 @@ fn start_log(
         host: &host,
         source_name: &request.source_name,
         script: &request.script,
+        imports: &request.imports,
         limits: &request.limits,
         params: &request.params,
         pid: request.pid,

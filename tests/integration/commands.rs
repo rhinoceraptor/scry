@@ -536,3 +536,49 @@ fn traced_text_is_escaped() {
         "JSON keeps the name as it is, in its own field: {names:?}"
     );
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn imports_files_and_covers_them_in_the_plan() {
+    let ctx = setup();
+    ctx.vm.will_undo("sudo rm -rf /var/lib/scry-import");
+    ctx.vm.out(
+        r#"sudo mkdir -p /var/lib/scry-import/lib && cd /var/lib/scry-import &&
+           echo 'import "lib/reads.scry"; reads /ours()/ { @[comm] = count(); }' | sudo tee main.scry &&
+           echo 'probeset reads = tracepoint:syscalls:sys_enter_read
+                 macro ours() { args.count == 777 }' | sudo tee lib/reads.scry"#,
+    );
+    let main = "/var/lib/scry-import/main.scry";
+    let command = crate::support::dd(4);
+    let run = |hash: &str| {
+        let args = ["run", "--json", "--approved", hash, "-c", &command, main];
+        json_lines(&ctx.on(args).output().unwrap().stdout)
+    };
+    let hash = |ctx: &Ctx| {
+        let plan = ctx.check_json(["-c", &command, main]);
+        plan["hash"].as_str().unwrap().to_owned()
+    };
+    let approved = hash(&ctx);
+    let lines = run(&approved);
+    assert!(
+        lines.iter().any(|l| l["entries"][0]["count"] == 4),
+        "{lines:?}"
+    );
+
+    // A change to only the imported file is a change of plan.
+    ctx.vm
+        .out("echo '// changed' | sudo tee -a /var/lib/scry-import/lib/reads.scry");
+    let lines = run(&approved);
+    assert!(
+        lines.iter().any(|l| l["code"] == "plan-changed"),
+        "{lines:?}"
+    );
+
+    // An error in it names it.
+    ctx.vm
+        .out("echo 'k:vfs_read { nope(); }' | sudo tee -a /var/lib/scry-import/lib/reads.scry");
+    let lines = run(&approved);
+    let error = &lines[0];
+    assert_eq!(error["source"], "/var/lib/scry-import/lib/reads.scry");
+    assert_eq!(error["line"], 4, "{error}");
+}

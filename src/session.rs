@@ -14,7 +14,7 @@ use crate::syntax::ast::Script;
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::macros::{MacroUse, explain};
 use crate::syntax::parser::parse;
-use crate::syntax::span::Source;
+use crate::syntax::span::{Source, SourceTooLarge};
 use crate::types::target::LocalTarget;
 use crate::types::{self, AttachPoint};
 use crate::{doctor, probes};
@@ -76,8 +76,14 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
         emit(Reply::Probes(probes));
         return Ok(());
     }
-    let source = Source::new(request.source_name.clone(), request.script.clone())
-        .map_err(|err| Failure::new("script-too-large", err.to_string()))?;
+    let too_large = |err: SourceTooLarge| Failure::new("script-too-large", err.to_string());
+    let mut source =
+        Source::new(request.source_name.clone(), request.script.clone()).map_err(too_large)?;
+    for import in &request.imports {
+        source
+            .add_file(import.name.clone(), import.text.clone())
+            .map_err(too_large)?;
+    }
     // A run's command is started now, held before it runs, so its process
     // ID can be compiled in as the one to trace.
     let mut command = match (&request.action, &request.command) {
@@ -312,6 +318,7 @@ fn probe_names(compiled: &Compiled) -> Vec<String> {
 fn plan_hash(request: &Request, probes: &[String], target: &crate::protocol::TargetInfo) -> String {
     PlanIdentity {
         script: &request.script,
+        imports: &request.imports,
         params: &request.params,
         pid: request.pid,
         command: request.command.as_deref(),
@@ -378,6 +385,7 @@ mod tests {
             action,
             source_name: "-e".to_string(),
             script: "BEGIN { printf(\"hi\\n\"); exit(); }".to_string(),
+            imports: Vec::new(),
             params: Vec::new(),
             pid: None,
             command: None,

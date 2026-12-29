@@ -11,7 +11,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::protocol::{Limits, TargetInfo};
+use crate::protocol::{Import, Limits, TargetInfo};
 
 /// How many hex digits of the SHA-256 a hash shows. 64 bits is plenty to
 /// catch accidental changes, and short enough to read and paste.
@@ -20,6 +20,8 @@ const HASH_DIGITS: usize = 16;
 /// What a plan hash covers.
 pub struct PlanIdentity<'a> {
     pub script: &'a str,
+    /// The files it imports. Their names aren't covered: what they say is.
+    pub imports: &'a [Import],
     /// The script's arguments.
     pub params: &'a [String],
     /// The process `-p` names.
@@ -39,8 +41,12 @@ impl PlanIdentity<'_> {
         let mut hasher = Fields(Sha256::new());
         // Bump the version whenever what goes in changes, so an old hash
         // never matches a plan it didn't cover.
-        hasher.field(b"scry plan v3");
+        hasher.field(b"scry plan v4");
         hasher.field(self.script.as_bytes());
+        hasher.field(&(self.imports.len() as u64).to_le_bytes());
+        for import in self.imports {
+            hasher.field(import.text.as_bytes());
+        }
         hasher.field(&(self.params.len() as u64).to_le_bytes());
         for param in self.params {
             hasher.field(param.as_bytes());
@@ -165,6 +171,7 @@ mod tests {
             pid: None,
             command: None,
             script: &script,
+            imports: &[],
             limits: &limits,
             include_self: false,
             probes: &probes,
@@ -200,6 +207,7 @@ mod tests {
             pid: None,
             command: None,
             script: "tracepoint:sched:sched_switch { @ = count(); }",
+            imports: &[],
             limits: &limits(),
             include_self: true,
             probes: &["tracepoint:sched:sched_switch".to_string()],
@@ -207,6 +215,36 @@ mod tests {
         }
         .hash();
         assert_ne!(base, include_self);
+    }
+
+    #[test]
+    fn covers_what_imported_files_say() {
+        let with = |imports: &[(&str, &str)]| {
+            let imports: Vec<Import> = imports
+                .iter()
+                .map(|(name, text)| Import {
+                    name: name.to_string(),
+                    text: text.to_string(),
+                })
+                .collect();
+            PlanIdentity {
+                script: "import \"a.scry\";",
+                imports: &imports,
+                params: &[],
+                pid: None,
+                command: None,
+                limits: &limits(),
+                include_self: false,
+                probes: &[],
+                target: &target(),
+            }
+            .hash()
+        };
+        let base = with(&[("a.scry", "k:x { }")]);
+        assert_ne!(base, with(&[("a.scry", "k:y { }")]));
+        assert_ne!(base, with(&[("a.scry", "k:x { }"), ("b.scry", "")]));
+        // The same files from another directory are the same plan.
+        assert_eq!(base, with(&[("../lib/a.scry", "k:x { }")]));
     }
 
     #[test]

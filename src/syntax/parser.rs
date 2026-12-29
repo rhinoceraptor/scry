@@ -35,31 +35,48 @@ const MAX_EXPANSION: usize = 100_000;
 /// The most entries a declared map can hold, as for `--map-entries`.
 pub const MAX_MAP_ENTRIES: u32 = 1 << 24;
 
-/// Parses a whole script.
+/// Parses a whole script, with the files it imports: `source` has them in
+/// the order the parser comes to them, as [`next_import`] asks for them.
 pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
-    Parser {
-        source,
-        lexer: Lexer::new(source),
-        peeked: VecDeque::new(),
-        nesting: 0,
-        depth: 0,
-        exprs: 0,
-        tokens: 0,
-        expanded: 0,
-        groups: HashMap::new(),
-        filters: HashMap::new(),
-        names: HashMap::new(),
-        macros: HashMap::new(),
-        uses: Vec::new(),
-        named: 0,
-        in_predicate: false,
-        loops: 0,
-        before: None,
-        last_use: None,
-        declaring: None,
-        ends_open: false,
+    Parser::new(source).script()
+}
+
+/// The path and place of the first import whose file `source` doesn't have
+/// yet. `None` if it has them all, or has an error before the next.
+pub fn next_import(source: &Source) -> Option<(String, Span)> {
+    let mut parser = Parser::new(source);
+    let _ = parser.script();
+    parser.missing
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a Source) -> Parser<'a> {
+        Parser {
+            source,
+            lexer: Lexer::new(source),
+            peeked: VecDeque::new(),
+            nesting: 0,
+            depth: 0,
+            exprs: 0,
+            tokens: 0,
+            expanded: 0,
+            groups: HashMap::new(),
+            filters: HashMap::new(),
+            names: HashMap::new(),
+            macros: HashMap::new(),
+            uses: Vec::new(),
+            named: 0,
+            in_predicate: false,
+            loops: 0,
+            before: None,
+            last_use: None,
+            declaring: None,
+            ends_open: false,
+            files: 1,
+            missing: None,
+            order: 0,
+        }
     }
-    .script()
 }
 
 // A named filter's expression, and how many tokens it stands for,
@@ -108,20 +125,61 @@ struct Parser<'a> {
     declaring: Option<(String, usize)>,
     // Whether the last block read ends with a statement and no `;`.
     ends_open: bool,
+    // How many of the source's files have been started.
+    files: usize,
+    // An import that the source has no file for.
+    missing: Option<(String, Span)>,
+    // How many blocks and pairs there are so far.
+    order: u32,
+}
+
+// What a script holds, as it is read.
+#[derive(Default)]
+struct Items {
+    probes: Vec<ProbeBlock>,
+    pairs: Vec<Pair>,
+    maps: Vec<MapDecl>,
 }
 
 impl Parser<'_> {
     fn script(&mut self) -> Result<Script, Diagnostic> {
-        let mut probes = Vec::new();
-        let mut pairs = Vec::new();
-        let mut maps: Vec<MapDecl> = Vec::new();
+        let mut items = Items::default();
+        self.items(&mut items)?;
+        let Items {
+            probes,
+            pairs,
+            maps,
+        } = items;
+        if probes.is_empty() && pairs.is_empty() {
+            let end = self.source.text().len();
+            return Err(Diagnostic::new(
+                Code::EmptyScript,
+                Span::new(end, end),
+                "the script has no probes",
+            )
+            .with_note("for example: tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }"));
+        }
+        Ok(Script {
+            probes,
+            pairs,
+            maps,
+            uses: std::mem::take(&mut self.uses),
+        })
+    }
+
+    // Reads the rest of a file, and those it imports.
+    fn items(&mut self, items: &mut Items) -> Result<(), Diagnostic> {
         loop {
             let token = self.probe_token()?;
             if token.kind == TokenKind::Eof {
-                break;
+                return Ok(());
+            }
+            if token.kind == TokenKind::Probe("import".to_string()) {
+                self.import(items)?;
+                continue;
             }
             if token.kind == TokenKind::Probe("pair".to_string()) {
-                pairs.push(self.pair(token.span)?);
+                items.pairs.push(self.pair(token.span)?);
                 continue;
             }
             if token.kind == TokenKind::Probe("probeset".to_string()) {
@@ -138,7 +196,7 @@ impl Parser<'_> {
             }
             if token.kind == TokenKind::Probe("let".to_string()) {
                 let decl = self.map_decl(token.span)?;
-                if let Some(earlier) = maps.iter().find(|m| m.name == decl.name) {
+                if let Some(earlier) = items.maps.iter().find(|m| m.name == decl.name) {
                     let name = crate::types::map_name(&decl.name);
                     return Err(Diagnostic::new(
                         Code::DuplicateName,
@@ -150,26 +208,38 @@ impl Parser<'_> {
                         self.source.place(earlier.span, decl.span)
                     )));
                 }
-                maps.push(decl);
+                items.maps.push(decl);
                 continue;
             }
-            probes.push(self.probe_block(token)?);
+            items.probes.push(self.probe_block(token)?);
         }
-        if probes.is_empty() && pairs.is_empty() {
-            let end = self.source.text().len();
+    }
+
+    // `import "FILE";`, after `import`: reads that file's items here. The
+    // source has the files in the order the parser comes to them, since no
+    // file is imported twice.
+    fn import(&mut self, items: &mut Items) -> Result<(), Diagnostic> {
+        let token = self.bump()?;
+        let TokenKind::Str(path) = token.kind else {
+            return Err(self
+                .unexpected(&token, "the file to import, in quotes")
+                .with_note("as in `import \"lib/disks.scry\";`"));
+        };
+        self.expect(TokenKind::Semi, "`;` to end the import")?;
+        if self.files >= self.source.files().len() {
+            self.missing = Some((path, token.span));
             return Err(Diagnostic::new(
-                Code::EmptyScript,
-                Span::new(end, end),
-                "the script has no probes",
-            )
-            .with_note("for example: tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }"));
+                Code::ImportFailed,
+                token.span,
+                "this file wasn't sent with the script",
+            ));
         }
-        Ok(Script {
-            probes,
-            pairs,
-            maps,
-            uses: std::mem::take(&mut self.uses),
-        })
+        let file = Lexer::in_file(self.source, self.files as u16);
+        self.files += 1;
+        let importer = std::mem::replace(&mut self.lexer, file);
+        self.items(items)?;
+        self.lexer = importer;
+        Ok(())
     }
 
     // `let @NAME = KIND(ENTRIES);`, after `let`. Ends without reading ahead,
@@ -304,6 +374,7 @@ impl Parser<'_> {
             start,
             end,
             captures,
+            order: self.next_order(),
             span: start_span.to(last),
         })
     }
@@ -746,8 +817,14 @@ impl Parser<'_> {
             probes,
             predicate,
             body,
+            order: self.next_order(),
             span,
         })
+    }
+
+    fn next_order(&mut self) -> u32 {
+        self.order += 1;
+        self.order
     }
 
     fn block(&mut self) -> Result<Block, Diagnostic> {
@@ -2776,6 +2853,78 @@ mod tests {
         assert_eq!(parse_err(&text).code, Code::NestingTooDeep);
     }
 
+    #[test]
+    fn reads_imported_files_in_place() {
+        let mut source = Source::new(
+            "main.scry",
+            "k:first { }\nimport \"a.scry\";\nk:last /busy/ { tidy(@m); }",
+        )
+        .unwrap();
+        assert_eq!(
+            next_import(&source),
+            Some(("a.scry".to_string(), Span::new(19, 27)))
+        );
+        assert_eq!(parse(&source).unwrap_err().code, Code::ImportFailed);
+        source
+            .add_file(
+                "a.scry",
+                "import \"b.scry\";\nfilter busy = big(pid)\nk:second { tidy(@m); }",
+            )
+            .unwrap();
+        assert_eq!(
+            next_import(&source),
+            Some(("b.scry".to_string(), Span::in_file(1, 7, 15)))
+        );
+        source
+            .add_file(
+                "b.scry",
+                "macro big(e) { e > 9 }\nmacro tidy(@m) { clear(@m); }\nlet @m = hash(5);",
+            )
+            .unwrap();
+        assert_eq!(next_import(&source), None);
+        let script = parse(&source).unwrap();
+        assert_eq!(
+            sexpr(&script),
+            sexpr(
+                &parse(
+                    &Source::new(
+                        "-e",
+                        "let @m = hash(5); k:first { } k:second { clear(@m); } k:last /pid > 9/ { clear(@m); }"
+                    )
+                    .unwrap()
+                )
+                .unwrap()
+            )
+        );
+        let files: Vec<u16> = script.probes.iter().map(|b| b.span.file).collect();
+        assert_eq!(files, [0, 1, 0]);
+        assert!(script.probes.is_sorted_by_key(|b| b.order));
+
+        // An error names the file it is in, and where else it means.
+        let mut source = Source::new("main.scry", "import \"a.scry\";\nfilter f = 1").unwrap();
+        source.add_file("a.scry", "\nfilter f = 2").unwrap();
+        let err = parse(&source).unwrap_err();
+        assert_eq!(source.file_name(err.span), "main.scry");
+        assert_eq!(err.notes, ["it is declared on line 2 of a.scry"]);
+        let mut source = Source::new("main.scry", "import \"a.scry\";").unwrap();
+        source.add_file("a.scry", "\nk:x { nope").unwrap();
+        let shown = parse(&source).unwrap_err().render(&source);
+        assert!(shown.contains("--> a.scry:2:11"), "{shown}");
+
+        for (text, message) in [
+            (
+                "import a.scry;",
+                "expected the file to import, in quotes, found `a`",
+            ),
+            (
+                "import \"a.scry\" k:x { }",
+                "expected `;` to end the import, found `k`",
+            ),
+        ] {
+            assert_eq!(parse_err(text).message, message, "{text}");
+        }
+    }
+
     mod props {
         use proptest::prelude::*;
 
@@ -2799,6 +2948,8 @@ mod tests {
                 "pair",
                 "let",
                 "macro",
+                "import",
+                "import \"a.scry\";",
                 "macro m($x, e, @m) {",
                 "macro v() { 1 }",
                 "m($x, 1, @m)",

@@ -5591,3 +5591,23 @@ kretprobe:vfs_read {
     assert_eq!(script.blocks[1].stmts.len(), 3);
     assert!(script.maps.iter().any(|m| m.display_name() == "@us"));
 }
+
+// Handlers and pairs run in the order they come in, wherever their files
+// put them.
+#[test]
+fn imported_blocks_run_where_they_are_imported() {
+    let mut source = Source::new(
+        "main.scry",
+        "import \"lib.scry\";\nkprobe:vfs_read { @x = @x + 1; }\nr:end { @c = count(); }",
+    )
+    .unwrap();
+    let padding = " ".repeat(500);
+    let lib = format!("{padding}\npair r[tid] = kprobe:vfs_read -> kretprobe:vfs_read");
+    source.add_file("lib.scry", lib).unwrap();
+    let script = parse(&source).unwrap();
+    let checked = check_with_params(&source, &script, &FakeTarget::new(), &[], None).unwrap();
+    let blocks = &checked.script.blocks;
+    assert!(matches!(blocks[0].stmts[0], TypedStmt::PairStart { .. }));
+    assert!(matches!(blocks[1].stmts[0], TypedStmt::Update { .. }));
+    assert!(matches!(blocks[2].stmts[0], TypedStmt::PairEnd { .. }));
+}

@@ -8,10 +8,6 @@ scripts and arbitrary file reads are out of scope.
 
 Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear aliases (the probe short names and the map-call spellings below), and keep scry's own `for $i in`, `self->` and the rest: no `while`, `unroll`, `++`/`--` or scratch `let`. New helpers go into the `BpfHelperFunction` allowlist.
 
-Bigger items:
-- [ ] `import "file.scry";` for probesets, filters, pairs, macros, map declarations and blocks. Resolve on the client into one bundle so remote mode is unchanged, with the 1 MiB cap on the total. Paths are relative to the importing file. Refuse world-writable directories, cycles and duplicates, and never import C headers. First add a file id to `Span`, in its own commit, which changes JSON and bumps `protocol::VERSION`.
-
-Lower priority:
 - [ ] `getopt("name", default)` for named arguments after `--`, in the plan hash.
 - [ ] `tseries(x, interval, n)`, an aggregate of per-CPU buckets indexed by time, shown as a series.
 - [ ] `stats` field access (`.count`, `.avg`, `.total`) in userspace blocks.

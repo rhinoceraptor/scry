@@ -161,14 +161,25 @@ pub struct Token {
 pub struct Lexer<'a> {
     text: &'a str,
     pos: usize,
+    file: u16,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(source: &'a Source) -> Lexer<'a> {
+        Lexer::in_file(source, 0)
+    }
+
+    /// Reads the source's file number `file`, which it must have.
+    pub fn in_file(source: &'a Source, file: u16) -> Lexer<'a> {
         Lexer {
-            text: source.text(),
+            text: source.file_text(Span::in_file(file, 0, 0)),
             pos: 0,
+            file,
         }
+    }
+
+    fn span(&self, start: usize, end: usize) -> Span {
+        Span::in_file(self.file, start, end)
     }
 
     /// Skips whitespace and comments, then reads the next ordinary token.
@@ -204,7 +215,7 @@ impl<'a> Lexer<'a> {
                 if !self.peek().is_some_and(is_ident_continue) {
                     return Err(Diagnostic::new(
                         Code::UnexpectedCharacter,
-                        Span::new(start, self.pos),
+                        self.span(start, self.pos),
                         "`$` must be followed by a variable name, as in `$count`",
                     ));
                 }
@@ -303,7 +314,7 @@ impl<'a> Lexer<'a> {
             let c = self.text[start..].chars().next().unwrap_or_default();
             return Err(Diagnostic::new(
                 Code::ExpectedProbe,
-                Span::new(start, start + c.len_utf8()),
+                self.span(start, start + c.len_utf8()),
                 format!("expected a probe, found {c:?}"),
             )
             .with_note("a probe looks like `tracepoint:raw_syscalls:sys_enter`"));
@@ -343,7 +354,7 @@ impl<'a> Lexer<'a> {
                         None => {
                             return Err(Diagnostic::new(
                                 Code::UnterminatedComment,
-                                Span::new(start, start + 2),
+                                self.span(start, start + 2),
                                 "comment is missing its closing `*/`",
                             ));
                         }
@@ -405,7 +416,7 @@ impl<'a> Lexer<'a> {
             _ => None,
         };
         let Some(unit) = unit.filter(|_| !digits.is_empty()) else {
-            let span = Span::new(start, self.pos);
+            let span = self.span(start, self.pos);
             let error = Diagnostic::new(
                 Code::InvalidInteger,
                 span,
@@ -425,7 +436,7 @@ impl<'a> Lexer<'a> {
             Some(value) => Ok(self.token(TokenKind::Int(value), start)),
             None => Err(Diagnostic::new(
                 Code::IntegerTooLarge,
-                Span::new(start, self.pos),
+                self.span(start, self.pos),
                 "integer doesn't fit in 64 bits",
             )),
         }
@@ -470,7 +481,7 @@ impl<'a> Lexer<'a> {
                         _ => {
                             return Err(Diagnostic::new(
                                 Code::InvalidEscape,
-                                Span::new(escape_start, self.pos),
+                                self.span(escape_start, self.pos),
                                 format!("unknown escape sequence {:?}", format!("\\{escaped}")),
                             )
                             .with_note(ESCAPES));
@@ -499,7 +510,7 @@ impl<'a> Lexer<'a> {
         {
             self.pos += 1;
         }
-        let span = Span::new(escape_start, self.pos);
+        let span = self.span(escape_start, self.pos);
         let value = u32::from_str_radix(&self.text[digits_start..self.pos], radix);
         match value {
             // Strings hold text, so a byte past ASCII has no character.
@@ -527,7 +538,7 @@ impl<'a> Lexer<'a> {
             .map_or(self.text.len(), |n| start + n);
         Diagnostic::new(
             Code::UnterminatedString,
-            Span::new(start, end),
+            self.span(start, end),
             "string is missing its closing quote",
         )
     }
@@ -536,7 +547,7 @@ impl<'a> Lexer<'a> {
         let c = self.text[self.pos..].chars().next().unwrap_or_default();
         Diagnostic::new(
             Code::UnexpectedCharacter,
-            Span::new(self.pos, self.pos + c.len_utf8()),
+            self.span(self.pos, self.pos + c.len_utf8()),
             format!("unexpected character {c:?}"),
         )
     }
@@ -552,7 +563,7 @@ impl<'a> Lexer<'a> {
     fn token(&self, kind: TokenKind, start: usize) -> Token {
         Token {
             kind,
-            span: Span::new(start, self.pos),
+            span: self.span(start, self.pos),
         }
     }
 

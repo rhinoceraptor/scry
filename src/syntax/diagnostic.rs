@@ -20,6 +20,8 @@ pub enum Code {
     ExpectedProbe,
     UnexpectedToken,
     EmptyScript,
+    /// An imported file that can't be read, or that scry won't use.
+    ImportFailed,
     NestingTooDeep,
     InvalidAssignTarget,
     InvalidProbe,
@@ -72,6 +74,7 @@ impl Code {
             Code::ExpectedProbe => "expected-probe",
             Code::UnexpectedToken => "unexpected-token",
             Code::EmptyScript => "empty-script",
+            Code::ImportFailed => "import-failed",
             Code::NestingTooDeep => "nesting-too-deep",
             Code::InvalidAssignTarget => "invalid-assign-target",
             Code::InvalidProbe => "invalid-probe",

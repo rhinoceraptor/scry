@@ -160,7 +160,7 @@ pub(super) fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, 
                 });
                 return Err(error);
             }
-            placed.push((block.span.start, block.clone()));
+            placed.push((block.order, block.clone()));
             continue;
         };
         let probe = &block.probes[0];
@@ -197,13 +197,14 @@ pub(super) fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, 
                 }],
                 span: pair.span,
             },
+            order: pair.order,
             span: pair.span,
         };
         placed.push((
-            pair.span.start,
+            pair.order,
             make(&pair.start, StmtKind::PairStart { pair: index }),
         ));
-        let at = handlers.last().map_or(pair.span.start, |h| h.span.start);
+        let at = handlers.last().map_or(pair.order, |h| h.order);
         placed.push((
             at,
             make(

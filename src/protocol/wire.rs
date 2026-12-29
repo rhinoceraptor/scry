@@ -103,6 +103,7 @@ mod tests {
             action: Action::Run,
             source_name: "-e".to_string(),
             script: "BEGIN { printf(\"hi\\n\"); }".to_string(),
+            imports: Vec::new(),
             params: vec!["10".to_string(), "x y".to_string()],
             pid: Some(42),
             command: Some("make -j4".to_string()),
