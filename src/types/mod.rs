@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crate::format;
 use crate::protocol::{LogLinear, Value};
-use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, Place, StmtKind, UnaryOp};
+use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, HashKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::{Source, Span};
 pub use busy::busy_probe_warnings;
@@ -440,6 +440,8 @@ pub struct MapInfo {
     /// from is kept as a one-entry hash rather than an array, since a
     /// deleted hash entry is gone on every CPU.
     pub deleted: bool,
+    /// The kind and size the script declared for it, if it did.
+    pub declared: Option<(HashKind, u32)>,
 }
 
 impl MapInfo {
@@ -493,6 +495,15 @@ pub enum MapValue {
 }
 
 impl MapValue {
+    /// Whether the map holds assigned values, which all CPUs share, rather
+    /// than aggregates, which each CPU keeps apart.
+    pub fn is_assigned(self) -> bool {
+        matches!(
+            self,
+            MapValue::Value { .. } | MapValue::Str { .. } | MapValue::Tuple(_)
+        )
+    }
+
     /// How the value is written in a script, such as `count()` or
     /// `sum(int)`.
     pub fn name(self) -> String {
@@ -1920,6 +1931,7 @@ fn check_pass(
                 .unwrap_or(0)
         })
         .collect();
+    checker.apply_map_decls(&script.maps)?;
     let deferred = checker.deferred;
     let checked = Checked {
         script: TypedScript {
@@ -4455,6 +4467,71 @@ impl Checker<'_> {
         Ok((ptr, user))
     }
 
+    // Gives each declared map its kind and size, once every use of it has
+    // been checked.
+    fn apply_map_decls(&mut self, decls: &[ast::MapDecl]) -> Result<(), Diagnostic> {
+        for decl in decls {
+            let name = map_name(&decl.name);
+            let refuse = |code, message: String| Diagnostic::new(code, decl.span, message);
+            let Some(map) = self.maps.iter_mut().find(|m| m.name == decl.name) else {
+                self.warnings.push(Diagnostic::warning(
+                    Code::UnusedMap,
+                    decl.span,
+                    format!("`{name}` is declared but never used, so it isn't made"),
+                ));
+                continue;
+            };
+            let (line, _) = self.source.line_col(map.span.start);
+            let used = format!("it is first used on line {line}");
+            if map.key.is_empty() {
+                return Err(refuse(
+                    Code::Unsupported,
+                    format!("`{name}` has no key, so it holds one value and can't be sized"),
+                )
+                .with_note(used));
+            }
+            let per_cpu = !map.value.is_assigned();
+            if decl.kind.is_per_cpu() != per_cpu {
+                return Err(refuse(
+                    Code::MapValueMismatch,
+                    if per_cpu {
+                        format!(
+                            "`{name}` holds {}, which each CPU keeps apart, so it can't be a `{}`",
+                            map.value.name(),
+                            decl.kind.name()
+                        )
+                    } else {
+                        format!(
+                            "`{name}` holds assigned values, which all CPUs share, so it can't be a `{}`",
+                            decl.kind.name()
+                        )
+                    },
+                )
+                .with_note(format!(
+                    "declare it with `{}({})`",
+                    decl.kind.with_per_cpu(per_cpu).name(),
+                    decl.entries
+                ))
+                .with_note(used));
+            }
+            // Stacks' frames are in a map of their own, which nothing
+            // removes them from, so it would fill up as keys are evicted.
+            if decl.kind.is_lru() && map.key.iter().any(|t| matches!(t, Type::Stack { .. })) {
+                return Err(refuse(
+                    Code::Unsupported,
+                    format!("`{name}` has a stack in its key, so it can't evict entries"),
+                )
+                .with_note(format!(
+                    "declare it with `{}({})`",
+                    if per_cpu { "percpuhash" } else { "hash" },
+                    decl.entries
+                )));
+            }
+            map.declared = Some((decl.kind, decl.entries));
+        }
+        Ok(())
+    }
+
     // Finds the map called `name`, or adds it. A map's key types are fixed by
     // its first use, and every later use must match, except that an integer
     // part becomes signed if any use of it is signed, and a string part as
@@ -4529,6 +4606,7 @@ impl Checker<'_> {
             value,
             span,
             deleted: false,
+            declared: None,
         });
         Ok(MapId(self.maps.len() - 1))
     }
@@ -5639,7 +5717,8 @@ fn aggregate_name(value: MapValue) -> &'static str {
     }
 }
 
-fn map_name(name: &Option<String>) -> String {
+/// A map's name as written in a script: `@`, `@name` or `self->name`.
+pub fn map_name(name: &Option<String>) -> String {
     if ast::is_thread_map(name) {
         return name.clone().unwrap_or_default();
     }

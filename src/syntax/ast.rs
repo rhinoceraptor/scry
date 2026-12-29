@@ -11,6 +11,72 @@ use super::span::Span;
 pub struct Script {
     pub probes: Vec<ProbeBlock>,
     pub pairs: Vec<Pair>,
+    /// `let @name = hash(N);` and the like.
+    pub maps: Vec<MapDecl>,
+}
+
+/// `let @name = KIND(N);`: how the kernel keeps a map, and how many entries
+/// it holds, instead of `--map-entries`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapDecl {
+    /// `None` for the anonymous map `@`.
+    pub name: Option<String>,
+    pub kind: HashKind,
+    pub entries: u32,
+    pub span: Span,
+}
+
+/// The kinds of map a script can declare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashKind {
+    /// One value per key, shared by all CPUs, for assigned values.
+    Hash,
+    /// Like [`HashKind::Hash`], but a full map evicts the keys used least
+    /// recently rather than refusing new ones.
+    LruHash,
+    /// A value per key on each CPU, for aggregates.
+    PerCpuHash,
+    /// Like [`HashKind::PerCpuHash`], evicting as [`HashKind::LruHash`]
+    /// does.
+    PerCpuLruHash,
+}
+
+impl HashKind {
+    pub const ALL: [HashKind; 4] = [
+        HashKind::Hash,
+        HashKind::LruHash,
+        HashKind::PerCpuHash,
+        HashKind::PerCpuLruHash,
+    ];
+
+    /// The kind's name in a script.
+    pub fn name(self) -> &'static str {
+        match self {
+            HashKind::Hash => "hash",
+            HashKind::LruHash => "lruhash",
+            HashKind::PerCpuHash => "percpuhash",
+            HashKind::PerCpuLruHash => "percpulruhash",
+        }
+    }
+
+    pub fn is_per_cpu(self) -> bool {
+        matches!(self, HashKind::PerCpuHash | HashKind::PerCpuLruHash)
+    }
+
+    /// Whether a full map evicts entries to make room for new ones.
+    pub fn is_lru(self) -> bool {
+        matches!(self, HashKind::LruHash | HashKind::PerCpuLruHash)
+    }
+
+    /// The kind that evicts as this one does, per CPU or not.
+    pub fn with_per_cpu(self, per_cpu: bool) -> HashKind {
+        match (self.is_lru(), per_cpu) {
+            (false, false) => HashKind::Hash,
+            (true, false) => HashKind::LruHash,
+            (false, true) => HashKind::PerCpuHash,
+            (true, true) => HashKind::PerCpuLruHash,
+        }
+    }
 }
 
 /// `pair NAME[KEYS] = START with { CAPTURES } -> END`: two probes matched by

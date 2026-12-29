@@ -28,6 +28,9 @@ const MAX_DEPTH: usize = 128;
 /// without a cap a few lines could expand past any amount of memory.
 const MAX_EXPANSION: usize = 100_000;
 
+/// The most entries a declared map can hold, as for `--map-entries`.
+pub const MAX_MAP_ENTRIES: u32 = 1 << 24;
+
 /// Parses a whole script.
 pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
     Parser {
@@ -86,6 +89,7 @@ impl Parser<'_> {
     fn script(&mut self) -> Result<Script, Diagnostic> {
         let mut probes = Vec::new();
         let mut pairs = Vec::new();
+        let mut maps: Vec<MapDecl> = Vec::new();
         loop {
             let token = self.probe_token()?;
             if token.kind == TokenKind::Eof {
@@ -103,6 +107,23 @@ impl Parser<'_> {
                 self.filter()?;
                 continue;
             }
+            if token.kind == TokenKind::Probe("let".to_string()) {
+                let decl = self.map_decl(token.span)?;
+                if let Some(earlier) = maps.iter().find(|m| m.name == decl.name) {
+                    let name = crate::types::map_name(&decl.name);
+                    return Err(Diagnostic::new(
+                        Code::DuplicateName,
+                        decl.span,
+                        format!("`{name}` is already declared"),
+                    )
+                    .with_note(format!(
+                        "it is declared on line {}",
+                        self.line(earlier.span)
+                    )));
+                }
+                maps.push(decl);
+                continue;
+            }
             probes.push(self.probe_block(token)?);
         }
         if probes.is_empty() && pairs.is_empty() {
@@ -114,7 +135,63 @@ impl Parser<'_> {
             )
             .with_note("for example: tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }"));
         }
-        Ok(Script { probes, pairs })
+        Ok(Script {
+            probes,
+            pairs,
+            maps,
+        })
+    }
+
+    // `let @NAME = KIND(ENTRIES);`, after `let`. Ends without reading ahead,
+    // since a probe comes next.
+    fn map_decl(&mut self, start: Span) -> Result<MapDecl, Diagnostic> {
+        let token = self.bump()?;
+        let name = match &token.kind {
+            TokenKind::Map(name) => name.clone(),
+            TokenKind::Ident(name) if name == "self" => {
+                return Err(Diagnostic::new(
+                    Code::Unsupported,
+                    token.span,
+                    "`self->` variables can't be declared",
+                )
+                .with_note("`--map-entries` sizes them"));
+            }
+            _ => return Err(self.unexpected(&token, "a map such as `@name` after `let`")),
+        };
+        self.expect(TokenKind::Assign, "`=` and the kind of map")?;
+        let token = self.bump()?;
+        let kind = match &token.kind {
+            TokenKind::Ident(kind) => HashKind::ALL.into_iter().find(|k| k.name() == kind),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            return Err(
+                self.unexpected(&token, "`hash`, `lruhash`, `percpuhash` or `percpulruhash`")
+            );
+        };
+        self.expect(TokenKind::LParen, "`(` and how many entries the map holds")?;
+        let token = self.bump()?;
+        let TokenKind::Int(entries) = token.kind else {
+            return Err(self.unexpected(&token, "how many entries the map holds"));
+        };
+        let entries = u32::try_from(entries)
+            .ok()
+            .filter(|n| (1..=MAX_MAP_ENTRIES).contains(n))
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    Code::Unsupported,
+                    token.span,
+                    format!("a map holds from 1 to {MAX_MAP_ENTRIES} entries"),
+                )
+            })?;
+        self.expect(TokenKind::RParen, "`)` after the number of entries")?;
+        let end = self.expect(TokenKind::Semi, "`;` to end the declaration")?;
+        Ok(MapDecl {
+            name,
+            kind,
+            entries,
+            span: start.to(end.span),
+        })
     }
 
     // `pair NAME[KEYS] = START[KEYS] /PRED/ with { NAME = expr, ... } ->
@@ -2043,6 +2120,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parses_map_declarations() {
+        let text =
+            "let @a = hash(10);\nlet @ = percpulruhash(0x10);\nBEGIN {}\nlet @b = lruhash(1);";
+        let script = parse(&Source::new("-e", text).unwrap()).unwrap();
+        let maps: Vec<_> = script
+            .maps
+            .iter()
+            .map(|m| (m.name.as_deref(), m.kind, m.entries))
+            .collect();
+        assert_eq!(
+            maps,
+            [
+                (Some("a"), HashKind::Hash, 10),
+                (None, HashKind::PerCpuLruHash, 16),
+                (Some("b"), HashKind::LruHash, 1),
+            ]
+        );
+        assert_eq!(script.maps[0].span, Span::new(0, 18));
+        for (text, message) in [
+            (
+                "let @a = hash(1); let @a = hash(2); BEGIN {}",
+                "`@a` is already declared",
+            ),
+            (
+                "let self->a = hash(1); BEGIN {}",
+                "`self->` variables can't be declared",
+            ),
+            (
+                "let $a = 1; BEGIN {}",
+                "expected a map such as `@name` after `let`, found `$a`",
+            ),
+            (
+                "let @a = tree(1); BEGIN {}",
+                "expected `hash`, `lruhash`, `percpuhash` or `percpulruhash`, found `tree`",
+            ),
+            (
+                "let @a = hash(); BEGIN {}",
+                "expected how many entries the map holds, found `)`",
+            ),
+            (
+                "let @a = hash(0); BEGIN {}",
+                "a map holds from 1 to 16777216 entries",
+            ),
+            (
+                "let @a = hash(16777217); BEGIN {}",
+                "a map holds from 1 to 16777216 entries",
+            ),
+            (
+                "let @a = hash(1) BEGIN {}",
+                "expected `;` to end the declaration, found `BEGIN`",
+            ),
+        ] {
+            assert_eq!(parse_err(text).message, message, "{text}");
+        }
+    }
+
     mod props {
         use proptest::prelude::*;
 
@@ -2064,6 +2198,9 @@ mod tests {
                 "kprobe:vfs_read",
                 "uprobe:/bin/sh:main",
                 "pair",
+                "let",
+                "hash",
+                "percpulruhash",
                 "with",
                 "->",
                 "if",

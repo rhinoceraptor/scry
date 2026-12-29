@@ -2141,6 +2141,7 @@ fn checks_the_milestone_one_script() {
             value: MapValue::Count,
             span: Span::new(47, 54),
             deleted: false,
+            declared: None,
         }]
     );
     let block = &script.blocks[0];
@@ -5316,5 +5317,64 @@ fn checks_user_addresses() {
     ] {
         let err = check_err(text);
         assert_eq!(err.code, code, "{text}: {}", err.message);
+    }
+}
+
+#[test]
+fn declares_maps() {
+    let script = check_ok(
+        "let @start = lruhash(100); let @calls = percpuhash(200);
+         kprobe:vfs_read { @start[tid] = nsecs; @calls[comm] = count(); @other[pid] = count(); }",
+    );
+    let declared: Vec<_> = script.maps.iter().map(|m| m.declared).collect();
+    assert_eq!(
+        declared,
+        [
+            Some((HashKind::LruHash, 100)),
+            Some((HashKind::PerCpuHash, 200)),
+            None
+        ]
+    );
+    let checked = check_with(
+        "let @unused = hash(1); BEGIN { exit(); }",
+        &FakeTarget::new(),
+    )
+    .unwrap();
+    assert_eq!(checked.warnings[0].code, Code::UnusedMap);
+    assert!(checked.script.maps.is_empty());
+}
+
+#[test]
+fn refuses_declarations_that_dont_fit_the_map() {
+    for (text, code, message, note) in [
+        (
+            "let @a = lruhash(9); kprobe:vfs_read { @a[tid] = count(); }",
+            Code::MapValueMismatch,
+            "`@a` holds count(), which each CPU keeps apart, so it can't be a `lruhash`",
+            "declare it with `percpulruhash(9)`",
+        ),
+        (
+            "let @a = percpuhash(9); kprobe:vfs_read { @a[tid] = nsecs; }",
+            Code::MapValueMismatch,
+            "`@a` holds assigned values, which all CPUs share, so it can't be a `percpuhash`",
+            "declare it with `hash(9)`",
+        ),
+        (
+            "let @a = percpuhash(9); kprobe:vfs_read { @a = count(); }",
+            Code::Unsupported,
+            "`@a` has no key, so it holds one value and can't be sized",
+            "it is first used on line 1",
+        ),
+        (
+            "let @a = percpulruhash(9); kprobe:vfs_read { @a[kstack] = count(); }",
+            Code::Unsupported,
+            "`@a` has a stack in its key, so it can't evict entries",
+            "declare it with `percpuhash(9)`",
+        ),
+    ] {
+        let err = check_with(text, &FakeTarget::new()).unwrap_err();
+        assert_eq!((err.code, err.message.as_str()), (code, message), "{text}");
+        assert_eq!(err.notes[0], note, "{text}");
+        assert_eq!(err.span.start, 0, "{text}");
     }
 }

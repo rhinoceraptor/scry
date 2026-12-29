@@ -54,6 +54,8 @@ pub enum Code {
     MapKeyTooLarge,
     InvalidFormat,
     UnreachableCode,
+    /// A map that is declared but never used.
+    UnusedMap,
     VerifierRejected,
 }
 
@@ -96,6 +98,7 @@ impl Code {
             Code::MapKeyTooLarge => "map-key-too-large",
             Code::InvalidFormat => "invalid-format",
             Code::UnreachableCode => "unreachable-code",
+            Code::UnusedMap => "unused-map",
             Code::UsdtSemaphore => "usdt-semaphore",
             Code::VerifierRejected => "verifier-rejected",
         }
