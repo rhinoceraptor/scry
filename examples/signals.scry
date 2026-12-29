@@ -3,6 +3,6 @@
 // the signal queue was full, and 4 when delivered without its details.
 
 tracepoint:signal:signal_generate {
-    printf("%-16s %-7d sent signal %-2d to %-16s %-7d result %d\n",
-           comm, pid, args.sig, args.comm, args.pid, args.result);
+    printf("%-16s %-7d sent %-9s to %-16s %-7d result %d\n",
+           comm, pid, signal_name(args.sig), args.comm, args.pid, args.result);
 }

@@ -150,7 +150,7 @@ impl Drop for HeldCommand {
 pub fn describe(status: ExitStatus) -> (Option<i32>, Option<String>) {
     match (status.code(), status.signal()) {
         (Some(code), _) => (Some(code), None),
-        (None, Some(signal)) => (None, Some(super::signals::name(signal).to_string())),
+        (None, Some(signal)) => (None, Some(super::signals::name(signal))),
         (None, None) => (None, None),
     }
 }

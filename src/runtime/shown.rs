@@ -76,6 +76,12 @@ impl Shown {
                 .kernel
                 .get_or_init(|| KernelSymbols::read(Include::All))
                 .name(value),
+            Formatted::Error => crate::names::error(value)
+                .map(str::to_owned)
+                .unwrap_or_else(|| (value as i64).to_string()),
+            Formatted::Signal => {
+                crate::names::signal(value).unwrap_or_else(|| (value as i64).to_string())
+            }
             // A value the enum doesn't name, such as flags combined, shows
             // as the number.
             Formatted::Enum { names } => {
@@ -127,11 +133,13 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
-/// An IPv4 (4 bytes) or IPv6 (16 bytes) address, in network byte order as
-/// the kernel keeps it, as text: `ntop()` of an array.
+/// An IPv4 (4 bytes), IPv6 (16 bytes) or MAC (6 bytes) address, in network
+/// byte order as the kernel keeps it, as text: `ntop()` of an array, or
+/// `macaddr()`.
 pub fn address(bytes: &[u8]) -> String {
-    match bytes {
-        &[a, b, c, d] => std::net::Ipv4Addr::new(a, b, c, d).to_string(),
+    match *bytes {
+        [a, b, c, d] => std::net::Ipv4Addr::new(a, b, c, d).to_string(),
+        [a, b, c, d, e, f] => format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"),
         _ => match <[u8; 16]>::try_from(bytes) {
             Ok(v6) => std::net::Ipv6Addr::from(v6).to_string(),
             Err(_) => crate::format::escape_raw(bytes),
@@ -180,6 +188,19 @@ mod tests {
     }
 
     #[test]
+    fn shows_errors_and_signals() {
+        let shown = Shown::default();
+        let show = |how, value: i64| match shown.show(how, value as u64) {
+            Value::Str(text) => String::from_utf8(text).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(show(Formatted::Error, -13), "Permission denied");
+        assert_eq!(show(Formatted::Error, -4000), "-4000");
+        assert_eq!(show(Formatted::Signal, 9), "SIGKILL");
+        assert_eq!(show(Formatted::Signal, 0), "0");
+    }
+
+    #[test]
     fn shows_enum_values_by_name() {
         let shown = Shown::new(
             Vec::new(),
@@ -207,6 +228,7 @@ mod tests {
         v6[3] = 0xb8;
         v6[15] = 1;
         assert_eq!(address(&v6), "2001:db8::1");
+        assert_eq!(address(&[0, 0x1b, 2, 0xff, 0, 9]), "00:1b:02:ff:00:09");
     }
 
     mod props {

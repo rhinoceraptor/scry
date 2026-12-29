@@ -1133,3 +1133,34 @@ fn kernel_symbols_and_addresses() {
         json!(["fair_sched_class", "swapper/0"])
     );
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn errors_signals_and_mac_addresses() {
+    let ctx = setup();
+    let script = r#"BEGIN { printf("%s, %s\n", strerror(13), signal_name(15)); }
+    tracepoint:syscalls:sys_exit_openat /args.ret < 0 && comm == "cat"/ { @errors[strerror(args.ret)] = count(); }
+    tracepoint:signal:signal_generate /comm == "sh" && args.sig == 10/ { @signals[signal_name(args.sig)] = count(); }
+    kprobe:dev_get_stats { @macs[macaddr(args.dev->perm_addr), macaddr(args.dev->dev_addr)] = count(); }"#;
+    let run = ctx.trace(script).command("cat /nonexistent").run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["Permission denied, SIGTERM\n"]);
+    assert_eq!(
+        run.value("@errors")["key"],
+        json!(["No such file or directory"])
+    );
+    let run = ctx
+        .trace(script)
+        .command("trap '' USR1; kill -USR1 $$")
+        .run();
+    run.assert_ok();
+    assert_eq!(run.value("@signals")["key"], json!(["SIGUSR1"]));
+    let run = ctx.trace(script).command("cat /proc/net/dev").run();
+    run.assert_ok();
+    let macs = run.sorted_entries("@macs");
+    assert!(
+        macs.iter()
+            .any(|e| e["key"][1] == json!("00:00:00:00:00:00")),
+        "the loopback interface's: {macs:?}"
+    );
+}

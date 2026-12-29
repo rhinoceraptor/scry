@@ -9,6 +9,7 @@ pub mod format;
 pub mod input;
 pub mod ir;
 pub mod kallsyms;
+pub mod names;
 pub mod output;
 pub mod probes;
 pub mod protocol;

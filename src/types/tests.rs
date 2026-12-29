@@ -4271,3 +4271,51 @@ fn checks_kernel_symbols() {
         assert_eq!(err.code, code, "{text}: {}", err.message);
     }
 }
+
+#[test]
+fn checks_errors_signals_and_mac_addresses() {
+    let script = check_ok(&format!(
+        "{SYS_ENTER} {{ @[strerror(-args.id), signal_name(args.id)] = count(); }}"
+    ));
+    assert_eq!(
+        script.maps[0].key,
+        [
+            Type::Formatted(Formatted::Error),
+            Type::Formatted(Formatted::Signal)
+        ]
+    );
+    check_ok(r#"BEGIN { printf("%s %s\n", strerror(2), signal_name(9)); }"#);
+    // The start of a longer array, and through a pointer.
+    for mac in [
+        "args.file->f_path.dentry->d_iname",
+        "args.file->f_path.dentry->d_name.name",
+    ] {
+        let script = check_ok(&format!(
+            "kprobe:vfs_read {{ @[macaddr({mac})] = count(); print(macaddr({mac})); }}"
+        ));
+        assert_eq!(
+            script.maps[0].key,
+            [Type::Bytes {
+                len: 6,
+                address: true
+            }]
+        );
+        assert_eq!(script.formats[0].text, "%s\n");
+    }
+    for (text, message) in [
+        (
+            "tracepoint:sock:inet_sock_set_state { print(macaddr(args.daddr)); }",
+            "takes 6 bytes, but this is 4",
+        ),
+        ("BEGIN { print(macaddr(1)); }", "pointer arguments"),
+        ("BEGIN { print(macaddr()); }", "takes an array or pointer"),
+        ("BEGIN { print(strerror(\"x\")); }", "must be an integer"),
+        (
+            "kprobe:vfs_read { $m = macaddr(args.file->f_path.dentry->d_iname); }",
+            "a MAC address can only be a map key",
+        ),
+    ] {
+        let err = check_err(text);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}

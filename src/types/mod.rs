@@ -547,8 +547,8 @@ pub enum Type {
     /// userspace joins with spaces. It can only be a `printf` `%s` argument.
     Joined,
     /// `len` bytes kept whole, NULs included: `buf()`, printed with `%r`, or
-    /// an IP address from `ntop()` of a 4- or 16-byte array when `address`,
-    /// shown as text. It can be a map key or a `printf` argument.
+    /// when `address`, a network address shown as text: 4 or 16 bytes from
+    /// `ntop()` of an array, or 6 from `macaddr()`. It can be a map key or a `printf` argument.
     Bytes { len: usize, address: bool },
     /// A runtime length followed by at most `max` bytes, zero-padded.
     Prefix { max: usize },
@@ -560,6 +560,9 @@ pub enum Type {
 
 /// The most elements a tuple can have.
 pub const MAX_TUPLE_LEN: usize = 8;
+
+/// The bytes in a MAC address.
+pub const MAC_LEN: usize = 6;
 
 /// The most bytes `buf()` reads.
 pub const MAX_BUF_LEN: usize = 64;
@@ -603,6 +606,10 @@ pub enum Formatted {
     Enum { names: u32 },
     /// A kernel address, as a symbol: `ksym(x)`.
     KernelSymbol,
+    /// An error number or its negative, as what it means: `strerror(x)`.
+    Error,
+    /// A signal's number, as its name: `signal_name(x)`.
+    Signal,
 }
 
 /// The names a kernel enum gives its values. A signed enum's values are
@@ -624,6 +631,12 @@ impl Type {
             Type::UserSymbol => "usym".to_string(),
             Type::Formatted(Formatted::Syscall) => "syscall".to_string(),
             Type::Formatted(Formatted::User) => "username".to_string(),
+            Type::Formatted(Formatted::Error) => "strerror".to_string(),
+            Type::Formatted(Formatted::Signal) => "signal_name".to_string(),
+            Type::Bytes {
+                len: MAC_LEN,
+                address: true,
+            } => "macaddr".to_string(),
             Type::Formatted(Formatted::Ipv4) | Type::Bytes { address: true, .. } => {
                 "ntop".to_string()
             }
@@ -706,6 +719,12 @@ impl Type {
             Type::Formatted(Formatted::Enum { .. }) => "an enum's name".to_string(),
             Type::Formatted(Formatted::KernelSymbol) => "a kernel symbol".to_string(),
             Type::Joined => "joined strings".to_string(),
+            Type::Formatted(Formatted::Error) => "an error's meaning".to_string(),
+            Type::Formatted(Formatted::Signal) => "a signal's name".to_string(),
+            Type::Bytes {
+                len: MAC_LEN,
+                address: true,
+            } => "a MAC address".to_string(),
             Type::Bytes { address: true, .. } => "an IP address".to_string(),
             Type::Prefix { max } => format!("a buffer of up to {max} bytes"),
             Type::Bytes { len, .. } => format!("a buffer of {len} bytes"),
@@ -1111,7 +1130,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 38] = [
+pub const FUNCTIONS: [&str; 41] = [
     // Aggregates.
     "count",
     "sum",
@@ -1142,6 +1161,9 @@ pub const FUNCTIONS: [&str; 38] = [
     "usym",
     "ksym",
     "kaddr",
+    "strerror",
+    "signal_name",
+    "macaddr",
     "join",
     "strftime",
     "strncmp",

@@ -506,6 +506,9 @@ else: no arithmetic, comparisons or variables.
 | `usym(ptr)` | User function, offset and file in the process that hit the probe. Uses the same symbols as user stacks and falls back to the address. |
 | `ksym(addr)` | Kernel symbol, such as a function pointer's target: `vfs_read`, or `vfs_read+0x10` for an address inside it, with `[module]` after a module's. Falls back to the address |
 | `ntop(x)` | An address as the kernel keeps it, in network byte order: an IPv4 integer such as `sk->__sk_common.skc_daddr` as `10.1.2.3`, or a 4- or 16-byte array or struct, such as a tracepoint's `args.daddr_v6` or `sk->__sk_common.skc_v6_daddr`, as `10.1.2.3` or `2001:db8::1` |
+| `macaddr(x)` | A MAC address: the first 6 bytes of an array, such as `args.dev->perm_addr`, or behind a pointer, such as `args.dev->dev_addr`, as `52:54:00:12:34:56` |
+| `strerror(n)` | What an error number means, such as `No such file or directory`. Takes the number or its negative, as system calls and kernel functions return it, and the kernel's own such as `ERESTARTSYS`. Others show as the number |
+| `signal_name(n)` | The signal's name, such as `SIGKILL`, or the number if it has none |
 | `strftime(format, t)` | A time from `nsecs`, formatted with `%Y %y %m %d %e %H %M %S %j %a %A %b %B %p %z %Z %F %T %D %R %s %%`, and `%f` for microseconds. Only in `printf`: as a map key it would make an entry per event |
 
 ```

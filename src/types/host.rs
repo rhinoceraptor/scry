@@ -5,7 +5,8 @@
 use super::*;
 
 /// The functions [`Checker::host_function`] checks.
-pub(super) const HOST_FUNCTIONS: [&str; 2] = ["ksym", "kaddr"];
+pub(super) const HOST_FUNCTIONS: [&str; 5] =
+    ["ksym", "kaddr", "strerror", "signal_name", "macaddr"];
 
 impl Checker<'_> {
     #[inline(never)]
@@ -17,6 +18,9 @@ impl Checker<'_> {
     ) -> Result<(TypedExprKind, Type), Diagnostic> {
         match name {
             "ksym" => self.shown_as(Formatted::KernelSymbol, name, args, span),
+            "strerror" => self.shown_as(Formatted::Error, name, args, span),
+            "signal_name" => self.shown_as(Formatted::Signal, name, args, span),
+            "macaddr" => self.mac_address(args, span),
             "kaddr" => {
                 let symbol = literal(name, "vfs_read", args, span)?;
                 let address = self
@@ -46,6 +50,46 @@ impl Checker<'_> {
         };
         let value = self.int_expr(arg, &format!("the argument of `{name}()`"))?;
         Ok((value.kind, Type::Formatted(how)))
+    }
+
+    // `macaddr(x)`: the first 6 bytes of an array, since the kernel keeps
+    // hardware addresses in longer ones too, or behind a pointer.
+    fn mac_address(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`macaddr()` takes an array or pointer, as in `macaddr(args.skb->dev->dev_addr)`",
+            ));
+        };
+        let from = match self.bytes_of(arg, "macaddr")? {
+            ByteSource::Bytes { from, len } if len >= MAC_LEN => from,
+            ByteSource::Bytes { len, .. } => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    arg.span,
+                    format!("a MAC address takes {MAC_LEN} bytes, but this is {len}"),
+                ));
+            }
+            ByteSource::Value(_) => {
+                let (ptr, user) = self.pointer(arg, "macaddr")?;
+                BytesFrom::Memory {
+                    ptr: Box::new(ptr),
+                    user,
+                }
+            }
+        };
+        Ok((
+            TypedExprKind::ReadBytes(from),
+            Type::Bytes {
+                len: MAC_LEN,
+                address: true,
+            },
+        ))
     }
 }
 

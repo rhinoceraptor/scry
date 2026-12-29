@@ -218,7 +218,7 @@ pub fn run_command(
             if let Some(signal) = signals.wait(wait).context("waiting for signals failed")? {
                 signals::end_echoed_line(signal);
                 break StopReason::Signal {
-                    name: signals::name(signal).to_string(),
+                    name: signals::name(signal),
                 };
             }
             if let Some(ring) = &mut ring
