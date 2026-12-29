@@ -754,7 +754,7 @@ fn keeps_strings_in_pairs() {
         "pair x[tid] = kprobe:vfs_read with { s = kstack } -> kretprobe:vfs_read
         x:end { @[x.s] = hist(x.ns); }",
     );
-    assert_eq!(script.maps[0].key, [Type::Stack { user: false }]);
+    assert_eq!(script.maps[0].key, [Type::KSTACK]);
 }
 
 #[test]
@@ -1673,11 +1673,7 @@ fn keeps_stacks_to_map_keys() {
     let script = check_ok("profile:hz:99 { @[kstack, ustack, comm] = count(); }");
     assert_eq!(
         script.maps[0].key,
-        [
-            Type::Stack { user: false },
-            Type::Stack { user: true },
-            Type::Str { len: COMM_LEN }
-        ]
+        [Type::KSTACK, Type::USTACK, Type::Str { len: COMM_LEN }]
     );
     for text in [
         "profile:hz:99 { printf(\"%d\\n\", kstack); }",
@@ -4399,4 +4395,44 @@ fn checks_registers() {
         let err = check_err(&text);
         assert_eq!(err.code, code, "{text}: {}", err.message);
     }
+}
+
+#[test]
+fn checks_stack_frames() {
+    let key =
+        |text: &str| check_ok(&format!("profile:hz:99 {{ @[{text}] = count(); }}")).maps[0].key[0];
+    let stack = |user, depth, style| Type::Stack {
+        user,
+        frames: Frames { depth, style },
+    };
+    for (text, ty) in [
+        ("kstack", Type::KSTACK),
+        ("kstack(127)", Type::KSTACK),
+        ("kstack(3)", stack(false, 3, FrameStyle::Named)),
+        ("ustack(perf)", stack(true, 127, FrameStyle::Perf)),
+        ("ustack(raw, 2 * 4)", stack(true, 8, FrameStyle::Raw)),
+    ] {
+        assert_eq!(key(text), ty, "{text}");
+    }
+    assert_eq!(key("kstack(perf, 3)").name(), "kstack(perf, 3)");
+    assert_eq!(key("ustack(raw)").name(), "ustack(raw)");
+    check_ok(
+        "pair x[tid] = kprobe:vfs_read with { s = ustack(5) } -> kretprobe:vfs_read
+        x:end { @[x.s] = count(); }",
+    );
+    for (text, code) in [
+        ("kstack()", Code::WrongArgCount),
+        ("kstack(0)", Code::TypeMismatch),
+        ("kstack(128)", Code::TypeMismatch),
+        ("kstack(pid)", Code::TypeMismatch),
+        ("kstack(3, perf)", Code::WrongArgCount),
+        ("kstack(flat)", Code::UnknownName),
+    ] {
+        let err = check_err(&format!("profile:hz:99 {{ @[{text}] = count(); }}"));
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+    }
+    let err = check_err("profile:hz:99 { @[kstack] = count(); @[kstack(3)] = count(); }");
+    assert_eq!(err.code, Code::MapKeyMismatch);
+    let err = check_err("BEGIN { @[kstack(3)] = 1; }");
+    assert_eq!(err.code, Code::Unsupported);
 }

@@ -593,7 +593,7 @@ pub fn compile_in(
             .iter()
             .flat_map(|m| &m.key)
             .chain(script.pairs.iter().flat_map(|p| &p.capture_types))
-            .any(|t| *t == Type::Stack { user: true });
+            .any(|t| matches!(t, Type::Stack { user: true, .. }));
     // Kernel stacks use the start of a value sized for user stacks.
     let stack_size = MAX_STACK_DEPTH * if build_ids { BUILD_ID_FRAME_SIZE } else { 8 };
     let stacks = uses_stacks.then(|| {
@@ -2678,12 +2678,12 @@ impl Lower<'_> {
                     self.store_u64(Reg::R7, off, Reg::R0);
                     self.store_process(off + 8)?;
                 }
-                Type::Stack { user } => {
+                Type::Stack { user, frames } => {
                     self.b.set_span(value.span);
                     // A kept stack belongs to the start, possibly in a
                     // different process. Copy both the hash and any PID.
                     match &value.kind {
-                        TypedExprKind::Builtin(_) => self.stack(user, off)?,
+                        TypedExprKind::Builtin(_) => self.stack(user, frames.depth, off)?,
                         TypedExprKind::Var(var) => {
                             for word in (0..ty.size() as i16).step_by(8) {
                                 self.load_u64(Reg::R1, Reg::R7, self.vars[*var] + word);
@@ -3666,7 +3666,10 @@ impl Lower<'_> {
     //
     // A hash map chains colliding hashes, unlike the kernel's stack trace
     // map, which refuses a stack whose bucket holds another.
-    fn stack(&mut self, user: bool, off: i16) -> Result<(), Diagnostic> {
+    //
+    // With fewer than MAX_STACK_DEPTH frames, the rest of the saved value is
+    // left from earlier stacks, so userspace reads only `depth` of them.
+    fn stack(&mut self, user: bool, depth: u8, off: i16) -> Result<(), Diagnostic> {
         let stacks = self.stacks.expect("a stack map when stacks are used");
         let failed = self.b.label();
         let done = self.b.label();
@@ -3678,7 +3681,7 @@ impl Lower<'_> {
         self.alu(AluOp::Add, Reg::R2, Operand::Imm(self.stack_base.into()));
         let build_ids = user && self.build_ids;
         let frame_size = if build_ids { BUILD_ID_FRAME_SIZE } else { 8 };
-        let words = (MAX_STACK_DEPTH * frame_size / 8) as i16;
+        let words = (u32::from(depth) * frame_size / 8) as i16;
         self.mov(Reg::R3, Operand::Imm(8 * i32::from(words)));
         let flags = match (user, build_ids) {
             (false, _) => 0,

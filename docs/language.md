@@ -414,6 +414,14 @@ profile:hz:99 /pid != 0/ {
 }
 ```
 
+`kstack(8)` keeps only the 8 innermost frames, which costs less in the probe
+and counts stacks that differ further out together. `kstack(perf)` shows
+each frame as `perf script` does, its address first, as in
+`ffffffff81a3c1d5 vfs_read+0x15 ([kernel.kallsyms])`, and `kstack(raw)`
+shows the address alone. `kstack(perf, 8)` does both. `ustack` takes the
+same. Stacks kept or shown differently can't be in one map. With
+`--build-ids`, frames recorded by build ID have no address to show.
+
 The kernel keeps each stack's frames in a map that `--map-entries` sizes; a
 stack that doesn't fit, or that the kernel couldn't walk, is printed as
 lost, with the reason. Frames are named on the traced host when the map is

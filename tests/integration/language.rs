@@ -1185,6 +1185,57 @@ fn cgroup_ids_and_paths() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn stack_frame_limits_and_styles() {
+    let ctx = setup();
+    // Each block's stacks follow a full one in the same scratch space.
+    let script = r#"kprobe:vfs_read /comm == "cat"/ {
+        @full[kstack] = count();
+        @two[kstack(2)] = count();
+        @perf[kstack(perf, 3)] = count();
+        @raw[kstack(raw, 1)] = count();
+    }
+    uprobe:libc:read /comm == "cat"/ { @user[ustack(perf, 1)] = count(); }"#;
+    for flags in [&[][..], &["--build-ids"]] {
+        let run = ctx
+            .trace(script)
+            .flags(flags.iter().copied())
+            .command("cat /etc/hostname")
+            .run();
+        run.assert_ok();
+        let frames = |map: &str| -> Vec<String> {
+            let entry = &run.entries(map)[0]["key"][0]["frames"];
+            let frames = entry.as_array().unwrap_or_else(|| panic!("{entry:?}"));
+            frames
+                .iter()
+                .map(|f| f.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(frames("@full").len() > 3, "{:?}", frames("@full"));
+        let two = frames("@two");
+        assert_eq!(two.len(), 2);
+        assert!(two[0].starts_with("vfs_read+"), "{two:?}");
+        let perf = frames("@perf");
+        assert_eq!(perf.len(), 3);
+        assert!(perf[0].contains(" vfs_read+0x"), "{perf:?}");
+        assert!(perf[0].ends_with(" ([kernel.kallsyms])"), "{perf:?}");
+        let raw = frames("@raw");
+        assert_eq!(raw.len(), 1);
+        assert!(perf[0].starts_with(&raw[0]), "{raw:?} {perf:?}");
+        let user = frames("@user");
+        assert_eq!(user.len(), 1);
+        // `cat` is gone before its memory map is read, unless the kernel
+        // recorded which file each frame was in.
+        let shown = if flags.is_empty() {
+            " [unknown] ("
+        } else {
+            "read+0x0 ("
+        };
+        assert!(user[0].contains(shown), "{user:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn registers() {
     let ctx = setup();
     let (first, ret) = if ctx.vm.arch == "x86_64" {

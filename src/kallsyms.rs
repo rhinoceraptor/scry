@@ -93,6 +93,16 @@ impl KernelSymbols {
         }
     }
 
+    /// A stack frame as `perf script` prints it, as in
+    /// `ffffffff81001010 vfs_read+0x10 ([kernel.kallsyms])`.
+    pub fn perf_frame(&self, ip: u64) -> String {
+        let (name, module) = match self.find(ip) {
+            Some((name, offset, module)) => (Some(format!("{name}+{offset:#x}")), module),
+            None => (None, None),
+        };
+        perf_frame(ip, name.as_deref(), module.or(Some("[kernel.kallsyms]")))
+    }
+
     /// An address for `ksym()`: a symbol's own address shows as its name
     /// alone.
     pub fn name(&self, address: u64) -> String {
@@ -102,6 +112,18 @@ impl KernelSymbols {
             _ => self.frame(address),
         }
     }
+}
+
+/// A frame in the format of `perf script`: the address, all 16 digits of it
+/// so that it can't be taken for a name, then the function and offset, and
+/// the file or module.
+pub fn perf_frame(ip: u64, name: Option<&str>, file: Option<&str>) -> String {
+    let unknown = "[unknown]";
+    format!(
+        "{ip:016x} {} ({})",
+        name.unwrap_or(unknown),
+        file.unwrap_or(unknown)
+    )
 }
 
 /// The address of the kernel symbol called `name`, or why there isn't one
@@ -163,6 +185,18 @@ ffffffffc0000000 t ext4_read\t[ext4]
         assert_eq!(symbols.frame(0xffffffffc0000004), "ext4_read+0x4 [ext4]");
         assert_eq!(symbols.frame(0xffffffff81001000), "do_one+0x0");
         assert_eq!(symbols.frame(0x2000), "0x2000");
+        assert_eq!(
+            symbols.perf_frame(0xffffffff81001010),
+            "ffffffff81001010 do_one+0x10 ([kernel.kallsyms])"
+        );
+        assert_eq!(
+            symbols.perf_frame(0xffffffffc0000004),
+            "ffffffffc0000004 ext4_read+0x4 ([ext4])"
+        );
+        assert_eq!(
+            symbols.perf_frame(0x2000),
+            "0000000000002000 [unknown] ([kernel.kallsyms])"
+        );
         let hidden = KernelSymbols::parse("0000000000000000 T _stext\n", Include::All);
         assert!(hidden.symbols.is_empty());
     }

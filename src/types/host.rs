@@ -1,11 +1,12 @@
 //! Functions the traced host gives the answer to: a constant found while
 //! checking, such as `kaddr()`, a value it shows as text, such as `ksym()`,
-//! or a register, named as its architecture does.
+//! a register, named as its architecture does, or a stack, whose frames it
+//! names.
 
 use super::*;
 
 /// The functions [`Checker::host_function`] checks.
-pub(super) const HOST_FUNCTIONS: [&str; 8] = [
+pub(super) const HOST_FUNCTIONS: [&str; 10] = [
     "ksym",
     "kaddr",
     "strerror",
@@ -14,6 +15,8 @@ pub(super) const HOST_FUNCTIONS: [&str; 8] = [
     "cgroup_path",
     "cgroupid",
     "reg",
+    "kstack",
+    "ustack",
 ];
 
 const EXAMPLE_REGISTER: &str = if cfg!(target_arch = "x86_64") {
@@ -44,6 +47,7 @@ impl Checker<'_> {
                 Ok((TypedExprKind::Int(id), Type::U64))
             }
             "reg" => self.register(args, span),
+            "kstack" | "ustack" => self.stack(name, args, span),
             "macaddr" => self.mac_address(args, span),
             "kaddr" => {
                 let symbol = literal(name, "vfs_read", args, span)?;
@@ -108,6 +112,64 @@ impl Checker<'_> {
             )));
         };
         Ok((TypedExprKind::Arg { offset, size: 8 }, Type::U64))
+    }
+
+    // `kstack(8)`, `kstack(perf)` or `kstack(perf, 8)`: how many frames to
+    // keep, and how to show them.
+    fn stack(
+        &mut self,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let style = |arg: &ast::Expr| match &arg.kind {
+            ExprKind::Ident(style) if style == "perf" => Some(FrameStyle::Perf),
+            ExprKind::Ident(style) if style == "raw" => Some(FrameStyle::Raw),
+            _ => None,
+        };
+        let (style, depth) = match args {
+            [arg] => match style(arg) {
+                Some(style) => (style, None),
+                None => (FrameStyle::Named, Some(arg)),
+            },
+            [first, depth] if let Some(style) = style(first) => (style, Some(depth)),
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::WrongArgCount,
+                    span,
+                    format!(
+                        "use `{name}(FRAMES)`, `{name}(perf)`, `{name}(raw)` or `{name}(perf, FRAMES)`"
+                    ),
+                ));
+            }
+        };
+        let depth = match depth {
+            None => Frames::MAX_DEPTH,
+            Some(arg) => {
+                let depth = self.constant(arg, &format!("`{name}()`'s number of frames"))?;
+                u8::try_from(depth)
+                    .ok()
+                    .filter(|d| (1..=Frames::MAX_DEPTH).contains(d))
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            Code::TypeMismatch,
+                            arg.span,
+                            format!("a stack keeps from 1 to {} frames", Frames::MAX_DEPTH),
+                        )
+                    })?
+            }
+        };
+        let plain = self.expr(&ast::Expr {
+            kind: ExprKind::Ident(name.to_string()),
+            span,
+        })?;
+        Ok((
+            plain.kind,
+            Type::Stack {
+                user: name == "ustack",
+                frames: Frames { depth, style },
+            },
+        ))
     }
 
     // `macaddr(x)`: the first 6 bytes of an array, since the kernel keeps

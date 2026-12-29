@@ -779,7 +779,7 @@ impl Session<'_> {
         let namer = self
             .stacks
             .as_ref()
-            .map(|stacks| move |key, pid| stacks.name(key, pid));
+            .map(|stacks| move |key, frames, image| stacks.name(key, frames, image));
         let entries = maps::read_map(
             compiled_map,
             &self.maps[index],
@@ -815,7 +815,7 @@ impl Session<'_> {
                 m.key
                     .fields
                     .iter()
-                    .any(|(t, _)| *t == Type::Stack { user: true })
+                    .any(|(t, _)| matches!(t, Type::Stack { user: true, .. }))
             })
     }
 
@@ -829,7 +829,7 @@ impl Session<'_> {
                 .key
                 .fields
                 .iter()
-                .filter(|(t, _)| *t == Type::Stack { user: true })
+                .filter(|(t, _)| matches!(t, Type::Stack { user: true, .. }))
                 .map(|(_, off)| *off as usize + 8)
                 .collect();
             if offsets.is_empty() {

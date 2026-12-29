@@ -10,7 +10,6 @@ Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear al
 
 Values shown as text, symbols and addresses:
 - [ ] `uaddr("sym")` in uprobe and usdt blocks. Refuse it for PIE binaries unless the run is pinned to one process.
-- [ ] `kstack(N)`/`ustack(N)` frame limits, and `kstack(perf)`/`kstack(raw)` output modes.
 - [ ] `kptr(p)`/`uptr(p)` to choose the address space for `str()`, `buf()` and `->`, such as reading a user pointer from a syscall kprobe.
 
 Strings:

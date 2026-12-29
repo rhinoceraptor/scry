@@ -535,7 +535,7 @@ pub enum Type {
     /// key. In the kernel it is 8 bytes: the stack's id in the stack map,
     /// with the process ID above it for a user stack. Userspace names the
     /// frames when it reads the map.
-    Stack { user: bool },
+    Stack { user: bool, frames: Frames },
     /// An integer in the kernel that userspace shows as text, such as a
     /// user ID shown as the user's name. It can be a map key or a `printf`
     /// `%s` argument.
@@ -556,6 +556,51 @@ pub enum Type {
     /// after another as a map key's parts are. The element types are
     /// interned by [`Type::tuple`], so that `Type` stays `Copy`.
     Tuple(&'static [Type]),
+}
+
+/// Which of a stack's frames are kept, and how they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frames {
+    /// The most frames kept, from the innermost.
+    pub depth: u8,
+    pub style: FrameStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStyle {
+    /// `vfs_read+0x1f`, with the module or file if there is one.
+    Named,
+    /// As `perf script` prints them: the address, then the name and file.
+    Perf,
+    /// The address alone.
+    Raw,
+}
+
+impl Frames {
+    /// The most frames a stack keeps, the kernel's default limit
+    /// (`PERF_MAX_STACK_DEPTH`).
+    pub const MAX_DEPTH: u8 = 127;
+
+    /// What a plain `kstack` or `ustack` gives.
+    pub const ALL: Frames = Frames {
+        depth: Frames::MAX_DEPTH,
+        style: FrameStyle::Named,
+    };
+
+    // The arguments that ask for these, such as `(perf, 3)`.
+    fn arguments(self) -> String {
+        let style = match self.style {
+            FrameStyle::Named => None,
+            FrameStyle::Perf => Some("perf".to_string()),
+            FrameStyle::Raw => Some("raw".to_string()),
+        };
+        let depth = (self.depth != Frames::MAX_DEPTH).then(|| self.depth.to_string());
+        match (style, depth) {
+            (None, None) => String::new(),
+            (Some(only), None) | (None, Some(only)) => format!("({only})"),
+            (Some(style), Some(depth)) => format!("({style}, {depth})"),
+        }
+    }
 }
 
 /// The most elements a tuple can have.
@@ -621,6 +666,14 @@ pub type EnumNames = Vec<(u64, String)>;
 impl Type {
     pub const I64: Type = Type::Int { signed: true };
     pub const U64: Type = Type::Int { signed: false };
+    pub const KSTACK: Type = Type::Stack {
+        user: false,
+        frames: Frames::ALL,
+    };
+    pub const USTACK: Type = Type::Stack {
+        user: true,
+        frames: Frames::ALL,
+    };
 
     /// A short name for listings, such as `int`, `uint` or `string[16]`.
     pub fn name(self) -> String {
@@ -628,8 +681,10 @@ impl Type {
             Type::Int { signed: true } => "int".to_string(),
             Type::Int { signed: false } => "uint".to_string(),
             Type::Str { len } => format!("string[{len}]"),
-            Type::Stack { user: false } => "kstack".to_string(),
-            Type::Stack { user: true } => "ustack".to_string(),
+            Type::Stack { user, frames } => {
+                let name = if user { "ustack" } else { "kstack" };
+                format!("{name}{}", frames.arguments())
+            }
             Type::UserSymbol => "usym".to_string(),
             Type::Formatted(Formatted::Syscall) => "syscall".to_string(),
             Type::Formatted(Formatted::User) => "username".to_string(),
@@ -675,12 +730,12 @@ impl Type {
     /// or a map's value: always a multiple of 8, so integers stay aligned.
     pub fn size(self) -> u32 {
         match self {
-            Type::Int { .. } | Type::Stack { user: false } | Type::Formatted(_) => 8,
+            Type::Int { .. } | Type::Stack { user: false, .. } | Type::Formatted(_) => 8,
             Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
             Type::Prefix { max } => 8 + (max as u32).next_multiple_of(8),
             Type::Str { len } | Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
             // A stack hash or address followed by the process ID.
-            Type::Stack { user: true } | Type::UserSymbol => 16,
+            Type::Stack { user: true, .. } | Type::UserSymbol => 16,
             Type::Tuple(elements) => elements.iter().map(|e| e.size()).sum(),
         }
     }
@@ -712,8 +767,17 @@ impl Type {
         match self {
             Type::Int { .. } => "an integer".to_string(),
             Type::Str { len } => format!("a string of up to {len} bytes"),
-            Type::Stack { user: false } => "a kernel stack".to_string(),
-            Type::Stack { user: true } => "a user stack".to_string(),
+            Type::Stack { user, frames } => {
+                let what = if user {
+                    "a user stack"
+                } else {
+                    "a kernel stack"
+                };
+                match frames.arguments() {
+                    plain if plain.is_empty() => what.to_string(),
+                    arguments => format!("{what} `{arguments}`"),
+                }
+            }
             Type::UserSymbol => "a user symbol".to_string(),
             Type::Formatted(Formatted::Syscall) => "a syscall name".to_string(),
             Type::Formatted(Formatted::User) => "a user name".to_string(),
@@ -1101,8 +1165,8 @@ const BUILTINS: [(&str, Builtin, Type); 18] = [
     ("gid", Builtin::Gid, Type::U64),
     ("cgroup", Builtin::Cgroup, Type::U64),
     ("func", Builtin::Func, Type::Str { len: PROBE_LEN }),
-    ("kstack", Builtin::KStack, Type::Stack { user: false }),
-    ("ustack", Builtin::UStack, Type::Stack { user: true }),
+    ("kstack", Builtin::KStack, Type::KSTACK),
+    ("ustack", Builtin::UStack, Type::USTACK),
     ("cpu", Builtin::Cpu, Type::U64),
     ("tid", Builtin::Tid, Type::U64),
     ("comm", Builtin::Comm, Type::Str { len: COMM_LEN }),
@@ -1134,7 +1198,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 44] = [
+pub const FUNCTIONS: [&str; 46] = [
     // Aggregates.
     "count",
     "sum",
@@ -1171,6 +1235,8 @@ pub const FUNCTIONS: [&str; 44] = [
     "cgroup_path",
     "cgroupid",
     "reg",
+    "kstack",
+    "ustack",
     "join",
     "strftime",
     "strncmp",

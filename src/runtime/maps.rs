@@ -16,7 +16,7 @@ use super::raw;
 use super::shown::Shown;
 use super::stacks::Image;
 use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Value};
-use crate::types::{JOIN_ARG_LEN, JOIN_ARGS, MapValue, Type};
+use crate::types::{Frames, JOIN_ARG_LEN, JOIN_ARGS, MapValue, Type};
 
 /// One CPU's value: one `u64`, or two for `min`, `max` and `avg`.
 trait Slot: Pod {
@@ -53,8 +53,9 @@ macro_rules! dispatch {
 }
 
 /// Names a stack from its key: the hash of its frames, or the error that
-/// kept it from being recorded, and for a user stack the process ID.
-pub type StackNamer<'a> = &'a dyn Fn(u64, Option<Image>) -> Value;
+/// kept it from being recorded, the frames to show, and for a user stack
+/// the process ID.
+pub type StackNamer<'a> = &'a dyn Fn(u64, Frames, Option<Image>) -> Value;
 
 /// Reads every entry of a map and merges each across CPUs. `stacks` names
 /// the stacks in keys, if the map's keys have any.
@@ -602,10 +603,11 @@ pub fn decode_key(
                         .collect();
                     Value::Str(strings.join(&b' '))
                 }
-                Type::Stack { user } => {
+                Type::Stack { user, frames } => {
                     let name = stacks.expect("a way to name stacks for a key with stacks");
                     name(
                         word(offset),
+                        frames,
                         user.then(|| Image::from_word(word(offset + 8))),
                     )
                 }

@@ -23,9 +23,10 @@ use aya::maps::Map;
 
 use crate::codegen::lower::{BUILD_ID_FRAME_SIZE, MAX_STACK_DEPTH};
 
-use crate::kallsyms::{Include, KernelSymbols};
+use crate::kallsyms::{Include, KernelSymbols, perf_frame};
 use crate::protocol::Value;
 use crate::symbols::SymbolTable;
+use crate::types::{FrameStyle, Frames};
 
 /// The most processes and files whose symbols are kept while naming, to
 /// bound memory.
@@ -119,9 +120,10 @@ impl Stacks {
     }
 
     /// The stack a map key holds: the hash of its frames, which has its
-    /// top bit set, or else the error that kept it from being read. `image`
-    /// is the process of a user stack.
-    pub fn name(&self, key: u64, image: Option<Image>) -> Value {
+    /// top bit set, or else the error that kept it from being read. `shown`
+    /// says how many frames it has, and `image` is the process of a user
+    /// stack.
+    pub fn name(&self, key: u64, shown: Frames, image: Option<Image>) -> Value {
         if key >> 63 == 0 {
             return lost(lost_reason(key));
         }
@@ -138,25 +140,29 @@ impl Stacks {
             }
             Err(err) => return lost(format!("couldn't read it from the stack map: {err:#}")),
         };
+        let depth = usize::from(shown.depth);
         // Kernel stacks, and user stacks without build IDs, are addresses.
-        let ips = || {
-            words
-                .iter()
-                .copied()
-                .take(MAX_STACK_DEPTH as usize)
-                .take_while(|&ip| ip != 0)
-        };
+        let ips = || words.iter().copied().take(depth).take_while(|&ip| ip != 0);
         let frames = match image {
             Some(image) if self.build_ids => words
                 .chunks(BUILD_ID_FRAME_SIZE as usize / 8)
+                .take(depth)
                 .map_while(BuildIdFrame::parse)
-                .map(|frame| self.users.build_id_frame(image, &frame))
+                .map(|frame| self.users.build_id_frame(image, &frame, shown.style))
                 .collect(),
-            Some(image) => ips().map(|ip| self.users.frame(image, ip)).collect(),
+            _ if shown.style == FrameStyle::Raw => ips().map(raw_frame).collect(),
+            Some(image) => ips()
+                .map(|ip| self.users.styled_frame(image, ip, shown.style))
+                .collect(),
             None => {
                 let mut kernel = self.kernel.borrow_mut();
                 let symbols = kernel.get_or_insert_with(|| KernelSymbols::read(Include::Functions));
-                ips().map(|ip| symbols.frame(ip)).collect()
+                ips()
+                    .map(|ip| match shown.style {
+                        FrameStyle::Perf => symbols.perf_frame(ip),
+                        _ => symbols.frame(ip),
+                    })
+                    .collect()
             }
         };
         Value::Stack { frames, lost: None }
@@ -210,36 +216,59 @@ impl UserSymbols {
         found
     }
 
+    /// The function at `ip` and the file it is in, as in
+    /// `main+0x10 (/usr/bin/bash)`.
     pub(super) fn frame(&self, image: Image, ip: u64) -> String {
+        self.styled_frame(image, ip, FrameStyle::Named)
+    }
+
+    fn styled_frame(&self, image: Image, ip: u64, style: FrameStyle) -> String {
+        let (name, place) = match style {
+            FrameStyle::Raw => return raw_frame(ip),
+            FrameStyle::Named | FrameStyle::Perf => self.find(image, ip),
+        };
+        if style == FrameStyle::Perf {
+            return perf_frame(ip, name.as_deref(), place.as_deref());
+        }
+        let name = name.unwrap_or_else(|| format!("{ip:#x}"));
+        match place {
+            Some(place) => format!("{name} ({place})"),
+            None => name,
+        }
+    }
+
+    // The function at `ip` and how far in, and the file it is in, or why
+    // that isn't known.
+    fn find(&self, image: Image, ip: u64) -> (Option<String>, Option<String>) {
         let Some(mappings) = self.mappings(image) else {
-            return format!(
-                "{ip:#x} (process {} has exited or run another program)",
-                image.pid
-            );
+            let gone = format!("process {} has exited or run another program", image.pid);
+            return (None, Some(gone));
         };
         let Some(mapping) = mappings.iter().find(|m| (m.start..m.end).contains(&ip)) else {
-            return format!("{ip:#x}");
+            return (None, None);
         };
-        let Some(file) = mapping.file else {
-            // [vdso], anonymous code and the like.
-            return format!("{ip:#x} ({})", mapping.path);
-        };
-        let offset = ip - mapping.start + mapping.offset;
-        let named = self.with_table(image.pid, mapping, file, |table| name_at(table, offset));
-        match named.flatten() {
-            Some(name) => format!("{name} ({})", mapping.path),
-            None => format!("{ip:#x} ({})", mapping.path),
-        }
+        // [vdso], anonymous code and the like have no file.
+        let name = mapping.file.and_then(|file| {
+            let offset = ip - mapping.start + mapping.offset;
+            self.with_table(image.pid, mapping, file, |table| name_at(table, offset))
+                .flatten()
+        });
+        (name, Some(mapping.path.clone()))
     }
 
     // A frame recorded as a build ID and file offset, named from the file
     // with that build ID, or as an address in the process's map when the
-    // kernel couldn't read the build ID.
-    fn build_id_frame(&self, image: Image, frame: &BuildIdFrame) -> String {
+    // kernel couldn't read the build ID. The kernel gives no address with a
+    // build ID, so there is none for perf's format to start with.
+    fn build_id_frame(&self, image: Image, frame: &BuildIdFrame, style: FrameStyle) -> String {
         if frame.status != BUILD_ID_VALID {
-            return self.frame(image, frame.offset);
+            return self.styled_frame(image, frame.offset, style);
         }
-        let Some((file, path)) = self.find_build_id(image, &frame.build_id) else {
+        let found = match style {
+            FrameStyle::Raw => None,
+            _ => self.find_build_id(image, &frame.build_id),
+        };
+        let Some((file, path)) = found else {
             return format!(
                 "{:#x} (build ID {})",
                 frame.offset,
@@ -363,6 +392,10 @@ impl BuildIdFrame {
             offset: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
         })
     }
+}
+
+fn raw_frame(ip: u64) -> String {
+    format!("{ip:016x}")
 }
 
 // The function at `offset` in the file `table` describes, and how far in.
@@ -648,6 +681,8 @@ mod tests {
         assert_eq!(BuildIdFrame::parse(&[0; 4]), None);
     }
 
+    const NAMED: FrameStyle = FrameStyle::Named;
+
     #[test]
     fn names_frames_by_build_id() {
         // A file read for a process that has since exited.
@@ -671,21 +706,79 @@ mod tests {
             offset,
         };
         assert_eq!(
-            users.build_id_frame(gone, &frame(BUILD_ID_VALID, &build_id, 0x1008)),
+            users.build_id_frame(gone, &frame(BUILD_ID_VALID, &build_id, 0x1008), NAMED),
             "handle+0x8 (/usr/bin/app)"
         );
         // A build ID found nowhere is shown, with the offset.
         let unknown = [0xab; 20];
         assert_eq!(
-            users.build_id_frame(gone, &frame(BUILD_ID_VALID, &unknown, 0x10)),
+            users.build_id_frame(gone, &frame(BUILD_ID_VALID, &unknown, 0x10), NAMED),
             format!("0x10 (build ID {})", "ab".repeat(20))
+        );
+        assert_eq!(
+            users.build_id_frame(gone, &frame(2, &[0; 20], 0x1000), FrameStyle::Raw),
+            "0000000000001000"
         );
         // Without a build ID, the address is looked up in the process's
         // map, which is gone.
         assert!(
             users
-                .build_id_frame(gone, &frame(2, &[0; 20], 0x1000))
+                .build_id_frame(gone, &frame(2, &[0; 20], 0x1000), NAMED)
                 .contains("has exited")
+        );
+    }
+
+    #[test]
+    fn shows_frames_in_each_style() {
+        let users = UserSymbols::default();
+        let image = Image {
+            pid: 0,
+            identity: 1,
+        };
+        let file = FileId {
+            major: 8,
+            minor: 1,
+            inode: 42,
+        };
+        let mapping = |start, file, path: &str| Mapping {
+            start,
+            end: start + 0x10000,
+            offset: 0,
+            file,
+            path: path.to_string(),
+        };
+        let mappings = vec![
+            mapping(0x10000, Some(file), "/usr/bin/app"),
+            mapping(0x90000, None, "[vdso]"),
+        ];
+        let known = Some(Rc::new(mappings));
+        users.recent.borrow_mut().insert(image, known);
+        let table = SymbolTable::fake(&[("handle", 0x401000)]);
+        users.cached(file, "/usr/bin/app", || Some(table), |_| ());
+        for (ip, named, perf) in [
+            (
+                0x11008,
+                "handle+0x8 (/usr/bin/app)",
+                "0000000000011008 handle+0x8 (/usr/bin/app)",
+            ),
+            (
+                0x12000,
+                "0x12000 (/usr/bin/app)",
+                "0000000000012000 [unknown] (/usr/bin/app)",
+            ),
+            (
+                0x90010,
+                "0x90010 ([vdso])",
+                "0000000000090010 [unknown] ([vdso])",
+            ),
+            (0x5, "0x5", "0000000000000005 [unknown] ([unknown])"),
+        ] {
+            assert_eq!(users.frame(image, ip), named);
+            assert_eq!(users.styled_frame(image, ip, FrameStyle::Perf), perf);
+        }
+        assert_eq!(
+            users.styled_frame(image, 0x11008, FrameStyle::Raw),
+            "0000000000011008"
         );
     }
 

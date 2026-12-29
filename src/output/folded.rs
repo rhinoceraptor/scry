@@ -77,8 +77,17 @@ fn push_part(part: &Value, frames: &mut Vec<String>) {
 /// `vfs_read+0x1f`, `ext4_file_read_iter+0x5 [ext4]` and
 /// `main+0x10 (/usr/bin/bash)` are each just the name. A frame with no
 /// name, such as `0x7f3a12 (/usr/lib/libc.so.6)`, becomes its file in
-/// brackets, and one with no file becomes `[unknown]`.
+/// brackets, and one with no file becomes `[unknown]`. The address that
+/// `kstack(perf)` puts first is left out, and from `kstack(raw)` it is all
+/// there is.
 fn frame_name(frame: &str) -> String {
+    let (address, rest) = frame.split_once(' ').unwrap_or((frame, ""));
+    let is_address = address.len() == 16 && address.bytes().all(|b| b.is_ascii_hexdigit());
+    let frame = match (is_address, rest) {
+        (true, "") => return format!("0x{}", address.trim_start_matches('0')),
+        (true, rest) => rest,
+        (false, _) => frame,
+    };
     if let Some(name) = function_name(frame) {
         return name.to_string();
     }
@@ -175,6 +184,23 @@ mod tests {
             line(&entry(key, Aggregate::Count(37)), None).unwrap(),
             "bash;main;read;do_syscall_64;ksys_read 37"
         );
+    }
+
+    #[test]
+    fn names_frames_in_each_style() {
+        for (frame, name) in [
+            ("ffffffff81001010 do_one+0x10 ([kernel.kallsyms])", "do_one"),
+            ("0000000000011008 a b(int)+0x8 (/usr/bin/app)", "a b(int)"),
+            (
+                "0000000000012000 [unknown] (/usr/bin/app)",
+                "[/usr/bin/app]",
+            ),
+            ("0000000000000005 [unknown] ([unknown])", "[unknown]"),
+            ("ffffffff81001010", "0xffffffff81001010"),
+            ("0x5", "[unknown]"),
+        ] {
+            assert_eq!(frame_name(frame), name, "{frame}");
+        }
     }
 
     #[test]
