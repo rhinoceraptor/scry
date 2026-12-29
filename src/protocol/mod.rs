@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::syntax::diagnostic::{Diagnostic, Severity};
 
-/// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 19;
+/// The protocol version, which is scry's own: both sides must be the same
+/// release.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -26,7 +27,7 @@ pub enum Message {
     Warning { code: String, message: String },
     /// Every probe is attached and counting has begun.
     Started {
-        version: u32,
+        version: String,
         /// Each probe, written as in a script: `tracepoint:CATEGORY:NAME`.
         probes: Vec<String>,
         maps: Vec<MapMeta>,
@@ -487,11 +488,20 @@ pub enum StopReason {
 }
 
 /// The first frame an agent sends, before it reads anything, so the local
-/// side can stop early if the two binaries don't speak the same protocol.
+/// side can stop early if the two binaries aren't the same version.
 /// It must never change shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
-    pub version: u32,
+    pub version: String,
+}
+
+impl Hello {
+    /// The hello this binary sends.
+    pub fn ours() -> Hello {
+        Hello {
+            version: VERSION.to_string(),
+        }
+    }
 }
 
 /// What to do with a script, sent once to an agent.

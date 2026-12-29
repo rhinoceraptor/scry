@@ -1274,7 +1274,7 @@ mod tests {
 
     fn started() -> Message {
         Message::Started {
-            version: 1,
+            version: crate::protocol::VERSION.to_string(),
             probes: vec!["tracepoint:raw_syscalls:sys_enter".to_string()],
             maps: vec![MapMeta {
                 name: "@".to_string(),
@@ -1540,7 +1540,7 @@ mod tests {
             unreachable!()
         };
         let unlimited = |probes: Vec<String>| Message::Started {
-            version,
+            version: version.clone(),
             probes,
             maps: maps.clone(),
             formats: formats.clone(),

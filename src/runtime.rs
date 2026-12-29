@@ -140,7 +140,7 @@ pub fn run_command(
     };
 
     emit(Message::Started {
-        version: protocol::VERSION,
+        version: protocol::VERSION.to_string(),
         probes: compiled
             .object
             .programs

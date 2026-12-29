@@ -125,7 +125,7 @@ handlers so two ends can't claim the same start.
 - Folded output parses the frame text the runtime writes (`name+0x1f`, `name+0x1f [module]`, `name+0x1f (/path)`, `0x7f12 (/path)`, each after 16 hex digits with `kstack(perf)`, or only those with `kstack(raw)`) to keep only the function's name, so stacks that differ in offsets add up. A change to frame text in `runtime/stacks.rs` needs the same change in `output/folded.rs`.
 - Flame graph SVGs put traced names only in escaped text and attributes. Their zoom script sets names only through `textContent`.
 - Count and report failed updates, lost and dropped events, truncated loops and unmatched pairs with the affected results.
-- Preserve stable diagnostic codes and versioned JSON. Bump `protocol::VERSION` for protocol changes. Strings travel as raw bytes until `output` escapes them.
+- Preserve stable diagnostic codes and versioned JSON. The remote protocol's version is the package's, from `Cargo.toml`: both sides must be the same version, and it isn't bumped for protocol changes until scry has users. Strings travel as raw bytes until `output` escapes them.
 
 ## Remote transport
 

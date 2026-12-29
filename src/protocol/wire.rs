@@ -133,7 +133,7 @@ mod tests {
             Reply::Done,
         ];
         let mut stream = Vec::new();
-        write_frame(&mut stream, &Hello { version: 1 }).unwrap();
+        write_frame(&mut stream, &Hello::ours()).unwrap();
         write_frame(&mut stream, &request).unwrap();
         for reply in &replies {
             write_frame(&mut stream, reply).unwrap();
@@ -141,7 +141,7 @@ mod tests {
         let mut input = stream.as_slice();
         assert_eq!(
             read_frame::<Hello>(&mut input).unwrap(),
-            Some(Hello { version: 1 })
+            Some(Hello::ours())
         );
         assert_eq!(read_frame::<Request>(&mut input).unwrap(), Some(request));
         for reply in &replies {

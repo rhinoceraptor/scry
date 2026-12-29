@@ -94,15 +94,15 @@ fn serve_blocked(
     }
     let mut input = BufReader::new(input);
     let mut output = BufWriter::new(output);
-    write_frame(&mut output, &Hello { version: VERSION })?;
+    write_frame(&mut output, &Hello::ours())?;
     output.flush()?;
     let hello: Hello =
         read_frame(&mut input)?.ok_or_else(|| anyhow!("the input closed before the hello"))?;
     link.heard();
     ensure!(
         hello.version == VERSION,
-        "the local side speaks protocol version {}, but this agent speaks {VERSION}",
-        hello.version
+        "the local side is scry {}, but this agent is scry {VERSION}",
+        escape_text(&hello.version)
     );
     let request: Request =
         read_frame(&mut input)?.ok_or_else(|| anyhow!("the input closed before the request"))?;
@@ -359,11 +359,11 @@ pub fn call(
             .ok_or_else(|| anyhow!("the agent exited before it started talking"))?;
         ensure!(
             hello.version == VERSION,
-            "the agent speaks protocol version {}, but this binary speaks {VERSION}",
-            hello.version
+            "the agent is scry {}, but this is scry {VERSION}",
+            escape_text(&hello.version)
         );
         let mut input = stdin.take().expect("stdin is piped");
-        write_frame(&mut input, &Hello { version: VERSION })?;
+        write_frame(&mut input, &Hello::ours())?;
         write_frame(&mut input, request)?;
         input.flush()?;
         // From here the stopper owns the agent's stdin.
@@ -618,14 +618,14 @@ mod tests {
     // Runs `serve` on an in-memory conversation and returns its replies.
     fn serve_replies(request: &Request) -> Vec<Reply> {
         let mut input = Vec::new();
-        write_frame(&mut input, &Hello { version: VERSION }).unwrap();
+        write_frame(&mut input, &Hello::ours()).unwrap();
         write_frame(&mut input, request).unwrap();
         let mut output = Vec::new();
         serve(std::io::Cursor::new(input), &mut output).unwrap();
         let mut output = output.as_slice();
         assert_eq!(
             read_frame::<Hello>(&mut output).unwrap(),
-            Some(Hello { version: VERSION })
+            Some(Hello::ours())
         );
         std::iter::from_fn(|| read_frame::<Reply>(&mut output).unwrap()).collect()
     }
@@ -661,17 +661,20 @@ mod tests {
     }
 
     #[test]
-    fn refuses_another_protocol_version() {
+    fn refuses_another_version() {
         let mut input = Vec::new();
         write_frame(
             &mut input,
             &Hello {
-                version: VERSION + 1,
+                version: format!("{VERSION}-other"),
             },
         )
         .unwrap();
         let err = serve(std::io::Cursor::new(input), Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("protocol version"), "{err}");
+        assert!(
+            err.to_string().contains("-other, but this agent is scry"),
+            "{err}"
+        );
     }
 
     #[test]

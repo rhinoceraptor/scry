@@ -39,7 +39,7 @@ Left out on purpose: `system`, `signal`, `override` and `write_user` (observe on
 - [ ] Measure probe overhead (per event, per map update, per ring buffer record) to ground the busy-probe warnings and docs.
 - [ ] Split the largest files: root tests out of `runtime.rs`, and `codegen/lower.rs` and `types/mod.rs` by feature.
 - [ ] Make `just vm-run` and `just vm-example` select the guest architecture as `just vm-test` does. Both currently copy the native binary even for an emulated arm64 guest.
-- [ ] Publish checksummed static binaries for both architectures. Keep the package version shown by `--version` in sync with the release and include it in [Hello](src/protocol/mod.rs) alongside the wire protocol version.
+- [ ] Publish checksummed static binaries for both architectures. Keep the package version in `Cargo.toml`, which `--version` shows and [Hello](src/protocol/mod.rs) checks, in sync with the release. From then on, bump it for every protocol change.
 
 ## Longer-term ideas
 

@@ -10,7 +10,7 @@ One Rust crate, package `scrytrace`, binary and library `scry`.
 - **Never run privileged or remote traces on the host or a real remote host.** Use only this project's local Lima VMs, one at a time. Leave other VMs alone. Never run `sudo cargo`.
 - Ask before changing the hard constraints below or [Decisions and why](docs/architecture.md#decisions-and-why).
 - Target Linux 5.8+ with BTF on x86_64 and aarch64. Keep architecture details in `src/arch.rs`. Don't assume 4 KiB pages.
-- Treat trace output as untrusted. Escape it, never use it to approve runs, and report data loss. Keep diagnostic codes stable and bump `protocol::VERSION` for protocol changes.
+- Treat trace output as untrusted. Escape it, never use it to approve runs, and report data loss. Keep diagnostic codes stable. The remote protocol has no version of its own: `protocol::VERSION` is the one in `Cargo.toml`. Don't bump it for protocol changes until scry has users.
 - Record decisions by topic in the relevant doc. Update [TODO.md](TODO.md) as work is completed.
 - Commit at sensible stopping points with a short summary. Keep commits to 500 lines of code or fewer, excluding tests and lock files. Keep the commit message to one, short line. No commit body or attribution line.
 
