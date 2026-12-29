@@ -487,6 +487,10 @@ whose pointers are to user memory (`uprobe`, `uretprobe`, `usdt`, and
 `syscalls` tracepoints) refuse one unless it says whose memory it is in,
 as below.
 
+A socket's cookie, the number `ss -e` shows as `sk:` in hexadecimal, is
+`args.sk->__sk_common.skc_cookie.counter`. It is 0 until something asks the
+kernel for it, as `ss -e` does: scry only reads it, and doesn't make one.
+
 ### User and kernel memory
 
 scry takes a pointer to be the kernel's or the process's by where it came
