@@ -35,6 +35,16 @@ pub fn whole_register_offset(name: &str) -> Option<u32> {
 /// The names [`whole_register_offset`] takes, for messages.
 pub const WHOLE_REGISTERS: &str = imp::WHOLE_REGISTERS;
 
+/// The size of every instruction, if they all have the same, in which case
+/// each starts at a multiple of it.
+pub const INSTRUCTION_SIZE: Option<u64> = imp::INSTRUCTION_SIZE;
+
+/// The length of the instruction at the start of `code`, from a `bits`-bit
+/// program, or `None` if there isn't a valid one.
+pub fn instruction_len(code: &[u8], bits: u32) -> Option<usize> {
+    imp::instruction_len(code, bits)
+}
+
 #[cfg(target_arch = "x86_64")]
 mod imp {
     // struct pt_regs: r15 r14 r13 r12 bp bx r11 r10 r9 r8 ax cx dx si di
@@ -42,6 +52,16 @@ mod imp {
     // cx, r8, r9, and the return value comes back in ax.
     pub const ARG_OFFSETS: [u32; 6] = [112, 104, 96, 88, 72, 64];
     pub const RETVAL_OFFSET: u32 = 80;
+
+    pub const INSTRUCTION_SIZE: Option<u64> = None;
+
+    pub fn instruction_len(code: &[u8], bits: u32) -> Option<usize> {
+        use iced_x86::{Decoder, DecoderOptions};
+        const LONGEST: usize = 15;
+        let code = &code[..code.len().min(LONGEST)];
+        let instruction = Decoder::new(bits, code, DecoderOptions::NONE).decode();
+        (!instruction.is_invalid()).then_some(instruction.len())
+    }
 
     // Each register's names, widest first, and its offset.
     const REGISTERS: [(&[&str], u32); 17] = [
@@ -91,6 +111,11 @@ mod imp {
     // and the return value comes back in x0.
     pub const ARG_OFFSETS: [u32; 8] = [0, 8, 16, 24, 32, 40, 48, 56];
     pub const RETVAL_OFFSET: u32 = 0;
+    pub const INSTRUCTION_SIZE: Option<u64> = Some(4);
+
+    pub fn instruction_len(code: &[u8], _bits: u32) -> Option<usize> {
+        (code.len() >= 4).then_some(4)
+    }
 
     pub fn register_offset(name: &str) -> Option<u32> {
         match name {

@@ -185,6 +185,49 @@ pub(super) fn profile_rate(probe: &ast::Probe) -> Result<ProfileRate, Diagnostic
     }
 }
 
+// `FUNCTION+OFFSET` as the function and the offset, 0 if there is none.
+fn split_offset<'a>(probe: &ast::Probe, name: &'a str) -> Result<(&'a str, u64), Diagnostic> {
+    let Some((function, offset)) = name.split_once('+') else {
+        return Ok((name, 0));
+    };
+    let parsed = parse_offset(offset).ok_or_else(|| {
+        Diagnostic::new(
+            Code::InvalidProbe,
+            probe.span,
+            format!("`{offset}` isn't an offset into a function"),
+        )
+        .with_note("an offset is a number of bytes, as in `vfs_read+0x1f` or `vfs_read+31`")
+    })?;
+    let refused = |message: String| Diagnostic::new(Code::InvalidProbe, probe.span, message);
+    if function.contains(['*', '?']) {
+        return Err(refused(
+            "an offset needs one function, not a wildcard".to_string(),
+        ));
+    }
+    let kind = &probe.parts[0];
+    if !matches!(kind.as_str(), "kprobe" | "uprobe") {
+        return Err(refused(format!("a {kind} can't have an offset"))
+            .with_note("only kprobe and uprobe can attach inside a function"));
+    }
+    Ok((function, parsed))
+}
+
+// A number of bytes: decimal, or hex with `0x`.
+fn parse_offset(text: &str) -> Option<u64> {
+    let (digits, radix) = match text.strip_prefix("0x") {
+        Some(digits) => (digits, 16),
+        None => (text, 10),
+    };
+    // `from_str_radix` takes a sign too.
+    if digits.starts_with(['+', '-']) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+// Why there are no arguments inside a function.
+const NO_ARGS_INSIDE: &str = "past a function's start, the registers that held its arguments may hold something else by then; `reg()` reads them as they are";
+
 impl Checker<'_> {
     // Adds the tracepoints `probe` names to `attach`: one, or every match of
     // a wildcard. A tracepoint already there isn't added again, since it
@@ -397,6 +440,7 @@ impl Checker<'_> {
                 "module names only use letters, digits, `_` and `-`; the function can have wildcards, but not the module",
             ));
         }
+        let (function, into) = split_offset(probe, function)?;
         if function.contains(['*', '?']) {
             let all = match module {
                 Some(module) => self.target.functions_in(module),
@@ -421,7 +465,7 @@ impl Checker<'_> {
                 ));
             }
             for name in matches {
-                self.kernel_function(module, &name, ret, probe.span, attach)?;
+                self.kernel_function(module, &name, 0, ret, probe.span, attach)?;
             }
             return Ok(());
         }
@@ -451,7 +495,49 @@ impl Checker<'_> {
                 "its BTF lists every function that can be traced; `scry probes` searches them",
             ));
         }
-        self.kernel_function(module, function, ret, probe.span, attach)
+        if into != 0 {
+            self.check_offset(module, function, into, probe.span)?;
+        }
+        self.kernel_function(module, function, into, ret, probe.span, attach)
+    }
+
+    // Checks that `into` is inside the function. Whether an instruction
+    // starts there, the kernel checks when the probe attaches.
+    fn check_offset(
+        &mut self,
+        module: Option<&str>,
+        function: &str,
+        into: u64,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if let Some(size) = crate::arch::INSTRUCTION_SIZE
+            && !into.is_multiple_of(size)
+        {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                span,
+                format!(
+                    "no instruction starts at `{function}+{into:#x}`, which isn't a multiple of {size}"
+                ),
+            ));
+        }
+        let module = module.filter(|m| *m != target::KERNEL);
+        match self.target.kernel_function_size(module, function) {
+            Ok(size) if into < size => Ok(()),
+            Ok(size) => Err(Diagnostic::new(
+                Code::InvalidProbe,
+                span,
+                format!("`{function}` is {size:#x} bytes long, so {into:#x} is past its end"),
+            )),
+            Err(reason) => {
+                self.warnings.push(Diagnostic::warning(
+                    Code::ProbeUnverified,
+                    span,
+                    format!("couldn't check that {into:#x} is inside `{function}`: {reason}"),
+                ));
+                Ok(())
+            }
+        }
     }
 
     // Checks that `module`, or the kernel itself, has `function`: ftrace
@@ -575,6 +661,12 @@ impl Checker<'_> {
                 "a {kind} looks like {kind}:/bin/bash:readline or {kind}:libc:malloc"
             )));
         };
+        if let Some(hex) = symbol.strip_prefix("0x")
+            && let Ok(address) = u64::from_str_radix(hex, 16)
+        {
+            return self.user_address_probe(probe, binary, address, ret, attach);
+        }
+        let (symbol, into) = split_offset(probe, symbol)?;
         if symbol.is_empty()
             || !symbol
                 .bytes()
@@ -615,7 +707,22 @@ impl Checker<'_> {
             .with_note("its symbol table may have been stripped; `scry probes 'uprobe:PATH:*'` lists what it has"));
         }
         for (path, table, function) in matches {
-            let Some(offset) = table.file_offset(function.address) else {
+            let address = function.address.saturating_add(into);
+            if into != 0 {
+                if let Some(size) = table.extent(function)
+                    && into >= size
+                {
+                    return Err(Diagnostic::new(
+                        Code::InvalidProbe,
+                        probe.span,
+                        format!(
+                            "`{symbol}` in {path} is {size:#x} bytes long, so {into:#x} is past its end"
+                        ),
+                    ));
+                }
+                self.check_instruction(path, table, address, probe.span)?;
+            }
+            let Some(offset) = table.file_offset(address) else {
                 return Err(Diagnostic::new(
                     Code::ProbeNotFound,
                     probe.span,
@@ -628,27 +735,119 @@ impl Checker<'_> {
             let point = AttachPoint::User {
                 binary: path.to_string(),
                 symbol: function.name.clone(),
+                into,
+                address: None,
                 offset,
                 ret,
                 span: probe.span,
             };
-            if attach.contains(&point) {
-                continue;
-            }
-            let (fields, retval) = user_fields(ret);
-            self.probes.push(ProbeArgs {
-                what: format!("{kind} `{}`", function.name),
-                label: point.name(),
-                user_memory: true,
-                registers: true,
-                binary: Some(path.to_string()),
-                fields,
-                retval,
-                module: None,
-            });
-            attach.push(point);
+            let what = format!("{kind} `{}`", with_offset(&function.name, into));
+            self.user_point(point, path, what, attach);
         }
         Ok(())
+    }
+
+    // `uprobe:BINARY:0xADDRESS`: an address in the file, as `objdump` and
+    // `nm` show it, not one in a running process.
+    fn user_address_probe(
+        &mut self,
+        probe: &ast::Probe,
+        binary: &str,
+        address: u64,
+        ret: bool,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let refused = |message: String| Diagnostic::new(Code::InvalidProbe, probe.span, message);
+        if ret {
+            return Err(refused(
+                "a uretprobe needs a function, not an address".to_string(),
+            ));
+        }
+        let spec = probe.parts.join(":");
+        let files = self.user_files(probe, binary, &format!("`{spec}`"))?;
+        let [(path, table)] = files.as_slice() else {
+            return Err(refused(format!(
+                "`{binary}` matches {} files, and an address needs one",
+                files.len()
+            )));
+        };
+        self.check_instruction(path, table, address, probe.span)?;
+        let Some(offset) = table.file_offset(address) else {
+            return Err(refused(format!(
+                "{address:#x} isn't in a part of {path} that is loaded"
+            )));
+        };
+        let (symbol, into) = match table.function_at(address) {
+            Some(function) => (function.name.clone(), address - function.address),
+            None => (format!("{address:#x}"), 0),
+        };
+        let point = AttachPoint::User {
+            binary: path.clone(),
+            symbol,
+            into,
+            address: Some(address),
+            offset,
+            ret,
+            span: probe.span,
+        };
+        self.user_point(point, path, format!("uprobe `{address:#x}`"), attach);
+        Ok(())
+    }
+
+    fn check_instruction(
+        &self,
+        path: &str,
+        table: &crate::symbols::SymbolTable,
+        address: u64,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        self.target
+            .check_instruction(std::path::Path::new(path), table, address)
+            .map_err(|reason| {
+                Diagnostic::new(
+                    Code::InvalidProbe,
+                    span,
+                    format!("can't attach inside {path}: {reason}"),
+                )
+                .with_note(
+                    "a probe in the middle of an instruction would break the program; `objdump -d` shows where they start",
+                )
+            })
+    }
+
+    // Adds a place in a program or library, unless it is there already.
+    fn user_point(
+        &mut self,
+        point: AttachPoint,
+        path: &str,
+        what: String,
+        attach: &mut Vec<AttachPoint>,
+    ) {
+        let AttachPoint::User {
+            into, address, ret, ..
+        } = point
+        else {
+            unreachable!("a user probe");
+        };
+        // One already there would count every event twice.
+        if attach.iter().any(|a| a.name() == point.name()) {
+            return;
+        }
+        let (mut fields, retval) = user_fields(ret);
+        if into != 0 || address.is_some() {
+            fields = Err(NO_ARGS_INSIDE.to_string());
+        }
+        self.probes.push(ProbeArgs {
+            what,
+            label: point.name(),
+            user_memory: true,
+            registers: true,
+            binary: Some(path.to_string()),
+            fields,
+            retval,
+            module: None,
+        });
+        attach.push(point);
     }
 
     // `usdt:BINARY:PROVIDER:NAME`, or `usdt:BINARY:NAME` for any provider,
@@ -805,19 +1004,21 @@ impl Checker<'_> {
         &mut self,
         named: Option<&str>,
         function: &str,
+        into: u64,
         kind: FunctionProbe,
         span: Span,
         attach: &mut Vec<AttachPoint>,
     ) -> Result<(), Diagnostic> {
         let duplicate = attach.iter().any(|a| {
-            matches!(a, AttachPoint::Function { function: f, probe, named_module, .. }
-                if f == function && *probe == kind && named_module.as_deref() == named)
+            matches!(a, AttachPoint::Function { function: f, into: i, probe, named_module, .. }
+                if f == function && *i == into && *probe == kind && named_module.as_deref() == named)
         });
         if duplicate {
             return Ok(());
         }
         let mut point = AttachPoint::Function {
             function: function.to_string(),
+            into,
             probe: kind,
             module: None,
             named_module: named.map(str::to_string),
@@ -848,10 +1049,13 @@ impl Checker<'_> {
                 Err(reason)
             }
         };
-        let (fields, retval) = match &signature {
+        let (mut fields, retval) = match &signature {
             Err(reason) => (Err(reason.clone()), Err(reason.clone())),
             Ok((btf, sig)) => function_fields(btf, function, sig, kind),
         };
+        if into != 0 {
+            fields = Err(NO_ARGS_INSIDE.to_string());
+        }
         if let AttachPoint::Function { module: m, .. } = &mut point {
             m.clone_from(&module);
         }

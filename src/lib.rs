@@ -9,6 +9,7 @@ pub mod elf;
 pub mod flamegraph;
 pub mod format;
 pub mod input;
+pub mod instructions;
 pub mod ir;
 pub mod kallsyms;
 pub mod names;

@@ -175,6 +175,8 @@ pub enum AttachPoint {
     /// A kernel function's entry or return.
     Function {
         function: String,
+        /// How many bytes into the function, for `kprobe:FUNCTION+OFFSET`.
+        into: u64,
         probe: FunctionProbe,
         /// The kernel module the function is in, if it isn't in the
         /// kernel itself and the module has BTF.
@@ -202,7 +204,14 @@ pub enum AttachPoint {
     /// program or library, at `offset` bytes into the file.
     User {
         binary: String,
+        /// The function, or the address itself if no symbol covers it.
         symbol: String,
+        /// How many bytes into the function, for
+        /// `uprobe:BINARY:SYMBOL+OFFSET`.
+        into: u64,
+        /// The address in the file, if that is how the script names it, as
+        /// `uprobe:BINARY:0xADDRESS`.
+        address: Option<u64>,
         offset: u64,
         ret: bool,
         span: Span,
@@ -265,6 +274,16 @@ impl FunctionProbe {
     }
 }
 
+// A place in a function, as a stack frame names it: `vfs_read+0x1f`, or
+// the function alone at its start.
+fn with_offset(function: &str, into: u64) -> String {
+    if into == 0 {
+        function.to_string()
+    } else {
+        format!("{function}+{into:#x}")
+    }
+}
+
 impl AttachPoint {
     /// The probe as a script would name it, such as
     /// `tracepoint:sched:sched_switch` or `kprobe:vfs_read`.
@@ -275,21 +294,31 @@ impl AttachPoint {
             }
             AttachPoint::Function {
                 function,
+                into,
                 probe,
                 named_module,
                 ..
-            } => match named_module {
-                Some(module) => format!("{}:{module}:{function}", probe.name()),
-                None => format!("{}:{function}", probe.name()),
-            },
+            } => {
+                let function = with_offset(function, *into);
+                match named_module {
+                    Some(module) => format!("{}:{module}:{function}", probe.name()),
+                    None => format!("{}:{function}", probe.name()),
+                }
+            }
             AttachPoint::User {
                 binary,
                 symbol,
+                into,
+                address,
                 ret,
                 ..
             } => format!(
-                "{}:{binary}:{symbol}",
-                if *ret { "uretprobe" } else { "uprobe" }
+                "{}:{binary}:{}",
+                if *ret { "uretprobe" } else { "uprobe" },
+                match address {
+                    Some(address) => format!("{address:#x}"),
+                    None => with_offset(symbol, *into),
+                }
             ),
             AttachPoint::Usdt {
                 binary,

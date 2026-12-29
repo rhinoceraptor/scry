@@ -134,6 +134,50 @@ pub fn address_of(name: &str) -> Result<u64, String> {
     find_address(io::BufReader::new(file), name)
 }
 
+/// How many bytes the kernel function called `name` takes, up to the next
+/// symbol, in `module` if one is given.
+pub fn function_size(module: Option<&str>, name: &str) -> Result<u64, String> {
+    let text =
+        std::fs::read_to_string(KALLSYMS).map_err(|err| format!("can't read {KALLSYMS}: {err}"))?;
+    find_size(&text, module, name)
+}
+
+fn find_size(kallsyms: &str, module: Option<&str>, name: &str) -> Result<u64, String> {
+    let lines = || {
+        kallsyms
+            .lines()
+            .filter_map(parse_line)
+            .filter(|line| !line.is_absolute())
+    };
+    let bracketed = module.map(|module| format!("[{module}]"));
+    let mut starts: Vec<u64> = lines()
+        .filter(|line| line.name == name && line.is_function())
+        .filter(|line| bracketed.is_none() || line.module == bracketed.as_deref())
+        .map(|line| line.address)
+        .collect();
+    starts.dedup();
+    let start = match starts[..] {
+        [] => return Err(format!("the kernel has no symbol `{name}`")),
+        [0, ..] => return Err(HIDDEN.to_string()),
+        [start] => start,
+        _ => {
+            return Err(format!(
+                "the kernel has {} functions called `{name}`",
+                starts.len()
+            ));
+        }
+    };
+    lines()
+        .map(|line| line.address)
+        .filter(|address| *address > start)
+        .min()
+        .map(|next| next - start)
+        .ok_or_else(|| format!("`{name}` is the kernel's last symbol"))
+}
+
+// Why every address in kallsyms is zero.
+const HIDDEN: &str = "the kernel hides its symbols' addresses (run as root, and see the kernel.kptr_restrict sysctl)";
+
 fn find_address(kallsyms: impl BufRead, name: &str) -> Result<u64, String> {
     let mut found = Vec::new();
     let mut absolute = false;
@@ -151,10 +195,7 @@ fn find_address(kallsyms: impl BufRead, name: &str) -> Result<u64, String> {
     match found[..] {
         [] if absolute => Err(format!("`{name}` is a per-CPU or absolute symbol")),
         [] => Err(format!("the kernel has no symbol `{name}`")),
-        _ if found.contains(&0) => Err(
-            "the kernel hides its symbols' addresses (run as root, and see the kernel.kptr_restrict sysctl)"
-                .to_string(),
-        ),
+        _ if found.contains(&0) => Err(HIDDEN.to_string()),
         [address] => Ok(address),
         _ => Err(format!(
             "the kernel has {} symbols called `{name}`",
@@ -208,6 +249,20 @@ ffffffffc0000000 t ext4_read\t[ext4]
         assert_eq!(symbols.name(0xffffffff81002008), "some_data+0x8");
         assert_eq!(symbols.name(0xffffffffc0000000), "ext4_read [ext4]");
         assert_eq!(symbols.name(0x2000), "0x2000", "not past a per-CPU offset");
+    }
+
+    #[test]
+    fn finds_function_sizes() {
+        let find = |module, name| find_size(TEXT, module, name);
+        assert_eq!(find(None, "do_one"), Ok(0x800));
+        assert_eq!(find(None, "_stext"), Ok(0x1000));
+        assert!(find(None, "twice").unwrap_err().contains("2 functions"));
+        assert!(find(None, "some_data").unwrap_err().contains("no symbol"));
+        assert!(find(Some("xfs"), "ext4_read").is_err(), "another module");
+        let last = find(Some("ext4"), "ext4_read").unwrap_err();
+        assert!(last.contains("last symbol"), "{last}");
+        let hidden = find_size("0000000000000000 T _stext\n", None, "_stext");
+        assert!(hidden.unwrap_err().contains("hides"));
     }
 
     #[test]

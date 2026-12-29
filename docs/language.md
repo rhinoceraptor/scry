@@ -27,6 +27,7 @@ starting with `#!` is ignored, so scripts can be made executable.
 | `fentry:FUNCTION`, `fexit:FUNCTION` | The same, through a BPF trampoline: cheaper, and `fexit` sees the arguments as well as the return value |
 | `uprobe:FILE:FUNCTION` | When a function in a program or library is called |
 | `uretprobe:FILE:FUNCTION` | When it returns |
+| `kprobe:FUNCTION+OFFSET`, `uprobe:FILE:FUNCTION+OFFSET`, `uprobe:FILE:0xADDRESS` | When the code there runs: see [Inside functions](#inside-functions) |
 | `usdt:FILE:PROVIDER:NAME` | When a program passes a USDT probe it declares. `usdt:FILE:NAME` matches any provider |
 | `profile:hz:N` | N times a second on every CPU, at most 1000. Also `profile:ms:N`, `profile:us:N`, `profile:s:N` and `profile:99hz` |
 | `NAME:end` | When pair `NAME` ends: see [Pairs](#pairs) |
@@ -429,6 +430,30 @@ raises it in every process using the file, including ones started during
 the run, and lowers it when the probe detaches, also if scry is killed.
 That is the only way scry changes a traced process, and `check` and
 `run` warn when it applies (`usdt-semaphore`).
+
+### Inside functions
+
+A kprobe or uprobe can attach to an instruction inside a function, as
+`kprobe:vfs_read+0x1f` or `uprobe:bash:readline+31`, with an offset in bytes
+from the function's start. That is how a stack frame shows a place, but
+a frame's address is the one after the call. `uprobe:FILE:0xADDRESS` names an
+address in the file, as `objdump -d` and `nm` show it, rather than one in a
+running process:
+
+```
+kprobe:vfs_read+0x1f { @[reg("rax")] = count(); }
+```
+
+`args` isn't available there, since the registers that held the arguments may
+hold something else by then; `reg()` reads them as they are. `func` is the
+function's name. Return probes, `fentry` and `fexit` have no offsets.
+
+The offset must be inside the function, and an instruction must start there.
+A breakpoint in the middle of a program's instruction would make it do
+something else, so scry decodes the function to check, and refuses the
+probe if it can't tell. That needs the function's symbol or the file's unwind
+table (`.eh_frame_hdr`), which stripped programs keep. For a kprobe, the
+kernel checks this when the probe attaches, so `check` doesn't report it.
 
 ### Stacks
 

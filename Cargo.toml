@@ -31,6 +31,11 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = { version = "0.11", default-features = false }
 
+# Finds where x86 instructions start, for uprobes inside functions. Pure Rust,
+# and only its decoder.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder"] }
+
 [dev-dependencies]
 assert_cmd = "2.2.2"
 aya-obj = "0.6"

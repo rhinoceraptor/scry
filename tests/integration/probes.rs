@@ -352,6 +352,42 @@ fn uprobe_and_uretprobe_on_libc() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn probes_inside_functions() {
+    let ctx = setup();
+    // Where the first instruction after vfs_read's start is depends on the
+    // kernel, so take the first offset it accepts.
+    let traced = (1..16).find_map(|at| {
+        let script =
+            format!("kprobe:vfs_read+{at} {{ @[func, probe] = count(); }} kprobe:vfs_read {{ @calls = count(); }}");
+        let run = ctx.trace(&script).command(dd(3)).run();
+        run.output.status.success().then_some((at, run))
+    });
+    let (at, run) = traced.expect("an instruction in the first 16 bytes");
+    let entries = run.entries("@");
+    assert_eq!(
+        entries[0]["key"],
+        json!(["vfs_read", format!("kprobe:vfs_read+{at:#x}")])
+    );
+    assert!(entries[0]["count"].as_u64().unwrap() >= 3, "{entries:?}");
+
+    // malloc by its address in the file, which has to be the same probe.
+    let libc = ctx.vm.out("readlink -f /lib/*-linux-gnu/libc.so.6");
+    let libc = libc.trim();
+    let symbols = ctx.vm.out(&format!(
+        "python3 -c 'import ctypes; l = ctypes.CDLL(\"{libc}\"); a = ctypes.cast(l.malloc, ctypes.c_void_p).value; m = [r.split() for r in open(\"/proc/self/maps\") if r.rstrip().endswith(\"{libc}\")]; print(hex(a - int(m[0][0].split(\"-\")[0], 16)))'"
+    ));
+    let address = symbols.trim();
+    let script = format!(
+        "uprobe:{libc}:{address} {{ @address = count(); }} uprobe:{libc}:malloc {{ @name = count(); }}"
+    );
+    let run = ctx.trace(&script).command("ls /").run();
+    run.assert_ok();
+    assert!(run.count("@name") > 0, "malloc was called");
+    assert_eq!(run.count("@address"), run.count("@name"), "at {address}");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn uprobes_on_libraries_the_dynamic_linkers_cache_names() {
     let ctx = setup();
     // A copy of libz in a directory only ld.so.conf.d names, which the cache

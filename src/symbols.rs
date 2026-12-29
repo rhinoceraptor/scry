@@ -167,6 +167,25 @@ impl SymbolTable {
         (function.size == 0 || address < end).then_some(function)
     }
 
+    /// Where the last function at or before `address` starts, whether or not
+    /// it reaches that far.
+    pub fn start_before(&self, address: u64) -> Option<u64> {
+        let after = self.functions.partition_point(|f| f.address <= address);
+        Some(self.functions[after.checked_sub(1)?].address)
+    }
+
+    /// How many bytes `function` takes: its size, or when the file doesn't
+    /// give one, up to the next function.
+    pub fn extent(&self, function: &Function) -> Option<u64> {
+        if function.size != 0 {
+            return Some(function.size);
+        }
+        let next = self
+            .functions
+            .partition_point(|f| f.address <= function.address);
+        Some(self.functions.get(next)?.address - function.address)
+    }
+
     /// The address of the code at `offset` in the file: the reverse of
     /// [`SymbolTable::file_offset`].
     pub fn address_of_offset(&self, offset: u64) -> Option<u64> {

@@ -159,6 +159,27 @@ impl Target for FakeTarget {
             .map(|(name, _)| name.to_string())
     }
 
+    fn kernel_function_size(&self, _: Option<&str>, name: &str) -> Result<u64, String> {
+        match name {
+            "vfs_read" => Ok(0x200),
+            _ => Err("the kernel hides its symbols' addresses".to_string()),
+        }
+    }
+
+    // Instructions start at multiples of 4, whatever the architecture.
+    fn check_instruction(
+        &self,
+        _: &std::path::Path,
+        _: &crate::symbols::SymbolTable,
+        address: u64,
+    ) -> Result<(), String> {
+        if address.is_multiple_of(4) {
+            Ok(())
+        } else {
+            Err(format!("{address:#x} is in the middle of an instruction"))
+        }
+    }
+
     fn functions_in(&self, module: &str) -> Result<Vec<String>, String> {
         let btf = match module {
             "vmlinux" => self.btf,
@@ -281,6 +302,7 @@ fn types_kernel_function_arguments() {
         script.blocks[0].attach,
         [AttachPoint::Function {
             function: "vfs_read".to_string(),
+            into: 0,
             probe: FunctionProbe::Kprobe,
             module: None,
             named_module: None,
@@ -550,6 +572,8 @@ fn types_user_function_arguments() {
         [AttachPoint::User {
             binary: "/bin/fake".to_string(),
             symbol: "readline".to_string(),
+            into: 0,
+            address: None,
             offset: 0x2000,
             ret: false,
             span: Span::new(0, 20),
@@ -4166,6 +4190,135 @@ fn reads_module_functions_types() {
         [AttachPoint::Function { module: Some(m), .. }] if m == "nf_fake"
     ));
     assert!(check_with("kprobe:missing_fn { @ = count(); }", &target).is_err());
+}
+
+#[test]
+fn attaches_inside_functions() {
+    let names = |text: &str| -> Vec<String> {
+        let script = check_ok(text);
+        let points = script.blocks.iter().flat_map(|b| &b.attach);
+        points.map(AttachPoint::name).collect()
+    };
+    // Offsets are shown in hex, however they were written. An offset of 0 is
+    // the function's start, which has arguments.
+    assert_eq!(names("kprobe:vfs_read+32 { }"), ["kprobe:vfs_read+0x20"]);
+    assert_eq!(
+        names("kprobe:vmlinux:vfs_read+0x20 { }"),
+        ["kprobe:vmlinux:vfs_read+0x20"]
+    );
+    assert_eq!(
+        names("kprobe:vfs_read+0 { @[args.count] = count(); }"),
+        ["kprobe:vfs_read"]
+    );
+    assert_eq!(
+        names("uprobe:fake:main+8, uprobe:fake:main+0x8, uprobe:fake:main { @[func] = count(); }"),
+        ["uprobe:/bin/fake:main+0x8", "uprobe:/bin/fake:main"]
+    );
+    // An address inside a function has that function's name for `func`.
+    let script = check_ok("uprobe:fake:0x401008 { @[func, probe] = count(); }");
+    assert!(matches!(
+        &script.blocks[0].attach[..],
+        [AttachPoint::User { symbol, into: 8, address: Some(0x401008), offset: 0x1008, .. }]
+            if symbol == "main"
+    ));
+    assert_eq!(
+        script.blocks[0].attach[0].name(),
+        "uprobe:/bin/fake:0x401008"
+    );
+    // Registers can be read there, but not as arguments.
+    let register = if cfg!(target_arch = "x86_64") {
+        "rax"
+    } else {
+        "x0"
+    };
+    check_ok(&format!(
+        "kprobe:vfs_read+4 {{ @[reg(\"{register}\")] = count(); }}"
+    ));
+    for (text, code, message) in [
+        (
+            "kprobe:vfs_read+4 { @[args.count] = count(); }",
+            Code::ProbeUnverified,
+            "past a function's start",
+        ),
+        (
+            "uprobe:fake:main+4 { @[args.arg0] = count(); }",
+            Code::ProbeUnverified,
+            "past a function's start",
+        ),
+        (
+            "uprobe:fake:0x401000 { @[args.arg0] = count(); }",
+            Code::ProbeUnverified,
+            "past a function's start",
+        ),
+        (
+            "kprobe:vfs_read+0x200 { }",
+            Code::InvalidProbe,
+            "0x200 bytes long",
+        ),
+        (
+            "uprobe:fake:main+16 { }",
+            Code::InvalidProbe,
+            "0x10 bytes long",
+        ),
+        (
+            "uprobe:fake:main+3 { }",
+            Code::InvalidProbe,
+            "middle of an instruction",
+        ),
+        (
+            "uprobe:fake:0x401001 { }",
+            Code::InvalidProbe,
+            "middle of an instruction",
+        ),
+        (
+            "uprobe:fake:0x900000 { }",
+            Code::InvalidProbe,
+            "isn't in a part",
+        ),
+        ("kprobe:vfs_*+4 { }", Code::InvalidProbe, "not a wildcard"),
+        (
+            "kprobe:vfs_read+x { }",
+            Code::InvalidProbe,
+            "isn't an offset",
+        ),
+        (
+            "kprobe:vfs_read++4 { }",
+            Code::InvalidProbe,
+            "isn't an offset",
+        ),
+        (
+            "kretprobe:vfs_read+4 { }",
+            Code::InvalidProbe,
+            "can't have an offset",
+        ),
+        (
+            "fentry:vfs_read+4 { }",
+            Code::InvalidProbe,
+            "can't have an offset",
+        ),
+        (
+            "uretprobe:fake:main+4 { }",
+            Code::InvalidProbe,
+            "can't have an offset",
+        ),
+        (
+            "uretprobe:fake:0x401000 { }",
+            Code::InvalidProbe,
+            "needs a function",
+        ),
+        (
+            "uprobe:/bin/*:0x401000 { }",
+            Code::InvalidProbe,
+            "matches 2 files",
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    // A size that can't be found out is a warning.
+    let checked = check_with("kprobe:vfs_write+4 { }", &FakeTarget::new()).unwrap();
+    assert_eq!(checked.warnings[0].code, Code::ProbeUnverified);
 }
 
 #[test]

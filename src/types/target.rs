@@ -90,6 +90,23 @@ pub trait Target {
         Err(format!("the kernel has no symbol `{symbol}`"))
     }
 
+    /// How many bytes a kernel function takes, in `module` if one is given,
+    /// for `kprobe:FUNCTION+OFFSET`, or why it can't be told.
+    fn kernel_function_size(&self, _module: Option<&str>, name: &str) -> Result<u64, String> {
+        Err(format!("the kernel has no symbol `{name}`"))
+    }
+
+    /// Refuses an address in `binary`, whose functions are in `table`,
+    /// unless an instruction starts there. See [`crate::instructions`].
+    fn check_instruction(
+        &self,
+        binary: &Path,
+        table: &crate::symbols::SymbolTable,
+        address: u64,
+    ) -> Result<(), String> {
+        crate::instructions::check(&crate::symbols::read_elf(binary)?, table, address)
+    }
+
     /// The address of a symbol of `binary`, for `uaddr()`, or why it can't
     /// be given. One that isn't loaded at a fixed address has one only in
     /// `process`.
@@ -199,6 +216,10 @@ impl Target for LocalTarget {
 
     fn kernel_address(&self, symbol: &str) -> Result<u64, String> {
         crate::kallsyms::address_of(symbol)
+    }
+
+    fn kernel_function_size(&self, module: Option<&str>, name: &str) -> Result<u64, String> {
+        crate::kallsyms::function_size(module, name)
     }
 
     fn cgroup_id(&self, path: &str) -> Result<u64, String> {

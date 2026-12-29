@@ -1173,6 +1173,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                     AyaProgram::KProbe(p),
                     AttachPoint::Function {
                         function,
+                        into,
                         named_module,
                         ..
                     },
@@ -1186,13 +1187,21 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                     // that as its name. Those refuse a plain name that
                     // several functions have, so it can't pick another.
                     let attached = match qualified {
-                        Some(name) => match p.attach(name, 0) {
-                            Err(err) if is_not_found(&err) => p.attach(function, 0),
+                        Some(name) => match p.attach(name, *into) {
+                            Err(err) if os_error(&err) == Some(libc::ENOENT) => {
+                                p.attach(function, *into)
+                            }
                             result => result,
                         },
-                        None => p.attach(function, 0),
+                        None => p.attach(function, *into),
                     };
-                    attached.with_context(failed)?;
+                    match attached {
+                        // The kernel decodes the function to check.
+                        Err(err) if *into != 0 && os_error(&err) == Some(libc::EILSEQ) => {
+                            bail!("{}: no instruction starts there", failed())
+                        }
+                        attached => attached.with_context(failed)?,
+                    };
                 }
                 (
                     AyaProgram::UProbe(p),
@@ -1453,11 +1462,11 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Val
     }
 }
 
-// Whether the kernel's reason for an error was that something doesn't exist.
-fn is_not_found(err: &(dyn std::error::Error + 'static)) -> bool {
+// The kernel's reason for an error, if it came from a system call.
+fn os_error(err: &(dyn std::error::Error + 'static)) -> Option<i32> {
     std::iter::successors(Some(err), |err| err.source())
-        .filter_map(|err| err.downcast_ref::<std::io::Error>())
-        .any(|err| err.raw_os_error() == Some(libc::ENOENT))
+        .find_map(|err| err.downcast_ref::<std::io::Error>())?
+        .raw_os_error()
 }
 
 fn describe_probe(attach: &AttachPoint) -> String {
@@ -4107,6 +4116,87 @@ mod tests {
             )
         );
         assert_eq!(entry("@returns"), (vec![Value::Int(42)], 30));
+    }
+
+    // Needs root. Probes inside a function, at every place an instruction
+    // starts: the program goes on working, and the registers can be read.
+    // The kernel refuses a kprobe anywhere else itself.
+    #[test]
+    #[ignore]
+    fn traces_inside_functions() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let table = crate::symbols::SymbolTable::read(&exe).unwrap();
+        let function = table.function("scry_uprobe_target").unwrap();
+        let data = std::fs::read(&exe).unwrap();
+        let starts: Vec<u64> = (1..function.size)
+            .filter(|at| crate::instructions::check(&data, &table, function.address + at).is_ok())
+            .collect();
+        assert!(!starts.is_empty(), "{function:?}");
+        let mut probes: Vec<String> = starts
+            .iter()
+            .map(|at| format!("uprobe:{}:scry_uprobe_target+{at}", exe.display()))
+            .collect();
+        probes.push(format!("uprobe:{}:{:#x}", exe.display(), function.address));
+        let script = format!(
+            "{} /pid == {pid}/ {{ @[probe, reg(\"{}\") != 0] = count(); }}",
+            probes.join(", "),
+            if cfg!(target_arch = "x86_64") {
+                "rip"
+            } else {
+                "pc"
+            },
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let worker = thread::spawn(|| {
+            let target: extern "C" fn(u64, *const u8) -> u64 =
+                std::hint::black_box(scry_uprobe_target);
+            wait_for_attach();
+            for _ in 0..30 {
+                assert_eq!(target(21, c"hello uprobe".as_ptr().cast()), 42);
+            }
+        });
+        let mut messages = Vec::new();
+        run(&compiled, &limits(Duration::from_millis(400)), &mut |m| {
+            messages.push(m)
+        })
+        .unwrap_or_else(|err| panic!("{err:#}"));
+        worker.join().unwrap();
+        let maps = snapshots(&messages);
+        let at_entry = maps[0]
+            .entries
+            .iter()
+            .find(|e| matches!(&e.key[0], Value::Str(name) if name.windows(3).any(|w| w == b":0x")))
+            .unwrap_or_else(|| panic!("{maps:?}"));
+        assert_eq!(at_entry.value.magnitude(), 30);
+        assert!(maps[0].entries.len() > 1, "inside it too: {maps:?}");
+        assert!(maps[0].entries.iter().all(|e| e.key[1] == Value::Int(1)));
+
+        // Every offset in the first bytes of a kernel function: the kernel
+        // takes those that start an instruction, and no others.
+        let mut refused = 0;
+        let mut taken = 0;
+        for at in 0..24 {
+            let script = format!("kprobe:vfs_read+{at} /pid == 1/ {{ @ = count(); }}");
+            let source = crate::syntax::span::Source::new("-e", &script).unwrap();
+            let parsed = crate::syntax::parser::parse(&source).unwrap();
+            // arm64's are refused before that.
+            let Ok(checked) = crate::types::check(&source, &parsed, &LocalTarget) else {
+                refused += 1;
+                continue;
+            };
+            assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+            let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+            match load(&compiled, 0) {
+                Ok(_) => taken += 1,
+                Err(err) => {
+                    let text = format!("{err:#}");
+                    assert!(text.contains("no instruction starts there"), "{text}");
+                    refused += 1;
+                }
+            }
+        }
+        assert!(taken > 2 && refused > 2, "{taken} taken, {refused} refused");
     }
 
     #[unsafe(no_mangle)]
