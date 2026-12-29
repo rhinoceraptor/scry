@@ -188,6 +188,23 @@ pub(super) fn element_address(
     }
 }
 
+fn indirect_path(span: Span) -> Diagnostic {
+    unsupported(
+        span,
+        "what `path()` is given has to come straight from the probe's arguments",
+    )
+    .with_note("such as `args.path`, or `args.file->f_path`: the kernel doesn't trust an address found any other way")
+}
+
+// Whether the members in `expr` are of a value given its type by a cast.
+fn has_cast(expr: &ast::Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Field { base, .. } => has_cast(base),
+        ExprKind::Ident(_) => false,
+        _ => true,
+    }
+}
+
 // `ptr + offset`, as an address.
 pub(super) fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
     if offset == 0 {
@@ -423,6 +440,81 @@ impl Checker<'_> {
                 field.span,
                 "`user_field()` reads whole integer and enum fields of 1, 2, 4 or 8 bytes",
             )),
+        }
+    }
+
+    // `path(p)` or `path(p, n)`: `p` is a `struct path`, or a pointer to
+    // one. The kernel checks that it is one, and only knows that of what it
+    // passed to the program itself.
+    #[inline(never)]
+    pub(super) fn path(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        use crate::btf::Kind;
+        self.refuse_reads_in_userspace(span)?;
+        let usage = |code, span| {
+            Diagnostic::new(
+                code,
+                span,
+                "`path()` takes a `struct path`, or a pointer to one, and an optional length, as in `path(args.file->f_path)`",
+            )
+        };
+        let (arg, len) = match args {
+            [arg] => (arg, DEFAULT_PATH_LEN),
+            [arg, len] => match len.kind {
+                ExprKind::Int(n) if (1..=MAX_STR_LEN as u64).contains(&n) => (arg, n as usize),
+                _ => {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        len.span,
+                        format!("the length must be a number from 1 to {MAX_STR_LEN}"),
+                    ));
+                }
+            },
+            _ => return Err(usage(Code::WrongArgCount, span)),
+        };
+        let trampoline =
+            |p: &&ProbeArgs| p.label.starts_with("fentry:") || p.label.starts_with("fexit:");
+        if let Some(probe) = self.probes.iter().find(|p| !trampoline(p)) {
+            return Err(unsupported(
+                span,
+                format!(
+                    "`path()` only works in fentry and fexit probes, not {}",
+                    probe.what
+                ),
+            ));
+        }
+        if !self.target.has_d_path() {
+            return Err(unsupported(span, "`path()` needs Linux 5.10 or later"));
+        }
+        let Some(place) = self.kernel_place(arg)? else {
+            return Err(usage(Code::TypeMismatch, arg.span));
+        };
+        let btf = self.btf(span)?;
+        let is_path = |ty| {
+            let ty = btf.resolve(ty);
+            matches!(btf.kind(ty), Kind::Struct(_)) && btf.struct_id("path") == Some(ty)
+        };
+        let (ptr, offset) = match (btf.kind(btf.resolve(place.ty)), place.place) {
+            (Kind::Ptr { to }, Location::Value(ptr)) if is_path(*to) => (ptr, 0),
+            (Kind::Struct(_), Location::Memory { ptr, offset }) if is_path(place.ty) => {
+                (ptr, offset)
+            }
+            (Kind::Ptr { to }, _) if is_path(*to) => return Err(indirect_path(arg.span)),
+            _ => return Err(usage(Code::TypeMismatch, arg.span)),
+        };
+        match ptr.kind {
+            TypedExprKind::Load {
+                ptr,
+                offset: slot,
+                size: 8,
+                user: false,
+            } if ptr.kind == TypedExprKind::Context && !place.user && !has_cast(arg) => {
+                Ok((TypedExprKind::Path { slot, offset }, Type::Str { len }))
+            }
+            _ => Err(indirect_path(arg.span)),
         }
     }
 

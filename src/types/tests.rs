@@ -3366,6 +3366,74 @@ fn refuses_strings_that_grow_in_a_loop() {
 }
 
 #[test]
+fn checks_path() {
+    let path = |text: &str| {
+        let script = check_ok(text);
+        let key = first_key(&script).clone();
+        (key.kind, key.ty)
+    };
+    // `f_path` is at 8 in `struct file`, the first argument.
+    let whole = TypedExprKind::Path { slot: 0, offset: 8 };
+    for probe in ["fentry", "fexit"] {
+        assert_eq!(
+            path(&format!(
+                "{probe}:vfs_read {{ @[path(args.file->f_path)] = count(); }}"
+            )),
+            (
+                whole.clone(),
+                Type::Str {
+                    len: DEFAULT_PATH_LEN
+                }
+            )
+        );
+    }
+    assert_eq!(
+        path("fentry:dentry_open { @[path(args.path, 64)] = count(); }"),
+        (
+            TypedExprKind::Path { slot: 0, offset: 0 },
+            Type::Str { len: 64 }
+        )
+    );
+    for (text, message) in [
+        (
+            "kprobe:vfs_read { @[path(args.file->f_path)] = count(); }",
+            "only works in fentry and fexit probes, not kprobe `vfs_read`",
+        ),
+        (
+            "fentry:vfs_read { @[path(args.file)] = count(); }",
+            "takes a `struct path`",
+        ),
+        (
+            "fentry:vfs_read { @[path(args.count)] = count(); }",
+            "takes a `struct path`",
+        ),
+        (
+            "fentry:vfs_read { @[path(comm)] = count(); }",
+            "takes a `struct path`",
+        ),
+        (
+            "fentry:vfs_read { @[path(((struct file *)args.count)->f_path)] = count(); }",
+            "has to come straight from the probe's arguments",
+        ),
+        (
+            "fentry:vfs_read { @[path(args.file->f_path, 300)] = count(); }",
+            "a number from 1 to 256",
+        ),
+        (
+            "fentry:vfs_read { @[path()] = count(); }",
+            "takes a `struct path`",
+        ),
+        (
+            "BEGIN { print(path(1)); }",
+            "BEGIN, END and interval blocks",
+        ),
+    ] {
+        let err = check_err(text);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
 fn checks_formatted_values() {
     let script = check_ok(
         "kprobe:vfs_read {

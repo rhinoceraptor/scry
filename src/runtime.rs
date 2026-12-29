@@ -1273,6 +1273,13 @@ impl VerifierRejected {
             .iter()
             .any(|limit| self.log.contains(limit))
     }
+
+    /// Whether it refused `path()` in this function. The kernel has a list
+    /// of the few functions a trampoline may call `bpf_d_path` in, which
+    /// can't be read, and differs between versions.
+    pub fn path_not_allowed(&self) -> bool {
+        self.log.contains("helper call is not allowed in probe")
+    }
 }
 
 impl fmt::Display for VerifierRejected {
@@ -1286,6 +1293,14 @@ impl fmt::Display for VerifierRejected {
                 self.program,
                 self.error,
                 self.log.trim_end()
+            );
+        }
+        if self.path_not_allowed() {
+            return write!(
+                f,
+                "the kernel doesn't allow `path()` in the function this block traces\n\
+                 it does in filp_close, dentry_open, vfs_getattr, vfs_truncate and vfs_fallocate, \
+                 and on most kernels in security_file_open, security_file_permission and security_inode_getattr"
             );
         }
         write!(
@@ -5421,6 +5436,74 @@ mod tests {
             .map(|e| e.key.clone())
             .collect();
         assert_eq!(keys, [[0, 0, 1, 0, 0, 1, 0].map(Value::Int)]);
+    }
+
+    // Needs root. `path()` of a `struct path` pointer and of one inside a
+    // file, of paths of different lengths, and of one that doesn't fit; and
+    // why it can't be used in a function the kernel doesn't allow it in.
+    #[test]
+    #[ignore]
+    fn names_paths_in_the_kernel() {
+        use std::os::unix::fs::MetadataExt;
+        let pid = std::process::id();
+        let script = format!(
+            "fentry:security_inode_getattr /pid == {pid} && comm == \"paths\"/ {{ @stat[path(args.path)] = count(); }}
+             fexit:security_file_open /pid == {pid} && comm == \"paths\"/ {{
+                 @open[path(args.file->f_path, 64)] = count();
+                 @short[path(args.file->f_path, 8)] = count();
+             }}"
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let long = dir.join(format!("scry-{pid}-{}", "x".repeat(80)));
+        let short = dir.join(format!("scry-{pid}"));
+        let files = [long.clone(), short.clone()];
+        let opened = files.clone();
+        let worker = thread::Builder::new()
+            .name("paths".to_string())
+            .spawn(move || {
+                wait_for_attach();
+                for _ in 0..3 {
+                    for path in &opened {
+                        let file = std::fs::File::create(path).unwrap();
+                        file.metadata().unwrap().ino();
+                    }
+                }
+            })
+            .unwrap();
+        let messages = run_briefly(&compiled);
+        worker.join().unwrap();
+        for path in &files {
+            std::fs::remove_file(path).unwrap();
+        }
+        let keys = |name: &str| -> Vec<String> {
+            let mut keys: Vec<String> = snapshots(&messages)
+                .into_iter()
+                .filter(|m| m.name == name)
+                .flat_map(|m| &m.entries)
+                .map(|e| match &e.key[..] {
+                    [Value::Str(path)] => String::from_utf8(path.clone()).unwrap(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            keys.sort();
+            keys
+        };
+        let mut both = files.map(|f| f.to_str().unwrap().to_string()).to_vec();
+        both.sort();
+        assert_eq!(keys("@stat"), both);
+        assert_eq!(keys("@open"), ["", short.to_str().unwrap()]);
+        assert_eq!(keys("@short"), [""]);
+
+        let refused = compile_with(
+            "fentry:vfs_read { @[path(args.file->f_path)] = count(); }",
+            &LocalTarget,
+            DEFAULT_MAP_ENTRIES,
+        );
+        let err = load(&refused, 0).err().expect("not allowed in vfs_read");
+        let rejected = err.downcast_ref::<VerifierRejected>().unwrap();
+        assert!(rejected.path_not_allowed(), "{}", rejected.log);
+        assert!(!err.to_string().contains("bug in scry"), "{err}");
     }
 
     // Needs root. `self->x` keeps a value per thread from one probe to the

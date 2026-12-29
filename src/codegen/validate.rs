@@ -98,6 +98,7 @@ pub const ALLOWED_HELPERS: &[(i32, &str)] = &[
     (118, "bpf_jiffies64"),
     (120, "bpf_get_ns_current_pid_tgid"),
     (130, "bpf_ringbuf_output"),
+    (147, "bpf_d_path"),
     (181, "bpf_loop"),
 ];
 
@@ -764,6 +765,7 @@ mod tests {
             GetPrandomU32,
             GetNumaNodeId,
             Jiffies64,
+            DPath,
         ];
         // Stops compiling when a helper is added without being listed above.
         for helper in &all {
@@ -772,7 +774,7 @@ mod tests {
                 | GetCurrentPidTgid | GetCurrentUidGid | GetCurrentComm | GetCurrentTask
                 | GetStack | GetCurrentCgroupId | GetNsCurrentPidTgid | ProbeReadUser
                 | ProbeReadKernel | ProbeReadUserStr | ProbeReadKernelStr | RingbufOutput
-                | Loop | GetPrandomU32 | GetNumaNodeId | Jiffies64 => {}
+                | Loop | GetPrandomU32 | GetNumaNodeId | Jiffies64 | DPath => {}
             }
         }
         all

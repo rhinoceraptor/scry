@@ -72,6 +72,12 @@ pub trait Target {
         true
     }
 
+    /// Whether the kernel has the `bpf_d_path` helper (Linux 5.10), for
+    /// `path()`.
+    fn has_d_path(&self) -> bool {
+        true
+    }
+
     /// How many CPUs the kernel could bring online, which is what `ncpus`
     /// is.
     fn possible_cpus(&self) -> Result<u64, String> {
@@ -166,6 +172,11 @@ impl Target for LocalTarget {
     }
 
     fn has_jiffies64(&self) -> bool {
+        crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
+            .is_some_and(|version| version >= (5, 10))
+    }
+
+    fn has_d_path(&self) -> bool {
         crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
             .is_some_and(|version| version >= (5, 10))
     }
@@ -547,6 +558,12 @@ fn build_fake_btf() -> crate::btf::Btf {
     ];
     b.function("vfs_read", &rw, ssize_t);
     b.function("vfs_write", &rw, ssize_t);
+    let path_ptr = b.ptr(path);
+    b.function(
+        "dentry_open",
+        &[("path", path_ptr), ("flags", int)],
+        file_ptr,
+    );
     b.function("do_exit", &[("code", long)], 0);
     let many: Vec<(&str, u32)> = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
         .iter()

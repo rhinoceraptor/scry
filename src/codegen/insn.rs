@@ -71,6 +71,9 @@ pub enum BpfHelperFunction {
     ProbeReadUserStr = 114,
     ProbeReadKernelStr = 115,
     RingbufOutput = 130,
+    /// Writes a `struct path`'s path (Linux 5.10). The kernel allows it in
+    /// trampolines on a few functions only.
+    DPath = 147,
     /// Runs a callback up to a given number of times (Linux 5.17). Only
     /// emitted where the target has it, for long loops.
     Loop = 181,
@@ -100,6 +103,7 @@ impl BpfHelperFunction {
             BpfHelperFunction::ProbeReadUserStr => "bpf_probe_read_user_str",
             BpfHelperFunction::ProbeReadKernelStr => "bpf_probe_read_kernel_str",
             BpfHelperFunction::RingbufOutput => "bpf_ringbuf_output",
+            BpfHelperFunction::DPath => "bpf_d_path",
             BpfHelperFunction::Loop => "bpf_loop",
         }
     }
@@ -877,6 +881,7 @@ mod tests {
         assert_eq!(call(BpfHelperFunction::ProbeReadUserStr), 114);
         assert_eq!(call(BpfHelperFunction::ProbeReadKernelStr), 115);
         assert_eq!(call(BpfHelperFunction::RingbufOutput), 130);
+        assert_eq!(call(BpfHelperFunction::DPath), 147);
         assert_eq!(call(BpfHelperFunction::Loop), 181);
         assert_eq!(call(BpfHelperFunction::GetPrandomU32), 7);
         assert_eq!(call(BpfHelperFunction::GetNumaNodeId), 42);

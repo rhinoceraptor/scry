@@ -8,9 +8,6 @@ scripts and arbitrary file reads are out of scope.
 
 Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear aliases (the probe short names and the map-call spellings below), and keep scry's own `for $i in`, `self->` and the rest: no `while`, `unroll`, `++`/`--` or scratch `let`. New helpers go into the `BpfHelperFunction` allowlist.
 
-Strings:
-- [ ] `path(struct path *)` with `bpf_d_path` (helper 147, 5.10). The kernel allows it only in fentry, fexit and LSM programs on its allowlisted functions, so check the probe kind and explain verifier rejections.
-
 Probe kinds:
 - [ ] `kprobe:MODULE:FUNC`, checking the module with `Target::function_module`.
 - [ ] `kprobe:FUNC+OFFSET`, `uprobe:BIN:FUNC+OFFSET` and `uprobe:BIN:0xADDR`. Check the offset is within the symbol, require a multiple of 4 on aarch64, and refuse `args` at an offset.

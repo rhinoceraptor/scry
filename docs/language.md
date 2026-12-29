@@ -551,6 +551,26 @@ structs, `buf()` or strings. Memory that can't be read counts as zeros.
 tracepoint:syscalls:sys_enter_write /memcmp(args.buf, "GET ", 4) == 0/ { @gets[comm] = count(); }
 ```
 
+### `path()`
+
+`path(p)` is the full path of a kernel `struct path`, or of what a pointer to
+one points to, in `fentry` and `fexit` probes on Linux 5.10 and later:
+
+```
+fentry:security_file_open { @opens[comm, path(args.file->f_path, 96)] = count(); }
+```
+
+`p` has to come straight from the probe's arguments, as `args.path` or
+`args.file->f_path` do. A path that takes more than 128 bytes with its NUL
+gives an empty string, not part of the path. `path(p, n)` sets another limit,
+at most 256. A map's whole key can take 128 bytes.
+
+The kernel allows this in only a few functions: `filp_close`, `dentry_open`,
+`vfs_getattr`, `vfs_truncate`, `vfs_fallocate` and, on most kernels,
+`security_file_open`, `security_file_permission` and
+`security_inode_getattr`. In any other the run stops before it starts, and
+says so. `check` can't tell, because it doesn't load anything.
+
 ### Values shown as text
 
 Some values are integers in the kernel that scry shows as text: it turns

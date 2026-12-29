@@ -1,4 +1,4 @@
-//! `strlen()`, `str_concat()`, `strstr()` and `strcontains()`.
+//! `strlen()`, `str_concat()`, `strstr()`, `strcontains()` and `path()`.
 //!
 //! These work on strings copied into scratch, a word at a time and with no
 //! loops: every offset is fixed when the program is generated. They rely on
@@ -121,6 +121,37 @@ impl Lower<'_> {
         self.b.emit(Insn::Call(BpfHelperFunction::ProbeReadKernel));
         self.b.bind(done);
         Ok(())
+    }
+
+    // Writes the path of the `struct path` `inside` bytes into what the
+    // argument at `slot` in the context points to, at `off` in scratch. The
+    // argument is loaded straight from the context, not through a helper, so
+    // that the verifier knows its type.
+    pub(super) fn path(&mut self, slot: u32, inside: u32, value: &TypedExpr, off: i16) {
+        let len = str_len(value);
+        self.b.emit(Insn::Load {
+            size: Size::U64,
+            dst: Reg::R1,
+            src: Reg::R6,
+            off: slot as i16,
+        });
+        if inside != 0 {
+            self.alu(AluOp::Add, Reg::R1, Operand::Imm(inside as i32));
+        }
+        self.mov(Reg::R2, Operand::Reg(Reg::R7));
+        self.alu(AluOp::Add, Reg::R2, Operand::Imm(off.into()));
+        self.mov(Reg::R3, Operand::Imm(len as i32));
+        self.b.emit(Insn::Call(BpfHelperFunction::DPath));
+        // The kernel builds the path at the end of the space and then moves
+        // it to the start, so there is some of it left past the NUL, and
+        // anywhere if it didn't fit.
+        let (failed, done) = (self.b.label(), self.b.label());
+        self.b.jump_if(JmpOp::Sle, Reg::R0, Operand::Imm(0), failed);
+        self.truncate_at_nul(off, len);
+        self.b.jump(done);
+        self.b.bind(failed);
+        self.zero_range(off, value.ty.size());
+        self.b.bind(done);
     }
 
     // Looks for `needle` in `haystack`, into r0: where it first is or -1 if

@@ -2883,6 +2883,10 @@ impl Lower<'_> {
                     BpfHelperFunction::ProbeReadKernelStr
                 }));
             }
+            TypedExprKind::Path {
+                slot,
+                offset: inside,
+            } => self.path(*slot, *inside, value, off),
             TypedExprKind::StrConcat { lhs, rhs } => self.concat(lhs, rhs, off, value.span)?,
             TypedExprKind::Str(bytes) => {
                 // The caller zeroed the space, so only store the words that
@@ -3396,6 +3400,7 @@ impl Lower<'_> {
             | TypedExprKind::CharArrayArg { .. }
             | TypedExprKind::DataLocArg { .. }
             | TypedExprKind::StrConcat { .. }
+            | TypedExprKind::Path { .. }
             | TypedExprKind::Join { .. }
             | TypedExprKind::ReadPrefix { .. }
             | TypedExprKind::ReadBytes(_)

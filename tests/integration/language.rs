@@ -556,6 +556,31 @@ fn string_functions() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn paths() {
+    let ctx = setup();
+    let run = ctx
+        .trace("fentry:security_file_open { @[path(args.file->f_path)] = count(); }")
+        .command("cat /etc/../etc/passwd")
+        .run();
+    run.assert_ok();
+    let paths = run.string_keys("@");
+    assert!(paths.contains(&"/etc/passwd"), "{paths:?}");
+    // The kernel doesn't allow it in most functions, which isn't a bug.
+    let run = ctx
+        .trace("fentry:vfs_read { @[path(args.file->f_path)] = count(); }")
+        .command("true")
+        .run();
+    // One points at the script, and one says where it is allowed.
+    assert_eq!(run.errors.len(), 2, "{:?}", run.errors);
+    for error in &run.errors {
+        assert_eq!(error["code"], "verifier-rejected");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("doesn't allow `path()`"), "{message}");
+    }
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn data_loc_strings() {
     let ctx = setup();
     let run = ctx

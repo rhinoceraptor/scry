@@ -1036,6 +1036,13 @@ pub enum TypedExprKind {
         ptr: Box<TypedExpr>,
         user: bool,
     },
+    /// `path(p)`: the path of the `struct path` `offset` bytes into what the
+    /// trampoline argument at `slot` in the context points to. The length
+    /// is in the expression's type.
+    Path {
+        slot: u32,
+        offset: u32,
+    },
     /// Bytes copied whole, as many as the expression's [`Type::Bytes`] says.
     ReadBytes(BytesFrom),
     /// A bounded copy of just the requested prefix.
@@ -1213,7 +1220,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 54] = [
+pub const FUNCTIONS: [&str; 55] = [
     // Aggregates.
     "count",
     "sum",
@@ -1263,6 +1270,7 @@ pub const FUNCTIONS: [&str; 54] = [
     "strstr",
     "str_concat",
     "memcmp",
+    "path",
     "len",
     "has_key",
     "bswap",
@@ -1286,6 +1294,9 @@ const STATEMENTS: [&str; 5] = ["printf", "print", "clear", "delete", "exit"];
 /// be told to read.
 pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
+/// How long a path `path()` gives unless told otherwise. A longer path
+/// doesn't come back shortened but empty, so this is more than for `str()`.
+pub const DEFAULT_PATH_LEN: usize = 128;
 const LATER_PROBES: [&str; 4] = ["software", "hardware", "rawtracepoint", "iter"];
 
 // The probe types this version supports.
@@ -2098,6 +2109,7 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         | TypedExprKind::CharArrayArg { .. }
         | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
         | TypedExprKind::DataLocArg { .. }
+        | TypedExprKind::Path { .. }
         | TypedExprKind::Avenrun(_)
         | TypedExprKind::MapLen { .. }
         | TypedExprKind::Var(_) => Vec::new(),
@@ -2147,6 +2159,7 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         | TypedExprKind::CharArrayArg { .. }
         | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
         | TypedExprKind::DataLocArg { .. }
+        | TypedExprKind::Path { .. }
         | TypedExprKind::Avenrun(_)
         | TypedExprKind::MapLen { .. }
         | TypedExprKind::Var(_) => Vec::new(),
@@ -4971,6 +4984,7 @@ impl Checker<'_> {
             ExprKind::Call { name, args } if strings::STRING_FUNCTIONS.contains(&name.as_str()) => {
                 self.string_function(name, args, expr.span)?
             }
+            ExprKind::Call { name, args } if name == "path" => self.path(args, expr.span)?,
             ExprKind::Call { name, args } if name == "join" => {
                 let [ptr] = args.as_slice() else {
                     return Err(Diagnostic::new(

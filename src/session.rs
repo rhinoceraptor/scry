@@ -227,6 +227,8 @@ fn run(
         if let Some(span) = rejected.span {
             let message = if rejected.too_complex() {
                 "the kernel's verifier gave up here, with too many paths to follow"
+            } else if rejected.path_not_allowed() {
+                "the kernel doesn't allow `path()` in this function"
             } else {
                 "the kernel's verifier rejected the code generated for this"
             };
