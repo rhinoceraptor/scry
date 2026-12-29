@@ -908,7 +908,8 @@ fn iterates_tasks() {
     // Many times the events the ring buffer holds, and none lost.
     let run = ctx
         .trace(
-            "iter:task { @n = count(); for $i in 0..200 {
+            "iter:task { @n = count(); for $i in 0..100 {
+                printf(\"%d %s %d\\n\", $i, args.task->comm, args.task->pid);
                 printf(\"%d %s %d\\n\", $i, args.task->comm, args.task->pid);
              } }",
         )
