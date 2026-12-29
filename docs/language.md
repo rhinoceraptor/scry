@@ -919,6 +919,32 @@ An argument can be part of a probe's name, as in `uprobe:$1:malloc` or
 what a probe name can: letters, digits, `_`, `/`, `.`, `:`, `+`, `-`, `*`
 and `?`. `check` shows the probe with the argument in place.
 
+### Named options
+
+`getopt("NAME", DEFAULT)` is the value of `--NAME=VALUE`, or `DEFAULT` if it
+isn't given. Options go after `--`, with any other arguments:
+
+```
+tracepoint:syscalls:sys_enter_openat /comm == getopt("comm", "bash") && pid > getopt("min-pid", 0)/ {
+    if (getopt("verbose")) { printf("%d %s\n", pid, str(args.filename)); }
+    @[str(args.filename)] = count();
+}
+```
+
+```
+scry run opens.scry -- --comm=nginx --verbose
+```
+
+- `DEFAULT` is a constant integer or a string literal, and the value must be the
+  same kind of thing. For an integer, `true` is 1 and `false` is 0.
+- `getopt("NAME")` is 1 if `--NAME` is given, else 0. `--NAME=false` is 0 too.
+- The value is a constant, so it can go where one is needed, such as
+  `lhist()`'s bounds.
+- An option the script doesn't read is an error, and so is one given twice:
+  a mistyped filter shouldn't trace more than was asked for.
+- Every argument that starts with `--` is an option, so `$1` and `$#` leave
+  them out. Like other arguments, options are part of the plan hash.
+
 ## Scratch variables
 
 `$name = expression` sets a variable for the rest of the block's run. It

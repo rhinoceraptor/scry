@@ -653,6 +653,22 @@ fn script_arguments() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn named_options() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == getopt("count", 1)/ {
+        @[getopt("label", "none"), getopt("extra")] = count();
+    }"#;
+    let run = ctx
+        .trace(script)
+        .command(dd(3))
+        .args(["--", "--count=777", "--label=dd", "--extra"])
+        .run();
+    run.assert_ok();
+    assert_eq!(run.entries("@"), [json!({"key": ["dd", 1], "count": 3})]);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn begin_end_and_interval() {
     let ctx = setup();
     let script = r#"BEGIN { printf("begin\n"); } interval:ms:200 { printf("tick\n"); } END { printf("end\n"); }"#;

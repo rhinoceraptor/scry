@@ -1081,6 +1081,110 @@ fn substitutes_script_arguments() {
     }
 }
 
+fn check_options(text: &str, params: &[&str]) -> Result<Checked, Diagnostic> {
+    let source = Source::new("-e", text).unwrap();
+    let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+    check_with_params(
+        &source,
+        &parse(&source).unwrap(),
+        &FakeTarget::new(),
+        &params,
+        None,
+    )
+}
+
+#[test]
+fn reads_named_options() {
+    let text = "tracepoint:raw_syscalls:sys_enter {
+        @[getopt(\"pid\", 7), getopt(\"name\", \"sh\"), getopt(\"all\"), $1, $#] = count();
+    }";
+    let key = |params: &[&str]| {
+        let checked = check_options(text, params).unwrap();
+        let TypedStmt::Update { keys, .. } = &checked.script.blocks[0].stmts[0] else {
+            panic!("not an update");
+        };
+        keys.iter().map(|k| k.kind.clone()).collect::<Vec<_>>()
+    };
+    let (int, string) = (TypedExprKind::Int, |s: &str| {
+        TypedExprKind::Str(s.as_bytes().to_vec())
+    });
+    assert_eq!(key(&["5"]), [int(7), string("sh"), int(0), int(5), int(1)]);
+    // Options aren't counted among `$1` and on, wherever they are.
+    assert_eq!(
+        key(&["--pid=0x10", "5", "--name=a=b", "--all"]),
+        [int(16), string("a=b"), int(1), int(5), int(1)]
+    );
+    assert_eq!(
+        key(&["--name=", "--all=false", "5", "--pid=-1"]),
+        [int(u64::MAX), string(""), int(0), int(5), int(1)]
+    );
+}
+
+#[test]
+fn refuses_options_that_dont_fit() {
+    let script = |value: &str| format!("BEGIN {{ print({value}); }}");
+    for (value, params, code, message) in [
+        (
+            "getopt(\"pid\", 0)",
+            &["--pdi=5"][..],
+            Code::UnknownName,
+            "no option `--pdi`",
+        ),
+        (
+            "1",
+            &["--pid=5"][..],
+            Code::UnknownName,
+            "no option `--pid`",
+        ),
+        (
+            "getopt(\"pid\", 0)",
+            &["--pid"][..],
+            Code::MissingArgument,
+            "needs a value",
+        ),
+        (
+            "getopt(\"pid\", 0)",
+            &["--pid=sh"][..],
+            Code::TypeMismatch,
+            "isn't an integer",
+        ),
+        (
+            "getopt(\"all\")",
+            &["--all=5"][..],
+            Code::TypeMismatch,
+            "`true` or `false`",
+        ),
+        (
+            "getopt(\"pid\", 0)",
+            &["--pid=1", "--pid=2"][..],
+            Code::DuplicateName,
+            "given twice",
+        ),
+        (
+            "getopt(\"pid\", nsecs)",
+            &[][..],
+            Code::TypeMismatch,
+            "must be a constant",
+        ),
+        (
+            "getopt(\"a b\", 0)",
+            &[][..],
+            Code::TypeMismatch,
+            "must be a string literal",
+        ),
+        (
+            "getopt()",
+            &[][..],
+            Code::WrongArgCount,
+            "takes an option's name",
+        ),
+    ] {
+        let err = check_options(&script(value), params).unwrap_err();
+        assert_eq!(err.code, code, "{value} {params:?}");
+        assert!(err.message.contains(message), "{value}: {}", err.message);
+    }
+}
+
 #[test]
 fn puts_script_arguments_in_probe_names() {
     let check_params = |text: &str, params: &[&str]| {

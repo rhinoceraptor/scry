@@ -188,7 +188,7 @@ struct ScriptArgs {
     #[arg(short = 'e', value_name = "SCRIPT")]
     expr: Option<String>,
     /// A file holding the script (or - for stdin) unless -e gives it, then
-    /// the script's arguments, $1 and on
+    /// the script's arguments: $1 and on, and after --, --NAME=VALUE options
     #[arg(value_name = "FILE] [ARGS")]
     args: Vec<String>,
 }

@@ -8,6 +8,7 @@ mod evaluate;
 pub mod events;
 mod host;
 pub mod iterators;
+mod options;
 mod pairs;
 pub mod pattern;
 mod places;
@@ -1327,7 +1328,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 55] = [
+pub const FUNCTIONS: [&str; 56] = [
     // Aggregates.
     "count",
     "sum",
@@ -1369,6 +1370,7 @@ pub const FUNCTIONS: [&str; 55] = [
     "kptr",
     "uptr",
     "uaddr",
+    "getopt",
     "join",
     "strftime",
     "strncmp",
@@ -1828,6 +1830,10 @@ pub fn check_with_params(
     params: &[String],
     process: Option<u32>,
 ) -> Result<Checked, Diagnostic> {
+    let options::Arguments {
+        positional: params,
+        named,
+    } = &options::split(script, params)?;
     let substituted = probes::with_params(script, params)?;
     let script = substituted.as_ref().unwrap_or(script);
     // The checker goes in order, so it can come to a map before all there is
@@ -1837,7 +1843,15 @@ pub fn check_with_params(
     // same. Only loops can need more than two passes.
     let mut later: Option<Vec<MapInfo>> = None;
     for _ in 0..MAX_PASSES {
-        let pass = check_pass(source, script, target, params, process, later.as_deref());
+        let pass = check_pass(
+            source,
+            script,
+            target,
+            params,
+            named,
+            process,
+            later.as_deref(),
+        );
         let settled = match &later {
             None => !pass.deferred,
             Some(later) => same_maps(later, &pass.maps),
@@ -1887,6 +1901,7 @@ fn check_pass(
     script: &ast::Script,
     target: &dyn Target,
     params: &[String],
+    named: &[options::Named],
     process: Option<u32>,
     later: Option<&[MapInfo]>,
 ) -> Pass {
@@ -1897,6 +1912,8 @@ fn check_pass(
         source,
         target,
         params,
+        named,
+        options: Vec::new(),
         process,
         maps: Vec::new(),
         formats: Vec::new(),
@@ -2401,8 +2418,11 @@ struct Checker<'a> {
     probes: Vec<ProbeArgs>,
     // The scratch variables of the block being checked.
     vars: Vec<VarInfo>,
-    // The script's arguments.
+    // The script's arguments, other than its `--NAME` options.
     params: &'a [String],
+    // The options given, and the names `getopt()` has asked for so far.
+    named: &'a [options::Named],
+    options: Vec<String>,
     // The one process to trace, from `-p`.
     process: Option<u32>,
     // The script's pairs, with what checking has learned of them.
@@ -2530,6 +2550,7 @@ impl Checker<'_> {
             })
             .collect();
         self.apply_map_decls(&script.maps)?;
+        self.check_options(script)?;
         Ok(Checked {
             script: TypedScript {
                 image: places::image_identity(self.target),
@@ -5455,6 +5476,7 @@ impl Checker<'_> {
             ExprKind::Call { name, args } if strings::STRING_FUNCTIONS.contains(&name.as_str()) => {
                 self.string_function(name, args, expr.span)?
             }
+            ExprKind::Call { name, args } if name == "getopt" => self.getopt(args, expr.span)?,
             ExprKind::Call { name, args } if name == "path" => self.path(args, expr.span)?,
             ExprKind::Call { name, args } if name == "join" => {
                 let [ptr] = args.as_slice() else {

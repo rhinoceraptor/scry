@@ -8,7 +8,6 @@ scripts and arbitrary file reads are out of scope.
 
 Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear aliases (the probe short names and the map-call spellings below), and keep scry's own `for $i in`, `self->` and the rest: no `while`, `unroll`, `++`/`--` or scratch `let`. New helpers go into the `BpfHelperFunction` allowlist.
 
-- [ ] `getopt("name", default)` for named arguments after `--`, in the plan hash.
 - [ ] `tseries(x, interval, n)`, an aggregate of per-CPU buckets indexed by time, shown as a series.
 - [ ] `stats` field access (`.count`, `.avg`, `.total`) in userspace blocks.
 - [ ] `errorf()`/`warnf()` at run time, printed to stderr as diagnostics.
