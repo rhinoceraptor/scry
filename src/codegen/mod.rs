@@ -90,14 +90,18 @@ impl MapDef {
         let buckets = entries.next_power_of_two() * 16;
         MAP_STRUCT
             + match self.kind {
-                MapType::PerCpuHash => entries * (64 + key + per_cpu) + buckets,
+                MapType::PerCpuHash | MapType::LruPerCpuHash => {
+                    entries * (64 + key + per_cpu) + buckets
+                }
                 MapType::PerCpuArray => entries * (8 + per_cpu),
                 MapType::Array => entries * value,
                 // The data pages, plus a page each for the consumer and
                 // producer positions (counted as 64 KiB, the largest page
                 // size, to err high).
                 MapType::RingBuf => entries + 2 * (64 << 10),
-                MapType::Hash => (entries + u64::from(cpus)) * (64 + key + value) + buckets,
+                MapType::Hash | MapType::LruHash => {
+                    (entries + u64::from(cpus)) * (64 + key + value) + buckets
+                }
             }
     }
 }
@@ -126,9 +130,26 @@ pub enum MapType {
     Hash,
     /// An array shared by all CPUs.
     Array,
+    /// Like `Hash`, but a full map evicts the keys used least recently.
+    LruHash,
+    /// Like `PerCpuHash`, evicting as `LruHash` does.
+    LruPerCpuHash,
 }
 
 impl MapType {
+    /// What to call the kind of map: as a script declares it, if it can.
+    pub fn name(self) -> &'static str {
+        match self {
+            MapType::PerCpuHash => "percpuhash",
+            MapType::PerCpuArray => "percpuarray",
+            MapType::RingBuf => "ringbuf",
+            MapType::Hash => "hash",
+            MapType::Array => "array",
+            MapType::LruHash => "lruhash",
+            MapType::LruPerCpuHash => "percpulruhash",
+        }
+    }
+
     /// The map type's number in the kernel's `enum bpf_map_type`.
     pub fn kernel_map_type(self) -> u32 {
         match self {
@@ -137,6 +158,8 @@ impl MapType {
             MapType::RingBuf => 27,
             MapType::Hash => 1,
             MapType::Array => 2,
+            MapType::LruHash => 9,
+            MapType::LruPerCpuHash => 10,
         }
     }
 }

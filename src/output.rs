@@ -6,7 +6,7 @@
 //! Human output escapes such characters. JSON output keeps traced values in
 //! their own fields, where JSON's own escaping applies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -49,6 +49,8 @@ pub struct Output<'a> {
     // From `Message::Started`, to format `printf` events and explain limits.
     formats: Vec<Option<format::Format>>,
     max_events: u64,
+    // The maps the script declares sizes for.
+    declared: HashSet<String>,
     // `Message::Warning`s, said again after the results they affect.
     warnings: Vec<String>,
     // Folded lines start with the map's name when several maps print them.
@@ -63,6 +65,7 @@ impl<'a> Output<'a> {
             status,
             formats: Vec::new(),
             max_events: 0,
+            declared: HashSet::new(),
             warnings: Vec::new(),
             folded_roots: false,
         }
@@ -81,6 +84,8 @@ impl<'a> Output<'a> {
             // but a remote peer could send anything.
             self.formats = formats.iter().map(|f| format::parse(f).ok()).collect();
             self.max_events = limits.max_events;
+            let declared = maps.iter().filter(|m| m.declared);
+            self.declared = declared.map(|m| m.name.clone()).collect();
         }
         match self.format {
             Format::Human => self.human_message(message),
@@ -279,7 +284,12 @@ impl<'a> Output<'a> {
         if !report.maps.is_empty() {
             writeln!(self.out, "maps:")?;
             for map in &report.maps {
-                writeln!(self.out, "  {} = {}", describe_map(map), map.value)?;
+                let size = if map.declared {
+                    format!(", {}({})", map.kind, map.max_entries)
+                } else {
+                    String::new()
+                };
+                writeln!(self.out, "  {} = {}{size}", describe_map(map), map.value)?;
             }
         }
         if !report.pairs.is_empty() {
@@ -498,6 +508,15 @@ impl<'a> Output<'a> {
         }
     }
 
+    // How to make room in a map that was full.
+    fn how_to_raise(&self, map: &str) -> &'static str {
+        if self.declared.contains(map) {
+            "raise the size the script declares for it"
+        } else {
+            "raise --map-entries"
+        }
+    }
+
     fn human_map(&mut self, snapshot: &MapSnapshot) -> io::Result<()> {
         let mut entries: Vec<&MapEntry> = snapshot.entries.iter().collect();
         if entries.is_empty() {
@@ -570,12 +589,17 @@ impl<'a> Output<'a> {
             writeln!(self.results(), "{name}: {value}")?;
         }
         if snapshot.failed_updates > 0 {
+            let how = self.how_to_raise(&snapshot.name);
             writeln!(
                 self.results(),
-                "{}: {} events were not counted because the map was full (raise --map-entries)",
+                "{}: {} events were not counted because the map was full ({})",
                 snapshot.name,
-                snapshot.failed_updates
+                snapshot.failed_updates,
+                how
             )?;
+        }
+        if snapshot.evicted {
+            writeln!(self.results(), "{}", evicted_text(&snapshot.name))?;
         }
         writeln!(self.results())
     }
@@ -618,9 +642,14 @@ impl<'a> Output<'a> {
         if snapshot.failed_updates > 0 {
             writeln!(
                 self.status,
-                "{}: {} events were not counted because the map was full (raise --map-entries)",
-                snapshot.name, snapshot.failed_updates
+                "{}: {} events were not counted because the map was full ({})",
+                snapshot.name,
+                snapshot.failed_updates,
+                self.how_to_raise(&snapshot.name)
             )?;
+        }
+        if snapshot.evicted {
+            writeln!(self.status, "{}", evicted_text(&snapshot.name))?;
         }
         Ok(())
     }
@@ -705,6 +734,10 @@ impl Output<'_> {
                 if let Some(by) = snapshot.divided_by {
                     map["divided_by"] = json!(by);
                 }
+                // The same, for maps that evict entries.
+                if snapshot.evicted {
+                    map["may_have_evicted"] = json!(true);
+                }
                 map
             }
             Message::Finished {
@@ -762,7 +795,14 @@ fn describe_pair(pair: &PairMeta) -> String {
 }
 
 fn json_map_meta(map: &MapMeta) -> Json {
-    json!({ "name": map.name, "key_types": map.key_types, "value": map.value })
+    json!({
+        "name": map.name,
+        "key_types": map.key_types,
+        "value": map.value,
+        "kind": map.kind,
+        "max_entries": map.max_entries,
+        "declared": map.declared,
+    })
 }
 
 // An entry's key, and its value under the aggregate's name: `"count": 3`,
@@ -919,6 +959,13 @@ fn json_value(value: &Value) -> Json {
         Value::Bytes(bytes) => json!({ "hex": hex(bytes) }),
         Value::Tuple(items) => Json::Array(items.iter().map(json_value).collect()),
     }
+}
+
+fn evicted_text(name: &str) -> String {
+    format!(
+        "{name}: may have evicted entries to make room for others, so some keys may be missing \
+         or count too little (raise the size the script declares for it)"
+    )
 }
 
 fn describe_map(map: &MapMeta) -> String {
@@ -1147,6 +1194,9 @@ mod tests {
                 name: "@".to_string(),
                 key_types: vec!["string[16]".to_string()],
                 value: "count()".to_string(),
+                kind: "percpuhash".to_string(),
+                max_entries: 4096,
+                declared: false,
             }],
             formats: vec!["%s: %d\n".to_string()],
             limits: limits(),
@@ -1170,6 +1220,7 @@ mod tests {
                 })
                 .collect(),
             failed_updates,
+            evicted: false,
             divided_by: None,
         })
     }
@@ -1355,6 +1406,7 @@ mod tests {
                         value: Aggregate::Count(7),
                     }],
                     failed_updates: 0,
+                    evicted: false,
                     divided_by: None,
                 }),
                 snapshot(
@@ -1376,6 +1428,7 @@ mod tests {
                 value: Aggregate::Sum(Value::Uint(3)),
             }],
             failed_updates: 0,
+            evicted: false,
             divided_by: Some(1024),
         });
         let (out, _) = render(Format::Human, std::slice::from_ref(&divided));
@@ -1446,6 +1499,9 @@ mod tests {
                 name: "@bytes".to_string(),
                 key_types: vec!["string[16]".to_string()],
                 value: "sum(uint)".to_string(),
+                kind: "percpuhash".to_string(),
+                max_entries: 4096,
+                declared: false,
             });
         }
         let (out, _) = render(
@@ -1479,6 +1535,7 @@ mod tests {
                 value: Aggregate::Max(Value::Uint(4)),
             }],
             failed_updates: 0,
+            evicted: false,
             divided_by: None,
         });
         let (out, status) = render(Format::Folded, &[map]);
@@ -1496,6 +1553,29 @@ mod tests {
     }
 
     #[test]
+    fn says_when_a_map_may_have_evicted_entries() {
+        let mut started = started();
+        if let Message::Started { maps, .. } = &mut started {
+            maps[0].declared = true;
+        }
+        let mut evicted = snapshot(vec![(comm(b"a"), 1)], 5);
+        if let Message::Map(snapshot) = &mut evicted {
+            snapshot.evicted = true;
+        }
+        let (out, _) = render(Format::Human, &[started, evicted.clone()]);
+        assert_eq!(
+            out,
+            "@[a]: 1\n\
+             @: 5 events were not counted because the map was full (raise the size the script declares for it)\n\
+             @: may have evicted entries to make room for others, so some keys may be missing or count too little (raise the size the script declares for it)\n\n"
+        );
+        let (out, _) = render(Format::Json, &[evicted]);
+        assert!(out.contains(r#""may_have_evicted":true"#), "{out}");
+        let (out, _) = render(Format::Json, &[snapshot(Vec::new(), 0)]);
+        assert!(!out.contains("evicted"), "{out}");
+    }
+
+    #[test]
     fn separates_histograms_with_one_blank_line() {
         let hist = |name: &[u8], index, count| MapEntry {
             key: comm(name),
@@ -1505,6 +1585,7 @@ mod tests {
             name: "@us".to_string(),
             entries: vec![hist(b"a", 1, 2), hist(b"b", 2, 3)],
             failed_updates: 0,
+            evicted: false,
             divided_by: None,
         });
         let (out, _) = render(Format::Human, &[map]);
@@ -1678,7 +1759,7 @@ mod tests {
                 "schema": 1,
                 "type": "started",
                 "probes": ["tracepoint:raw_syscalls:sys_enter"],
-                "maps": [{"name": "@", "key_types": ["string[16]"], "value": "count()"}],
+                "maps": [{"name": "@", "key_types": ["string[16]"], "value": "count()", "kind": "percpuhash", "max_entries": 4096, "declared": false}],
                 "formats": ["%s: %d\n"],
                 "limits": {"duration_ms": 30000, "map_entries": 4096, "max_map_memory": 67108864, "max_events": 10000, "max_probes": 100},
                 "estimated_map_memory": 2048,

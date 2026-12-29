@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::syntax::diagnostic::Diagnostic;
 
 /// The protocol version. Bump it on any change a peer would misread.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -105,6 +105,14 @@ pub struct MapMeta {
     /// What the values hold, as written in a script: `count()`, `sum(int)`,
     /// `min(uint)` and so on.
     pub value: String,
+    /// The kind of map in the kernel: as a script declares it, such as
+    /// `lruhash`, or `array` or `percpuarray` for one with no key.
+    pub kind: String,
+    /// The most entries it holds. A histogram takes one for each of a key's
+    /// buckets.
+    pub max_entries: u32,
+    /// Whether the script declared the kind and size.
+    pub declared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +122,10 @@ pub struct MapSnapshot {
     /// Events that couldn't be counted because an insert failed, usually
     /// because the map was full.
     pub failed_updates: u64,
+    /// Whether the kernel evicted entries to make room for others, which
+    /// maps declared `lruhash` or `percpulruhash` do. Entries read while
+    /// probes run can miss a few evictions.
+    pub evicted: bool,
     /// What `normalize()` divided the values by, if it did.
     pub divided_by: Option<u64>,
 }

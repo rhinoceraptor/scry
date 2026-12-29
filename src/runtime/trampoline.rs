@@ -319,6 +319,8 @@ pub fn map_fd(map: &aya::maps::Map) -> Result<RawFd> {
         | Map::PerCpuArray(data)
         | Map::HashMap(data)
         | Map::PerCpuHashMap(data)
+        | Map::LruHashMap(data)
+        | Map::PerCpuLruHashMap(data)
         | Map::RingBuf(data) => Ok(data.fd().as_fd().as_raw_fd()),
         other => bail!("unexpected map {other:?}"),
     }

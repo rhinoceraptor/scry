@@ -1348,3 +1348,107 @@ fn user_addresses() {
     let symbol = run.value("@")["key"][0].as_str().unwrap().to_string();
     assert!(symbol.contains("read+0x0 ("), "{symbol}");
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn declared_maps_that_evict() {
+    let ctx = setup();
+    // 777 distinct counts and keys on one thread, and as many deletes.
+    let script = |entries: u32| {
+        format!(
+            "let @last = lruhash({entries}); let @n = percpulruhash({entries});
+             let @text = lruhash({entries}); let @gone = lruhash({entries});
+             tracepoint:syscalls:sys_enter_read /args.count == 777/ {{
+                 @reads = count(); @last[nsecs] = 1; @n[nsecs] = count();
+                 @text[nsecs] = comm; $t = nsecs; @gone[$t] = 1; delete(@gone[$t]);
+             }}"
+        )
+    };
+    let small = ctx.trace(&script(20)).command(dd(3000)).run();
+    small.assert_ok();
+    assert_eq!(small.value("@reads")["count"], 3000);
+    for name in ["@last", "@n", "@text"] {
+        let map = small.last_map(name);
+        assert_eq!(map["may_have_evicted"], true, "{name}: {map}");
+        assert_eq!(map["failed_updates"], 0, "{name}");
+        let left = small.entries(name).len();
+        assert!((1..=20).contains(&left), "{name} holds {left} of 20");
+    }
+    // With room for every key, all are there and nothing is flagged.
+    let large = ctx.trace(&script(5000)).command(dd(3000)).run();
+    large.assert_ok();
+    for name in ["@last", "@n", "@text"] {
+        assert!(
+            large.last_map(name).get("may_have_evicted").is_none(),
+            "{name}"
+        );
+        assert_eq!(large.entries(name).len(), 3000, "{name}");
+    }
+    let started = large.started();
+    assert_eq!(started["maps"][0]["kind"], "percpuarray");
+    let last = &started["maps"][1];
+    assert_eq!(
+        (
+            &last["name"],
+            &last["kind"],
+            &last["max_entries"],
+            &last["declared"]
+        ),
+        (
+            &json!("@last"),
+            &json!("lruhash"),
+            &json!(5000),
+            &json!(true)
+        )
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn maps_that_evict_after_trunc_and_clear() {
+    let ctx = setup();
+    // Keys removed on purpose aren't evictions.
+    let run = ctx
+        .trace(
+            "let @cut = percpulruhash(5000); let @cleared = lruhash(5000);
+             tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                 @cut[nsecs] = count(); @cleared[nsecs] = 1;
+             }
+             END { trunc(@cut, 5); clear(@cleared); }",
+        )
+        .command(dd(1000))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.entries("@cut").len(), 5);
+    assert!(run.last_map("@cut").get("may_have_evicted").is_none());
+    assert!(run.map("@cleared").is_none(), "nothing left to report");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn declared_sizes_override_map_entries() {
+    let ctx = setup();
+    let script = "let @small = percpuhash(8); let @big = hash(2000);
+        tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+            @small[nsecs] = count(); @big[nsecs] = 1;
+        }";
+    let run = ctx
+        .trace(script)
+        .flags(["--map-entries", "16"])
+        .command(dd(1000))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.entries("@small").len(), 8);
+    assert_eq!(run.last_map("@small")["failed_updates"], 992);
+    assert_eq!(run.entries("@big").len(), 1000);
+    ctx.on(["check", "-e", script])
+        .assert()
+        .success()
+        .stdout(contains("@small[uint] = count(), percpuhash(8)"))
+        .stdout(contains("hash(2000)"));
+    // The size still counts against the memory limit.
+    let run = ctx
+        .trace("let @a = hash(16000000); kprobe:vfs_read { @a[tid] = 1; }")
+        .run();
+    assert_eq!(run.refused()["code"], "map-memory-limit");
+}

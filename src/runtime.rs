@@ -146,15 +146,7 @@ pub fn run_command(
             .flat_map(|p| &p.attach)
             .map(describe_probe)
             .collect(),
-        maps: compiled
-            .maps
-            .iter()
-            .map(|m| MapMeta {
-                name: m.info.display_name(),
-                key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
-                value: m.info.value.name(),
-            })
-            .collect(),
+        maps: map_metas(compiled),
         formats: compiled.formats.iter().map(|f| f.text.clone()).collect(),
         limits: limits.clone(),
         estimated_map_memory,
@@ -178,6 +170,7 @@ pub fn run_command(
         pair_maps,
         shown: shown::Shown::new(compiled.time_formats.clone(), compiled.enums.clone()),
         divisors: vec![1; compiled.maps.len()],
+        truncated: vec![0; compiled.maps.len()],
     };
     let started = Instant::now();
     let deadline = limits.duration.map(|d| started + d);
@@ -332,7 +325,7 @@ pub fn run_command(
                         | Aggregate::Value(Value::Int(0) | Value::Uint(0))
                 )
         });
-        if !empty || snapshot.failed_updates > 0 {
+        if !empty || snapshot.failed_updates > 0 || snapshot.evicted {
             emit(Message::Map(snapshot));
         }
     }
@@ -399,6 +392,9 @@ struct Session<'a> {
     shown: shown::Shown,
     // What `normalize()` divides each map's values by, 1 if nothing.
     divisors: Vec<u64>,
+    // How many keys `trunc()` removed from each map, which the count of keys
+    // probes stored doesn't know about.
+    truncated: Vec<i64>,
 }
 
 // Where a userspace block goes after a statement.
@@ -662,6 +658,7 @@ impl Session<'_> {
                         entries,
                         // The pair's own counts follow, drops among them.
                         failed_updates: 0,
+                        evicted: false,
                         divided_by: None,
                     }));
                     // What it couldn't match so far, next to what is open.
@@ -861,6 +858,7 @@ impl Session<'_> {
         )
         .with_context(|| format!("reading {name} failed"))?;
         let by = self.divisors[index];
+        let evicted = self.evicted(index)?;
         let entries = if by > 1 {
             entries
                 .into_iter()
@@ -875,9 +873,27 @@ impl Session<'_> {
         Ok(MapSnapshot {
             entries,
             failed_updates: self.read_errors(index as u32)?,
+            evicted,
             name,
             divided_by: (by > 1).then_some(by),
         })
+    }
+
+    // Whether the kernel evicted entries from a map to make room for others.
+    // It doesn't say when it does, and it evicts in batches, so a map that
+    // lost entries needn't be full: compare the keys probes stored with the
+    // keys still there. Two CPUs adding a key at once count it twice, so
+    // this can also be true when nothing was evicted.
+    fn evicted(&self, index: usize) -> Result<bool> {
+        let compiled = &self.compiled.maps[index];
+        let Some(stored) = compiled.stored else {
+            return Ok(false);
+        };
+        // Counted before the keys are read, so a key a probe adds meanwhile
+        // doesn't look evicted.
+        let stored = maps::read_balance(&self.errors, stored)?;
+        let left = maps::read_keys(compiled, &self.maps[index])?.len() as i64;
+        Ok(stored - self.truncated[index] > left)
     }
 
     // Whether some map's keys hold user stacks, whose processes are worth
@@ -929,10 +945,17 @@ impl Session<'_> {
         match keep {
             Keep::Nothing => {
                 maps::clear_map(compiled, map, self.cpus)?;
+                self.truncated[index] = 0;
+                if let Some(stored) = compiled.stored {
+                    maps::zero_counter(&mut self.errors, stored, self.cpus)?;
+                }
                 maps::zero_counter(&mut self.errors, index as u32, self.cpus)
             }
             Keep::Keys => maps::zero_map(compiled, map, self.cpus),
-            Keep::Largest(n) => maps::trunc_map(compiled, map, n as usize),
+            Keep::Largest(n) => {
+                self.truncated[index] += maps::trunc_map(compiled, map, n as usize)? as i64;
+                Ok(())
+            }
         }
     }
 
@@ -1070,6 +1093,25 @@ pub fn check_map_memory(
         });
     }
     Ok(estimated)
+}
+
+/// What `check` and [`Message::Started`] say about the script's maps.
+pub fn map_metas(compiled: &Compiled) -> Vec<MapMeta> {
+    compiled
+        .maps
+        .iter()
+        .map(|m| {
+            let def = compiled.map_def(m);
+            MapMeta {
+                name: m.info.display_name(),
+                key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
+                value: m.info.value.name(),
+                kind: def.kind.name().to_string(),
+                max_entries: def.max_entries,
+                declared: m.info.declared.is_some(),
+            }
+        })
+        .collect()
 }
 
 /// Loaded programs, attached until this is dropped or the process exits.
@@ -1438,7 +1480,7 @@ impl fmt::Display for MapMemoryLimit {
         write!(
             f,
             "the maps would need about {} of kernel memory on {} CPUs, over the limit of {}\n\
-             lower --map-entries (now {}), or raise --max-map-memory if the host can spare it",
+             lower --map-entries (now {}) or the sizes the script declares, or raise --max-map-memory if the host can spare it",
             format_bytes(self.estimated),
             self.cpus,
             format_bytes(self.limits.max_map_memory),
@@ -3161,7 +3203,13 @@ mod tests {
     #[ignore]
     fn estimates_at_least_the_map_memory_the_kernel_charges() {
         let text = r#"
+            let @lru = lruhash(5000);
+            let @lru_count = percpulruhash(5000);
+            let @lru_small = lruhash(3);
             kprobe:vfs_read {
+                @lru[tid] = comm;
+                @lru_small[tid] = nsecs;
+                @lru_count[tid, comm] = hist(args.count);
                 @count[comm] = count();
                 @sum[pid, tid] = sum(args.count);
                 @avg = avg(args.count);

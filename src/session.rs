@@ -8,8 +8,8 @@
 
 use crate::approval::{self, PlanIdentity};
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, PidNamespace, compile_in};
-use crate::protocol::{Action, CheckStatus, MapMeta, PairMeta, Plan, Process, Reply, Request};
-use crate::runtime::{self, MapMemoryLimit, VerifierRejected};
+use crate::protocol::{Action, CheckStatus, PairMeta, Plan, Process, Reply, Request};
+use crate::runtime::{self, MapMemoryLimit, VerifierRejected, map_metas};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::parser::parse;
 use crate::syntax::span::Source;
@@ -262,15 +262,7 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
         target,
         probes,
         intervals: compiled.intervals.iter().map(|i| i.period).collect(),
-        maps: compiled
-            .maps
-            .iter()
-            .map(|m| MapMeta {
-                name: m.info.display_name(),
-                key_types: m.info.key.iter().map(|ty| ty.name()).collect(),
-                value: m.info.value.name(),
-            })
-            .collect(),
+        maps: map_metas(compiled),
         pairs: compiled
             .pairs
             .iter()

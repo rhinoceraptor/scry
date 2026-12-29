@@ -49,6 +49,9 @@ const ARRAY_KEY: i16 = -8;
 /// 16 bytes for a map update: the aggregate's argument, then the value a new
 /// entry starts with.
 const UPDATE: i16 = -24;
+/// Whether an assignment's key is a new one, in a map that evicts. An
+/// assignment only uses the first 8 bytes at [`UPDATE`].
+const IS_NEW: i16 = UPDATE + 8;
 /// Temporary values for expressions start here and grow down.
 const TEMPS: i16 = -32;
 const MAX_TEMPS: usize = ((STACK_SIZE + TEMPS) / 8 + 1) as usize;
@@ -249,6 +252,11 @@ pub struct Interval {
 }
 
 impl Compiled {
+    /// The object's definition of one of the script's maps.
+    pub fn map_def(&self, map: &CompiledMap) -> &MapDef {
+        &self.object.maps[map.map.0]
+    }
+
     /// The index in [`Compiled::errors`] that counts lost events.
     pub fn lost_events_index(&self) -> u32 {
         self.maps.len() as u32
@@ -277,6 +285,11 @@ pub struct CompiledMap {
     /// The key as the script writes it. A histogram's kernel key also has
     /// the bucket after it: see [`CompiledMap::kernel_key_size`].
     pub key: KeyLayout,
+    /// For a map that evicts entries, the index in [`Compiled::errors`] that
+    /// counts the keys probes added, less those they deleted. The kernel
+    /// evicts without saying so, so when this is more than the keys in the
+    /// map, some were evicted.
+    pub stored: Option<u32>,
 }
 
 impl CompiledMap {
@@ -287,10 +300,12 @@ impl CompiledMap {
     /// Whether the map holds assigned values, which all CPUs share, rather
     /// than aggregates, which each CPU keeps apart.
     pub fn is_shared(&self) -> bool {
-        matches!(
-            self.info.value,
-            MapValue::Value { .. } | MapValue::Str { .. } | MapValue::Tuple(_)
-        )
+        self.info.value.is_assigned()
+    }
+
+    /// Whether the map evicts entries when it is full.
+    pub fn is_lru(&self) -> bool {
+        self.info.declared.is_some_and(|(kind, _)| kind.is_lru())
     }
 
     /// Whether the map's values vary in size from map to map: strings and
@@ -421,8 +436,10 @@ pub fn compile_in(
         "too many processes to exclude"
     );
     let excluded_pids: Vec<u32> = exclude.iter().map(|p| p.pid).collect();
-    let mut maps = Vec::new();
+    let mut maps: Vec<CompiledMap> = Vec::new();
     let mut defs = Vec::new();
+    // The counts of keys in maps that evict come last in the errors map.
+    let first_stored = cut_loops_index(script.maps.len(), script.pairs.len()) + 1;
     for (index, info) in script.maps.iter().enumerate() {
         let mut key = KeyLayout::new(&info.key);
         let raw = matches!(info.value, MapValue::Str { .. } | MapValue::Tuple(_));
@@ -436,6 +453,10 @@ pub fn compile_in(
             info: info.clone(),
             map: MapId(index),
             key,
+            stored: info
+                .declared
+                .is_some_and(|(kind, _)| kind.is_lru())
+                .then_some(first_stored + index as u32),
         };
         let key_size = map.kernel_key_size();
         if key_size > MAX_KEY_SIZE {
@@ -455,10 +476,11 @@ pub fn compile_in(
             .with_note(note));
         }
         let value_size = value_size(info.value);
-        let (array, hash) = if map.is_shared() {
-            (MapType::Array, MapType::Hash)
-        } else {
-            (MapType::PerCpuArray, MapType::PerCpuHash)
+        let (array, hash) = match (map.is_shared(), map.is_lru()) {
+            (true, false) => (MapType::Array, MapType::Hash),
+            (true, true) => (MapType::Array, MapType::LruHash),
+            (false, false) => (MapType::PerCpuArray, MapType::PerCpuHash),
+            (false, true) => (MapType::PerCpuArray, MapType::LruPerCpuHash),
         };
         defs.push(if map.is_array() {
             MapDef {
@@ -474,7 +496,7 @@ pub fn compile_in(
                 kind: hash,
                 key_size,
                 value_size,
-                max_entries: map_entries,
+                max_entries: info.declared.map_or(map_entries, |(_, entries)| entries),
             }
         });
         maps.push(map);
@@ -486,7 +508,11 @@ pub fn compile_in(
         kind: MapType::PerCpuArray,
         key_size: 4,
         value_size: 8,
-        max_entries: cut_loops_index(script.maps.len(), script.pairs.len()) + 1,
+        max_entries: maps
+            .iter()
+            .filter_map(|m| m.stored)
+            .max()
+            .map_or(first_stored, |last| last + 1),
     });
 
     let mut pairs = Vec::new();
@@ -605,7 +631,14 @@ pub fn compile_in(
             kind: MapType::Hash,
             key_size: 8,
             value_size: stack_size,
-            max_entries: map_entries,
+            // As many as the largest map with stacks in its keys.
+            max_entries: script
+                .maps
+                .iter()
+                .filter(|m| m.key.iter().any(|t| matches!(t, Type::Stack { .. })))
+                .filter_map(|m| m.declared)
+                .map(|(_, entries)| entries)
+                .fold(map_entries, u32::max),
         });
         MapId(defs.len() - 1)
     });
@@ -2118,13 +2151,7 @@ impl Lower<'_> {
         self.alu(AluOp::Add, Reg::R3, Operand::Imm(UPDATE.into()));
         self.mov(Reg::R4, Operand::Imm(BPF_ANY));
         self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
-        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
-
-        // The update failed, most likely because the map is full. Count it.
-        self.lookup_array(self.errors, map.map.0 as i32);
-        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
-        self.increment_r0();
-
+        self.count_update(map, false, done);
         self.b.bind(done);
         self.b.set_span(previous);
         Ok(())
@@ -2185,6 +2212,20 @@ impl Lower<'_> {
     // at `base` + `off`. A failure means the map is full: count it.
     fn update_elem(&mut self, map: &CompiledMap, base: Reg, off: i16) {
         let done = self.b.label();
+        if map.stored.is_some() {
+            // Whether the key is new, so that a new one can be counted.
+            let missing = self.b.label();
+            self.store_imm_u64(IS_NEW, 1);
+            self.b.emit(Insn::LoadMap {
+                dst: Reg::R1,
+                map: map.map,
+            });
+            self.mov(Reg::R2, Operand::Reg(Reg::R7));
+            self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
+            self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
+            self.store_imm_u64(IS_NEW, 0);
+            self.b.bind(missing);
+        }
         self.b.emit(Insn::LoadMap {
             dst: Reg::R1,
             map: map.map,
@@ -2194,11 +2235,49 @@ impl Lower<'_> {
         self.alu(AluOp::Add, Reg::R3, Operand::Imm(off.into()));
         self.mov(Reg::R4, Operand::Imm(BPF_ANY));
         self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
-        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
-        self.lookup_array(self.errors, map.map.0 as i32);
-        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
-        self.increment_r0();
+        self.count_update(map, true, done);
         self.b.bind(done);
+    }
+
+    // After an update that left its result in r0: counts a failure, most
+    // likely because the map is full, and a key added to a map that evicts.
+    // The key is a new one, unless `IS_NEW` says whether it is. Goes on or
+    // jumps to `done`.
+    fn count_update(&mut self, map: &CompiledMap, may_exist: bool, done: Label) {
+        let failed = self.b.label();
+        match map.stored {
+            Some(stored) => {
+                self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), failed);
+                if may_exist {
+                    self.load_u64(Reg::R1, Reg::R10, IS_NEW);
+                    self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), done);
+                }
+                self.add_to_error(stored, 1, done);
+                self.b.jump(done);
+                self.b.bind(failed);
+            }
+            None => self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done),
+        }
+        self.add_to_error(map.map.0 as u32, 1, done);
+    }
+
+    // Adds `n` to a slot of the errors map, or jumps to `done` if it isn't
+    // there, which can't happen but which the verifier asks about.
+    fn add_to_error(&mut self, index: u32, n: i32, done: Label) {
+        self.lookup_array(self.errors, index as i32);
+        self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
+        self.load_u64(Reg::R1, Reg::R0, 0);
+        self.alu(AluOp::Add, Reg::R1, Operand::Imm(n));
+        self.store_u64(Reg::R0, 0, Reg::R1);
+    }
+
+    fn store_imm_u64(&mut self, off: i16, imm: i32) {
+        self.b.emit(Insn::StoreImm {
+            size: Size::U64,
+            dst: Reg::R10,
+            off,
+            imm,
+        });
     }
 
     // `@map[keys]` as a value, into r0: 0 if the key isn't there.
@@ -2571,6 +2650,13 @@ impl Lower<'_> {
             });
             self.mov(Reg::R2, Operand::Reg(Reg::R7));
             self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
+            if let Some(stored) = map.stored {
+                // Deleted, rather than not there.
+                let next = self.b.label();
+                self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), next);
+                self.add_to_error(stored, -1, next);
+                self.b.bind(next);
+            }
         }
         self.b.set_span(previous);
         Ok(())
@@ -4212,6 +4298,32 @@ mod tests {
         let text = listing(&compiled.object.programs[0]);
         assert!(!text.contains("r7"), "{text}");
         assert!(!text.contains("bpf_map_update_elem"), "{text}");
+    }
+
+    #[test]
+    fn makes_maps_as_declared() {
+        let compiled = compile_ok(
+            "let @seen = lruhash(10); let @n = percpulruhash(20); let @s = percpuhash(9000);
+             kprobe:vfs_read {
+                 @seen[tid] = 1; @n[tid] = count(); @s[kstack] = count(); @other[tid] = 1;
+                 delete(@seen[tid]);
+             }",
+        );
+        let map = |name: &str| {
+            let map = compiled.object.maps.iter().find(|m| m.name == name);
+            map.map(|m| (m.kind, m.max_entries)).unwrap()
+        };
+        assert_eq!(map("m0"), (MapType::LruHash, 10));
+        assert_eq!(map("m1"), (MapType::LruPerCpuHash, 20));
+        assert_eq!(map("m2"), (MapType::PerCpuHash, 9000));
+        assert_eq!(map("m3"), (MapType::Hash, DEFAULT_MAP_ENTRIES));
+        // Room for every stack in the largest map with stacks.
+        assert_eq!(map("stacks"), (MapType::Hash, 9000));
+        // Four maps, lost events and cut loops, then the keys stored in the
+        // two maps that evict.
+        assert_eq!(map("errors"), (MapType::PerCpuArray, 8));
+        let stored: Vec<_> = compiled.maps.iter().map(|m| m.stored).collect();
+        assert_eq!(stored, [Some(6), Some(7), None, None]);
     }
 
     #[test]

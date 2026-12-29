@@ -890,6 +890,37 @@ the updates it refused and prints the count with its results.
 
 Every map with entries is printed when the run ends, largest values last.
 
+### Declaring a map's size
+
+`let @name = KIND(N);` outside any block gives one map room for `N` entries,
+whatever `--map-entries` says:
+
+```
+let @start = lruhash(1000);
+let @calls = percpuhash(50000);
+
+kprobe:vfs_read { @start[tid] = nsecs; @calls[comm, pid] = count(); }
+```
+
+| Kind | For | When it is full |
+|---|---|---|
+| `hash(N)` | Assigned values | Refuses new keys, and counts them |
+| `lruhash(N)` | Assigned values | Evicts the keys used least recently |
+| `percpuhash(N)` | Aggregates | Refuses new keys, and counts them |
+| `percpulruhash(N)` | Aggregates | Evicts the keys used least recently |
+
+- The size still counts against `--max-map-memory`, and `check` shows it. A
+  histogram takes an entry for each bucket of each key.
+- The kernel doesn't say when it evicts, and does so in batches, often
+  before the map is full. scry counts the keys added, so a map that lost
+  any says it "may have evicted entries" with its results
+  (`"may_have_evicted": true` in JSON). An aggregate whose key was evicted
+  and came back starts again from nothing.
+- A map with no key can't be declared, nor can `self->` variables or pairs,
+  which `--map-entries` sizes. A map with a stack in its key can't evict.
+- A declaration can come before or after the blocks that use the map. One
+  for a map that isn't used only warns.
+
 ### Assigned values
 
 Any other value assigned to a map is kept as it is, shared by all CPUs, so
@@ -1137,7 +1168,7 @@ Every run is bounded. The limits are shown by `check`, and can be raised:
 |---|---|
 | `--duration` | None: the run lasts until Ctrl-C, `exit()` or another limit |
 | `--max-events` | 10,000 `printf` and `print` events |
-| `--map-entries` | 4096 keys per map |
+| `--map-entries` | 4096 keys per map, other than [declared](#declaring-a-maps-size) ones |
 | `--max-map-memory` | 64M of kernel memory for all maps |
 | `--max-probes` | 100 probes |
 
