@@ -520,6 +520,33 @@ a constant. A string shorter than `n` doesn't match a longer one.
 tracepoint:sched:sched_process_exec /strncmp(comm, "python", 6) == 0/ { ... }
 ```
 
+These work on strings, and like `strncmp()` in every kind of block:
+
+| Function | Value |
+|---|---|
+| `strlen(s)` | How many bytes `s` has, not counting its NUL |
+| `str_concat(a, b)` | `a` with `b` after it |
+
+```
+tracepoint:syscalls:sys_enter_openat {
+    printf("%s opens %s\n", str_concat(comm, ":"), str(args.filename));
+}
+```
+
+A string is at most 256 bytes, so `str_concat()` refuses two that could be
+longer together: `str()` counts 64 bytes unless told otherwise, and a literal
+its length and a NUL. In a loop, `$s = str_concat($s, ...)` needs constant
+bounds and at most 100 passes.
+
+`memcmp(a, b, n)` compares `n` bytes of memory, a constant from 1 to 256.
+Like `strncmp()` it is 0 if they match and 1 if not. Unlike it, it goes on past
+a NUL. `a` and `b` are pointers, read by the same rule as `str()`, arrays,
+structs, `buf()` or strings. Memory that can't be read counts as zeros.
+
+```
+tracepoint:syscalls:sys_enter_write /memcmp(args.buf, "GET ", 4) == 0/ { @gets[comm] = count(); }
+```
+
 ### Values shown as text
 
 Some values are integers in the kernel that scry shows as text: it turns

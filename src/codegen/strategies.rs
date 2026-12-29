@@ -182,6 +182,9 @@ fn int_expr(probe: &'static Probe) -> impl Strategy<Value = String> {
         "curtask->real_parent->pid",
         "curtask->comm[$x]",
         "curtask->comm[3]",
+        "strlen(comm)",
+        "curtask->comm[strlen(comm) - 1]",
+        "memcmp(comm, \"text\", 4)",
     ];
     leaves.extend(probe.ints);
     let leaf = prop::sample::select(leaves).prop_map(String::from);
@@ -202,13 +205,21 @@ fn int_expr(probe: &'static Probe) -> impl Strategy<Value = String> {
                 str_expr(probe)
             )
                 .prop_map(|(a, op, b)| format!("({a} {op} {b})")),
+            str_expr(probe).prop_map(|a| format!("strlen({a})")),
             int.prop_map(|a| format!("@m[{a}]")),
         ]
     })
 }
 
 fn str_expr(probe: &'static Probe) -> impl Strategy<Value = String> {
-    let mut strings = vec!["comm", "\"text\"", "\"\"", "curtask->comm"];
+    let mut strings = vec![
+        "comm",
+        "\"text\"",
+        "\"\"",
+        "curtask->comm",
+        "str_concat(comm, \"-\")",
+        "str_concat(\"-\", curtask->comm)",
+    ];
     strings.extend(probe.strings);
     prop::sample::select(strings).prop_map(String::from)
 }

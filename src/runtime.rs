@@ -5269,7 +5269,7 @@ mod tests {
                 $longer = comm; if (pid == {pid}) {{ $longer = "z"; }}
                 $left = "x"; for $i in 0..3 {{ if ($i == 1) {{ $left = comm; }} if (cpu >= 0) {{ if ($i == 1) {{ break; }} }} $left = "y"; }}
                 @[$s, $shorter, $longer, $left] = count();
-                @byte[curtask->comm[comm == "syscaller"]] = count();
+                @byte[(u8)curtask->comm[comm == "syscaller"]] = count();
             }}"#
         );
         let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);

@@ -2976,7 +2976,7 @@ fn compares_strings() {
     let vars = [Value::Str(evaluate_str(value, &[]).to_vec())];
     assert_eq!(evaluate(&args[0], &vars), 1);
     assert_eq!(evaluate(&args[1], &vars), 0);
-    assert_eq!(evaluate_str(&args[2], &vars), b"abc");
+    assert_eq!(*evaluate_str(&args[2], &vars), *b"abc");
 }
 
 #[test]
@@ -3265,6 +3265,28 @@ fn checks_strncmp() {
     };
     let results: Vec<u64> = args.iter().map(|a| evaluate(a, &[])).collect();
     assert_eq!(results, [0, 1, 1]);
+}
+
+// An unrolled loop checks each pass, with the length the string has by then.
+// A loop with one body has one length for it, so it can't get longer.
+#[test]
+fn refuses_strings_that_grow_in_a_loop() {
+    check_ok(
+        "kprobe:vfs_read { $s = \"\"; for $i in 0..8 { $s = str_concat($s, \"ab\"); } @[$s] = count(); }",
+    );
+    let grow = |body: &str| {
+        format!(
+            "kprobe:vfs_read {{ $s = \"\"; for $i in 0..args.count {{ {body} }} @[$s] = count(); }}"
+        )
+    };
+    let err = check_err(&grow("$s = str_concat($s, \"ab\");"));
+    assert!(
+        err.message
+            .contains("`$s` would get longer with each pass of this loop"),
+        "{}",
+        err.message
+    );
+    check_ok(&grow("$t = \"a\"; $t = str_concat($t, comm); $s = $t;"));
 }
 
 #[test]

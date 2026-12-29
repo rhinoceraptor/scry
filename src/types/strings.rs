@@ -1,0 +1,171 @@
+//! Functions on strings and memory: `strlen()`, `str_concat()`
+//! and `memcmp()`.
+
+use super::*;
+
+/// The functions [`Checker::string_function`] checks.
+pub(super) const STRING_FUNCTIONS: [&str; 3] = ["strlen", "str_concat", "memcmp"];
+
+impl Checker<'_> {
+    #[inline(never)]
+    pub(super) fn string_function(
+        &mut self,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let wrong_count = |usage: &str| Diagnostic::new(Code::WrongArgCount, span, usage);
+        match name {
+            "strlen" => {
+                let [arg] = args else {
+                    return Err(wrong_count(
+                        "`strlen()` takes one string, as in `strlen(comm)`",
+                    ));
+                };
+                let string = self.string_arg(name, arg)?;
+                if let TypedExprKind::Str(bytes) = &string.kind {
+                    return Ok((TypedExprKind::Int(bytes.len() as u64), Type::U64));
+                }
+                Ok((TypedExprKind::StrLen(Box::new(string)), Type::U64))
+            }
+            "str_concat" => {
+                let [lhs, rhs] = args else {
+                    return Err(wrong_count(
+                        "`str_concat()` takes two strings, as in `str_concat(comm, \"!\")`",
+                    ));
+                };
+                let (lhs, rhs) = (self.string_arg(name, lhs)?, self.string_arg(name, rhs)?);
+                // A `char` array can be full, with no NUL, so the lengths
+                // are added up as they are.
+                let len = string_len(&lhs) + string_len(&rhs);
+                if len > MAX_STR_LEN {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        span,
+                        format!(
+                            "these strings can take {} and {} bytes, {len} together, over the limit of {MAX_STR_LEN}",
+                            string_len(&lhs),
+                            string_len(&rhs)
+                        ),
+                    )
+                    .with_note("`str(ptr, n)` reads a shorter string"));
+                }
+                Ok((
+                    TypedExprKind::StrConcat {
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    Type::Str { len },
+                ))
+            }
+            "memcmp" => {
+                let [lhs, rhs, len] = args else {
+                    return Err(wrong_count(
+                        "`memcmp()` takes two pointers, arrays or strings and how many bytes to compare, as in `memcmp(args.buf, \"GET \", 4)`",
+                    ));
+                };
+                let what = "how many bytes `memcmp()` compares";
+                let count = self.int_expr(len, what)?;
+                let count = is_constant(&count).then(|| evaluate::evaluate(&count, &[]));
+                let Some(count) = count.filter(|n| (1..=MAX_STR_LEN as u64).contains(n)) else {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        len.span,
+                        format!("{what} must be a constant from 1 to {MAX_STR_LEN}"),
+                    ));
+                };
+                let count = count as usize;
+                let (lhs, rhs) = (self.memory(lhs, count)?, self.memory(rhs, count)?);
+                Ok((
+                    TypedExprKind::StrNcmp {
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                        len: count,
+                    },
+                    Type::I64,
+                ))
+            }
+            _ => unreachable!("not a string function: {name}"),
+        }
+    }
+
+    fn string_arg(&mut self, name: &str, arg: &ast::Expr) -> Result<TypedExpr, Diagnostic> {
+        let typed = self.expr(arg)?;
+        if matches!(typed.ty, Type::Str { .. }) {
+            return Ok(typed);
+        }
+        let err = Diagnostic::new(
+            Code::TypeMismatch,
+            arg.span,
+            format!("`{name}()` takes strings, not {}", typed.ty.describe()),
+        );
+        Err(if typed.ty.is_int() {
+            err.with_note("`str(ptr)` reads the string a pointer points to")
+        } else {
+            err
+        })
+    }
+
+    // One side of a `memcmp()` of `count` bytes: an array, struct or string
+    // at least that long, or the memory a pointer points to.
+    fn memory(&mut self, arg: &ast::Expr, count: usize) -> Result<TypedExpr, Diagnostic> {
+        let read = |from| TypedExpr {
+            kind: TypedExprKind::ReadBytes(from),
+            ty: Type::Bytes {
+                len: count,
+                address: false,
+            },
+            span: arg.span,
+        };
+        let (typed, len) = match self.bytes_of(arg, "memcmp")? {
+            ByteSource::Bytes { from, len } => (read(from), len),
+            ByteSource::Value(typed) => match typed.ty {
+                Type::Str { len }
+                | Type::Bytes {
+                    len,
+                    address: false,
+                } => (typed, len),
+                Type::Int { .. } => {
+                    let (ptr, user) = self.pointer(arg, "memcmp")?;
+                    let from = BytesFrom::Memory {
+                        ptr: Box::new(ptr),
+                        user,
+                    };
+                    (read(from), count)
+                }
+                other => {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        arg.span,
+                        format!(
+                            "`memcmp()` compares pointers, arrays and strings, not {}",
+                            other.describe()
+                        ),
+                    ));
+                }
+            },
+        };
+        if len < count {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                arg.span,
+                format!("this is {len} bytes long, so `memcmp()` can't compare {count} of it"),
+            ));
+        }
+        Ok(typed)
+    }
+}
+
+fn string_len(expr: &TypedExpr) -> usize {
+    match expr.ty {
+        Type::Str { len } => len,
+        other => unreachable!("{other:?} isn't a string"),
+    }
+}
+
+/// Whether `expr` joins something to variable `var`, so that assigning it
+/// to `var` makes it longer each time.
+pub(super) fn appends_to(expr: &TypedExpr, var: usize) -> bool {
+    let joined = matches!(expr.kind, TypedExprKind::StrConcat { .. }) && reads_var(expr, var);
+    joined || children(expr).into_iter().any(|c| appends_to(c, var))
+}

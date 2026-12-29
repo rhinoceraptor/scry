@@ -64,6 +64,7 @@ Tuples are `Type::Tuple(&'static [Type])`, interned by `Type::tuple` (leaked, on
 
 - Every string in scratch is zero from its first NUL to the end of its space. String comparison (`compare_strings`, also `strncmp`) relies on this; keep it true for any new string source.
 - A string variable's slot fits its longest string, and every assignment zeroes the whole slot. Where paths meet (`if`, loops), the checker gives the variable the longest type any of them left (`Checker::widen_vars`). A string worked out from the variable it is assigned to is built at the start of scratch and then copied.
+- `strlen()` and `str_concat()` (`codegen/lower/strings.rs`) are unrolled over words, with no loops, so they work the same on every kernel. `strlen()` counts the bytes that aren't zero with arithmetic alone: a length the verifier knew would make it follow the rest of the program once for each. `memcmp()` is a `StrNcmp` of `Type::Bytes`.
 - `Type::Formatted(User | Ipv4 | Time | Syscall)` is an integer in the kernel, shown as text by `runtime/shown.rs` on the traced host. Allowed as map keys and `printf %s` only, and `strftime()` not as a key.
 - `usym()` keeps an address and tgid together for symbolization on the traced host. `syscall()` uses the native number table in `arch.rs`. Both send text using the existing string value.
 - `join()` is 16 fixed 64-byte slots joined in userspace; `printf` only.

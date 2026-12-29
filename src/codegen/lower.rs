@@ -12,6 +12,8 @@
 //! - Failed map updates are counted per map in the `errors` map, so a full
 //!   map never loses data silently.
 
+mod strings;
+
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size, SwapWidth};
 use super::{Callback, MapDef, MapType, Object, Program, validate};
 use crate::ir::{Builder, Label};
@@ -22,7 +24,7 @@ use crate::syntax::span::Span;
 use crate::types::{
     BlockKind, Builtin, BytesFrom, Counter, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_NESTING,
     MAX_STR_LEN, MapInfo, MapValue, PairInfo, StartPart, Type, TypedBlock, TypedExpr,
-    TypedExprKind, TypedScript, TypedStmt, operation_is_signed,
+    TypedExprKind, TypedScript, TypedStmt, operation_is_signed, reads_var,
 };
 use std::time::Duration;
 
@@ -665,7 +667,7 @@ pub fn compile_in(
                 Code::ExpressionTooComplex,
                 block.span,
                 format!(
-                    "string comparisons are nested {depth} deep, over the limit of {MAX_COMPARE_DEPTH}"
+                    "string functions and comparisons are nested {depth} deep, over the limit of {MAX_COMPARE_DEPTH}"
                 ),
             ));
         }
@@ -864,7 +866,7 @@ const BPF_NOEXIST: i32 = 1;
 /// The multiplier of the stack hash: 2^64 divided by the golden ratio.
 const STACK_HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// How deeply string comparisons can nest, through `str()` pointers.
+/// How deeply string comparisons and functions can nest.
 const MAX_COMPARE_DEPTH: u32 = 4;
 
 /// How deep map reads can be nested, one in another's key, in a probe.
@@ -971,17 +973,11 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
 fn uses_string_area(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::Binary { lhs, .. } => !lhs.ty.is_int(),
-        TypedExprKind::StrNcmp { .. } => true,
+        TypedExprKind::StrNcmp { .. }
+        | TypedExprKind::StrLen(_)
+        | TypedExprKind::StrConcat { .. } => true,
         _ => false,
     }
-}
-
-// Whether `expr` reads variable `var`.
-fn reads_var(expr: &TypedExpr, var: usize) -> bool {
-    expr.kind == TypedExprKind::Var(var)
-        || crate::types::children(expr)
-            .into_iter()
-            .any(|child| reads_var(child, var))
 }
 
 struct Lower<'a> {
@@ -994,7 +990,7 @@ struct Lower<'a> {
     // Where string comparisons copy their operands, and how many
     // comparisons are under way, one inside another.
     strings_base: i16,
-    compare_level: u32,
+    compare_level: i16,
     maps: &'a [CompiledMap],
     errors: MapId,
     lost_events_index: i32,
@@ -2875,6 +2871,7 @@ impl Lower<'_> {
                     BpfHelperFunction::ProbeReadKernelStr
                 }));
             }
+            TypedExprKind::StrConcat { lhs, rhs } => self.concat(lhs, rhs, off, value.span)?,
             TypedExprKind::Str(bytes) => {
                 // The caller zeroed the space, so only store the words that
                 // have bytes in them.
@@ -2992,8 +2989,7 @@ impl Lower<'_> {
         limit: Option<usize>,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let area = self.strings_base + (self.compare_level * COMPARE_AREA) as i16;
-        self.compare_level += 1;
+        let area = self.enter_string_area();
         let a = self.string_operand(lhs, area)?;
         let b = self.string_operand(rhs, area + MAX_STR_LEN as i16)?;
         self.compare_level -= 1;
@@ -3070,15 +3066,29 @@ impl Lower<'_> {
         Ok(())
     }
 
+    // The scratch space for an expression that copies strings, taken until
+    // the caller lowers `compare_level` again: what is worked out before
+    // then uses the space after it.
+    fn enter_string_area(&mut self) -> i16 {
+        let area = self.strings_base + self.compare_level * COMPARE_AREA as i16;
+        self.compare_level += 1;
+        area
+    }
+
     // Where a string comparison's operand is: a literal stays a constant, a
     // variable is already in scratch, and anything else is written to
     // `area`.
     fn string_operand(&mut self, expr: &TypedExpr, area: i16) -> Result<StringOperand, Diagnostic> {
-        let Type::Str { len } = expr.ty else {
-            unreachable!("{:?} isn't a string", expr.ty)
+        let (Type::Str { len } | Type::Bytes { len, .. }) = expr.ty else {
+            unreachable!("{:?} isn't a string or bytes", expr.ty)
         };
         let len = len as u32;
         Ok(match &expr.kind {
+            TypedExprKind::ReadBytes(from) => {
+                self.zero_range(area, len.next_multiple_of(8));
+                self.bytes(from, area, len)?;
+                StringOperand::Scratch { off: area, len }
+            }
             TypedExprKind::Str(bytes) => StringOperand::Literal(literal_words(bytes, len)),
             TypedExprKind::Var(var) => StringOperand::Scratch {
                 off: self.vars[*var],
@@ -3209,6 +3219,7 @@ impl Lower<'_> {
             TypedExprKind::StrNcmp { lhs, rhs, len } => {
                 self.compare_strings(false, lhs, rhs, Some(*len), expr.span)?
             }
+            TypedExprKind::StrLen(string) => self.string_length(string, expr.span)?,
             TypedExprKind::Avenrun(_) => unreachable!("kglobal() is only in userspace blocks"),
             TypedExprKind::MapLen { .. } => unreachable!("len() is only in userspace blocks"),
             TypedExprKind::Builtin(Builtin::Nsecs) => {
@@ -3367,6 +3378,7 @@ impl Lower<'_> {
             TypedExprKind::Builtin(Builtin::Comm)
             | TypedExprKind::CharArrayArg { .. }
             | TypedExprKind::DataLocArg { .. }
+            | TypedExprKind::StrConcat { .. }
             | TypedExprKind::Join { .. }
             | TypedExprKind::ReadPrefix { .. }
             | TypedExprKind::ReadBytes(_)

@@ -12,6 +12,7 @@ mod pairs;
 pub mod pattern;
 mod places;
 mod probes;
+mod strings;
 pub mod target;
 pub mod tracepoint;
 
@@ -1063,12 +1064,19 @@ pub enum TypedExprKind {
         ptr: Box<TypedExpr>,
         user: bool,
     },
-    /// `strncmp(lhs, rhs, len)`: 0 if the strings' first `len` bytes
-    /// match, else 1.
+    /// `strncmp(lhs, rhs, len)`, or `memcmp()`, whose sides can also be
+    /// [`Type::Bytes`]: 0 if their first `len` bytes match, else 1.
     StrNcmp {
         lhs: Box<TypedExpr>,
         rhs: Box<TypedExpr>,
         len: usize,
+    },
+    /// `strlen(string)`: the bytes before its NUL.
+    StrLen(Box<TypedExpr>),
+    /// `str_concat(lhs, rhs)`: `lhs` with `rhs` after it.
+    StrConcat {
+        lhs: Box<TypedExpr>,
+        rhs: Box<TypedExpr>,
     },
     /// `has_key(@map[keys])`: 1 if the map has the key, else 0.
     HasKey {
@@ -1198,7 +1206,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 49] = [
+pub const FUNCTIONS: [&str; 52] = [
     // Aggregates.
     "count",
     "sum",
@@ -1243,6 +1251,9 @@ pub const FUNCTIONS: [&str; 49] = [
     "join",
     "strftime",
     "strncmp",
+    "strlen",
+    "str_concat",
+    "memcmp",
     "len",
     "has_key",
     "bswap",
@@ -1729,6 +1740,7 @@ fn check_pass(
         counters: Vec::new(),
         unrolled: 1,
         in_loop: false,
+        loop_vars: 0,
         deepest: 1,
     };
     let probes = pair_blocks(script, &LATER_PROBES)?;
@@ -2055,9 +2067,10 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
             vec![&**operand]
         }
-        TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
-            vec![&**lhs, &**rhs]
-        }
+        TypedExprKind::StrLen(string) => vec![&**string],
+        TypedExprKind::Binary { lhs, rhs, .. }
+        | TypedExprKind::StrNcmp { lhs, rhs, .. }
+        | TypedExprKind::StrConcat { lhs, rhs } => vec![&**lhs, &**rhs],
         TypedExprKind::Cond {
             cond,
             then,
@@ -2077,6 +2090,11 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
     }
 }
 
+/// Whether `expr` reads variable `var`.
+pub fn reads_var(expr: &TypedExpr, var: usize) -> bool {
+    expr.kind == TypedExprKind::Var(var) || children(expr).into_iter().any(|c| reads_var(c, var))
+}
+
 /// [`children`], to change them.
 pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
     match &mut expr.kind {
@@ -2093,9 +2111,10 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
             vec![&mut **operand]
         }
-        TypedExprKind::Binary { lhs, rhs, .. } | TypedExprKind::StrNcmp { lhs, rhs, .. } => {
-            vec![&mut **lhs, &mut **rhs]
-        }
+        TypedExprKind::StrLen(string) => vec![&mut **string],
+        TypedExprKind::Binary { lhs, rhs, .. }
+        | TypedExprKind::StrNcmp { lhs, rhs, .. }
+        | TypedExprKind::StrConcat { lhs, rhs } => vec![&mut **lhs, &mut **rhs],
         TypedExprKind::Cond {
             cond,
             then,
@@ -2255,6 +2274,8 @@ struct Checker<'a> {
     unrolled: u64,
     // Whether it is in a loop that runs as a loop, rather than unrolled.
     in_loop: bool,
+    // How many variables there were before that loop.
+    loop_vars: usize,
     // The most times a body in the loop being checked repeats, with the
     // unrolled loops around it: `unrolled` at its deepest.
     deepest: u64,
@@ -2576,6 +2597,7 @@ impl Checker<'_> {
         self.counters
             .push((var.to_string(), LoopCounter::Var(counter, ty)));
         self.in_loop = true;
+        self.loop_vars = types_before.len();
         let outer_deepest = std::mem::replace(&mut self.deepest, self.unrolled);
         let typed = self.stmts(&body.stmts);
         // What the loops around it and in it leave of the passes.
@@ -4652,6 +4674,14 @@ impl Checker<'_> {
                     )
                     .with_note(format!("it was first set on line {line}")));
                 }
+                // Its passes share one body, which has one length for it.
+                if self.in_loop && id < self.loop_vars && strings::appends_to(&value, id) {
+                    return Err(unsupported(
+                        value.span,
+                        format!("`${name}` would get longer with each pass of this loop"),
+                    )
+                    .with_note("only a loop with constant bounds, of few enough passes to unroll, can build up a string"));
+                }
                 existing.ty = if tuples {
                     widened.expect("checked above")
                 } else {
@@ -4919,6 +4949,9 @@ impl Checker<'_> {
             ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
             ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
             ExprKind::Call { name, args } if name == "strncmp" => self.strncmp(args, expr.span)?,
+            ExprKind::Call { name, args } if strings::STRING_FUNCTIONS.contains(&name.as_str()) => {
+                self.string_function(name, args, expr.span)?
+            }
             ExprKind::Call { name, args } if name == "join" => {
                 let [ptr] = args.as_slice() else {
                     return Err(Diagnostic::new(

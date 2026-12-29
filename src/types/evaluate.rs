@@ -1,6 +1,8 @@
 //! Evaluating expressions in userspace, for `BEGIN`, `END` and `interval`
 //! blocks, with the results the kernel code would give.
 
+use std::borrow::Cow;
+
 use super::*;
 
 /// Evaluates an integer expression in userspace, with the same results as
@@ -46,6 +48,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
         | TypedExprKind::CharArrayArg { .. }
         | TypedExprKind::DataLocArg { .. }
         | TypedExprKind::Join { .. }
+        | TypedExprKind::StrConcat { .. }
         | TypedExprKind::ReadStr { .. } => {
             panic!(
                 "{:?} describes an event, so it can't be evaluated in userspace",
@@ -71,8 +74,9 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
                 bytes.resize(*len, 0);
                 bytes
             };
-            u64::from(prefix(evaluate_str(lhs, vars)) != prefix(evaluate_str(rhs, vars)))
+            u64::from(prefix(&evaluate_str(lhs, vars)) != prefix(&evaluate_str(rhs, vars)))
         }
+        TypedExprKind::StrLen(string) => evaluate_str(string, vars).len() as u64,
         TypedExprKind::Binary { op, lhs, rhs } => {
             // `&&` and `||` skip the right side when the left decides.
             match op {
@@ -122,11 +126,14 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
     }
 }
 
-/// Evaluates a string expression in userspace: a literal, or a variable
-/// holding one.
-pub fn evaluate_str<'a>(expr: &'a TypedExpr, vars: &'a [Value]) -> &'a [u8] {
+/// Evaluates a string expression in userspace: a literal, a variable
+/// holding one, or strings joined.
+pub fn evaluate_str<'a>(expr: &'a TypedExpr, vars: &'a [Value]) -> Cow<'a, [u8]> {
     match &expr.kind {
-        TypedExprKind::Str(bytes) => bytes,
+        TypedExprKind::Str(bytes) => Cow::Borrowed(bytes),
+        TypedExprKind::StrConcat { lhs, rhs } => {
+            Cow::Owned([evaluate_str(lhs, vars), evaluate_str(rhs, vars)].concat())
+        }
         TypedExprKind::Cond {
             cond,
             then,
@@ -139,11 +146,11 @@ pub fn evaluate_str<'a>(expr: &'a TypedExpr, vars: &'a [Value]) -> &'a [u8] {
             }
         }
         TypedExprKind::Var(var) => match &vars[*var] {
-            Value::Str(bytes) => bytes,
+            Value::Str(bytes) => Cow::Borrowed(bytes),
             other => panic!("variable {var} holds {other:?}, not a string"),
         },
         TypedExprKind::Element { tuple, index } => match element(tuple, *index, vars) {
-            Element::Held(Value::Str(bytes)) => bytes,
+            Element::Held(Value::Str(bytes)) => Cow::Borrowed(bytes),
             Element::Held(other) => panic!("element {index} is {other:?}, not a string"),
             Element::Written(item) => evaluate_str(item, vars),
         },
