@@ -26,6 +26,15 @@ pub fn register_offset(name: &str) -> Option<u32> {
     imp::register_offset(name)
 }
 
+/// The byte offset in `struct pt_regs` of a whole 64-bit register, for
+/// `reg("rax")`. Narrower names are refused rather than read as wide ones.
+pub fn whole_register_offset(name: &str) -> Option<u32> {
+    imp::whole_register_offset(name)
+}
+
+/// The names [`whole_register_offset`] takes, for messages.
+pub const WHOLE_REGISTERS: &str = imp::WHOLE_REGISTERS;
+
 #[cfg(target_arch = "x86_64")]
 mod imp {
     // struct pt_regs: r15 r14 r13 r12 bp bx r11 r10 r9 r8 ax cx dx si di
@@ -61,6 +70,19 @@ mod imp {
             .find(|(names, _)| names.contains(&name))
             .map(|(_, offset)| *offset)
     }
+
+    pub const WHOLE_REGISTERS: &str =
+        "rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8 to r15, rip and rflags";
+
+    pub fn whole_register_offset(name: &str) -> Option<u32> {
+        if name == "rflags" {
+            return Some(144);
+        }
+        REGISTERS
+            .iter()
+            .find(|(names, _)| names[0] == name)
+            .map(|(_, offset)| *offset)
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -78,6 +100,16 @@ mod imp {
         }
         let number: u32 = name.strip_prefix(['x', 'w'])?.parse().ok()?;
         (number <= 30).then_some(8 * number)
+    }
+
+    pub const WHOLE_REGISTERS: &str = "x0 to x30, sp, pc and pstate";
+
+    pub fn whole_register_offset(name: &str) -> Option<u32> {
+        match name {
+            "pstate" => Some(264),
+            name if name.starts_with('w') => None,
+            name => register_offset(name),
+        }
     }
 }
 

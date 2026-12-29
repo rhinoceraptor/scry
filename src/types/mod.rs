@@ -1134,7 +1134,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 43] = [
+pub const FUNCTIONS: [&str; 44] = [
     // Aggregates.
     "count",
     "sum",
@@ -1170,6 +1170,7 @@ pub const FUNCTIONS: [&str; 43] = [
     "macaddr",
     "cgroup_path",
     "cgroupid",
+    "reg",
     "join",
     "strftime",
     "strncmp",
@@ -2225,6 +2226,8 @@ struct ProbeArgs {
     user_memory: bool,
     fields: Result<Vec<Field>, String>,
     retval: Result<Field, String>,
+    // Whether its context is the registers, for `reg()`.
+    registers: bool,
     // The kernel module of a function in one, whose BTF describes its
     // arguments' types.
     module: Option<String>,

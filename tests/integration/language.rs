@@ -1182,3 +1182,29 @@ fn cgroup_ids_and_paths() {
         .run();
     assert_eq!(run.refused()["code"], "probe-unverified");
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn registers() {
+    let ctx = setup();
+    let (first, ret) = if ctx.vm.arch == "x86_64" {
+        ("rdi", "rax")
+    } else {
+        ("x0", "x0")
+    };
+    let script = format!(
+        r#"kprobe:vfs_read /comm == "cat"/ {{ @entry[reg("{first}") == args.file, ksym(reg("PC"))] = count(); }}
+        kretprobe:vfs_read /comm == "cat"/ {{ @ret[reg("{ret}") == retval] = count(); }}
+        uprobe:libc:read /comm == "cat"/ {{ @user[reg("{first}") == args.arg0, reg("SP") > 0] = count(); }}"#
+    )
+    .replace("PC", if first == "rdi" { "rip" } else { "pc" })
+    .replace("SP", if first == "rdi" { "rsp" } else { "sp" });
+    let run = ctx.trace(&script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    let entry = &run.value("@entry")["key"];
+    assert_eq!(entry[0], 1);
+    let at = entry[1].as_str().unwrap();
+    assert!(at.starts_with("vfs_read"), "{at}");
+    assert_eq!(run.value("@ret")["key"], json!([1]));
+    assert_eq!(run.value("@user")["key"], json!([1, 1]));
+}

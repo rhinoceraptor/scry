@@ -1,11 +1,11 @@
 //! Functions the traced host gives the answer to: a constant found while
-//! checking, such as `kaddr()`, or a value it shows as text, such as
-//! `ksym()`.
+//! checking, such as `kaddr()`, a value it shows as text, such as `ksym()`,
+//! or a register, named as its architecture does.
 
 use super::*;
 
 /// The functions [`Checker::host_function`] checks.
-pub(super) const HOST_FUNCTIONS: [&str; 7] = [
+pub(super) const HOST_FUNCTIONS: [&str; 8] = [
     "ksym",
     "kaddr",
     "strerror",
@@ -13,7 +13,14 @@ pub(super) const HOST_FUNCTIONS: [&str; 7] = [
     "macaddr",
     "cgroup_path",
     "cgroupid",
+    "reg",
 ];
+
+const EXAMPLE_REGISTER: &str = if cfg!(target_arch = "x86_64") {
+    "rdi"
+} else {
+    "x0"
+};
 
 impl Checker<'_> {
     #[inline(never)]
@@ -36,6 +43,7 @@ impl Checker<'_> {
                     .map_err(|why| cant_find(span, name, path, &why))?;
                 Ok((TypedExprKind::Int(id), Type::U64))
             }
+            "reg" => self.register(args, span),
             "macaddr" => self.mac_address(args, span),
             "kaddr" => {
                 let symbol = literal(name, "vfs_read", args, span)?;
@@ -66,6 +74,40 @@ impl Checker<'_> {
         };
         let value = self.int_expr(arg, &format!("the argument of `{name}()`"))?;
         Ok((value.kind, Type::Formatted(how)))
+    }
+
+    // `reg("rax")`: a register as the probe found it.
+    fn register(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let name = literal("reg", EXAMPLE_REGISTER, args, span)?;
+        if self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "`reg()` reads the traced event's registers, so BEGIN, END and interval blocks don't have it",
+            ));
+        }
+        if let Some(probe) = self.probes.iter().find(|p| !p.registers) {
+            return Err(unsupported(
+                span,
+                format!("{} doesn't have registers to read", probe.what),
+            )
+            .with_note("`reg()` is for kprobe, kretprobe, uprobe, uretprobe and usdt probes"));
+        }
+        let Some(offset) = crate::arch::whole_register_offset(name) else {
+            return Err(Diagnostic::new(
+                Code::UnknownName,
+                args[0].span,
+                format!("this machine has no register `{name}` for `reg()`"),
+            )
+            .with_note(format!(
+                "the registers are {}",
+                crate::arch::WHOLE_REGISTERS
+            )));
+        };
+        Ok((TypedExprKind::Arg { offset, size: 8 }, Type::U64))
     }
 
     // `macaddr(x)`: the first 6 bytes of an array, since the kernel keeps

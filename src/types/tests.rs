@@ -4347,3 +4347,56 @@ fn checks_cgroups() {
         err.message
     );
 }
+
+#[test]
+fn checks_registers() {
+    let (first, narrow) = if cfg!(target_arch = "x86_64") {
+        ("rdi", "edi")
+    } else {
+        ("x0", "w0")
+    };
+    let offset = crate::arch::arg_offset(0).unwrap();
+    for probe in [
+        "kprobe:vfs_read",
+        "kretprobe:vfs_read",
+        "uprobe:/bin/fake:main",
+        "usdt:/bin/fake:app:other",
+    ] {
+        let script = check_ok(&format!(r#"{probe} {{ @ = sum(reg("{first}")); }}"#));
+        assert_eq!(
+            first_key(&script).kind,
+            TypedExprKind::Arg { offset, size: 8 },
+            "{probe}"
+        );
+    }
+    for (text, code) in [
+        (
+            format!(r#"kprobe:vfs_read {{ @ = sum(reg("{narrow}")); }}"#),
+            Code::UnknownName,
+        ),
+        (
+            r#"kprobe:vfs_read { @ = sum(reg(1)); }"#.to_string(),
+            Code::TypeMismatch,
+        ),
+        (
+            format!(r#"BEGIN {{ print(reg("{first}")); }}"#),
+            Code::Unsupported,
+        ),
+        (
+            format!(r#"{SYS_ENTER} {{ @ = sum(reg("{first}")); }}"#),
+            Code::Unsupported,
+        ),
+        (
+            format!(r#"fentry:vfs_read {{ @ = sum(reg("{first}")); }}"#),
+            Code::Unsupported,
+        ),
+        // One of the block's kinds of probe lacks them.
+        (
+            format!(r#"kprobe:vfs_read, {SYS_ENTER} {{ @ = sum(reg("{first}")); }}"#),
+            Code::Unsupported,
+        ),
+    ] {
+        let err = check_err(&text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+    }
+}

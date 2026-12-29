@@ -224,6 +224,7 @@ impl Checker<'_> {
                     what: format!("`{}`", point.name()),
                     label: point.name(),
                     user_memory: false,
+                    registers: false,
                     fields: none(),
                     retval: Err("profile probes have no `retval`".to_string()),
                     module: None,
@@ -346,6 +347,7 @@ impl Checker<'_> {
             what: format!("tracepoint `{category}:{name}`"),
             label: format!("{category}:{name}"),
             user_memory: category == "syscalls",
+            registers: false,
             fields,
             retval: Err("tracepoints have no return value".to_string()),
             module: None,
@@ -561,6 +563,7 @@ impl Checker<'_> {
                 what: format!("{kind} `{}`", function.name),
                 label: point.name(),
                 user_memory: true,
+                registers: true,
                 fields,
                 retval,
                 module: None,
@@ -679,6 +682,7 @@ impl Checker<'_> {
                 what: format!("usdt `{}:{}`", site.provider, site.name),
                 label: point.name(),
                 user_memory: true,
+                registers: true,
                 fields: Ok(site
                     .args
                     .iter()
@@ -781,6 +785,7 @@ impl Checker<'_> {
             what: point.name().replacen(':', " `", 1) + "`",
             label: point.name(),
             user_memory: false,
+            registers: matches!(kind, FunctionProbe::Kprobe | FunctionProbe::Kretprobe),
             fields,
             retval,
             module,
