@@ -544,6 +544,10 @@ and others about the current task are refused. Use `args.task`:
 `args.task->comm` the name. `-p` keeps only that process's things, and scry's
 own processes aren't left out.
 
+`path(args.file->f_path)` is an open file's path, and
+`path(args.vma->vm_file->f_path)` a mapping's, empty if it has no file.
+[`path()`](#path) works here from Linux 5.12.
+
 ### Stacks
 
 `kstack` and `ustack` are the stacks of the task that hit the probe, up to
@@ -676,7 +680,8 @@ tracepoint:syscalls:sys_enter_write /memcmp(args.buf, "GET ", 4) == 0/ { @gets[c
 ### `path()`
 
 `path(p)` is the full path of a kernel `struct path`, or of what a pointer to
-one points to, in `fentry` and `fexit` probes on Linux 5.10 and later:
+one points to, in `fentry` and `fexit` probes on Linux 5.10 and later, and
+[iterators](#iterators) from 5.12:
 
 ```
 fentry:security_file_open { @opens[comm, path(args.file->f_path, 96)] = count(); }
@@ -687,7 +692,7 @@ fentry:security_file_open { @opens[comm, path(args.file->f_path, 96)] = count();
 gives an empty string, not part of the path. `path(p, n)` sets another limit,
 at most 256. A map's whole key can take 128 bytes.
 
-The kernel allows this in only a few functions: `filp_close`, `dentry_open`,
+For `fentry` and `fexit`, the kernel allows this in only a few functions: `filp_close`, `dentry_open`,
 `vfs_getattr`, `vfs_truncate`, `vfs_fallocate` and, on most kernels,
 `security_file_open`, `security_file_permission` and
 `security_inode_getattr`. In any other the run stops before it starts, and

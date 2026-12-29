@@ -94,6 +94,12 @@ impl IteratorKind {
     }
 }
 
+/// Whether the kernel lets iterators call `bpf_d_path`, for `path()`: since
+/// Linux 5.12, like this iterator.
+pub fn has_path(btf: &Btf) -> bool {
+    btf.struct_id("bpf_iter__task_vma").is_some()
+}
+
 /// Refuses what would describe scry in an `iter` block: the program runs in
 /// the process that asks for it, which is scry, whatever it is passed.
 pub(super) fn check_block(block: &TypedBlock) -> Result<(), Diagnostic> {

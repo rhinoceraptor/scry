@@ -327,6 +327,19 @@ pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
 
 // A function argument or return value in a register at `offset` in the
 // context, typed from BTF.
+// What `expr` reads a pointer in kernel memory from, and how far into it.
+fn pointer_at(expr: &TypedExpr) -> Option<(&TypedExprKind, u32)> {
+    match &expr.kind {
+        TypedExprKind::Load {
+            ptr,
+            offset,
+            size: 8,
+            user: false,
+        } => Some((&ptr.kind, *offset)),
+        _ => None,
+    }
+}
+
 pub(super) fn btf_field(
     btf: &crate::btf::Btf,
     name: String,
@@ -475,19 +488,26 @@ impl Checker<'_> {
             },
             _ => return Err(usage(Code::WrongArgCount, span)),
         };
+        let iterator = self.probes.iter().all(|p| p.label.starts_with("iter:"));
         let trampoline =
             |p: &&ProbeArgs| p.label.starts_with("fentry:") || p.label.starts_with("fexit:");
-        if let Some(probe) = self.probes.iter().find(|p| !trampoline(p)) {
+        if let Some(probe) = self.probes.iter().find(|p| !iterator && !trampoline(p)) {
             return Err(unsupported(
                 span,
                 format!(
-                    "`path()` only works in fentry and fexit probes, not {}",
+                    "`path()` only works in fentry, fexit and iter probes, not {}",
                     probe.what
                 ),
             ));
         }
         if !self.target.has_d_path() {
             return Err(unsupported(span, "`path()` needs Linux 5.10 or later"));
+        }
+        if iterator && !super::iterators::has_path(self.btf(span)?) {
+            return Err(unsupported(
+                span,
+                "`path()` in iter probes needs Linux 5.12 or later",
+            ));
         }
         let Some(place) = self.kernel_place(arg)? else {
             return Err(usage(Code::TypeMismatch, arg.span));
@@ -505,17 +525,32 @@ impl Checker<'_> {
             (Kind::Ptr { to }, _) if is_path(*to) => return Err(indirect_path(arg.span)),
             _ => return Err(usage(Code::TypeMismatch, arg.span)),
         };
-        match ptr.kind {
-            TypedExprKind::Load {
-                ptr,
-                offset: slot,
-                size: 8,
-                user: false,
-            } if ptr.kind == TypedExprKind::Context && !place.user && !has_cast(arg) => {
-                Ok((TypedExprKind::Path { slot, offset }, Type::Str { len }))
-            }
-            _ => Err(indirect_path(arg.span)),
+        if place.user || has_cast(arg) {
+            return Err(indirect_path(arg.span));
         }
+        // An iterator's program can follow one pointer from its argument,
+        // for `args.vma->vm_file->f_path`: the kernel still knows its type.
+        let (slot, through) = match pointer_at(&ptr) {
+            Some((TypedExprKind::Context, slot)) => (slot, None),
+            Some((_, member)) if iterator => {
+                let TypedExprKind::Load { ptr, .. } = &ptr.kind else {
+                    unreachable!("it is a load of a pointer");
+                };
+                match pointer_at(ptr) {
+                    Some((TypedExprKind::Context, slot)) => (slot, Some(member)),
+                    _ => return Err(indirect_path(arg.span)),
+                }
+            }
+            _ => return Err(indirect_path(arg.span)),
+        };
+        Ok((
+            TypedExprKind::Path {
+                slot,
+                through,
+                offset,
+            },
+            Type::Str { len },
+        ))
     }
 
     // Where `expr` is, if it has a kernel type: `args.NAME` of a kernel

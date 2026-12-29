@@ -124,17 +124,35 @@ impl Lower<'_> {
     }
 
     // Writes the path of the `struct path` `inside` bytes into what the
-    // argument at `slot` in the context points to, at `off` in scratch. The
-    // argument is loaded straight from the context, not through a helper, so
-    // that the verifier knows its type.
-    pub(super) fn path(&mut self, slot: u32, inside: u32, value: &TypedExpr, off: i16) {
+    // argument at `slot` in the context points to, or if `through`, what the
+    // pointer that far into it does, at `off` in scratch. The pointers are
+    // loaded directly, not through a helper, so that the verifier knows
+    // their types.
+    pub(super) fn path(
+        &mut self,
+        slot: u32,
+        through: Option<u32>,
+        inside: u32,
+        value: &TypedExpr,
+        off: i16,
+    ) {
         let len = str_len(value);
+        let (failed, done) = (self.b.label(), self.b.label());
         self.b.emit(Insn::Load {
             size: Size::U64,
             dst: Reg::R1,
             src: Reg::R6,
             off: slot as i16,
         });
+        // An iterator's arguments can be null as far as the verifier knows,
+        // and so can what they point to, such as a mapping's file.
+        if self.iterator {
+            self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), failed);
+        }
+        if let Some(through) = through {
+            self.load_u64(Reg::R1, Reg::R1, through as i16);
+            self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), failed);
+        }
         if inside != 0 {
             self.alu(AluOp::Add, Reg::R1, Operand::Imm(inside as i32));
         }
@@ -145,7 +163,6 @@ impl Lower<'_> {
         // The kernel builds the path at the end of the space and then moves
         // it to the start, so there is some of it left past the NUL, and
         // anywhere if it didn't fit.
-        let (failed, done) = (self.b.label(), self.b.label());
         self.b.jump_if(JmpOp::Sle, Reg::R0, Operand::Imm(0), failed);
         self.truncate_at_nul(off, len);
         self.b.jump(done);

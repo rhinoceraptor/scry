@@ -781,6 +781,7 @@ pub fn compile_in(
                 pair_base: pair_base as i16,
                 pairs: &pairs,
                 scratch,
+                iterator: matches!(block.attach.as_slice(), [AttachPoint::Iter { .. }, ..]),
                 exclude: &excluded_pids,
                 only,
                 namespace,
@@ -1028,6 +1029,8 @@ struct Lower<'a> {
     pair_base: i16,
     pairs: &'a [CompiledPair],
     scratch: MapId,
+    // Whether the block goes through an iterator.
+    iterator: bool,
     // Processes to do nothing in.
     exclude: &'a [u32],
     // The one process to trace, if `-p` named one.
@@ -2951,8 +2954,9 @@ impl Lower<'_> {
             }
             TypedExprKind::Path {
                 slot,
+                through,
                 offset: inside,
-            } => self.path(*slot, *inside, value, off),
+            } => self.path(*slot, *through, *inside, value, off),
             TypedExprKind::StrConcat { lhs, rhs } => self.concat(lhs, rhs, off, value.span)?,
             TypedExprKind::Str(bytes) => {
                 // The caller zeroed the space, so only store the words that

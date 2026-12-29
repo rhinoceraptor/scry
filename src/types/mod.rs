@@ -1121,10 +1121,12 @@ pub enum TypedExprKind {
         user: bool,
     },
     /// `path(p)`: the path of the `struct path` `offset` bytes into what the
-    /// trampoline argument at `slot` in the context points to. The length
-    /// is in the expression's type.
+    /// argument at `slot` in the context points to, or if `through`, into
+    /// what the pointer that far into it points to. The length is in the
+    /// expression's type.
     Path {
         slot: u32,
+        through: Option<u32>,
         offset: u32,
     },
     /// Bytes copied whole, as many as the expression's [`Type::Bytes`] says.

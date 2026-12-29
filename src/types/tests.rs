@@ -1909,8 +1909,8 @@ fn types_raw_tracepoint_arguments() {
 fn checks_iterators() {
     let script = check_ok(
         "it:task { @[args.task->comm, cpu] = count(); }
-         iter:task_file { @f[args.task->tgid, args.fd, args.file->f_flags] = count(); }
-         iter:task_vma { @v[args.vma->vm_start] = count(); }",
+         iter:task_file { @f[args.task->tgid, args.fd, path(args.file->f_path)] = count(); }
+         iter:task_vma { @v[path(args.vma->vm_file->f_path, 64)] = count(); }",
     );
     let names: Vec<String> = script.blocks.iter().map(|b| b.attach[0].name()).collect();
     assert_eq!(names, ["iter:task", "iter:task_file", "iter:task_vma"]);
@@ -1921,6 +1921,28 @@ fn checks_iterators() {
         panic!()
     };
     assert_eq!((object, task, tgid), (24, 8, 4));
+    let TypedStmt::Update { keys, .. } = &script.blocks[1].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(
+        keys[2].kind,
+        TypedExprKind::Path {
+            slot: 24,
+            through: None,
+            offset: 8
+        }
+    );
+    let TypedStmt::Update { keys, .. } = &script.blocks[2].stmts[0] else {
+        panic!()
+    };
+    assert_eq!(
+        keys[0].kind,
+        TypedExprKind::Path {
+            slot: 16,
+            through: Some(16),
+            offset: 8
+        }
+    );
     // The current task is scry, whatever the iterator is at.
     for expr in [
         "pid",
@@ -1957,6 +1979,11 @@ fn checks_iterators() {
         (
             "iter:task { @[retval] = count(); }",
             "iterators have no return value",
+        ),
+        // Only one pointer is followed.
+        (
+            "iter:task_file { @[path(args.task->group_leader->real_parent->comm)] = count(); }",
+            "takes a `struct path`",
         ),
         ("iter:vma { }", "isn't an iterator"),
     ] {
@@ -3626,7 +3653,11 @@ fn checks_path() {
         (key.kind, key.ty)
     };
     // `f_path` is at 8 in `struct file`, the first argument.
-    let whole = TypedExprKind::Path { slot: 0, offset: 8 };
+    let whole = TypedExprKind::Path {
+        slot: 0,
+        through: None,
+        offset: 8,
+    };
     for probe in ["fentry", "fexit"] {
         assert_eq!(
             path(&format!(
@@ -3643,14 +3674,18 @@ fn checks_path() {
     assert_eq!(
         path("fentry:dentry_open { @[path(args.path, 64)] = count(); }"),
         (
-            TypedExprKind::Path { slot: 0, offset: 0 },
+            TypedExprKind::Path {
+                slot: 0,
+                through: None,
+                offset: 0
+            },
             Type::Str { len: 64 }
         )
     );
     for (text, message) in [
         (
             "kprobe:vfs_read { @[path(args.file->f_path)] = count(); }",
-            "only works in fentry and fexit probes, not kprobe `vfs_read`",
+            "only works in fentry, fexit and iter probes, not kprobe `vfs_read`",
         ),
         (
             "fentry:vfs_read { @[path(args.file)] = count(); }",

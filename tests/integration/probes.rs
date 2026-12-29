@@ -926,6 +926,39 @@ fn iterates_tasks() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn iterates_files_and_mappings() {
+    let ctx = setup();
+    // Of process 1 only. Its open files are links in /proc.
+    let run = ctx
+        .trace("iter:task_file { @[args.task->tgid, path(args.file->f_path, 96)] = count(); }")
+        .args(["-p", "1"])
+        .run();
+    run.assert_ok();
+    let entries = run.entries("@");
+    assert!(entries.iter().all(|e| e["key"][0] == 1), "{entries:?}");
+    assert!(
+        entries.iter().any(|e| e["key"][1] == "/dev/null"),
+        "{entries:?}"
+    );
+    let run = ctx
+        .trace(
+            "iter:task_vma /args.vma->vm_file != 0/ {
+                 @[path(args.vma->vm_file->f_path)] = count();
+             }",
+        )
+        .args(["-p", "1"])
+        .run();
+    run.assert_ok();
+    let program = ctx.vm.out("sudo readlink /proc/1/exe");
+    let entries = run.entries("@");
+    assert!(
+        entries.iter().any(|e| e["key"][0] == program.trim()),
+        "{entries:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn software_events() {
     let ctx = setup();
     // Each cat faults in a few dozen pages at least, and each dd's sleep
