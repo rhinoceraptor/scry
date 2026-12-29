@@ -93,6 +93,7 @@ pub fn busy_probe_warnings(script: &TypedScript) -> Vec<Diagnostic> {
         AttachPoint::Function { function, .. } => {
             BUSY_FUNCTIONS.iter().any(|g| pattern::glob(g, function))
         }
+        AttachPoint::Iter { .. } => false,
         AttachPoint::RawTracepoint { name, .. } => {
             BUSY_RAW_TRACEPOINTS.iter().any(|g| pattern::glob(g, name))
         }

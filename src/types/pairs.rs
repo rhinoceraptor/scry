@@ -83,10 +83,7 @@ pub const MAX_CAPTURES: usize = 8;
 // handlers taken out and two blocks made for each pair: one for its start
 // probe, where it is declared, and one for its end probe, which runs the
 // handlers, where the last of them is.
-pub(super) fn pair_blocks(
-    script: &ast::Script,
-    later_probes: &[&str],
-) -> Result<Vec<ast::ProbeBlock>, Diagnostic> {
+pub(super) fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, Diagnostic> {
     if let Some(pair) = script.pairs.get(MAX_PAIRS) {
         return Err(Diagnostic::new(
             Code::InvalidPair,
@@ -145,7 +142,6 @@ pub(super) fn pair_blocks(
             if let [name, end] = probe.parts.as_slice()
                 && end == "end"
                 && !PROBE_KINDS.contains(&name.as_str())
-                && !later_probes.contains(&name.as_str())
             {
                 let mut error = Diagnostic::new(
                     Code::UnknownName,

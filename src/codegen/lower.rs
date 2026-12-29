@@ -21,6 +21,7 @@ use crate::protocol::Process;
 use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
+use crate::types::AttachPoint;
 use crate::types::{
     BlockKind, Builtin, BytesFrom, Counter, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_NESTING,
     MAX_STR_LEN, MapInfo, MapValue, PairInfo, StartPart, Type, TypedBlock, TypedExpr,
@@ -1069,9 +1070,16 @@ impl Lower<'_> {
             self.b.jump_if(JmpOp::Ne, Reg::R1, Operand::Imm(0), exit);
         }
 
+        if let [
+            AttachPoint::Iter {
+                object, task, tgid, ..
+            },
+        ] = block.attach.as_slice()
+        {
+            self.next_object(*object, *task, *tgid, block.span, exit)?;
         // Leave out excluded processes before anything else. Process IDs are
         // at most 2^22, so they fit an immediate.
-        if !self.exclude.is_empty() || self.only.is_some() {
+        } else if !self.exclude.is_empty() || self.only.is_some() {
             let outside = self.b.label();
             let compared = self.b.label();
             match self.namespace {
@@ -1185,6 +1193,64 @@ impl Lower<'_> {
         self.b.bind(exit);
         self.mov(Reg::R0, Operand::Imm(0));
         self.finish_block(index, block)
+    }
+
+    // The start of an iterator's program: stops at the end, when the object
+    // is null, and at objects of other processes than the one to trace. The
+    // program runs in scry, so which process is current says nothing.
+    fn next_object(
+        &mut self,
+        object: u32,
+        task: u32,
+        tgid: u32,
+        span: Span,
+        exit: Label,
+    ) -> Result<(), Diagnostic> {
+        self.load_u64(Reg::R1, Reg::R6, object as i16);
+        self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), exit);
+        // A byte of output for each object, so that a read of the iterator
+        // goes through only as many as it asks for bytes. Without any, it
+        // goes through up to a million. The output goes to the `seq_file` at
+        // the start of the `struct bpf_iter_meta` that the context starts
+        // with a pointer to.
+        self.b.emit(Insn::StoreImm {
+            size: Size::U64,
+            dst: Reg::R10,
+            off: UPDATE,
+            imm: 0,
+        });
+        self.load_u64(Reg::R1, Reg::R6, 0);
+        self.load_u64(Reg::R1, Reg::R1, 0);
+        self.mov(Reg::R2, Operand::Reg(Reg::R10));
+        self.alu(AluOp::Add, Reg::R2, Operand::Imm(UPDATE.into()));
+        self.mov(Reg::R3, Operand::Imm(1));
+        self.b.emit(Insn::Call(BpfHelperFunction::SeqWrite));
+        let Some(only) = self.only else {
+            return Ok(());
+        };
+        if self.namespace.is_some() {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                span,
+                "`iter` probes can't be limited to one process, with -p or -c, in a container with its own process IDs",
+            ));
+        }
+        self.load_u64(Reg::R3, Reg::R6, task as i16);
+        self.b.jump_if(JmpOp::Eq, Reg::R3, Operand::Imm(0), exit);
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(tgid as i32));
+        self.mov(Reg::R1, Operand::Reg(Reg::R10));
+        self.alu(AluOp::Add, Reg::R1, Operand::Imm(UPDATE.into()));
+        self.mov(Reg::R2, Operand::Imm(4));
+        self.b.emit(Insn::Call(BpfHelperFunction::ProbeReadKernel));
+        self.b.emit(Insn::Load {
+            size: Size::U32,
+            dst: Reg::R0,
+            src: Reg::R10,
+            off: UPDATE,
+        });
+        let only = i32::try_from(only).expect("process IDs are under 2^22");
+        self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(only), exit);
+        Ok(())
     }
 
     // Lowers statements, up to an `exit()` or `break`. Returns whether there

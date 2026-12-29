@@ -1906,6 +1906,66 @@ fn types_raw_tracepoint_arguments() {
 }
 
 #[test]
+fn checks_iterators() {
+    let script = check_ok(
+        "it:task { @[args.task->comm, cpu] = count(); }
+         iter:task_file { @f[args.task->tgid, args.fd, args.file->f_flags] = count(); }
+         iter:task_vma { @v[args.vma->vm_start] = count(); }",
+    );
+    let names: Vec<String> = script.blocks.iter().map(|b| b.attach[0].name()).collect();
+    assert_eq!(names, ["iter:task", "iter:task_file", "iter:task_vma"]);
+    let AttachPoint::Iter {
+        object, task, tgid, ..
+    } = script.blocks[1].attach[0]
+    else {
+        panic!()
+    };
+    assert_eq!((object, task, tgid), (24, 8, 4));
+    // The current task is scry, whatever the iterator is at.
+    for expr in [
+        "pid",
+        "comm",
+        "uid",
+        "cgroup",
+        "ppid",
+        "curtask->pid",
+        "kstack",
+        "ustack",
+        "pid(curr_ns)",
+        "str(uptr(args.task))",
+        "usym(args.task->pid)",
+    ] {
+        let err = check_err(&format!("iter:task {{ @[{expr}] = count(); }}"));
+        assert!(
+            err.message.contains("run in scry's own process"),
+            "{expr}: {}",
+            err.message
+        );
+    }
+    for text in [
+        "iter:task /pid == 1/ { @ = count(); }",
+        "iter:task { self->x = 1; }",
+    ] {
+        let err = check_err(text);
+        assert!(
+            err.message.contains("run in scry's own process"),
+            "{text}: {}",
+            err.message
+        );
+    }
+    for (text, message) in [
+        (
+            "iter:task { @[retval] = count(); }",
+            "iterators have no return value",
+        ),
+        ("iter:vma { }", "isn't an iterator"),
+    ] {
+        let err = check_err(text);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
 fn reads_profile_rates() {
     let rate = |text: &str| {
         let script = check_ok(&format!("{text} {{ @[cpu] = count(); }}"));
@@ -2294,8 +2354,9 @@ fn rejects_bad_probes_before_touching_the_target() {
         ("tracepoint:..:x { }", Code::InvalidProbe),
         ("tracepoint:a:b:c { }", Code::InvalidProbe),
         ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
-        ("iter:task { }", Code::UnsupportedProbe),
-        ("it:task { }", Code::UnsupportedProbe),
+        ("iter:nope { }", Code::InvalidProbe),
+        ("iter { }", Code::InvalidProbe),
+        ("it:task:1 { }", Code::InvalidProbe),
         ("rawtracepoint:sched:sched_switch { }", Code::InvalidProbe),
         ("rt:a-b { }", Code::InvalidProbe),
         ("i:s:0 { }", Code::InvalidProbe),

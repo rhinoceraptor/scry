@@ -111,7 +111,11 @@ pub fn run_command(
     // When the run started, in `bpf_ktime_get_ns` time, for `elapsed`.
     let start_ns = monotonic_ns();
     memlock::make_room(estimated_map_memory);
-    let Loaded { mut ebpf, uprobes } = load(compiled, start_ns)?;
+    let Loaded {
+        mut ebpf,
+        uprobes,
+        iterators,
+    } = load(compiled, start_ns)?;
     let mut maps = Vec::new();
     for map in &compiled.maps {
         maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
@@ -178,9 +182,10 @@ pub fn run_command(
     let started = Instant::now();
     let deadline = limits.duration.map(|d| started + d);
     // With nothing attached, no intervals and no time limit, nothing could
-    // happen after BEGIN.
-    let idle =
-        compiled.object.programs.is_empty() && compiled.intervals.is_empty() && deadline.is_none();
+    // happen after BEGIN and the iterators.
+    let idle = compiled.object.programs.len() == iterators.len()
+        && compiled.intervals.is_empty()
+        && deadline.is_none();
     // When each `interval` block runs next.
     let mut next_runs: Vec<Instant> = compiled
         .intervals
@@ -190,7 +195,10 @@ pub fn run_command(
     // When to next look for processes with user stacks, to read their
     // memory maps before they exit.
     let mut next_process_scan = started + PROCESS_SCAN_INTERVAL;
-    let begin = session.run_userspace(&compiled.begin, emit)?;
+    let mut begin = session.run_userspace(&compiled.begin, emit)?;
+    if begin.is_none() {
+        begin = session.run_iterators(iterators, &mut ring, &signals, deadline, emit)?;
+    }
     if begin.is_none()
         && let Some(command) = &mut command
     {
@@ -289,7 +297,10 @@ pub fn run_command(
     // Print what was sent before the probes were detached, unless the script
     // already asked to stop.
     if let (
-        StopReason::TimeLimit | StopReason::Signal { .. } | StopReason::CommandExited { .. },
+        StopReason::TimeLimit
+        | StopReason::Signal { .. }
+        | StopReason::CommandExited { .. }
+        | StopReason::NothingToTrace,
         Some(ring),
     ) = (&reason, &mut ring)
     {
@@ -467,6 +478,65 @@ impl Session<'_> {
             Flow::Stop(reason) => Some(reason),
             Flow::Next | Flow::Break | Flow::Continue | Flow::Return => None,
         })
+    }
+
+    // Runs each iterator's program for everything it goes through. Returns
+    // why to stop, if something says to.
+    fn run_iterators(
+        &mut self,
+        iterators: Vec<std::fs::File>,
+        ring: &mut Option<RingBuf<MapData>>,
+        signals: &StopSignals,
+        deadline: Option<Instant>,
+        emit: &mut dyn FnMut(Message),
+    ) -> Result<Option<StopReason>> {
+        use std::io::Read;
+        // Each object is a byte, so this is how many the kernel goes through
+        // before what they sent is read from the ring buffer. One at a time,
+        // since even one may send thousands of records.
+        let mut objects = [0; 64];
+        let at_once = if ring.is_some() { 1 } else { objects.len() };
+        for mut iterator in iterators {
+            loop {
+                let done = match iterator.read(&mut objects[..at_once]) {
+                    Ok(read) => read == 0,
+                    // The kernel wants a rest, or a signal came.
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        false
+                    }
+                    Err(err) => return Err(err).context("reading an iterator failed"),
+                };
+                if let Some(ring) = ring {
+                    // Other probes may be filling it too.
+                    let until = Instant::now() + POLL_INTERVAL;
+                    let until = deadline.map_or(until, |deadline| deadline.min(until));
+                    if let Some(reason) = self.drain(ring, Some(until), emit)? {
+                        return Ok(Some(reason));
+                    }
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Ok(Some(StopReason::TimeLimit));
+                }
+                let signal = signals
+                    .wait(Duration::ZERO)
+                    .context("waiting for signals failed")?;
+                if let Some(signal) = signal {
+                    signals::end_echoed_line(signal);
+                    return Ok(Some(StopReason::Signal {
+                        name: signals::name(signal),
+                    }));
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        Ok(None)
     }
 
     // Runs a userspace block's statements, up to an `exit()`, a `break` or a
@@ -1009,6 +1079,9 @@ pub struct Loaded {
     /// semaphore, each removed, and its semaphore lowered, when its
     /// descriptor closes; and links of trampolines on module functions.
     pub uprobes: Vec<std::os::fd::OwnedFd>,
+    /// The iterators, in script order. Reading one to its end runs its
+    /// program for each object.
+    pub iterators: Vec<std::fs::File>,
 }
 
 /// Loads every program in `compiled` and attaches it to its probes.
@@ -1033,6 +1106,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
     // aya reads the kernel's BTF itself to load trampolines, once.
     let mut kernel_btf = None;
     let mut uprobes = Vec::new();
+    let mut iterators = Vec::new();
     for program in &compiled.object.programs {
         // A trampoline on a module function, or a raw tracepoint in a
         // module, is loaded with the module's BTF, which aya can't do.
@@ -1088,6 +1162,13 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                 }
                 Some(name.as_str())
             }
+            [AttachPoint::Iter { iterator, .. }] => {
+                if kernel_btf.is_none() {
+                    kernel_btf =
+                        Some(aya::Btf::from_sys_fs().context("reading the kernel's BTF failed")?);
+                }
+                Some(iterator.name())
+            }
             _ => None,
         };
         let loaded = ebpf
@@ -1108,6 +1189,10 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
             ),
             AyaProgram::BtfTracePoint(p) => p.load(
                 function.expect("one tracepoint"),
+                kernel_btf.as_ref().expect("read above"),
+            ),
+            AyaProgram::Iter(p) => p.load(
+                function.expect("one iterator"),
                 kernel_btf.as_ref().expect("read above"),
             ),
             other => bail!(
@@ -1253,6 +1338,11 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                 (AyaProgram::BtfTracePoint(p), AttachPoint::RawTracepoint { .. }) => {
                     p.attach().with_context(failed)?;
                 }
+                (AyaProgram::Iter(p), AttachPoint::Iter { .. }) => {
+                    let link = p.attach().with_context(failed)?;
+                    let link = p.take_link(link).with_context(failed)?;
+                    iterators.push(link.into_file().with_context(failed)?);
+                }
                 (AyaProgram::FExit(p), AttachPoint::Function { .. }) => {
                     p.attach().with_context(failed)?;
                 }
@@ -1264,7 +1354,11 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
             }
         }
     }
-    Ok(Loaded { ebpf, uprobes })
+    Ok(Loaded {
+        ebpf,
+        uprobes,
+        iterators,
+    })
 }
 
 // How `program` attaches, the module it traces and the name of what it

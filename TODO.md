@@ -8,9 +8,6 @@ scripts and arbitrary file reads are out of scope.
 
 Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear aliases (the probe short names and the map-call spellings below), and keep scry's own `for $i in`, `self->` and the rest: no `while`, `unroll`, `++`/`--` or scratch `let`. New helpers go into the `BpfHelperFunction` allowlist.
 
-Probe kinds:
-- [ ] `iter:task`, `iter:task_file` and `iter:task_vma` (5.12) as BPF iterators, read until EOF without pinning. Output goes through the ring buffer, the block runs once after `BEGIN`, and normal caps apply.
-
 Bigger items:
 - [ ] Map iteration, `for ($k, $v) in @map { }`, with multi-key maps destructuring or binding a tuple (decide and document). Do userspace blocks first, over the merged snapshot. In kernel probes use `bpf_for_each_map_elem` (helper 164, 5.13) via the `bpf_loop` callback code: assigned-value maps only, no per-CPU aggregates, no writes to the iterated map other than deleting the current key, and the map size counts against the loop budget.
 - [ ] Map declarations, `let @name = hash(N) | lruhash(N) | percpuhash(N) | percpulruhash(N);`. N overrides `--map-entries` for that map but still counts against `--max-map-memory`, and `check` shows each size. LRU eviction is silent in the kernel, so flag an LRU map that reached capacity as "may have evicted entries" in text and JSON. Percpu kinds hold aggregates only. Refuse for `self->` maps and pairs.

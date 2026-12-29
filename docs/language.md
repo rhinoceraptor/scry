@@ -33,15 +33,16 @@ starting with `#!` is ignored, so scripts can be made executable.
 | `profile:hz:N` | N times a second on every CPU, at most 1000. Also `profile:ms:N`, `profile:us:N`, `profile:s:N` and `profile:99hz` |
 | `software:EVENT:N` | Once for every N of an event the kernel counts, such as `page-faults`, on each CPU: see [Counted events](#counted-events) |
 | `hardware:EVENT:N` | The same, for events the CPU counts, such as `cache-misses` |
+| `iter:task`, `iter:task_file`, `iter:task_vma` | Once for each thread, open file or memory mapping there is, when the run starts: see [Iterators](#iterators) |
 | `NAME:end` | When pair `NAME` ends: see [Pairs](#pairs) |
 | `BEGIN` | Once, before the other probes start |
 | `END` | Once, after they stop |
 | `interval:s:N`, `interval:ms:N` | Every N seconds or milliseconds, from 10ms to 24 hours. Also written `interval:5s` |
 
 Each kind has a short name, which `check` shows in full: `k` (kprobe), `kr`
-(kretprobe), `f` (fentry), `fr` (fexit), `t` (tracepoint), `rt` (rawtracepoint), `u` (uprobe), `ur`
-(uretprobe), `U` (usdt), `p` (profile), `s` (software), `h` (hardware) and
-`i` (interval), as in `k:vfs_read`. `scry probes` takes them too.
+(kretprobe), `f` (fentry), `fr` (fexit), `t` (tracepoint), `rt`
+(rawtracepoint), `u` (uprobe), `ur` (uretprobe), `U` (usdt), `p` (profile),
+`s` (software), `h` (hardware), `it` (iter) and `i` (interval), as in `k:vfs_read`. `scry probes` takes them too.
 
 A block can name several probes, separated by commas:
 
@@ -516,6 +517,32 @@ there are depends on the CPU, and most virtual machines have none: then the
 run fails when it attaches, and says so.
 
 These probes have no `args`.
+
+### Iterators
+
+`iter` probes show what is there now rather than what happens. The kernel
+runs the block once for each thing of a kind:
+
+| Probe | Once for each | `args` |
+|---|---|---|
+| `iter:task` | Thread | `task` |
+| `iter:task_file` | Open file of each process | `task`, `fd`, `file` |
+| `iter:task_vma` (Linux 5.12) | Memory mapping of each process | `task`, `vma` |
+
+```
+iter:task_file { @open[args.task->comm, args.task->tgid] = count(); }
+```
+
+They run once, in the order written, after `BEGIN` and once the other probes
+are attached, but before a `-c` command starts. With nothing else to wait for,
+the run then stops. The things can change while the kernel goes through them,
+so the result isn't a snapshot of one moment.
+
+The block runs in scry's own process, so `pid`, `comm`, `kstack`, `self->`
+and others about the current task are refused. Use `args.task`:
+`args.task->tgid` is the process ID, `args.task->pid` the thread ID and
+`args.task->comm` the name. `-p` keeps only that process's things, and scry's
+own processes aren't left out.
 
 ### Stacks
 

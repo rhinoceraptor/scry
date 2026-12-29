@@ -346,7 +346,9 @@ impl<'a> Output<'a> {
                 {
                     writeln!(self.status, "Tracing only process {pid}.")?;
                 }
-                if !excluded.is_empty() && !probes.is_empty() {
+                // Iterators go through every process.
+                let excludes = probes.iter().any(|p| !p.starts_with("iter:"));
+                if !excluded.is_empty() && excludes {
                     let list: Vec<String> = excluded
                         .iter()
                         .map(|p| format!("{} ({})", escape(&p.name), p.pid))

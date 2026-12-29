@@ -881,6 +881,51 @@ fn raw_tracepoints_in_modules() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn iterates_tasks() {
+    let ctx = setup();
+    // It runs once, after BEGIN, and the run ends by itself. The tasks are
+    // compared with /proc, which others may start or leave meanwhile.
+    let listed: i64 = ctx
+        .vm
+        .out("ls -d /proc/[0-9]*/task/* | wc -l")
+        .trim()
+        .parse()
+        .unwrap();
+    let run = ctx
+        .trace(
+            "BEGIN { printf(\"first\\n\"); }
+             iter:task { @all = count(); }
+             iter:task /args.task->pid == 1/ { @init[args.task->comm, args.task->tgid] = count(); }",
+        )
+        .run();
+    run.assert_ok();
+    let all = run.count("@all") as i64;
+    assert!((all - listed).abs() < 40, "{all} tasks, {listed} in /proc");
+    assert_eq!(
+        run.entries("@init"),
+        [json!({"key": ["systemd", 1], "count": 1})]
+    );
+    // Many times the events the ring buffer holds, and none lost.
+    let run = ctx
+        .trace(
+            "iter:task { @n = count(); for $i in 0..200 {
+                printf(\"%d %s %d\\n\", $i, args.task->comm, args.task->pid);
+             } }",
+        )
+        .args(["--max-events", "1000000"])
+        .run();
+    run.assert_ok();
+    let printed = run.printed.len() as u64;
+    assert_eq!(printed, 200 * run.count("@n"), "every line came");
+    let run = ctx
+        .trace("iter:task { printf(\"%d\\n\", args.task->pid); exit(); }")
+        .run();
+    run.assert_ok();
+    assert_eq!(run.printed.len(), 1, "exit() stops the rest");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn software_events() {
     let ctx = setup();
     // Each cat faults in a few dozen pages at least, and each dd's sleep

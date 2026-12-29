@@ -70,6 +70,9 @@ pub enum BpfHelperFunction {
     ProbeReadKernel = 113,
     ProbeReadUserStr = 114,
     ProbeReadKernelStr = 115,
+    /// Writes to the output of the iterator the program is part of, which
+    /// only the process reading it sees.
+    SeqWrite = 127,
     RingbufOutput = 130,
     /// Writes a `struct path`'s path (Linux 5.10). The kernel allows it in
     /// trampolines on a few functions only.
@@ -102,6 +105,7 @@ impl BpfHelperFunction {
             BpfHelperFunction::ProbeReadKernel => "bpf_probe_read_kernel",
             BpfHelperFunction::ProbeReadUserStr => "bpf_probe_read_user_str",
             BpfHelperFunction::ProbeReadKernelStr => "bpf_probe_read_kernel_str",
+            BpfHelperFunction::SeqWrite => "bpf_seq_write",
             BpfHelperFunction::RingbufOutput => "bpf_ringbuf_output",
             BpfHelperFunction::DPath => "bpf_d_path",
             BpfHelperFunction::Loop => "bpf_loop",
@@ -880,6 +884,7 @@ mod tests {
         assert_eq!(call(BpfHelperFunction::ProbeReadKernel), 113);
         assert_eq!(call(BpfHelperFunction::ProbeReadUserStr), 114);
         assert_eq!(call(BpfHelperFunction::ProbeReadKernelStr), 115);
+        assert_eq!(call(BpfHelperFunction::SeqWrite), 127);
         assert_eq!(call(BpfHelperFunction::RingbufOutput), 130);
         assert_eq!(call(BpfHelperFunction::DPath), 147);
         assert_eq!(call(BpfHelperFunction::Loop), 181);

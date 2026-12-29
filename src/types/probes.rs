@@ -273,6 +273,9 @@ impl Checker<'_> {
         if kind == "rawtracepoint" {
             return self.raw_tracepoint(probe, attach);
         }
+        if kind == "iter" {
+            return self.iterator(probe, attach);
+        }
         if kind == "uprobe" || kind == "uretprobe" {
             return self.uprobe(probe, kind == "uretprobe", attach);
         }
@@ -280,17 +283,10 @@ impl Checker<'_> {
             return self.usdt(probe, attach);
         }
         if kind != "tracepoint" {
-            let (code, message) = if LATER_PROBES.contains(&kind) {
-                (
-                    Code::UnsupportedProbe,
-                    format!("`{kind}` probes aren't supported yet"),
-                )
-            } else {
-                (Code::InvalidProbe, format!("unknown probe type `{kind}`"))
-            };
-            return Err(Diagnostic::new(code, probe.span, message)
+            let message = format!("unknown probe type `{kind}`");
+            return Err(Diagnostic::new(Code::InvalidProbe, probe.span, message)
                 .with_note(
-                    "this version supports tracepoint, rawtracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, usdt, profile, software, hardware, interval, BEGIN and END probes",
+                    "this version supports tracepoint, rawtracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, usdt, profile, software, hardware, iter, interval, BEGIN and END probes",
                 ));
         }
 
@@ -349,6 +345,66 @@ impl Checker<'_> {
             ));
         }
         self.tracepoint(category, name, lookup, probe.span, attach);
+        Ok(())
+    }
+
+    // Adds the iterator `probe` names.
+    fn iterator(
+        &mut self,
+        probe: &ast::Probe,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let iterator = match probe.parts.as_slice() {
+            [_, name] => IteratorKind::from_name(name),
+            _ => None,
+        };
+        let Some(iterator) = iterator else {
+            return Err(Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't an iterator"),
+            )
+            .with_note("the iterators are iter:task, iter:task_file and iter:task_vma"));
+        };
+        let btf = self.target.btf().map_err(|reason| {
+            Diagnostic::new(
+                Code::ProbeUnverified,
+                probe.span,
+                format!("can't read the types `{spec}` needs: {reason}"),
+            )
+        })?;
+        let Some(context) = iterator.context(btf) else {
+            return Err(Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                format!(
+                    "this kernel doesn't have `{spec}`, which needs Linux {} or later",
+                    iterator.since()
+                ),
+            ));
+        };
+        let point = AttachPoint::Iter {
+            iterator,
+            object: context.object,
+            task: context.task,
+            tgid: context.tgid,
+            span: probe.span,
+        };
+        if attach.iter().any(|a| a.name() == point.name()) {
+            return Ok(());
+        }
+        self.probes.push(ProbeArgs {
+            what: format!("iterator `{}`", iterator.name()),
+            label: point.name(),
+            user_memory: false,
+            registers: false,
+            binary: None,
+            fields: Ok(context.fields),
+            retval: Err("iterators have no return value".to_string()),
+            module: None,
+        });
+        attach.push(point);
         Ok(())
     }
 

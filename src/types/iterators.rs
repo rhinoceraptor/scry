@@ -1,0 +1,158 @@
+//! `iter` probes, which the kernel runs once for each thing of a kind it
+//! has, such as each task, when we ask it to, rather than on an event.
+
+use super::places::btf_field;
+use super::tracepoint::{Field, FieldSource};
+use super::{
+    AttachPoint, Builtin, BytesFrom, Code, Diagnostic, Type, TypedBlock, TypedExpr, TypedExprKind,
+};
+use crate::btf::Btf;
+
+/// What an `iter` probe goes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IteratorKind {
+    /// Every thread.
+    Task,
+    /// Every open file of every process.
+    TaskFile,
+    /// Every memory mapping of every process (Linux 5.12).
+    TaskVma,
+}
+
+/// An iterator's arguments, and where its program finds what it needs
+/// itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Context {
+    pub fields: Vec<Field>,
+    /// Where in the context the pointer to the object is. It is null when
+    /// the kernel runs the program once more, after the last one.
+    pub object: u32,
+    /// Where in the context the pointer to its task is.
+    pub task: u32,
+    /// Where in a `struct task_struct` the process ID is.
+    pub tgid: u32,
+}
+
+impl IteratorKind {
+    pub const ALL: [IteratorKind; 3] = [
+        IteratorKind::Task,
+        IteratorKind::TaskFile,
+        IteratorKind::TaskVma,
+    ];
+
+    /// The name in a probe, and in the kernel's `bpf_iter_NAME`.
+    pub fn name(self) -> &'static str {
+        match self {
+            IteratorKind::Task => "task",
+            IteratorKind::TaskFile => "task_file",
+            IteratorKind::TaskVma => "task_vma",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<IteratorKind> {
+        Self::ALL.into_iter().find(|i| i.name() == name)
+    }
+
+    /// The first Linux version that has it.
+    pub fn since(self) -> &'static str {
+        match self {
+            IteratorKind::Task | IteratorKind::TaskFile => "5.8",
+            IteratorKind::TaskVma => "5.12",
+        }
+    }
+
+    /// What the program is passed, from the kernel's types, or `None` if
+    /// the kernel doesn't have this iterator.
+    pub fn context(self, btf: &Btf) -> Option<Context> {
+        let context = btf.struct_id(&format!("bpf_iter__{}", self.name()))?;
+        // The object is the last.
+        let names: &[&str] = match self {
+            IteratorKind::Task => &["task"],
+            IteratorKind::TaskFile => &["task", "fd", "file"],
+            IteratorKind::TaskVma => &["task", "vma"],
+        };
+        let offset = |id, name| {
+            let member = btf.member(id, name)?;
+            Some((member.ty, member.bit_offset / 8))
+        };
+        let fields = names
+            .iter()
+            .map(|name| {
+                let (ty, offset) = offset(context, name)?;
+                Some(Field {
+                    source: FieldSource::Slot,
+                    ..btf_field(btf, name.to_string(), ty, offset)
+                })
+            })
+            .collect::<Option<Vec<Field>>>()?;
+        Some(Context {
+            object: fields.last()?.offset,
+            task: fields.first()?.offset,
+            tgid: offset(btf.struct_id("task_struct")?, "tgid")?.1,
+            fields,
+        })
+    }
+}
+
+/// Refuses what would describe scry in an `iter` block: the program runs in
+/// the process that asks for it, which is scry, whatever it is passed.
+pub(super) fn check_block(block: &TypedBlock) -> Result<(), Diagnostic> {
+    if !matches!(block.attach.as_slice(), [AttachPoint::Iter { .. }, ..]) {
+        return Ok(());
+    }
+    let mut refused = None;
+    super::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |expr| {
+        if refused.is_none() && describes_current_task(expr) {
+            refused = Some(expr.span);
+        }
+    });
+    match refused {
+        None => Ok(()),
+        Some(span) => Err(Diagnostic::new(
+            Code::Unsupported,
+            span,
+            "`iter` probes run in scry's own process, so this would be about scry",
+        )
+        .with_note(
+            "`args.task` is the task it is passed: `args.task->tgid` is its process ID, `args.task->pid` its thread ID and `args.task->comm` its name",
+        )),
+    }
+}
+
+// Whether `expr` itself, leaving out what it is made from, reads the current
+// task or its memory.
+fn describes_current_task(expr: &TypedExpr) -> bool {
+    if matches!(expr.ty, Type::Stack { .. } | Type::UserSymbol) {
+        return true;
+    }
+    match &expr.kind {
+        TypedExprKind::Builtin(builtin) => match builtin {
+            Builtin::Pid
+            | Builtin::Tid
+            | Builtin::Comm
+            | Builtin::Uid
+            | Builtin::Gid
+            | Builtin::Cgroup
+            | Builtin::CurTask
+            | Builtin::KStack
+            | Builtin::UStack
+            | Builtin::NsPid
+            | Builtin::NsTid => true,
+            Builtin::Cpu
+            | Builtin::Nsecs
+            | Builtin::Elapsed
+            | Builtin::Func
+            | Builtin::Rand
+            | Builtin::NumaId
+            | Builtin::Jiffies
+            | Builtin::Cpid
+            | Builtin::Probe => false,
+        },
+        TypedExprKind::Load { user, .. }
+        | TypedExprKind::ReadStr { user, .. }
+        | TypedExprKind::ReadPrefix { user, .. }
+        | TypedExprKind::Join { user, .. }
+        | TypedExprKind::ReadBytes(BytesFrom::Memory { user, .. }) => *user,
+        _ => false,
+    }
+}

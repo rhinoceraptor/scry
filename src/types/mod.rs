@@ -1,14 +1,13 @@
 //! Checks a parsed script against the language and the target host, and
 //! produces a typed tree for the IR stage.
 //!
-//! It only accepts what the compiler can generate code for. Features planned
-//! for later get an "isn't supported yet" error rather than "unknown", so a
-//! user can tell a typo from a missing feature.
+//! It only accepts what the compiler can generate code for.
 
 mod busy;
 mod evaluate;
 pub mod events;
 mod host;
+pub mod iterators;
 mod pairs;
 pub mod pattern;
 mod places;
@@ -27,6 +26,7 @@ use crate::syntax::span::{Source, Span};
 pub use busy::busy_probe_warnings;
 pub use evaluate::{evaluate, evaluate_str};
 use events::{Event, EventKind};
+use iterators::IteratorKind;
 pub use pairs::{MAX_CAPTURES, MAX_NESTING, MAX_PAIRS};
 use pairs::{PairState, check_pair_probes, names_probe, open_start_of, pair_blocks};
 use pattern::Pattern;
@@ -210,6 +210,17 @@ pub enum AttachPoint {
         module: Option<String>,
         span: Span,
     },
+    /// `iter:NAME`: everything of a kind the kernel has, once, when the run
+    /// starts.
+    Iter {
+        iterator: IteratorKind,
+        /// Where the program finds its object and task in its context, and
+        /// the process ID in the task, as in [`iterators::Context`].
+        object: u32,
+        task: u32,
+        tgid: u32,
+        span: Span,
+    },
     /// `software:EVENT:N` or `hardware:EVENT:N`: every `period` events on
     /// each CPU.
     Event {
@@ -345,6 +356,7 @@ impl AttachPoint {
                 ..
             } => format!("usdt:{binary}:{provider}:{name}"),
             AttachPoint::RawTracepoint { name, .. } => format!("rawtracepoint:{name}"),
+            AttachPoint::Iter { iterator, .. } => format!("iter:{}", iterator.name()),
             AttachPoint::Event {
                 kind,
                 event,
@@ -366,12 +378,14 @@ impl AttachPoint {
 
     /// Whether each attach point of this kind gets a program of its own:
     /// trampolines are loaded for one function, raw tracepoint programs for
-    /// one tracepoint, and each USDT site has its
-    /// own argument locations.
+    /// one tracepoint and iterators for one kind of thing, and each USDT
+    /// site has its own argument locations.
     pub fn one_per_program(&self) -> bool {
         match self {
             AttachPoint::Function { probe, .. } => probe.one_function_per_program(),
-            AttachPoint::Usdt { .. } | AttachPoint::RawTracepoint { .. } => true,
+            AttachPoint::Usdt { .. }
+            | AttachPoint::RawTracepoint { .. }
+            | AttachPoint::Iter { .. } => true,
             _ => false,
         }
     }
@@ -385,6 +399,7 @@ impl AttachPoint {
             | AttachPoint::Usdt { span, .. }
             | AttachPoint::Event { span, .. }
             | AttachPoint::RawTracepoint { span, .. }
+            | AttachPoint::Iter { span, .. }
             | AttachPoint::Profile { span, .. } => *span,
         }
     }
@@ -402,6 +417,7 @@ impl AttachPoint {
             AttachPoint::Profile { .. } => "profile",
             AttachPoint::Event { kind, .. } => kind.name(),
             AttachPoint::RawTracepoint { .. } => "rawtracepoint",
+            AttachPoint::Iter { .. } => "iter",
         }
     }
 }
@@ -1365,10 +1381,10 @@ pub const MAX_STR_LEN: usize = 256;
 /// How long a path `path()` gives unless told otherwise. A longer path
 /// doesn't come back shortened but empty, so this is more than for `str()`.
 pub const DEFAULT_PATH_LEN: usize = 128;
-const LATER_PROBES: [&str; 1] = ["iter"];
 
-// The probe types this version supports.
-const PROBE_KINDS: [&str; 15] = [
+// The probe types there are, which can't be names of pairs.
+const PROBE_KINDS: [&str; 16] = [
+    "iter",
     "rawtracepoint",
     "tracepoint",
     "kprobe",
@@ -1854,7 +1870,7 @@ fn check_pass(
         loop_vars: 0,
         deepest: 1,
     };
-    let probes = pair_blocks(script, &LATER_PROBES)?;
+    let probes = pair_blocks(script)?;
     // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
     // a map that a later probe creates.
     let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; probes.len()];
@@ -2563,7 +2579,7 @@ impl Checker<'_> {
             None => None,
         };
         let stmts = self.stmts(&block.body.stmts)?;
-        Ok(TypedBlock {
+        let typed = TypedBlock {
             kind,
             attach,
             predicate,
@@ -2571,7 +2587,9 @@ impl Checker<'_> {
             vars: self.vars.iter().map(|v| v.size).collect(),
             var_types: self.vars.iter().map(|v| v.ty).collect(),
             span: block.span,
-        })
+        };
+        iterators::check_block(&typed)?;
+        Ok(typed)
     }
 
     // Checks statements in order, warning about any after one that always

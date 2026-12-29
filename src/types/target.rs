@@ -735,6 +735,29 @@ fn build_fake_btf() -> crate::btf::Btf {
         ],
     );
     b.raw_tracepoint("sched_wakeup", &[("p", task_ptr)]);
+    let vma = b.composite(
+        "vm_area_struct",
+        24,
+        false,
+        &[
+            ("vm_start", ulong, 0, 0),
+            ("vm_end", ulong, 64, 0),
+            ("vm_file", file_ptr, 128, 0),
+        ],
+    );
+    let vma_ptr = b.ptr(vma);
+    let meta = b.ptr(0);
+    let task = [("meta", meta, 0, 0), ("task", task_ptr, 64, 0)];
+    b.composite("bpf_iter__task", 16, false, &task);
+    let file = [("fd", u32_, 128, 0), ("file", file_ptr, 192, 0)];
+    b.composite(
+        "bpf_iter__task_file",
+        32,
+        false,
+        &[&task[..], &file].concat(),
+    );
+    let vma = [("vma", vma_ptr, 128, 0)];
+    b.composite("bpf_iter__task_vma", 24, false, &[&task[..], &vma].concat());
     crate::btf::Btf::parse(&b.build()).unwrap()
 }
 
