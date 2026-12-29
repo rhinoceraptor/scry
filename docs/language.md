@@ -356,9 +356,29 @@ tracepoint:skb:kfree_skb {
 ```
 
 Only pointers to structs can be cast to, written `(struct NAME *)`, with the
-struct as the traced host's BTF has it. A cast reads kernel memory, so it is
-refused in probes whose pointers are to user memory: `uprobe`, `uretprobe`,
-`usdt`, and `syscalls` tracepoints.
+struct as the traced host's BTF has it. A cast reads kernel memory. Probes
+whose pointers are to user memory (`uprobe`, `uretprobe`, `usdt`, and
+`syscalls` tracepoints) refuse one unless it says whose memory it is in,
+as below.
+
+### User and kernel memory
+
+scry takes a pointer to be the kernel's or the process's by where it came
+from. `uptr(p)` says that `p` is an address in the process's memory, and
+`kptr(p)` that it is the kernel's, for `str()`, `buf()`, `macaddr()`,
+`join()` and `->`. `p` can be any integer or pointer.
+
+```
+kprobe:do_sys_openat2 { @[str(uptr(args.filename))] = count(); }
+tracepoint:syscalls:sys_enter_clock_nanosleep {
+    @[((struct __kernel_timespec *)uptr(args.rqtp))->tv_sec] = count();
+}
+```
+
+A pointer read out of user memory is taken to be a user pointer too, so
+`uptr(p)->a->b` reads the process's memory at each step. The structs are
+still the kernel's, so this is for ones it shares with programs. Reading
+the wrong kind of memory gives zeros or an empty string.
 
 ### User programs
 

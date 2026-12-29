@@ -7,12 +7,15 @@ use super::*;
 pub(super) struct KernelPlace {
     pub(super) place: Location,
     pub(super) ty: crate::btf::TypeId,
+    // Whether the place, and what a pointer there points to, is in user
+    // memory: only when the script says so with `uptr()`.
+    pub(super) user: bool,
 }
 
 pub(super) enum Location {
     // Already read, such as a register.
     Value(TypedExpr),
-    // In kernel memory, `offset` bytes past the address `ptr` gives.
+    // In memory, `offset` bytes past the address `ptr` gives.
     Memory {
         ptr: TypedExpr,
         offset: u32,
@@ -38,6 +41,7 @@ impl KernelPlace {
                 span,
             }),
             ty,
+            user: false,
         }
     }
 
@@ -52,7 +56,7 @@ impl KernelPlace {
                     ptr: Box::new(ptr),
                     offset,
                     size,
-                    user: false,
+                    user: self.user,
                 },
                 ty: Type::U64,
                 span,
@@ -71,6 +75,7 @@ fn read_bits(
     shift: u32,
     bits: u32,
     signed: bool,
+    user: bool,
     span: Span,
 ) -> (TypedExprKind, Type) {
     let size = [1, 2, 4, 8]
@@ -82,7 +87,7 @@ fn read_bits(
             ptr: Box::new(ptr),
             offset,
             size,
-            user: false,
+            user,
         },
         ty: Type::Int { signed },
         span,
@@ -444,12 +449,15 @@ impl Checker<'_> {
                 operand,
             } => {
                 let pointer = self.int_expr(operand, "what is cast")?;
-                if self.probes.iter().any(|p| p.user_memory) {
+                let space = address_space(operand);
+                if space.is_none() && self.probes.iter().any(|p| p.user_memory) {
                     return Err(unsupported(
                         expr.span,
-                        "this probe's pointers are to user memory, which has no kernel types",
+                        "this probe's pointers are to user memory, but a cast reads kernel memory unless told otherwise",
                     )
-                    .with_note("a cast reads kernel memory through BTF"));
+                    .with_note(format!(
+                        "say which with `(struct {name} *)uptr(...)` or `(struct {name} *)kptr(...)`"
+                    )));
                 }
                 let btf = self.btf(expr.span)?;
                 let Some(ty) = btf.pointer_to_struct(name) else {
@@ -462,6 +470,7 @@ impl Checker<'_> {
                 Ok(Some(KernelPlace {
                     place: Location::Value(pointer),
                     ty,
+                    user: space == Some(true),
                 }))
             }
             ExprKind::Ident(name)
@@ -491,6 +500,7 @@ impl Checker<'_> {
                         span: expr.span,
                     }),
                     ty,
+                    user: false,
                 };
                 let path = TASK_BUILTINS
                     .iter()
@@ -502,6 +512,29 @@ impl Checker<'_> {
                     place = self.member(place, member, true, expr.span)?;
                 }
                 Ok(Some(place))
+            }
+            // `uptr(p)` of a pointer with a kernel type: the pointer is read
+            // from where it was, and what it points to is in user memory.
+            ExprKind::Call { name, args } if name == "uptr" || name == "kptr" => {
+                let [arg] = args.as_slice() else {
+                    return Ok(None);
+                };
+                let Some(place) = self.kernel_place(arg)? else {
+                    return Ok(None);
+                };
+                let btf = self.btf(expr.span)?;
+                if !matches!(
+                    btf.kind(btf.resolve(place.ty)),
+                    crate::btf::Kind::Ptr { .. }
+                ) {
+                    return Ok(None);
+                }
+                let ty = place.ty;
+                Ok(Some(KernelPlace {
+                    place: Location::Value(place.load(8, expr.span)),
+                    ty,
+                    user: name == "uptr",
+                }))
             }
             ExprKind::Ident(name) if name == "retval" && !self.context.in_userspace() => {
                 let found = self.retval_field(expr.span)?;
@@ -540,6 +573,7 @@ impl Checker<'_> {
     ) -> Result<KernelPlace, Diagnostic> {
         use crate::btf::Kind;
         let btf = self.btf(span)?;
+        let user = place.user;
         let ty = btf.resolve(place.ty);
         let (ptr, offset, composite) = match btf.kind(ty) {
             Kind::Ptr { to } => (place.load(8, span), 0, *to),
@@ -634,6 +668,7 @@ impl Checker<'_> {
                     bits,
                 },
                 ty: found.ty,
+                user,
             });
         }
         Ok(KernelPlace {
@@ -642,6 +677,7 @@ impl Checker<'_> {
                 offset: offset + found.bit_offset / 8,
             },
             ty: found.ty,
+            user,
         })
     }
 
@@ -694,8 +730,9 @@ impl Checker<'_> {
                 ),
             )
         })?;
+        let user = place.user;
         let (ptr, offset) = match (len, place.place) {
-            (None, place) => (KernelPlace { place, ty }.load(8, span), 0),
+            (None, place) => (KernelPlace { place, ty, user }.load(8, span), 0),
             (Some(_), Location::Memory { ptr, offset }) => (ptr, offset),
             (Some(_), Location::Value(_) | Location::Bits { .. }) => {
                 unreachable!("arrays aren't passed in registers")
@@ -710,6 +747,7 @@ impl Checker<'_> {
                 return Ok(KernelPlace {
                     place: Location::Memory { ptr, offset: 0 },
                     ty: elem,
+                    user,
                 });
             }
         };
@@ -725,6 +763,7 @@ impl Checker<'_> {
         Ok(KernelPlace {
             place: Location::Memory { ptr, offset },
             ty: elem,
+            user,
         })
     }
 
@@ -780,7 +819,9 @@ impl Checker<'_> {
                 Kind::Int { signed, .. } | Kind::Enum { signed, .. } => *signed,
                 _ => false,
             };
-            return Ok(read_bits(ptr, offset, shift, bits, signed, span));
+            return Ok(read_bits(
+                ptr, offset, shift, bits, signed, place.user, span,
+            ));
         }
         let (size, signed) = match btf.kind(ty) {
             Kind::Int { size, signed, .. } | Kind::Enum { size, signed, .. }
@@ -800,7 +841,7 @@ impl Checker<'_> {
                 return Ok((
                     TypedExprKind::ReadStr {
                         ptr: Box::new(ptr),
-                        user: false,
+                        user: place.user,
                     },
                     Type::Str { len },
                 ));
@@ -833,6 +874,26 @@ impl Checker<'_> {
         };
         let typed = place.load(size, span);
         Ok((typed.kind, Type::Int { signed }))
+    }
+}
+
+// Whether `expr` says it is an address in user memory, with `uptr()`, or
+// the kernel's, with `kptr()` or `kaddr()`. Adding to one, or casting it to
+// an integer as `container_of()` does, keeps it.
+fn address_space(expr: &ast::Expr) -> Option<bool> {
+    match &expr.kind {
+        ExprKind::Call { name, .. } => match name.as_str() {
+            "uptr" => Some(true),
+            "kptr" | "kaddr" => Some(false),
+            _ => None,
+        },
+        ExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            lhs: inner,
+            ..
+        }
+        | ExprKind::Cast { operand: inner, .. } => address_space(inner),
+        _ => None,
     }
 }
 

@@ -1259,3 +1259,27 @@ fn registers() {
     assert_eq!(run.value("@ret")["key"], json!([1]));
     assert_eq!(run.value("@user")["key"], json!([1, 1]));
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn user_and_kernel_pointers() {
+    let ctx = setup();
+    let script = r#"kprobe:do_sys_openat2 /str(uptr(args.filename)) == "/etc/hostname"/ {
+        @open[str(args.filename), buf(uptr(args.filename) + 5, 4)] = count();
+    }
+    tracepoint:syscalls:sys_enter_newfstat { @comm[((struct task_struct *)kptr(curtask))->comm] = count(); }
+    tracepoint:syscalls:sys_enter_clock_nanosleep {
+        @sleep[((struct __kernel_timespec *)uptr(args.rqtp))->tv_nsec / 1000000] = count();
+    }"#;
+    let run = ctx.trace(script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    assert_eq!(
+        run.value("@open")["key"],
+        json!(["", {"hex": "686f7374"}]),
+        "a user pointer read as the kernel's gives nothing"
+    );
+    assert_eq!(run.value("@comm")["key"], json!(["cat"]));
+    let run = ctx.trace(script).command("sleep 0.25").run();
+    run.assert_ok();
+    assert_eq!(run.value("@sleep")["key"], json!([250]));
+}

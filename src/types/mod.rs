@@ -1198,7 +1198,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 46] = [
+pub const FUNCTIONS: [&str; 48] = [
     // Aggregates.
     "count",
     "sum",
@@ -1237,6 +1237,8 @@ pub const FUNCTIONS: [&str; 46] = [
     "reg",
     "kstack",
     "ustack",
+    "kptr",
+    "uptr",
     "join",
     "strftime",
     "strncmp",
@@ -4079,6 +4081,7 @@ impl Checker<'_> {
         use crate::btf::Kind;
         if let Some(place) = self.kernel_place(expr)? {
             let btf = self.btf(expr.span)?;
+            let user = place.user;
             let ty = btf.resolve(place.ty);
             if matches!(
                 btf.kind(ty),
@@ -4095,7 +4098,7 @@ impl Checker<'_> {
                 return Ok(ByteSource::Bytes {
                     from: BytesFrom::Memory {
                         ptr: Box::new(places::offset_by(ptr, offset)),
-                        user: false,
+                        user,
                     },
                     len,
                 });
@@ -4150,8 +4153,21 @@ impl Checker<'_> {
             let offset = self.int_expr(rhs, "a byte offset")?;
             return Ok((places::element_address(base, offset, 1, None), user));
         }
+        // `uptr(p)` and `kptr(p)` say which memory any address is in.
+        if let ExprKind::Call { name, args } = &ptr.kind
+            && (name == "uptr" || name == "kptr")
+        {
+            let (kind, ty) = self.host_function(name, args, ptr.span)?;
+            let value = TypedExpr {
+                kind,
+                ty,
+                span: ptr.span,
+            };
+            return Ok((value, name == "uptr"));
+        }
         // A value with a kernel type, such as a kernel function's argument
-        // or a member reached from one, is in kernel memory.
+        // or a member reached from one, is in kernel memory unless `uptr()`
+        // was on the way to it.
         if let Some(place) = self.kernel_place(ptr)? {
             let btf = self.btf(ptr.span)?;
             if !matches!(
@@ -4167,7 +4183,8 @@ impl Checker<'_> {
                     ),
                 ));
             }
-            return Ok((place.load(8, ptr.span), false));
+            let user = place.user;
+            return Ok((place.load(8, ptr.span), user));
         }
         let (found, user, field) = match &ptr.kind {
             ExprKind::Field { base, field, .. } => {
@@ -4191,7 +4208,8 @@ impl Checker<'_> {
                     format!(
                         "`{function}()` only reads pointer arguments such as `args.filename` so far"
                     ),
-                ));
+                )
+                .with_note("for any other address, say whose memory it is in with `uptr(...)` or `kptr(...)`"));
             }
         };
         if found.kind != FieldKind::Pointer {
@@ -4210,7 +4228,7 @@ impl Checker<'_> {
                 ptr.span,
                 format!("`{function}()` can't tell user pointers from kernel ones when a block mixes syscall and other tracepoints"),
             )
-            .with_note("split the probes into separate blocks"));
+            .with_note("split the probes into separate blocks, or say which with `uptr(...)` or `kptr(...)`"));
         };
         let ptr = TypedExpr {
             kind: field_value(&found).0,

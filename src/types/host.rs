@@ -6,7 +6,7 @@
 use super::*;
 
 /// The functions [`Checker::host_function`] checks.
-pub(super) const HOST_FUNCTIONS: [&str; 10] = [
+pub(super) const HOST_FUNCTIONS: [&str; 12] = [
     "ksym",
     "kaddr",
     "strerror",
@@ -17,6 +17,8 @@ pub(super) const HOST_FUNCTIONS: [&str; 10] = [
     "reg",
     "kstack",
     "ustack",
+    "kptr",
+    "uptr",
 ];
 
 const EXAMPLE_REGISTER: &str = if cfg!(target_arch = "x86_64") {
@@ -48,6 +50,19 @@ impl Checker<'_> {
             }
             "reg" => self.register(args, span),
             "kstack" | "ustack" => self.stack(name, args, span),
+            // What reads through the address, such as `str()` or `->`, looks
+            // at which of these it was. By itself it is the address.
+            "kptr" | "uptr" => {
+                let [arg] = args else {
+                    return Err(Diagnostic::new(
+                        Code::WrongArgCount,
+                        span,
+                        format!("`{name}()` takes one address, as in `str({name}(args.filename))`"),
+                    ));
+                };
+                let value = self.int_expr(arg, &format!("the argument of `{name}()`"))?;
+                Ok((value.kind, Type::U64))
+            }
             "macaddr" => self.mac_address(args, span),
             "kaddr" => {
                 let symbol = literal(name, "vfs_read", args, span)?;

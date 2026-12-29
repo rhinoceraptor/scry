@@ -392,6 +392,11 @@ impl Checker<'_> {
             btf.kind(btf.resolve(place.ty)),
             crate::btf::Kind::Ptr { .. }
         );
+        // Kept as a number, since the handler would take it for the
+        // kernel's: `uptr()` there says what it is.
+        if place.user {
+            return Ok(None);
+        }
         // A module's own type means nothing in the end's block, which may
         // use another module's types: such a pointer is kept as a number.
         let module_type = btf
@@ -427,6 +432,7 @@ impl Checker<'_> {
                 span,
             }),
             ty,
+            user: false,
         })
     }
 

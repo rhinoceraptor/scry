@@ -10,7 +10,6 @@ Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear al
 
 Values shown as text, symbols and addresses:
 - [ ] `uaddr("sym")` in uprobe and usdt blocks. Refuse it for PIE binaries unless the run is pinned to one process.
-- [ ] `kptr(p)`/`uptr(p)` to choose the address space for `str()`, `buf()` and `->`, such as reading a user pointer from a syscall kprobe.
 
 Strings:
 - [ ] `strlen`, `strcontains`, `strstr`, `memcmp` and `str_concat`, as bounded byte loops (unrolled, or `bpf_loop` where available) refused over a size cap, as string compares are now.

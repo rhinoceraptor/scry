@@ -4455,3 +4455,120 @@ fn refuses_memory_reads_in_userspace_blocks() {
     }
     check_ok("BEGIN { print(sizeof(((struct task_struct *)1)->comm)); }");
 }
+
+#[test]
+fn chooses_an_address_space() {
+    // Whether each read in the first key is of user memory, innermost last.
+    fn spaces(expr: &TypedExpr, found: &mut Vec<bool>) {
+        match &expr.kind {
+            TypedExprKind::Load { ptr, user, .. } | TypedExprKind::ReadStr { ptr, user } => {
+                found.push(*user);
+                spaces(ptr, found);
+            }
+            TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, user }) => {
+                found.push(*user);
+                spaces(ptr, found);
+            }
+            TypedExprKind::Binary { lhs, .. } => spaces(lhs, found),
+            _ => {}
+        }
+    }
+    for (probe, text, expected) in [
+        ("kprobe:vfs_read", "str(args.buf)", &[false][..]),
+        ("kprobe:vfs_read", "str(uptr(args.buf))", &[true]),
+        ("kprobe:vfs_read", "str(uptr(args.count))", &[true]),
+        ("kprobe:vfs_read", "buf(uptr(args.buf) + 8, 4)", &[true]),
+        ("kprobe:vfs_read", "buf(uptr(args.buf + 8), 4)", &[true]),
+        ("kprobe:vfs_read", "macaddr(uptr(args.buf))", &[true]),
+        // The pointer itself is read from the kernel's memory.
+        (
+            "kprobe:vfs_read",
+            "str(uptr(args.file->f_path.dentry->d_name.name))",
+            &[true, false, false],
+        ),
+        // Everything reached from a user pointer is in user memory.
+        (
+            "kprobe:vfs_read",
+            "((struct file *)uptr(args.buf))->f_inode->i_ino",
+            &[true, true],
+        ),
+        ("kprobe:vfs_read", "uptr(args.file)->f_flags", &[true]),
+        ("kprobe:vfs_read", "uptr(args.file)->f_mode", &[true]),
+        (
+            "kprobe:vfs_read",
+            "uptr(args.file)->f_path.dentry->d_iname",
+            &[true, true],
+        ),
+        (
+            "kprobe:vfs_read",
+            "buf(uptr(args.file)->f_path.dentry->d_iname)",
+            &[true, true],
+        ),
+        (
+            "kprobe:vfs_read",
+            "uptr(args.file)->f_path.dentry->d_name.name[2]",
+            &[true, true, true],
+        ),
+        (
+            "kprobe:vfs_read",
+            "kptr(uptr(args.file)->f_inode)->i_ino",
+            &[false, true],
+        ),
+        (
+            "uprobe:/bin/fake:main",
+            "((struct file *)uptr(args.arg0))->f_flags",
+            &[true],
+        ),
+        (
+            "uprobe:/bin/fake:main",
+            "((struct file *)kaddr(\"init_task\"))->f_flags",
+            &[false],
+        ),
+        (
+            "uprobe:/bin/fake:main",
+            "container_of(uptr(args.arg0), struct file, f_inode)->f_flags",
+            &[true],
+        ),
+        (
+            "tracepoint:syscalls:sys_enter_openat",
+            "str(kptr(args.filename))",
+            &[false],
+        ),
+    ] {
+        let script = check_ok(&format!("{probe} {{ @[{text}] = count(); }}"));
+        let mut found = Vec::new();
+        spaces(first_key(&script), &mut found);
+        assert_eq!(found, expected, "{text}");
+    }
+    // The address by itself.
+    let script = check_ok("kprobe:vfs_read { @ = sum(uptr(args.count)); }");
+    assert!(matches!(first_key(&script).kind, TypedExprKind::Arg { .. }));
+    for (text, code) in [
+        (
+            "uprobe:/bin/fake:main { print(((struct file *)args.arg0)->f_flags); }",
+            Code::Unsupported,
+        ),
+        (
+            "kprobe:vfs_read { print(str(uptr())); }",
+            Code::WrongArgCount,
+        ),
+        (
+            "kprobe:vfs_read { print(str(uptr(comm))); }",
+            Code::TypeMismatch,
+        ),
+        (
+            "kprobe:vfs_read { print(uptr(args.count)->x); }",
+            Code::Unsupported,
+        ),
+        ("BEGIN { print(str(kptr(1))); }", Code::Unsupported),
+        // A kept user pointer isn't followed as the kernel's.
+        (
+            "pair x[tid] = kprobe:vfs_read with { f = uptr(args.file) } -> kretprobe:vfs_read
+             x:end { print(x.f->f_flags); }",
+            Code::Unsupported,
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+    }
+}
