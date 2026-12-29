@@ -1753,6 +1753,93 @@ fn keeps_stacks_to_map_keys() {
 }
 
 #[test]
+fn reads_software_and_hardware_events() {
+    let names = |text: &str| -> Vec<String> {
+        let script = check_ok(&format!("{text} {{ @[comm] = count(); }}"));
+        let points = script.blocks.iter().flat_map(|b| &b.attach);
+        points.map(AttachPoint::name).collect()
+    };
+    assert_eq!(names("software:page-faults"), ["software:page-faults:100"]);
+    assert_eq!(names("s:faults:200"), ["software:page-faults:200"]);
+    assert_eq!(names("software:major-faults"), ["software:major-faults:1"]);
+    assert_eq!(names("software:cpu"), ["software:cpu-clock:1000000"]);
+    assert_eq!(names("h:cycles"), ["hardware:cpu-cycles:1000000"]);
+    // The same event twice is one probe; the two kinds are two programs.
+    assert_eq!(
+        names("software:cs, software:context-switches:1000"),
+        ["software:context-switches:1000"]
+    );
+    let script = check_ok("software:cs, hardware:cycles, profile:hz:9 { @ = count(); }");
+    assert_eq!(script.blocks.len(), 3);
+    for (text, code, message) in [
+        (
+            "software:nope { }",
+            Code::ProbeNotFound,
+            "there is no software event `nope`",
+        ),
+        (
+            "hardware:page-faults { }",
+            Code::ProbeNotFound,
+            "there is no hardware event",
+        ),
+        ("software { }", Code::InvalidProbe, "isn't a valid"),
+        (
+            "software:cs:1:2 { }",
+            Code::InvalidProbe,
+            "isn't a valid software probe",
+        ),
+        (
+            "software:cs:0 { }",
+            Code::InvalidProbe,
+            "once every 0 events",
+        ),
+        (
+            "hardware:cycles:9223372036854775808 { }",
+            Code::InvalidProbe,
+            "can't fire once every",
+        ),
+        (
+            "software:cs:x { }",
+            Code::InvalidProbe,
+            "isn't a whole number",
+        ),
+        (
+            "software:cpu-clock:1000 { }",
+            Code::InvalidProbe,
+            "counts nanoseconds",
+        ),
+        (
+            "software:cs { @[args.x] = count(); }",
+            Code::ProbeUnverified,
+            "they have no arguments",
+        ),
+        (
+            "hardware:cycles { @[retval] = count(); }",
+            Code::Unsupported,
+            "hardware probes have no `retval`",
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    // Firing far more often than usual is worth a warning.
+    let busy = |text: &str| {
+        let checked = check_with(text, &FakeTarget::new()).unwrap();
+        busy_probe_warnings(&checked.script).len()
+    };
+    assert_eq!(busy("software:page-faults:1 { @ = count(); }"), 1);
+    assert_eq!(
+        busy("software:page-faults:1 /pid == 1/ { @ = count(); }"),
+        0
+    );
+    assert_eq!(busy("software:page-faults { @ = count(); }"), 0);
+    assert_eq!(busy("software:cpu-migrations:1 { @ = count(); }"), 0);
+    assert_eq!(busy("software:cpu-clock:1000000 { @ = count(); }"), 0);
+    assert_eq!(busy("hardware:cache-misses:1000 { @ = count(); }"), 1);
+}
+
+#[test]
 fn reads_profile_rates() {
     let rate = |text: &str| {
         let script = check_ok(&format!("{text} {{ @[cpu] = count(); }}"));
@@ -2141,8 +2228,7 @@ fn rejects_bad_probes_before_touching_the_target() {
         ("tracepoint:..:x { }", Code::InvalidProbe),
         ("tracepoint:a:b:c { }", Code::InvalidProbe),
         ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
-        ("hardware:cycles:1000 { }", Code::UnsupportedProbe),
-        ("h:cycles:1000 { }", Code::UnsupportedProbe),
+        ("rawtracepoint:sched_switch { }", Code::UnsupportedProbe),
         ("rt:sched_switch { }", Code::UnsupportedProbe),
         ("i:s:0 { }", Code::InvalidProbe),
         ("interval:s:0 { }", Code::InvalidProbe),

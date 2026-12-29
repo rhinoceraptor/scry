@@ -256,25 +256,18 @@ impl Checker<'_> {
                 rate: profile_rate(probe)?,
                 span: probe.span,
             };
-            if !attach.contains(&point) {
-                let none = || {
-                    Err(
-                        "profile probes sample whatever is running, so they have no arguments"
-                            .to_string(),
-                    )
-                };
-                self.probes.push(ProbeArgs {
-                    what: format!("`{}`", point.name()),
-                    label: point.name(),
-                    user_memory: false,
-                    registers: false,
-                    binary: None,
-                    fields: none(),
-                    retval: Err("profile probes have no `retval`".to_string()),
-                    module: None,
-                });
-                attach.push(point);
-            }
+            self.sampling_point(point, attach);
+            return Ok(());
+        }
+        if let Some(kind) = EventKind::from_name(kind) {
+            let (event, period) = events::parse(kind, probe)?;
+            let point = AttachPoint::Event {
+                kind,
+                event,
+                period,
+                span: probe.span,
+            };
+            self.sampling_point(point, attach);
             return Ok(());
         }
         if kind == "uprobe" || kind == "uretprobe" {
@@ -294,7 +287,7 @@ impl Checker<'_> {
             };
             return Err(Diagnostic::new(code, probe.span, message)
                 .with_note(
-                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, usdt, profile, interval, BEGIN and END probes",
+                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, usdt, profile, software, hardware, interval, BEGIN and END probes",
                 ));
         }
 
@@ -354,6 +347,28 @@ impl Checker<'_> {
         }
         self.tracepoint(category, name, lookup, probe.span, attach);
         Ok(())
+    }
+
+    // Adds a probe that samples whatever is running, unless it is there
+    // already.
+    fn sampling_point(&mut self, point: AttachPoint, attach: &mut Vec<AttachPoint>) {
+        if attach.iter().any(|a| a.name() == point.name()) {
+            return;
+        }
+        let kind = point.kind();
+        self.probes.push(ProbeArgs {
+            what: format!("`{}`", point.name()),
+            label: point.name(),
+            user_memory: false,
+            registers: false,
+            binary: None,
+            fields: Err(format!(
+                "{kind} probes sample whatever is running, so they have no arguments"
+            )),
+            retval: Err(format!("{kind} probes have no `retval`")),
+            module: None,
+        });
+        attach.push(point);
     }
 
     // Adds one tracepoint, with what looking it up found, and its arguments

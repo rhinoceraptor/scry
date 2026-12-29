@@ -7,6 +7,7 @@
 
 mod busy;
 mod evaluate;
+pub mod events;
 mod host;
 mod pairs;
 pub mod pattern;
@@ -25,6 +26,7 @@ use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::{Source, Span};
 pub use busy::busy_probe_warnings;
 pub use evaluate::{evaluate, evaluate_str};
+use events::{Event, EventKind};
 pub use pairs::{MAX_CAPTURES, MAX_NESTING, MAX_PAIRS};
 use pairs::{PairState, check_pair_probes, names_probe, open_start_of, pair_blocks};
 use pattern::Pattern;
@@ -200,6 +202,14 @@ pub enum AttachPoint {
     },
     /// `profile:hz:N` and the like: a timer on every CPU.
     Profile { rate: ProfileRate, span: Span },
+    /// `software:EVENT:N` or `hardware:EVENT:N`: every `period` events on
+    /// each CPU.
+    Event {
+        kind: EventKind,
+        event: &'static Event,
+        period: u64,
+        span: Span,
+    },
     /// `uprobe:BINARY:SYMBOL`, or `uretprobe:...` if `ret`: a function in a
     /// program or library, at `offset` bytes into the file.
     User {
@@ -326,6 +336,12 @@ impl AttachPoint {
                 name,
                 ..
             } => format!("usdt:{binary}:{provider}:{name}"),
+            AttachPoint::Event {
+                kind,
+                event,
+                period,
+                ..
+            } => format!("{}:{}:{period}", kind.name(), event.name),
             AttachPoint::Profile { rate, .. } => match *rate {
                 ProfileRate::Hz(hz) => format!("profile:hz:{hz}"),
                 ProfileRate::Period(ns) if ns % 1_000_000_000 == 0 => {
@@ -357,6 +373,7 @@ impl AttachPoint {
             | AttachPoint::Function { span, .. }
             | AttachPoint::User { span, .. }
             | AttachPoint::Usdt { span, .. }
+            | AttachPoint::Event { span, .. }
             | AttachPoint::Profile { span, .. } => *span,
         }
     }
@@ -372,6 +389,7 @@ impl AttachPoint {
             AttachPoint::User { ret: true, .. } => "uretprobe",
             AttachPoint::Usdt { .. } => "usdt",
             AttachPoint::Profile { .. } => "profile",
+            AttachPoint::Event { kind, .. } => kind.name(),
         }
     }
 }
@@ -1335,10 +1353,10 @@ pub const MAX_STR_LEN: usize = 256;
 /// How long a path `path()` gives unless told otherwise. A longer path
 /// doesn't come back shortened but empty, so this is more than for `str()`.
 pub const DEFAULT_PATH_LEN: usize = 128;
-const LATER_PROBES: [&str; 4] = ["software", "hardware", "rawtracepoint", "iter"];
+const LATER_PROBES: [&str; 2] = ["rawtracepoint", "iter"];
 
 // The probe types this version supports.
-const PROBE_KINDS: [&str; 12] = [
+const PROBE_KINDS: [&str; 14] = [
     "tracepoint",
     "kprobe",
     "kretprobe",
@@ -1348,6 +1366,8 @@ const PROBE_KINDS: [&str; 12] = [
     "uretprobe",
     "usdt",
     "profile",
+    "software",
+    "hardware",
     "interval",
     "BEGIN",
     "END",

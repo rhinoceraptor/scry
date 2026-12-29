@@ -28,7 +28,7 @@ pub const LICENSE: &CStr = c"Dual MPL/GPL";
 /// unique.
 fn section_name(program: &Program) -> String {
     let kind = match program.attach.first().map_or("tracepoint", |a| a.kind()) {
-        "profile" => "perf_event",
+        "profile" | "software" | "hardware" => "perf_event",
         "usdt" => "uprobe",
         kind => kind,
     };

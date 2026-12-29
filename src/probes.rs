@@ -2,6 +2,7 @@
 
 use crate::protocol::{ProbeArg, ProbeInfo};
 use crate::types::FunctionProbe;
+use crate::types::events::EventKind;
 use crate::types::pattern::{Pattern, glob};
 use crate::types::target::{KERNEL, LocalTarget, Lookup, Target};
 use crate::types::tracepoint::{Field, FieldKind, parse_format};
@@ -14,7 +15,8 @@ pub const MAX_PROBES: usize = 20_000;
 /// tracepoints. A leading `kprobe:`, `kretprobe:`, `fentry:` or `fexit:`
 /// searches kernel functions only, of one module with `kprobe:MODULE:`, and
 /// `tracepoint:` tracepoints only.
-/// Without either, tracepoints come first, then kernel functions as
+/// `software:` and `hardware:` list the events the kernel and the CPU count.
+/// Without any of these, tracepoints come first, then kernel functions as
 /// kprobes. A kind with wildcards, such as `k*probe:`, searches every kind
 /// it matches (see `by_kinds`).
 pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
@@ -32,6 +34,11 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
     }
     if let Some(("usdt", rest)) = text.split_once(':') {
         return usdt_probes(rest, with_args);
+    }
+    if let Some((kind, rest)) = text.split_once(':')
+        && let Some(kind) = EventKind::from_name(kind)
+    {
+        return Ok(counted_events(kind, rest));
     }
     let (kind, rest) = match text.split_once(':') {
         Some(("tracepoint", rest)) => (Some(None), rest),
@@ -56,7 +63,29 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
     Ok(found)
 }
 
-/// The kinds of probe a pattern can name before its first `:`.
+// `software:PATTERN` or `hardware:PATTERN`: the events, each with the period
+// it has by default. Whether this machine has a hardware counter for one
+// isn't known until a probe is attached.
+fn counted_events(kind: EventKind, text: &str) -> Vec<ProbeInfo> {
+    let pattern = if text.contains(['*', '?']) {
+        text.to_string()
+    } else {
+        format!("*{text}*")
+    };
+    kind.events()
+        .iter()
+        .filter(|event| glob(&pattern, event.name))
+        .map(|event| ProbeInfo {
+            name: format!("{}:{}:{}", kind.name(), event.name, event.period),
+            args: None,
+            retval: None,
+        })
+        .collect()
+}
+
+/// The kinds of probe that a pattern's part before its first `:` can match
+/// with wildcards. Software and hardware events aren't among them, so that
+/// `s*:*` still means the tracepoint categories.
 const KINDS: [&str; 8] = [
     "tracepoint",
     "kprobe",

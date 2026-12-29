@@ -829,6 +829,61 @@ fn usdt() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn software_events() {
+    let ctx = setup();
+    // Each cat faults in a few dozen pages at least, and each dd's sleep
+    // switches away.
+    let script = r#"software:page-faults:1 { @faults = count(); }
+        software:faults:10 { @tenth = count(); }
+        software:context-switches:1 { @switches = count(); }
+        software:cpu-clock { @clock = count(); }"#;
+    let run = ctx
+        .trace(script)
+        .command(format!("sleep 0.1; {BUSY}; sleep 0.1"))
+        .run();
+    run.assert_ok();
+    let faults = run.count("@faults");
+    assert!(faults > 10, "{faults} page faults");
+    assert!(
+        run.count("@switches") >= 2,
+        "the shell waited for each sleep"
+    );
+    assert!(run.count("@clock") > 0, "the clock sampled the busy shell");
+    // Every tenth fault on each CPU, whichever process had the others.
+    assert!(run.count("@tenth") <= faults, "a tenth of {faults}");
+    assert_eq!(
+        run.started()["probes"][0],
+        json!("software:page-faults:1"),
+        "the probe's name"
+    );
+    ctx.on(["probes", "software:"])
+        .assert()
+        .success()
+        .stdout(contains("software:context-switches:1000"));
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn hardware_events() {
+    let ctx = setup();
+    let run = ctx
+        .trace("hardware:cycles { @ = count(); }")
+        .command(BUSY)
+        .run();
+    // Most VMs have no counters, and then the run says so.
+    if !run.output.status.success() {
+        let stdout = run.stdout().to_string();
+        assert!(
+            stdout.contains("this machine can't count it"),
+            "the reason: {stdout}"
+        );
+        skip!("this VM has no hardware counters");
+    }
+    assert!(run.count("@") > 0, "the busy shell used cycles");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn profile_and_interval_spellings() {
     let ctx = setup();
     let script = r#"profile:ms:5 { @ms = count(); } profile:99hz { @hz = count(); }

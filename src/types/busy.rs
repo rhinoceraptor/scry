@@ -60,6 +60,7 @@ pub fn busy_probe_warnings(script: &TypedScript) -> Vec<Diagnostic> {
         AttachPoint::Function { function, .. } => {
             BUSY_FUNCTIONS.iter().any(|g| pattern::glob(g, function))
         }
+        AttachPoint::Event { event, period, .. } => event.is_busy(*period),
         _ => false,
     };
     let mut warnings: Vec<Diagnostic> = Vec::new();

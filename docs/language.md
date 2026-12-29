@@ -30,6 +30,8 @@ starting with `#!` is ignored, so scripts can be made executable.
 | `kprobe:FUNCTION+OFFSET`, `uprobe:FILE:FUNCTION+OFFSET`, `uprobe:FILE:0xADDRESS` | When the code there runs: see [Inside functions](#inside-functions) |
 | `usdt:FILE:PROVIDER:NAME` | When a program passes a USDT probe it declares. `usdt:FILE:NAME` matches any provider |
 | `profile:hz:N` | N times a second on every CPU, at most 1000. Also `profile:ms:N`, `profile:us:N`, `profile:s:N` and `profile:99hz` |
+| `software:EVENT:N` | Once for every N of an event the kernel counts, such as `page-faults`, on each CPU: see [Counted events](#counted-events) |
+| `hardware:EVENT:N` | The same, for events the CPU counts, such as `cache-misses` |
 | `NAME:end` | When pair `NAME` ends: see [Pairs](#pairs) |
 | `BEGIN` | Once, before the other probes start |
 | `END` | Once, after they stop |
@@ -37,8 +39,8 @@ starting with `#!` is ignored, so scripts can be made executable.
 
 Each kind has a short name, which `check` shows in full: `k` (kprobe), `kr`
 (kretprobe), `f` (fentry), `fr` (fexit), `t` (tracepoint), `u` (uprobe), `ur`
-(uretprobe), `U` (usdt), `p` (profile) and `i` (interval), as in
-`k:vfs_read`. `scry probes` takes them too.
+(uretprobe), `U` (usdt), `p` (profile), `s` (software), `h` (hardware) and
+`i` (interval), as in `k:vfs_read`. `scry probes` takes them too.
 
 A block can name several probes, separated by commas:
 
@@ -454,6 +456,42 @@ something else, so scry decodes the function to check, and refuses the
 probe if it can't tell. That needs the function's symbol or the file's unwind
 table (`.eh_frame_hdr`), which stripped programs keep. For a kprobe, the
 kernel checks this when the probe attaches, so `check` doesn't report it.
+
+### Counted events
+
+`software` and `hardware` probes run once for every N events on a CPU, in
+whatever was running when the Nth happened, so they show where events come
+from without the cost of seeing each one:
+
+```
+hardware:cache-misses:1000000 { @[comm, kstack(5)] = count(); }
+```
+
+Each run stands for about N events. Without N, an event has a period of its
+own, which `check` and `scry probes 'software:'` show. The events, with other
+names some have:
+
+| Software | Default N |
+|---|---|
+| `cpu-clock` (`cpu`), `task-clock` | 1000000 nanoseconds, which is also the least |
+| `page-faults` (`faults`), `minor-faults` | 100 |
+| `context-switches` (`cs`), `cgroup-switches` (Linux 5.13) | 1000 |
+| `major-faults`, `cpu-migrations` (`migrations`), `alignment-faults`, `emulation-faults` | 1 |
+
+| Hardware | Default N |
+|---|---|
+| `cpu-cycles` (`cycles`), `instructions`, `ref-cycles` | 1000000 |
+| `cache-references`, `cache-misses` | 1000000 |
+| `branch-instructions` (`branches`), `branch-misses`, `bus-cycles` | 100000 |
+| `stalled-cycles-frontend` (`frontend-stalls`), `stalled-cycles-backend` (`backend-stalls`) | 1000000 |
+
+An N a tenth of the default or less warns `busy-probe`, unless the block has
+a predicate. For hardware events, the kernel also stops counting for a moment
+when they come too fast, so a small N can miss some. Which hardware events
+there are depends on the CPU, and most virtual machines have none: then the
+run fails when it attaches, and says so.
+
+These probes have no `args`.
 
 ### Stacks
 
