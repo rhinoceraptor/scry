@@ -4545,6 +4545,17 @@ fn chooses_an_address_space() {
             "container_of(uptr(args.arg0), struct file, f_inode)->f_flags",
             &[true],
         ),
+        // A cast of a pointer read from user memory.
+        (
+            "kprobe:vfs_read",
+            "((struct inode *)uptr(args.file)->f_op)->i_ino",
+            &[true, true],
+        ),
+        (
+            "uprobe:/bin/fake:main",
+            "((struct inode *)((struct file *)uptr(args.arg0))->f_op)->i_ino",
+            &[true, true],
+        ),
         (
             "tracepoint:syscalls:sys_enter_openat",
             "str(kptr(args.filename))",

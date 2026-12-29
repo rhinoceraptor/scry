@@ -888,8 +888,9 @@ pub(super) fn address_space_of(name: &str) -> Option<bool> {
 }
 
 // Whether `expr` says it is an address in user memory, or in the kernel's,
-// by the function it comes from. Adding to one, or casting it to
-// an integer as `container_of()` does, keeps it.
+// by the function it comes from. Adding to one, or casting it to an integer
+// as `container_of()` does, keeps it, and a pointer read through one is
+// taken to be in the same memory.
 fn address_space(expr: &ast::Expr) -> Option<bool> {
     match &expr.kind {
         ExprKind::Call { name, .. } => address_space_of(name),
@@ -898,7 +899,9 @@ fn address_space(expr: &ast::Expr) -> Option<bool> {
             lhs: inner,
             ..
         }
-        | ExprKind::Cast { operand: inner, .. } => address_space(inner),
+        | ExprKind::Cast { operand: inner, .. }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::Index { base: inner, .. } => address_space(inner),
         _ => None,
     }
 }
