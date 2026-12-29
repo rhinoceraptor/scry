@@ -179,6 +179,9 @@ pub enum AttachPoint {
         /// The kernel module the function is in, if it isn't in the
         /// kernel itself and the module has BTF.
         module: Option<String>,
+        /// The module the script names, as in `kprobe:MODULE:FUNCTION`,
+        /// whether or not it has BTF, or [`target::KERNEL`].
+        named_module: Option<String>,
         span: Span,
     },
     /// `usdt:BINARY:PROVIDER:NAME`: one site of a USDT probe, at `offset`
@@ -271,8 +274,14 @@ impl AttachPoint {
                 format!("tracepoint:{category}:{name}")
             }
             AttachPoint::Function {
-                function, probe, ..
-            } => format!("{}:{function}", probe.name()),
+                function,
+                probe,
+                named_module,
+                ..
+            } => match named_module {
+                Some(module) => format!("{}:{module}:{function}", probe.name()),
+                None => format!("{}:{function}", probe.name()),
+            },
             AttachPoint::User {
                 binary,
                 symbol,

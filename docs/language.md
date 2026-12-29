@@ -22,7 +22,7 @@ starting with `#!` is ignored, so scripts can be made executable.
 | Probe | Fires |
 |---|---|
 | `tracepoint:CATEGORY:NAME` | When the kernel passes that tracepoint. `scry probes` lists them |
-| `kprobe:FUNCTION` | When a kernel function is called |
+| `kprobe:FUNCTION` | When a kernel function is called. `kprobe:MODULE:FUNCTION` names its [module](#kernel-functions), here and in the next two |
 | `kretprobe:FUNCTION` | When a kernel function returns |
 | `fentry:FUNCTION`, `fexit:FUNCTION` | The same, through a BPF trampoline: cheaper, and `fexit` sees the arguments as well as the return value |
 | `uprobe:FILE:FUNCTION` | When a function in a program or library is called |
@@ -313,8 +313,16 @@ structs, so a cast such as `(struct virtio_blk *)` works too. Wildcards and
 `scry probes` include the functions of modules with BTF. A module
 without BTF (a kernel built without `CONFIG_DEBUG_INFO_BTF_MODULES`) can
 still be traced by function name, without `args` or `retval`; `fentry` and
-`fexit` work on module functions only when the module has BTF. A pair keeps a pointer to one
-of a module's own structs as a plain number.
+`fexit` work on module functions only when the module has BTF.
+
+`kprobe:MODULE:FUNCTION` names the module as well, for `kretprobe`, `fentry`
+and `fexit` too: `kprobe:nf_conntrack:*` is every function of that module,
+with or without BTF, and a function that two modules have is the one in the
+module named. `vmlinux` is the kernel itself. It is an error if the module
+isn't loaded or has no such function. `scry probes 'kprobe:nf_conntrack:*'`
+lists them.
+
+A pair keeps a pointer to one of a module's own structs as a plain number.
 
 ### Kernel structs
 

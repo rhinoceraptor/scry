@@ -371,16 +371,38 @@ impl Checker<'_> {
     ) -> Result<(), Diagnostic> {
         let spec = probe.parts.join(":");
         let kind = &probe.parts[0];
-        let [_, function] = probe.parts.as_slice() else {
+        let (module, function) = match probe.parts.as_slice() {
+            [_, function] => (None, function),
+            [_, module, function] => (Some(module.as_str()), function),
+            _ => {
+                return Err(Diagnostic::new(
+                    Code::InvalidProbe,
+                    probe.span,
+                    format!("`{spec}` isn't a valid {kind}"),
+                )
+                .with_note(format!(
+                    "a {kind} looks like {kind}:FUNCTION or {kind}:MODULE:FUNCTION"
+                )));
+            }
+        };
+        if let Some(module) = module
+            && !target::is_module_name(module)
+        {
             return Err(Diagnostic::new(
                 Code::InvalidProbe,
                 probe.span,
-                format!("`{spec}` isn't a valid {kind}"),
+                format!("`{module}` isn't a kernel module's name"),
             )
-            .with_note(format!("a {kind} looks like {kind}:FUNCTION")));
-        };
+            .with_note(
+                "module names only use letters, digits, `_` and `-`; the function can have wildcards, but not the module",
+            ));
+        }
         if function.contains(['*', '?']) {
-            let all = self.target.kernel_functions().map_err(|reason| {
+            let all = match module {
+                Some(module) => self.target.functions_in(module),
+                None => self.target.kernel_functions(),
+            }
+            .map_err(|reason| {
                 Diagnostic::new(
                     Code::ProbeUnverified,
                     probe.span,
@@ -399,7 +421,7 @@ impl Checker<'_> {
                 ));
             }
             for name in matches {
-                self.kernel_function(&name, ret, probe.span, attach)?;
+                self.kernel_function(module, &name, ret, probe.span, attach)?;
             }
             return Ok(());
         }
@@ -414,7 +436,9 @@ impl Checker<'_> {
             )
             .with_note("function names only use letters, digits, `_` and `.`"));
         }
-        if let Ok(btf) = self.target.btf()
+        if let Some(module) = module {
+            self.check_module(module, function, probe.span)?;
+        } else if let Ok(btf) = self.target.btf()
             && btf.function(function).is_none()
             && self.target.function_module(function).is_none()
         {
@@ -427,7 +451,58 @@ impl Checker<'_> {
                 "its BTF lists every function that can be traced; `scry probes` searches them",
             ));
         }
-        self.kernel_function(function, ret, probe.span, attach)
+        self.kernel_function(module, function, ret, probe.span, attach)
+    }
+
+    // Checks that `module`, or the kernel itself, has `function`: ftrace
+    // lists it there, or the module's BTF does, which doesn't need root.
+    fn check_module(&mut self, module: &str, function: &str, span: Span) -> Result<(), Diagnostic> {
+        let btf = match module {
+            target::KERNEL => self.target.btf(),
+            _ => self.target.module_btf(module),
+        };
+        if btf.is_ok_and(|btf| btf.function(function).is_some()) {
+            return Ok(());
+        }
+        let functions = match self.target.functions_in(module) {
+            Ok(functions) => functions,
+            Err(reason) => {
+                self.warnings.push(Diagnostic::warning(
+                    Code::ProbeUnverified,
+                    span,
+                    format!("couldn't check that `{module}` has a function `{function}`: {reason}"),
+                ));
+                return Ok(());
+            }
+        };
+        if functions.iter().any(|name| name == function) {
+            return Ok(());
+        }
+        let missing = Diagnostic::new(
+            Code::ProbeNotFound,
+            span,
+            if module == target::KERNEL {
+                format!("the kernel itself has no function `{function}`")
+            } else if functions.is_empty() {
+                format!("kernel module `{module}` isn't loaded, or has no functions to trace")
+            } else {
+                format!("kernel module `{module}` has no function `{function}` that can be traced")
+            },
+        );
+        Err(match self.target.function_module(function) {
+            Some(other) => missing.with_note(format!("module `{other}` has one")),
+            None if self
+                .target
+                .btf()
+                .is_ok_and(|btf| btf.function(function).is_some()) =>
+            {
+                missing.with_note(format!(
+                    "the kernel itself has one: `{}:{function}`",
+                    target::KERNEL
+                ))
+            }
+            None => missing,
+        })
     }
 
     // The files a user probe's file part names, with their symbols: one,
@@ -724,16 +799,19 @@ impl Checker<'_> {
     }
 
     // Adds one kernel function, with its arguments (at entry) or return
-    // value (at return), from its BTF signature.
+    // value (at return), from its BTF signature. `named` is the module the
+    // script says it is in.
     pub(super) fn kernel_function(
         &mut self,
+        named: Option<&str>,
         function: &str,
         kind: FunctionProbe,
         span: Span,
         attach: &mut Vec<AttachPoint>,
     ) -> Result<(), Diagnostic> {
         let duplicate = attach.iter().any(|a| {
-            matches!(a, AttachPoint::Function { function: f, probe, .. } if f == function && *probe == kind)
+            matches!(a, AttachPoint::Function { function: f, probe, named_module, .. }
+                if f == function && *probe == kind && named_module.as_deref() == named)
         });
         if duplicate {
             return Ok(());
@@ -742,11 +820,20 @@ impl Checker<'_> {
             function: function.to_string(),
             probe: kind,
             module: None,
+            named_module: named.map(str::to_string),
             span,
         };
         let mut module = None;
         let signature = match self.target.btf() {
-            Ok(_) => self.target.function_btf(function).and_then(|(btf, found)| {
+            Ok(kernel) => match named {
+                None => self.target.function_btf(function),
+                Some(target::KERNEL) => Ok((kernel, None)),
+                Some(named) => self
+                    .target
+                    .module_btf(named)
+                    .map(|btf| (btf, Some(named.to_string()))),
+            }
+            .and_then(|(btf, found)| {
                 module = found;
                 btf.function(function)
                     .map(|sig| (btf, sig))
@@ -771,7 +858,10 @@ impl Checker<'_> {
         // A trampoline is loaded with its function's BTF.
         if module.is_none()
             && matches!(kind, FunctionProbe::Fentry | FunctionProbe::Fexit)
-            && let Some(module) = self.target.function_module(function)
+            && let Some(module) = match named {
+                Some(named) => Some(named.to_string()).filter(|m| m != target::KERNEL),
+                None => self.target.function_module(function),
+            }
         {
             return Err(unsupported(
                 span,

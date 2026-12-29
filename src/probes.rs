@@ -3,7 +3,7 @@
 use crate::protocol::{ProbeArg, ProbeInfo};
 use crate::types::FunctionProbe;
 use crate::types::pattern::{Pattern, glob};
-use crate::types::target::{LocalTarget, Lookup, Target};
+use crate::types::target::{KERNEL, LocalTarget, Lookup, Target};
 use crate::types::tracepoint::{Field, FieldKind, parse_format};
 
 /// The most probes one search returns, as a bound on the reply.
@@ -12,7 +12,8 @@ pub const MAX_PROBES: usize = 20_000;
 /// Finds the probes matching `pattern` (all of them without one), in name
 /// order, with their arguments if `with_args`. See [`Pattern`] for
 /// tracepoints. A leading `kprobe:`, `kretprobe:`, `fentry:` or `fexit:`
-/// searches kernel functions only, and `tracepoint:` tracepoints only.
+/// searches kernel functions only, of one module with `kprobe:MODULE:`, and
+/// `tracepoint:` tracepoints only.
 /// Without either, tracepoints come first, then kernel functions as
 /// kprobes. A kind with wildcards, such as `k*probe:`, searches every kind
 /// it matches (see `by_kinds`).
@@ -45,10 +46,10 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
         tracepoints(&Pattern::new(rest), with_args, &mut found)?;
     }
     match kind {
-        Some(Some(kind)) => kernel_functions(rest, kind, with_args, &mut found)?,
+        Some(Some(kind)) => kernel_functions(rest, kind, true, with_args, &mut found)?,
         // Without BTF there are just tracepoints.
         None => {
-            let _ = kernel_functions(rest, FunctionProbe::Kprobe, with_args, &mut found);
+            let _ = kernel_functions(rest, FunctionProbe::Kprobe, false, with_args, &mut found);
         }
         Some(None) => {}
     }
@@ -135,22 +136,31 @@ fn tracepoints(
     Ok(())
 }
 
-// Kernel functions have no category, so a pattern with `:` matches none.
+// A pattern with `:` names a module, as in `kprobe:nf_conntrack:*`, but
+// only after a kind (`module_ok`): without one, `sched:*` is a tracepoint's
+// category.
 fn kernel_functions(
     text: &str,
     kind: FunctionProbe,
+    module_ok: bool,
     with_args: bool,
     found: &mut Vec<ProbeInfo>,
 ) -> Result<(), String> {
-    if text.contains(':') {
-        return Ok(());
-    }
+    let (module, text) = match text.split_once(':') {
+        Some((module, text)) if module_ok && !text.contains(':') => (Some(module), text),
+        Some(_) => return Ok(()),
+        None => (None, text),
+    };
     let pattern = if text.contains(['*', '?']) {
         text.to_string()
     } else {
         format!("*{text}*")
     };
-    for function in LocalTarget.kernel_functions()? {
+    let functions = match module {
+        Some(module) => LocalTarget.functions_in(module)?,
+        None => LocalTarget.kernel_functions()?,
+    };
+    for function in functions {
         if !glob(&pattern, &function) {
             continue;
         }
@@ -158,9 +168,12 @@ fn kernel_functions(
             break;
         }
         let types = with_args
-            .then(|| LocalTarget.function_btf(&function).ok())
+            .then(|| match module {
+                Some(module) if module != KERNEL => LocalTarget.module_btf(module).ok(),
+                _ => LocalTarget.function_btf(&function).ok().map(|(btf, _)| btf),
+            })
             .flatten();
-        let signature = types.and_then(|(btf, _)| Some((btf, btf.function(&function)?)));
+        let signature = types.and_then(|btf| Some((btf, btf.function(&function)?)));
         let (args, retval) = match signature {
             Some((btf, sig)) => {
                 let (args, retval) = crate::types::function_fields(btf, &function, &sig, kind);
@@ -175,7 +188,10 @@ fn kernel_functions(
             _ => (None, None),
         };
         found.push(ProbeInfo {
-            name: format!("{}:{function}", kind.name()),
+            name: match module {
+                Some(module) => format!("{}:{module}:{function}", kind.name()),
+                None => format!("{}:{function}", kind.name()),
+            },
             args,
             retval,
         });

@@ -138,10 +138,37 @@ fn tcp_diag(ctx: &Ctx) {
         [json!(["tcp_diag_dump", 2]), json!(["tcp_diag_dump", 10])],
         "calls by address family"
     );
+    // The same, naming the module. The kernel attaches to that module's.
+    let run = ctx
+        .trace("kprobe:tcp_diag:*_diag_dump { @[probe, args.r->sdiag_family] = count(); }")
+        .command("ss -t")
+        .run();
+    run.assert_ok();
+    assert_eq!(
+        sorted_keys(&run),
+        [
+            json!(["kprobe:tcp_diag:tcp_diag_dump", 2]),
+            json!(["kprobe:tcp_diag:tcp_diag_dump", 10])
+        ],
+        "calls by address family, naming the module"
+    );
+    ctx.on([
+        "check",
+        "--json",
+        "-e",
+        "kprobe:tcp_diag:vfs_read { @ = count(); }",
+    ])
+    .assert()
+    .failure()
+    .stdout(contains("probe-not-found"));
+    ctx.on(["probes", "fentry:tcp_diag:tcp_diag_dump"])
+        .assert()
+        .success()
+        .stdout(contains("fentry:tcp_diag:tcp_diag_dump"));
     // Trampolines, loaded with the module's BTF, and a loop whose bounds
     // come from an argument, which is a bpf_loop callback where the kernel
     // has it.
-    let script = "fentry:tcp_diag_dump { @[args.r->sdiag_family] = count(); for $i in 0..args.r->sdiag_family { @passes = count(); } }
+    let script = "fentry:tcp_diag:tcp_diag_dump { @[args.r->sdiag_family] = count(); for $i in 0..args.r->sdiag_family { @passes = count(); } }
         fexit:tcp_diag_dump { @exits = count(); }";
     let run = ctx.trace(script).command("ss -t").run();
     run.assert_ok();

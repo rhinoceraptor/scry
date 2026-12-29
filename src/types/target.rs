@@ -115,6 +115,12 @@ pub trait Target {
         None
     }
 
+    /// The traceable functions of a kernel module, or of the kernel itself
+    /// if it is [`KERNEL`], in name order, or why they can't be listed.
+    fn functions_in(&self, _module: &str) -> Result<Vec<String>, String> {
+        Err("this target can't list a module's functions".to_string())
+    }
+
     /// A kernel module's types: its split BTF, going on from the kernel's.
     fn module_btf(&self, module: &str) -> Result<&Btf, String> {
         Err(format!("this target has no BTF for module `{module}`"))
@@ -139,6 +145,10 @@ pub trait Target {
         Ok((btf, Some(module)))
     }
 }
+
+/// What a probe calls the kernel itself where it could name a module, as in
+/// `fentry:vmlinux:vfs_read`.
+pub const KERNEL: &str = "vmlinux";
 
 /// Where the kernel's own BTF and its modules' are.
 pub const BTF_DIR: &str = "/sys/kernel/btf";
@@ -214,7 +224,7 @@ impl Target for LocalTarget {
                     .map(str::to_string)
                     .collect();
                 let mut with_btf: HashMap<&str, bool> = HashMap::new();
-                for (name, module) in &traceable {
+                for (name, module) in traceable {
                     let Some(module) = module.as_deref() else {
                         continue;
                     };
@@ -242,7 +252,9 @@ impl Target for LocalTarget {
                 for (name, module) in traceable_functions().unwrap_or_default() {
                     if let Some(module) = module {
                         // A name in two modules: the first is kept.
-                        modules.entry(name).or_insert(module);
+                        modules
+                            .entry(name.clone())
+                            .or_insert_with(|| module.clone());
                     }
                 }
                 modules
@@ -251,12 +263,27 @@ impl Target for LocalTarget {
             .cloned()
     }
 
+    fn functions_in(&self, module: &str) -> Result<Vec<String>, String> {
+        let traceable = traceable_functions().ok_or(
+            "can't read available_filter_functions in tracefs, which says what module each function is in (run as root)",
+        )?;
+        let module = Some(module).filter(|m| *m != KERNEL);
+        let mut names: Vec<String> = traceable
+            .iter()
+            .filter(|(_, m)| m.as_deref() == module)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
     // Each module's BTF is read once and kept for the life of the process,
     // like the kernel's: it refers to the kernel's for everything but the
     // module's own types.
     fn module_btf(&self, module: &str) -> Result<&Btf, String> {
         static MODULES: Mutex<Option<HashMap<String, &'static Btf>>> = Mutex::new(None);
-        if !is_module_name(module) || module == "vmlinux" {
+        if !is_module_name(module) || module == KERNEL {
             return Err(format!("`{module}` isn't a kernel module's name"));
         }
         let base = local_vmlinux()?;
@@ -302,19 +329,28 @@ fn local_vmlinux() -> Result<&'static Btf, String> {
         .map_err(Clone::clone)
 }
 
+// A function's name, and its module if it is in one.
+type TraceableFunction = (String, Option<String>);
+
 // The functions ftrace can trace, each with its module if it is in one,
-// or `None` if tracefs can't be read.
-fn traceable_functions() -> Option<Vec<(String, Option<String>)>> {
-    let list = TRACEFS_EVENTS.iter().find_map(|events| {
-        let path = Path::new(events).with_file_name("available_filter_functions");
-        std::fs::read_to_string(path).ok()
-    })?;
-    Some(parse_filter_functions(&list))
+// or `None` if tracefs can't be read. Read once: a kernel has tens of
+// thousands.
+fn traceable_functions() -> Option<&'static [TraceableFunction]> {
+    static FUNCTIONS: OnceLock<Option<Vec<TraceableFunction>>> = OnceLock::new();
+    FUNCTIONS
+        .get_or_init(|| {
+            let list = TRACEFS_EVENTS.iter().find_map(|events| {
+                let path = Path::new(events).with_file_name("available_filter_functions");
+                std::fs::read_to_string(path).ok()
+            })?;
+            Some(parse_filter_functions(&list))
+        })
+        .as_deref()
 }
 
 // Lines of `available_filter_functions`: `NAME`, or `NAME [MODULE]` for a
 // module's function. Names that aren't plain identifiers are skipped.
-fn parse_filter_functions(list: &str) -> Vec<(String, Option<String>)> {
+fn parse_filter_functions(list: &str) -> Vec<TraceableFunction> {
     list.lines()
         .filter_map(|line| {
             let (name, module) = match line.split_once(' ') {
@@ -335,7 +371,9 @@ fn parse_filter_functions(list: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-fn is_module_name(name: &str) -> bool {
+/// Whether `name` could be a kernel module's, and so is safe as a path
+/// component.
+pub fn is_module_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()

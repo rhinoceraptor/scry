@@ -1169,8 +1169,30 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                 (AyaProgram::TracePoint(p), AttachPoint::Tracepoint { category, name, .. }) => {
                     p.attach(category, name).with_context(failed)?;
                 }
-                (AyaProgram::KProbe(p), AttachPoint::Function { function, .. }) => {
-                    p.attach(function, 0).with_context(failed)?;
+                (
+                    AyaProgram::KProbe(p),
+                    AttachPoint::Function {
+                        function,
+                        named_module,
+                        ..
+                    },
+                ) => {
+                    let qualified = named_module
+                        .as_ref()
+                        .filter(|module| *module != crate::types::target::KERNEL)
+                        .map(|module| format!("{module}:{function}"));
+                    // The kernel takes `MODULE:FUNCTION`, except that some
+                    // versions since 6.6 look for a function with all of
+                    // that as its name. Those refuse a plain name that
+                    // several functions have, so it can't pick another.
+                    let attached = match qualified {
+                        Some(name) => match p.attach(name, 0) {
+                            Err(err) if is_not_found(&err) => p.attach(function, 0),
+                            result => result,
+                        },
+                        None => p.attach(function, 0),
+                    };
+                    attached.with_context(failed)?;
                 }
                 (
                     AyaProgram::UProbe(p),
@@ -1429,6 +1451,13 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Val
             other => unreachable!("{other:?} isn't a tuple the runtime can evaluate"),
         },
     }
+}
+
+// Whether the kernel's reason for an error was that something doesn't exist.
+fn is_not_found(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |err| err.source())
+        .filter_map(|err| err.downcast_ref::<std::io::Error>())
+        .any(|err| err.raw_os_error() == Some(libc::ENOENT))
 }
 
 fn describe_probe(attach: &AttachPoint) -> String {

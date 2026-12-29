@@ -159,6 +159,19 @@ impl Target for FakeTarget {
             .map(|(name, _)| name.to_string())
     }
 
+    fn functions_in(&self, module: &str) -> Result<Vec<String>, String> {
+        let btf = match module {
+            "vmlinux" => self.btf,
+            _ => match self.module_btf(module) {
+                Ok(btf) => btf,
+                Err(_) => return Ok(Vec::new()),
+            },
+        };
+        let mut names: Vec<String> = btf.function_names().map(str::to_string).collect();
+        names.sort();
+        Ok(names)
+    }
+
     fn module_btf(&self, module: &str) -> Result<&crate::btf::Btf, String> {
         self.modules
             .iter()
@@ -270,6 +283,7 @@ fn types_kernel_function_arguments() {
             function: "vfs_read".to_string(),
             probe: FunctionProbe::Kprobe,
             module: None,
+            named_module: None,
             span: Span::new(0, 15)
         }]
     );
@@ -368,9 +382,9 @@ fn explains_what_kernel_probes_cant_see() {
             "kprobe `vfs_read` has no argument `prev_pid`",
         ),
         (
-            "kprobe:a:b { }",
+            "kprobe:a:b:c:d { }",
             Code::InvalidProbe,
-            "`kprobe:a:b` isn't a valid kprobe",
+            "`kprobe:a:b:c:d` isn't a valid kprobe",
         ),
         (
             "BEGIN { printf(\"%d\\n\", retval); }",
@@ -4152,6 +4166,87 @@ fn reads_module_functions_types() {
         [AttachPoint::Function { module: Some(m), .. }] if m == "nf_fake"
     ));
     assert!(check_with("kprobe:missing_fn { @ = count(); }", &target).is_err());
+}
+
+#[test]
+fn checks_the_module_a_probe_names() {
+    let mut target = FakeTarget::new();
+    target.modules = fake_modules(target.btf);
+    let check = |text: &str| check_with(text, &target);
+    let ok = |text: &str| {
+        let checked = check(text).unwrap_or_else(|d| panic!("{text}: {}", d.message));
+        assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+        checked.script
+    };
+    let script = ok("fentry:nf_fake:nf_conn_in { @[args.ct->status] = count(); }");
+    let [point] = &script.blocks[0].attach[..] else {
+        panic!("{:?}", script.blocks[0].attach)
+    };
+    assert_eq!(point.name(), "fentry:nf_fake:nf_conn_in");
+    assert!(
+        matches!(point, AttachPoint::Function { module: Some(m), function, .. }
+            if m == "nf_fake" && function == "nf_conn_in")
+    );
+    // A wildcard only matches the module's functions.
+    let script = ok("kprobe:other_mod:* { @[args.ct->count] = count(); }");
+    assert_eq!(script.blocks[0].attach.len(), 1);
+    assert_eq!(
+        script.blocks[0].attach[0].name(),
+        "kprobe:other_mod:other_conn_in"
+    );
+    // The kernel itself.
+    let script = ok("kprobe:vmlinux:vfs_read { @[args.count] = count(); }");
+    assert!(matches!(
+        &script.blocks[0].attach[..],
+        [AttachPoint::Function { module: None, .. }]
+    ));
+    for (text, code, message, note) in [
+        (
+            "kprobe:nf_fake:other_conn_in { }",
+            Code::ProbeNotFound,
+            "has no function",
+            "`other_mod` has one",
+        ),
+        (
+            "kprobe:nf_fake:vfs_read { }",
+            Code::ProbeNotFound,
+            "has no function",
+            "`vmlinux:vfs_read`",
+        ),
+        (
+            "kprobe:vmlinux:nf_conn_in { }",
+            Code::ProbeNotFound,
+            "the kernel itself has no",
+            "`nf_fake` has one",
+        ),
+        (
+            "kprobe:gone:vfs_read { }",
+            Code::ProbeNotFound,
+            "isn't loaded",
+            "`vmlinux:vfs_read`",
+        ),
+        (
+            "kprobe:nf_*:nf_conn_in { }",
+            Code::InvalidProbe,
+            "isn't a kernel module's name",
+            "but not the module",
+        ),
+        (
+            "kprobe:a:b:c { }",
+            Code::InvalidProbe,
+            "isn't a valid kprobe",
+            "kprobe:MODULE:FUNCTION",
+        ),
+    ] {
+        let err = check(text).expect_err(text);
+        assert_eq!(err.code, code, "{text}");
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+        assert!(
+            err.notes.iter().any(|n| n.contains(note)),
+            "{text}: {:?}",
+            err.notes
+        );
+    }
 }
 
 #[test]
