@@ -70,15 +70,14 @@ pub struct MacroUse {
 pub fn explain(uses: &[MacroUse], source: &Source, mut diagnostic: Diagnostic) -> Diagnostic {
     /// A chain of macros can be as long as the script.
     const MOST_SHOWN: usize = 8;
-    let line = |span: Span| source.line_col(span.start).0;
+    let mut span = diagnostic.span;
     if let Some(used) = uses.iter().find(|u| u.span == diagnostic.span) {
         diagnostic = diagnostic.with_note(format!(
-            "`{}` is a macro declared on line {}",
+            "`{}` is a macro declared on {}",
             used.name,
-            line(used.declared)
+            source.place(used.declared, span)
         ));
     }
-    let mut span = diagnostic.span;
     for _ in 0..MOST_SHOWN {
         let Some(used) = (span.expansion as usize)
             .checked_sub(1)
@@ -87,9 +86,9 @@ pub fn explain(uses: &[MacroUse], source: &Source, mut diagnostic: Diagnostic) -
             break;
         };
         diagnostic = diagnostic.with_note(format!(
-            "in macro `{}`, used on line {}",
+            "in macro `{}`, used on {}",
             used.name,
-            line(used.span)
+            source.place(used.span, span)
         ));
         span = used.span;
     }

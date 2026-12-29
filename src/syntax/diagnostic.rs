@@ -161,7 +161,10 @@ impl Diagnostic {
     /// copy of the script: its span is moved inside the text and onto
     /// character boundaries.
     pub fn fit_to(mut self, source: &Source) -> Diagnostic {
-        let text = source.text();
+        if usize::from(self.span.file) >= source.files().len() {
+            self.span = Span::new(0, 0);
+        }
+        let text = source.file_text(self.span);
         let fit = |offset: u32| {
             let mut offset = (offset as usize).min(text.len());
             while !text.is_char_boundary(offset) {
@@ -170,7 +173,8 @@ impl Diagnostic {
             offset
         };
         let start = fit(self.span.start);
-        self.span = Span::new(start, fit(self.span.end).max(start));
+        let end = fit(self.span.end).max(start);
+        self.span = Span::in_file(self.span.file, start, end);
         self
     }
 
@@ -180,9 +184,9 @@ impl Diagnostic {
     /// Control characters in the source line are shown as spaces, so a script
     /// can't send escape codes to the terminal through an error message.
     pub fn render(&self, source: &Source) -> String {
-        let (line, col) = source.line_col(self.span.start);
+        let (line, col) = source.line_col(self.span);
         let text: String = source
-            .line_text(line)
+            .line_text(self.span)
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
@@ -191,8 +195,7 @@ impl Diagnostic {
         // least one caret, even for an empty span at the end of input.
         let line_len = text.chars().count();
         let span_len = source
-            .text()
-            .get(self.span.range())
+            .text_at(self.span)
             .unwrap_or_default()
             .chars()
             .take_while(|&c| c != '\n')
@@ -212,7 +215,7 @@ impl Diagnostic {
             out,
             "{:gutter$}--> {}:{line}:{col}",
             "",
-            source.name().escape_debug()
+            source.file_name(self.span).escape_debug()
         );
         let _ = writeln!(out, "{:gutter$} |", "");
         let _ = writeln!(out, "{line} | {text}");

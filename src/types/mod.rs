@@ -4763,8 +4763,10 @@ impl Checker<'_> {
                 ));
                 continue;
             };
-            let (line, _) = self.source.line_col(map.span.start);
-            let used = format!("it is first used on line {line}");
+            let used = format!(
+                "it is first used on {}",
+                self.source.place(map.span, decl.span)
+            );
             if map.key.is_empty() {
                 return Err(refuse(
                     Code::Unsupported,
@@ -4849,7 +4851,7 @@ impl Checker<'_> {
         if let Some(index) = self.maps.iter().position(|m| &m.name == name) {
             let existing = &self.maps[index];
             let Some(unified) = unify_key(&existing.key, &key) else {
-                let (line, _) = self.source.line_col(existing.span.start);
+                let place = self.source.place(existing.span, span);
                 return Err(Diagnostic::new(
                     Code::MapKeyMismatch,
                     span,
@@ -4859,13 +4861,13 @@ impl Checker<'_> {
                     ),
                 )
                 .with_note(format!(
-                    "here the key is {}, but on line {line} it is {}",
+                    "here the key is {}, but on {place} it is {}",
                     describe_key(&key),
                     describe_key(&existing.key),
                 )));
             };
             let Some(unified_value) = existing.value.unify(value) else {
-                let (line, _) = self.source.line_col(existing.span.start);
+                let place = self.source.place(existing.span, value_span);
                 return Err(Diagnostic::new(
                     Code::MapValueMismatch,
                     value_span,
@@ -4876,7 +4878,7 @@ impl Checker<'_> {
                         aggregate_name(value),
                     ),
                 )
-                .with_note(format!("its values were set by line {line}")));
+                .with_note(format!("its values were set by {place}")));
             };
             self.maps[index].key = unified;
             self.maps[index].value = unified_value;
@@ -5165,7 +5167,7 @@ impl Checker<'_> {
                     matches!(existing.ty, Type::Tuple(_)) || matches!(value.ty, Type::Tuple(_));
                 let widened = existing.ty.widen(value.ty);
                 if existing.ty.is_int() != value.ty.is_int() || (tuples && widened.is_none()) {
-                    let (line, _) = self.source.line_col(existing.span.start);
+                    let place = self.source.place(existing.span, value.span);
                     return Err(Diagnostic::new(
                         Code::TypeMismatch,
                         value.span,
@@ -5176,7 +5178,7 @@ impl Checker<'_> {
                             value.ty.describe()
                         ),
                     )
-                    .with_note(format!("it was first set on line {line}")));
+                    .with_note(format!("it was first set on {place}")));
                 }
                 // Its passes share one body, which has one length for it.
                 if self.in_loop && id < self.loop_vars && strings::appends_to(&value, id) {
@@ -5394,10 +5396,7 @@ impl Checker<'_> {
                 )
                 .with_note(format!(
                     "`has_key({})` says whether there is one",
-                    self.source
-                        .text()
-                        .get(expr.span.start as usize..expr.span.end as usize)
-                        .unwrap_or("")
+                    self.source.text_at(expr.span).unwrap_or("")
                 )));
             }
             ExprKind::Field {
@@ -5413,12 +5412,7 @@ impl Checker<'_> {
             }
             ExprKind::Field { base, field, arrow } => {
                 if !matches!(&base.kind, ExprKind::Ident(b) if b == "args") {
-                    let what = self
-                        .source
-                        .text()
-                        .get(base.span.start as usize..base.span.end as usize)
-                        .unwrap_or("this")
-                        .to_string();
+                    let what = self.source.text_at(base.span).unwrap_or("this").to_string();
                     return Err(unsupported(
                         expr.span,
                         format!("`{what}` has no kernel type, so it has no members to read"),

@@ -146,8 +146,8 @@ impl Parser<'_> {
                         format!("`{name}` is already declared"),
                     )
                     .with_note(format!(
-                        "it is declared on line {}",
-                        self.line(earlier.span)
+                        "it is declared on {}",
+                        self.source.place(earlier.span, decl.span)
                     )));
                 }
                 maps.push(decl);
@@ -658,7 +658,10 @@ impl Parser<'_> {
                 span,
                 format!("`{name}` is already the name of a probe group, filter, macro or pair"),
             )
-            .with_note(format!("it is declared on line {}", self.line(*earlier))));
+            .with_note(format!(
+                "it is declared on {}",
+                self.source.place(*earlier, span)
+            )));
         }
         if what != "pair" && crate::types::is_builtin_name(name) {
             return Err(Diagnostic::new(
@@ -1539,7 +1542,7 @@ impl Parser<'_> {
     }
 
     fn line(&self, span: Span) -> usize {
-        self.source.line_col(span.start).0
+        self.source.line_col(span).0
     }
 }
 

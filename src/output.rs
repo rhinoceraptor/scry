@@ -110,12 +110,12 @@ impl<'a> Output<'a> {
                 self.status.write_all(diagnostic.render(source).as_bytes())
             }
             Format::Json => {
-                let (line, column) = source.line_col(diagnostic.span.start);
+                let (line, column) = source.line_col(diagnostic.span);
                 self.json_line(json!({
                     "type": diagnostic.severity.as_str(),
                     "code": diagnostic.code.as_str(),
                     "message": diagnostic.message,
-                    "source": source.name(),
+                    "source": source.file_name(diagnostic.span),
                     "line": line,
                     "column": column,
                     "notes": diagnostic.notes,

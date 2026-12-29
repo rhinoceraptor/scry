@@ -5536,7 +5536,7 @@ fn errors_in_macros_name_their_uses() {
         let source = Source::new("-e", text).unwrap();
         let script = parse(&source).unwrap();
         let err = check_with_params(&source, &script, &FakeTarget::new(), &[], None).unwrap_err();
-        let at = source.line_col(err.span.start).0;
+        let at = source.line_col(err.span).0;
         (
             at,
             crate::syntax::macros::explain(&script.uses, &source, err),
