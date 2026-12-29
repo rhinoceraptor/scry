@@ -1567,3 +1567,78 @@ fn exits_from_a_loop_through_a_map() {
     assert_eq!(run.finished()["reason"], "exit");
     assert_eq!(run.printed[0], "once\n");
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn macros_expand_where_they_are_used() {
+    let ctx = setup();
+    let run = ctx
+        .trace(
+            r#"macro wanted(n) { n == 777 }
+             macro bump($n, by) { $n += by; $n }
+             macro keep(@m, key, value) {
+                 $n = value;
+                 @m[key] = sum(bump($n, 1));
+             }
+             macro show(name, @m) {
+                 for ($k, $v) in @m { printf("%s %s %d\n", name, $k, $v); }
+             }
+             tracepoint:syscalls:sys_enter_read /wanted(args.count)/ {
+                 $n = 5;
+                 bump($n, 10);
+                 keep(@a, comm, $n);
+                 keep(@b, comm, args.count);
+             }
+             END { show("a", @a); show("b", @b); }"#,
+        )
+        .command(dd(3))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["a dd 48\n", "b dd 2334\n"]);
+
+    // The example in docs/language.md.
+    let run = ctx
+        .trace(
+            r#"macro time($since, unit, @into) {
+    if ($since != 0) { @into[comm] = hist((nsecs - $since) / unit); }
+}
+macro is_big(size) { size > 700 }
+
+tracepoint:syscalls:sys_enter_read /is_big(args.count)/ { @start[tid] = nsecs; }
+tracepoint:syscalls:sys_exit_read {
+    $since = @start[tid];
+    time($since, 1000, @us);
+    delete(@start[tid]);
+}
+"#,
+        )
+        .command(dd(3))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.entries("@us")[0]["key"], json!(["dd"]));
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn errors_in_macros_say_where_they_were_used() {
+    let ctx = setup();
+    let run = ctx
+        .trace("macro half(e) {\n  $h = e / 2; $h\n}\nBEGIN {\n  @x = half(\"text\");\n}")
+        .run();
+    let error = &run.errors[0];
+    assert_eq!(
+        (&error["line"], &error["code"]),
+        (&json!(5), &json!("type-mismatch")),
+        "{error}"
+    );
+    let run = ctx
+        .trace("macro early() {\n  $h = $g; $g = 1; $h\n}\nBEGIN {\n  @x = early();\n}")
+        .run();
+    let error = &run.errors[0];
+    assert_eq!(error["line"], 2, "{error}");
+    let notes = error["notes"].to_string();
+    assert!(
+        notes.contains("in macro `early`, used on line 5"),
+        "{error}"
+    );
+}

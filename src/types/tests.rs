@@ -5529,3 +5529,65 @@ fn loops_through_maps_in_probes() {
         err.message
     );
 }
+
+#[test]
+fn errors_in_macros_name_their_uses() {
+    let explained = |text: &str| {
+        let source = Source::new("-e", text).unwrap();
+        let script = parse(&source).unwrap();
+        let err = check_with_params(&source, &script, &FakeTarget::new(), &[], None).unwrap_err();
+        let at = source.line_col(err.span.start).0;
+        (
+            at,
+            crate::syntax::macros::explain(&script.uses, &source, err),
+        )
+    };
+    let macros = "macro inner(e) {\n    $t = e + 1; $t\n}\nmacro outer(e) {\n    inner(e) * 2\n}\n";
+    // Used twice, and only the second is wrong.
+    let (line, err) = explained(&format!(
+        "{macros}kprobe:vfs_read {{\n@a = outer(pid);\n@b = outer(comm);\n}}"
+    ));
+    assert_eq!((line, err.code), (9, Code::TypeMismatch), "{err:?}");
+    let (line, err) = explained(&format!(
+        "{macros}kprobe:vfs_read {{\n@a = outer(pid);\n@b = outer($no);\n}}"
+    ));
+    assert_eq!(line, 9);
+    assert_eq!(err.message, "`$no` is used before it is set");
+
+    let (line, err) = explained(
+        "macro inner() {\n    $t = $u; $u = 1; $t\n}\nmacro outer() {\n    inner() * 2\n}\nkprobe:vfs_read {\n@b = outer();\n}",
+    );
+    assert_eq!(line, 2);
+    assert_eq!(err.message, "`$u` is used before it is set");
+    assert_eq!(
+        err.notes[err.notes.len() - 2..],
+        [
+            "in macro `inner`, used on line 5",
+            "in macro `outer`, used on line 8"
+        ]
+    );
+    let (line, err) = explained("macro two() {\n    2\n}\nkprobe:vfs_read {\nstr(two());\n}");
+    assert_eq!(line, 5, "{err:?}");
+}
+
+#[test]
+fn checks_macros_in_each_block_that_uses_them() {
+    let script = check_ok(
+        r#"macro time($since, unit, @into) {
+    if ($since != 0) { @into[comm] = hist((nsecs - $since) / unit); }
+}
+macro is_big(size) { size > 65536 }
+
+kprobe:vfs_read /is_big(args.count)/ { @start[tid] = nsecs; }
+kretprobe:vfs_read {
+    $since = @start[tid];
+    time($since, 1000, @us);
+    delete(@start[tid]);
+}
+"#,
+    );
+    assert_eq!(script.blocks.len(), 2);
+    assert!(script.blocks[0].predicate.is_some());
+    assert_eq!(script.blocks[1].stmts.len(), 3);
+    assert!(script.maps.iter().any(|m| m.display_name() == "@us"));
+}

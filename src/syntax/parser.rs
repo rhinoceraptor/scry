@@ -9,7 +9,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use super::ast::*;
 use super::diagnostic::{Code, Diagnostic};
 use super::lexer::{Lexer, Token, TokenKind};
-use super::macros::children;
+use super::macros::{
+    Args, Expansion, Macro, MacroUse, Param, TooLarge, all_exprs, children, expr_size,
+    is_script_arg, measure,
+};
 use super::span::{Source, Span};
 
 /// How deeply parentheses, unary operators, casts, `?:` and blocks may
@@ -24,8 +27,8 @@ const MAX_NESTING: usize = 64;
 /// recurse without overflowing the stack.
 const MAX_DEPTH: usize = 128;
 
-/// How many tokens filters may add to a script where they are used. A
-/// filter can use another twice, which doubles its size each time, so
+/// How many tokens filters and macros may add to a script where they are
+/// used. One can use another twice, which doubles its size each time, so
 /// without a cap a few lines could expand past any amount of memory.
 const MAX_EXPANSION: usize = 100_000;
 
@@ -46,8 +49,15 @@ pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
         groups: HashMap::new(),
         filters: HashMap::new(),
         names: HashMap::new(),
+        macros: HashMap::new(),
+        uses: Vec::new(),
+        named: 0,
         in_predicate: false,
         loops: 0,
+        before: None,
+        last_use: None,
+        declaring: None,
+        ends_open: false,
     }
     .script()
 }
@@ -70,20 +80,34 @@ struct Parser<'a> {
     depth: usize,
     // How many calls to `expr` are under way.
     exprs: usize,
-    // Tokens read so far, and tokens filters have added where they are used.
+    // Tokens read so far, and tokens filters and macros have added where
+    // they are used.
     tokens: usize,
     expanded: usize,
     // `probeset NAME = ...`, as the probes each stands for.
     groups: HashMap<String, Vec<Probe>>,
     // `filter NAME = expr`, as the expression each stands for.
     filters: HashMap<String, Filter>,
-    // Where each probe group, filter and pair is declared. They share one
+    // Where each probe group, filter, macro and pair is declared. They share one
     // set of names.
     names: HashMap<String, Span>,
     // Whether a predicate is being read, where filters can be used.
     in_predicate: bool,
     // How many `for` loops the statement being read is in.
     loops: usize,
+    macros: HashMap<String, Macro>,
+    // Every use of a macro so far, and how many variables they have named.
+    uses: Vec<MacroUse>,
+    named: usize,
+    // What macros used in the statement being read do before it. `None`
+    // where nothing can run first, or it would run when it shouldn't.
+    before: Option<Vec<Stmt>>,
+    // The macro use read last.
+    last_use: Option<Span>,
+    // The macro being declared, and how many blocks deep its body is.
+    declaring: Option<(String, usize)>,
+    // Whether the last block read ends with a statement and no `;`.
+    ends_open: bool,
 }
 
 impl Parser<'_> {
@@ -106,6 +130,10 @@ impl Parser<'_> {
             }
             if token.kind == TokenKind::Probe("filter".to_string()) {
                 self.filter()?;
+                continue;
+            }
+            if token.kind == TokenKind::Probe("macro".to_string()) {
+                self.macro_decl()?;
                 continue;
             }
             if token.kind == TokenKind::Probe("let".to_string()) {
@@ -140,7 +168,7 @@ impl Parser<'_> {
             probes,
             pairs,
             maps,
-            uses: Vec::new(),
+            uses: std::mem::take(&mut self.uses),
         })
     }
 
@@ -381,14 +409,254 @@ impl Parser<'_> {
         Ok(())
     }
 
-    // Records a probe group, filter or pair's name, which must be new and
+    // `macro NAME($x, e, @m) { ... }`, after `macro`. Ends without reading
+    // ahead, since a probe comes next.
+    fn macro_decl(&mut self) -> Result<(), Diagnostic> {
+        let token = self.bump()?;
+        let TokenKind::Ident(name) = token.kind else {
+            return Err(self.unexpected(&token, "the macro's name after `macro`"));
+        };
+        if crate::types::FUNCTIONS.contains(&name.as_str()) || KEYWORDS.contains(&name.as_str()) {
+            return Err(Diagnostic::new(
+                Code::DuplicateName,
+                token.span,
+                format!("`{name}` is part of the language, so a macro can't be called that"),
+            ));
+        }
+        self.declare(&name, token.span, "macro")?;
+        self.expect(TokenKind::LParen, "`(` and the macro's parameters")?;
+        let mut params: Vec<Param> = Vec::new();
+        while self.peek()?.kind != TokenKind::RParen {
+            let param = self.param()?;
+            if params.contains(&param.0) {
+                return Err(Diagnostic::new(
+                    Code::DuplicateName,
+                    param.1,
+                    format!("`{name}` already has a parameter `{}`", param.0.shown()),
+                ));
+            }
+            params.push(param.0);
+            if self.peek()?.kind != TokenKind::Comma {
+                break;
+            }
+            self.bump()?;
+        }
+        self.expect(TokenKind::RParen, "`,` or `)` after the parameter")?;
+        self.declaring = Some((name.clone(), self.nesting + 1));
+        let body = self.block_after("`{` to start what the macro does");
+        self.declaring = None;
+        let mut body = body?.stmts;
+        let value = match body.pop_if(|s| self.ends_open && matches!(s.kind, StmtKind::Expr(_))) {
+            Some(Stmt {
+                kind: StmtKind::Expr(value),
+                ..
+            }) => Some(value),
+            _ => None,
+        };
+        let (size, nesting) = measure(&body);
+        let size = size + value.as_ref().map_or(0, expr_size);
+        self.macros.insert(
+            name,
+            Macro {
+                params,
+                body,
+                value,
+                size,
+                nesting,
+                span: token.span,
+            },
+        );
+        Ok(())
+    }
+
+    fn param(&mut self) -> Result<(Param, Span), Diagnostic> {
+        let token = self.bump()?;
+        let param = match token.kind {
+            TokenKind::Var(name) if !is_script_arg(&name) => Param::Var(name),
+            TokenKind::Map(Some(name)) => Param::Map(name),
+            TokenKind::Ident(name) => {
+                if crate::types::is_builtin_name(&name) || self.names.contains_key(&name) {
+                    return Err(Diagnostic::new(
+                        Code::DuplicateName,
+                        token.span,
+                        format!(
+                            "`{name}` already means something, so a parameter can't be called that"
+                        ),
+                    ));
+                }
+                Param::Expr(name)
+            }
+            _ => {
+                return Err(self
+                    .unexpected(&token, "a parameter")
+                    .with_note("`$x` takes a variable, `x` an expression and `@x` a map"));
+            }
+        };
+        Ok((param, token.span))
+    }
+
+    // `NAME(ARGS)`, a use of a macro, from its name on. What the macro does
+    // goes in `before`, and its value is what it stands for.
+    fn use_macro(&mut self) -> Result<(Option<Expr>, Span), Diagnostic> {
+        let token = self.bump()?;
+        let TokenKind::Ident(name) = token.kind else {
+            unreachable!("checked by the caller")
+        };
+        self.expect(TokenKind::LParen, "`(`")?;
+        let (args, close) = self.list(TokenKind::RParen, "`)` to end the arguments")?;
+        let span = token.span.to(close);
+        let args = self.macro_args(&name, args, span)?;
+        let used = &self.macros[&name];
+        if self.before.is_none() && !used.body.is_empty() {
+            return Err(Diagnostic::new(
+                Code::Unsupported,
+                span,
+                format!("macro `{name}` does more than give a value, so it can't be used here"),
+            )
+            .with_note(
+                "it can't be in a predicate, or where it may not run: after `&&` or `||`, or in `?:`",
+            ));
+        }
+        if self.nesting + used.nesting > MAX_NESTING {
+            return Err(self.nested_too_deep(span));
+        }
+        self.expanded += used.size;
+        let room = MAX_EXPANSION.checked_sub(self.expanded);
+        let Some(room) = room else {
+            return Err(expands_too_much(span));
+        };
+        let (mut body, mut value) = (used.body.clone(), used.value.clone());
+        self.uses.push(MacroUse {
+            name,
+            span,
+            declared: used.span,
+        });
+        let mut expansion = Expansion {
+            args,
+            number: self.uses.len() as u32,
+            uses: &mut self.uses,
+            inner: HashMap::new(),
+            locals: HashMap::new(),
+            named: &mut self.named,
+            room,
+        };
+        expansion
+            .stmts(&mut body)
+            .and_then(|()| value.iter_mut().try_for_each(|v| expansion.expr(v)))
+            .map_err(|TooLarge| expands_too_much(span))?;
+        self.expanded = MAX_EXPANSION - expansion.room;
+        if let Some(value) = &mut value {
+            // What is around it takes its own span from this one's.
+            value.span = span;
+        }
+        if all_exprs(&body)
+            .into_iter()
+            .chain(&value)
+            .any(|e| tree_depth(e) > MAX_DEPTH)
+        {
+            return Err(self.too_deep(span));
+        }
+        self.before.get_or_insert_default().extend(body);
+        self.last_use = Some(span);
+        Ok((value, span))
+    }
+
+    // Matches the arguments of a use of macro `name` to its parameters.
+    fn macro_args(&self, name: &str, args: Vec<Expr>, span: Span) -> Result<Args, Diagnostic> {
+        let params = &self.macros[name].params;
+        if args.len() != params.len() {
+            let shown: Vec<String> = params.iter().map(Param::shown).collect();
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                format!(
+                    "`{name}({})` takes {} argument{}, not {}",
+                    shown.join(", "),
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+            ));
+        }
+        let mut matched = Args::default();
+        for (param, arg) in params.iter().zip(args) {
+            match (param, arg.kind) {
+                (Param::Var(param), ExprKind::Var(var)) => {
+                    matched.vars.insert(param.clone(), var);
+                }
+                (Param::Map(param), ExprKind::Map { name, keys }) if keys.is_empty() => {
+                    matched.maps.insert(param.clone(), name);
+                }
+                (Param::Expr(param), kind) => {
+                    let arg = Expr {
+                        kind,
+                        span: arg.span,
+                    };
+                    let size = expr_size(&arg);
+                    matched.exprs.insert(param.clone(), (arg, size));
+                }
+                (param, _) => {
+                    return Err(Diagnostic::new(
+                        Code::TypeMismatch,
+                        arg.span,
+                        format!("`{name}`'s `{}` takes {}", param.shown(), param.wants()),
+                    ));
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    // The macro whose use comes next, if one does.
+    fn next_macro(&mut self) -> Result<Option<&Macro>, Diagnostic> {
+        self.fill(1)?;
+        let is_name = matches!(self.peeked[0].kind, TokenKind::Ident(_));
+        if self.macros.is_empty() || !is_name || self.peek2()?.kind != TokenKind::LParen {
+            return Ok(None);
+        }
+        Ok(match &self.peeked[0].kind {
+            TokenKind::Ident(name) => self.macros.get(name),
+            _ => None,
+        })
+    }
+
+    // Reads something that may not run, or runs more than once, so macros in
+    // it can only give values.
+    fn values_only<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Diagnostic>,
+    ) -> Result<T, Diagnostic> {
+        let outer = self.before.take();
+        let result = read(self);
+        self.before = outer;
+        result
+    }
+
+    // Reads a statement into `stmts`, after what macros in it do first.
+    // Gives whether there is one: a macro may leave nothing more.
+    fn stmt_into(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        read: fn(&mut Self) -> Result<Option<Stmt>, Diagnostic>,
+    ) -> Result<bool, Diagnostic> {
+        let outer = self.before.replace(Vec::new());
+        let stmt = read(self);
+        let before = std::mem::replace(&mut self.before, outer);
+        stmts.extend(before.into_iter().flatten());
+        let stmt = stmt?;
+        let left = stmt.is_some();
+        stmts.extend(stmt);
+        Ok(left)
+    }
+
+    // Records a probe group, filter, macro or pair's name, which must be new and
     // not a builtin's.
     fn declare(&mut self, name: &str, span: Span, what: &str) -> Result<(), Diagnostic> {
         if let Some(earlier) = self.names.get(name) {
             return Err(Diagnostic::new(
                 Code::DuplicateName,
                 span,
-                format!("`{name}` is already the name of a probe group, filter or pair"),
+                format!("`{name}` is already the name of a probe group, filter, macro or pair"),
             )
             .with_note(format!("it is declared on line {}", self.line(*earlier))));
         }
@@ -427,7 +695,7 @@ impl Parser<'_> {
     // A predicate's expression, where filters can be used.
     fn predicate(&mut self) -> Result<Expr, Diagnostic> {
         let outer = std::mem::replace(&mut self.in_predicate, true);
-        let expr = self.expr();
+        let expr = self.values_only(Self::expr);
         self.in_predicate = outer;
         expr
     }
@@ -488,11 +756,13 @@ impl Parser<'_> {
         let open = self.expect(TokenKind::LBrace, expected)?;
         self.nest(open.span, false)?;
         let mut stmts = Vec::new();
+        let mut open_end = false;
         loop {
             let token = self.peek()?;
             match token.kind {
                 TokenKind::RBrace => {
                     let close = self.bump()?;
+                    self.ends_open = open_end;
                     self.unnest(false);
                     return Ok(Block {
                         stmts,
@@ -501,6 +771,7 @@ impl Parser<'_> {
                 }
                 TokenKind::Semi => {
                     self.bump()?;
+                    open_end = false;
                 }
                 TokenKind::Eof => {
                     let token = token.clone();
@@ -509,12 +780,16 @@ impl Parser<'_> {
                         .with_note(format!("the block starts on line {}", self.line(open.span))));
                 }
                 _ => {
-                    let stmt = self.stmt()?;
-                    let braced = matches!(
-                        stmt.kind,
-                        StmtKind::If { .. } | StmtKind::For { .. } | StmtKind::ForMap { .. }
-                    );
-                    stmts.push(stmt);
+                    open_end = self.stmt_into(&mut stmts, Self::stmt)?;
+                    let braced = open_end
+                        && matches!(
+                            stmts.last().map(|s| &s.kind),
+                            Some(
+                                StmtKind::If { .. }
+                                    | StmtKind::For { .. }
+                                    | StmtKind::ForMap { .. }
+                            )
+                        );
                     // An `if` or `for` ends with its `}`, so it needs no `;`.
                     if braced {
                         continue;
@@ -529,7 +804,33 @@ impl Parser<'_> {
         }
     }
 
-    fn stmt(&mut self) -> Result<Stmt, Diagnostic> {
+    // A statement, or nothing if it only uses a macro, which has put what it
+    // does in `before`.
+    fn stmt(&mut self) -> Result<Option<Stmt>, Diagnostic> {
+        if let Some(used) = self.next_macro()? {
+            let no_value = used.value.is_none();
+            let start = self.peek()?.span;
+            if no_value {
+                self.use_macro()?;
+                return Ok(None);
+            }
+            let stmt = self.simple_stmt()?;
+            // The value of a macro used for what it does goes unused, unless
+            // it is the value of the macro being declared.
+            let whole = self
+                .last_use
+                .is_some_and(|used| used.start == start.start && used == stmt.span);
+            let level = self.declaring.as_ref().map(|(_, level)| *level);
+            let gives = level == Some(self.nesting) && self.peek()?.kind == TokenKind::RBrace;
+            let does_nothing = self.before.as_ref().is_none_or(Vec::is_empty);
+            let unused =
+                matches!(&stmt.kind, StmtKind::Expr(e) if !matches!(e.kind, ExprKind::Call { .. }));
+            return Ok((!(whole && unused) || gives || does_nothing).then_some(stmt));
+        }
+        self.other_stmt().map(Some)
+    }
+
+    fn other_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "if")
             && self.peek2()?.kind == TokenKind::LParen
         {
@@ -572,11 +873,24 @@ impl Parser<'_> {
             && matches!(self.peek2()?.kind, TokenKind::Semi | TokenKind::RBrace)
         {
             let span = self.bump()?.span;
+            if self.declaring.is_some() {
+                return Err(Diagnostic::new(
+                    Code::Unsupported,
+                    span,
+                    "a macro can't `return` from the block that uses it",
+                )
+                .with_note("a macro's value is its last expression, with no `;` after it"));
+            }
             return Ok(Stmt {
                 kind: StmtKind::Return,
                 span,
             });
         }
+        self.simple_stmt()
+    }
+
+    // An expression or an assignment.
+    fn simple_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let expr = self.expr()?;
         let Some(op) = assign_op(&self.peek()?.kind) else {
             let span = expr.span;
@@ -683,12 +997,10 @@ impl Parser<'_> {
         let otherwise = if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "else") {
             self.bump()?;
             let block = if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "if") {
-                let inner = self.if_stmt()?;
-                let span = inner.span;
-                Block {
-                    stmts: vec![inner],
-                    span,
-                }
+                let mut stmts = Vec::new();
+                self.stmt_into(&mut stmts, |parser| parser.if_stmt().map(Some))?;
+                let span = stmts[stmts.len() - 1].span;
+                Block { stmts, span }
             } else {
                 self.block_after("`{` or `if` after `else`")?
             };
@@ -728,13 +1040,13 @@ impl Parser<'_> {
         }
         let question = self.bump()?;
         self.nest(question.span, true)?;
-        let then = self.expr()?;
+        let then = self.values_only(Self::expr)?;
         self.expect(
             TokenKind::Colon,
             "`:` and the value if the condition is false",
         )?;
         // Right to left, so `a ? b : c ? d : e` is `a ? b : (c ? d : e)`.
-        let otherwise = self.expr()?;
+        let otherwise = self.values_only(Self::expr)?;
         self.unnest(true);
         let span = cond.span.to(otherwise.span);
         Ok(Expr {
@@ -773,7 +1085,11 @@ impl Parser<'_> {
             }
             let token = self.bump()?;
             self.deeper(token.span)?;
-            let rhs = self.binary(power + 1)?;
+            let rhs = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                self.values_only(|parser| parser.binary(power + 1))?
+            } else {
+                self.binary(power + 1)?
+            };
             let span = lhs.span.to(rhs.span);
             lhs = Expr {
                 kind: ExprKind::Binary {
@@ -940,12 +1256,32 @@ impl Parser<'_> {
     }
 
     fn primary(&mut self) -> Result<Expr, Diagnostic> {
+        if self.next_macro()?.is_some() {
+            let name = self.peek()?.kind.describe();
+            let (value, span) = self.use_macro()?;
+            return value.ok_or_else(|| {
+                Diagnostic::new(
+                    Code::TypeMismatch,
+                    span,
+                    format!("macro {name} gives no value"),
+                )
+                .with_note("a macro's value is its last expression, with no `;` after it")
+            });
+        }
         let token = self.bump()?;
         let (kind, span) = match token.kind {
             TokenKind::Int(value) => (ExprKind::Int(value), token.span),
             TokenKind::Str(value) => (ExprKind::Str(value), token.span),
             TokenKind::Var(name) => (ExprKind::Var(name), token.span),
             TokenKind::Ident(name) if self.peek()?.kind == TokenKind::LParen => {
+                if self.declaring.as_ref().is_some_and(|(own, _)| *own == name) {
+                    return Err(Diagnostic::new(
+                        Code::Unsupported,
+                        token.span,
+                        format!("macro `{name}` can't use itself"),
+                    )
+                    .with_note("a `for` loop can repeat something"));
+                }
                 self.bump()?;
                 let (args, close) = if TYPE_FUNCTIONS.contains(&name.as_str()) {
                     self.type_args()?
@@ -987,14 +1323,7 @@ impl Parser<'_> {
                 let filter = &self.filters[&name];
                 self.expanded += filter.size;
                 if self.expanded > MAX_EXPANSION {
-                    return Err(Diagnostic::new(
-                        Code::ExpressionTooComplex,
-                        token.span,
-                        format!(
-                            "filters add more than {MAX_EXPANSION} tokens to the script where they are used"
-                        ),
-                    )
-                    .with_note("each use of a filter copies its expression, including the filters it uses"));
+                    return Err(expands_too_much(token.span));
                 }
                 // The filter's own spans, so errors point at its text.
                 let filter = filter.expr.clone();
@@ -1005,6 +1334,13 @@ impl Parser<'_> {
                     Code::UnknownName,
                     token.span,
                     format!("`{name}` is a probe group, not a value"),
+                ));
+            }
+            TokenKind::Ident(name) if self.macros.contains_key(&name) => {
+                return Err(Diagnostic::new(
+                    Code::UnknownName,
+                    token.span,
+                    format!("`{name}` is a macro, used as `{name}(...)`"),
                 ));
             }
             TokenKind::Ident(name) if name == "true" || name == "false" => {
@@ -1139,17 +1475,21 @@ impl Parser<'_> {
     fn nest(&mut self, span: Span, node: bool) -> Result<(), Diagnostic> {
         self.nesting += 1;
         if self.nesting > MAX_NESTING {
-            return Err(Diagnostic::new(
-                Code::NestingTooDeep,
-                span,
-                format!("the script is nested more than {MAX_NESTING} levels deep here"),
-            )
-            .with_note("each parenthesis, unary operator, cast, `?:` and block counts a level"));
+            return Err(self.nested_too_deep(span));
         }
         if node {
             self.deeper(span)?;
         }
         Ok(())
+    }
+
+    fn nested_too_deep(&self, span: Span) -> Diagnostic {
+        Diagnostic::new(
+            Code::NestingTooDeep,
+            span,
+            format!("the script is nested more than {MAX_NESTING} levels deep here"),
+        )
+        .with_note("each parenthesis, unary operator, cast, `?:` and block counts a level, as do those in a macro it uses")
     }
 
     fn unnest(&mut self, node: bool) {
@@ -1176,8 +1516,8 @@ impl Parser<'_> {
             format!("this goes more than {MAX_DEPTH} operations deep"),
         )
         .with_note(
-            "each operator, cast, member, index and `?:` counts one, and a filter as many as \
-             its expression; variables can hold parts of it",
+            "each operator, cast, member, index and `?:` counts one, and a filter or macro as \
+             many as its expression; variables can hold parts of it",
         )
     }
 
@@ -1209,6 +1549,22 @@ impl Place {
             Place::Map { span, .. } | Place::Var { span, .. } => *span,
         }
     }
+}
+
+// Words that start a statement, or that the parser reads itself.
+const KEYWORDS: [&str; 9] = [
+    "if", "else", "for", "in", "break", "continue", "return", "self", "struct",
+];
+
+fn expands_too_much(span: Span) -> Diagnostic {
+    Diagnostic::new(
+        Code::ExpressionTooComplex,
+        span,
+        format!(
+            "filters and macros add more than {MAX_EXPANSION} tokens to the script where they are used"
+        ),
+    )
+    .with_note("each use copies the whole filter or macro, including those it uses")
 }
 
 // The probe a probe token names. `names` holds the declared names, so a
@@ -1797,7 +2153,7 @@ mod tests {
             err("probeset x = kprobe:a\npair x[tid] = kprobe:a -> kprobe:b"),
             (
                 Code::DuplicateName,
-                "`x` is already the name of a probe group, filter or pair".to_string()
+                "`x` is already the name of a probe group, filter, macro or pair".to_string()
             )
         );
         assert_eq!(
@@ -2257,6 +2613,166 @@ mod tests {
         }
     }
 
+    #[test]
+    fn expands_macros() {
+        for (macros, body, expanded) in [
+            // Parameters by reference, by expression and by map.
+            (
+                "macro m($x, e, @m) { $x += e; @m[e] = $x; }",
+                "$a = 1; m($a, pid + 1, @n);",
+                "(Assign $a 1) (Add $a (+ pid 1)) (Assign @n[(+ pid 1)] $a)",
+            ),
+            // Each use has variables of its own.
+            (
+                "macro m(e) { $t = e; $t * $t }",
+                "$t = 1; $u = m($t) + m(2);",
+                "(Assign $t 1) (Assign $t#1 $t) (Assign $t#2 2) (Assign $u (+ (* $t#1 $t#1) (* $t#2 $t#2)))",
+            ),
+            // Macros can use those above them, and give what they give.
+            (
+                "macro a(e) { $v = e; $v }\nmacro b(e) { $v = a(e); a($v) }",
+                "@ = b(5);",
+                "(Assign $v#3 5) (Assign $v#4 $v#3) (Assign $v#5 $v#4) (Assign @ $v#5)",
+            ),
+            // The value of one used as a statement is dropped, unless it is
+            // a call.
+            (
+                "macro m($x) { $x += 1; $x }",
+                "$a = 1; m($a);",
+                "(Assign $a 1) (Add $a 1)",
+            ),
+            (
+                "macro m(e) { printf(\"%d\", e) }",
+                "m(3); m(4)",
+                "(printf \"%d\" 3) (printf \"%d\" 4)",
+            ),
+            // What a macro does goes before the statement that uses it,
+            // inside the block that statement is in.
+            (
+                "macro m() { $v = pid; $v }",
+                "if (pid) { @ = 1; } else if (m()) { @ = m(); }",
+                "(if pid [(Assign @ 1)] [(Assign $v#1 pid) (if $v#1 [(Assign $v#2 pid) (Assign @ $v#2)])])",
+            ),
+            // One that only gives a value can go anywhere.
+            (
+                "macro half(e) { e / 2 }",
+                "@ = pid && half(uid);",
+                "(Assign @ (&& pid (/ uid 2)))",
+            ),
+            (
+                "macro m(@m) { for ($k, $v) in @m { if ($v) { break; } delete(@m[$k]); } }",
+                "m(@x);",
+                "(for $k#1 $v#2 @x [(if $v#2 [break]) (delete @x[$k#1])])",
+            ),
+            (
+                "macro m(e) { e.fd + $1 }",
+                "@ = m(args);",
+                "(Assign @ (+ (. args fd) $1))",
+            ),
+        ] {
+            assert_eq!(
+                parse_ok(&format!("{macros}\nBEGIN {{ {body} }}")),
+                format!("(probe [BEGIN] {expanded})"),
+                "{macros}\n{body}"
+            );
+        }
+        assert_eq!(
+            parse_ok("macro big(e) { e > 10 }\nfilter f = big(pid)\nk:a /f && big(uid)/ { }"),
+            parse_ok("k:a /pid > 10 && uid > 10/ { }")
+        );
+    }
+
+    #[test]
+    fn refuses_macros_that_dont_fit() {
+        for (text, message) in [
+            (
+                "macro m($x) { $x = 1; } BEGIN { m(1); }",
+                "`m`'s `$x` takes a variable such as `$x`",
+            ),
+            (
+                "macro m(@x) { @x = 1; } BEGIN { m(@y[1]); }",
+                "`m`'s `@x` takes a map such as `@name`, without a key",
+            ),
+            (
+                "macro m(a, b) { a } BEGIN { m(1); }",
+                "`m(a, b)` takes 2 arguments, not 1",
+            ),
+            ("macro m(a, a) { a }", "`m` already has a parameter `a`"),
+            (
+                "macro m(pid) { pid }",
+                "`pid` already means something, so a parameter can't be called that",
+            ),
+            ("macro m($1) { 1 }", "expected a parameter, found `$1`"),
+            (
+                "macro m() { 1 }\nfilter m = pid",
+                "`m` is already the name of a probe group, filter, macro or pair",
+            ),
+            (
+                "macro count() { 1 }",
+                "`count` is part of the language, so a macro can't be called that",
+            ),
+            ("macro m(e) { m(e) }", "macro `m` can't use itself"),
+            (
+                "macro m() { return; }",
+                "a macro can't `return` from the block that uses it",
+            ),
+            (
+                "macro m() { break; } BEGIN { for $i in 0..3 { m(); } }",
+                "`break` leaves a `for` loop, but this isn't in one",
+            ),
+            (
+                "macro m() { @ = 1; } BEGIN { @x = m(); }",
+                "macro `m` gives no value",
+            ),
+            (
+                "macro m() { 1 } BEGIN { @x = m; }",
+                "`m` is a macro, used as `m(...)`",
+            ),
+            (
+                "macro m() { $v = 1; $v } BEGIN { @ = pid && m(); }",
+                "macro `m` does more than give a value, so it can't be used here",
+            ),
+            (
+                "macro m() { $v = 1; $v } BEGIN { @ = pid ? m() : 1; }",
+                "macro `m` does more than give a value, so it can't be used here",
+            ),
+            (
+                "macro m() { $v = 1; $v } k:a /m()/ { }",
+                "macro `m` does more than give a value, so it can't be used here",
+            ),
+        ] {
+            assert_eq!(parse_err(text).message, message, "{text}");
+        }
+    }
+
+    // As with filters, a few macros can stand for any amount of code, and
+    // arguments multiply too.
+    #[test]
+    fn caps_how_much_macros_expand() {
+        let mut text = "macro m0(e) { @ = e; }\n".to_string();
+        for i in 1..40 {
+            text.push_str(&format!("macro m{i}(e) {{ m{0}(e); m{0}(e); }}\n", i - 1));
+        }
+        text.push_str("BEGIN { m39(1); }");
+        assert_eq!(parse_err(&text).code, Code::ExpressionTooComplex);
+
+        let uses = "d(".repeat(30) + "1" + &")".repeat(30);
+        let text = format!("macro d(e) {{ e + e }} BEGIN {{ @ = {uses}; }}");
+        assert_eq!(parse_err(&text).code, Code::ExpressionTooComplex);
+
+        let mut text = "macro m0(e) { e + 1 }\n".to_string();
+        for i in 1..200 {
+            text.push_str(&format!("macro m{i}(e) {{ m{}(e + 1) }}\n", i - 1));
+        }
+        assert_eq!(parse_err(&text).code, Code::NestingTooDeep);
+
+        let mut text = "macro m0() { @ = 1; }\n".to_string();
+        for i in 1..70 {
+            text.push_str(&format!("macro m{i}() {{ if (1) {{ m{}(); }} }}\n", i - 1));
+        }
+        assert_eq!(parse_err(&text).code, Code::NestingTooDeep);
+    }
+
     mod props {
         use proptest::prelude::*;
 
@@ -2279,6 +2795,11 @@ mod tests {
                 "uprobe:/bin/sh:main",
                 "pair",
                 "let",
+                "macro",
+                "macro m($x, e, @m) {",
+                "macro v() { 1 }",
+                "m($x, 1, @m)",
+                "v()",
                 "hash",
                 "percpulruhash",
                 "with",

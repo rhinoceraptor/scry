@@ -5170,7 +5170,8 @@ impl Checker<'_> {
                         Code::TypeMismatch,
                         value.span,
                         format!(
-                            "`${name}` holds {}, so it can't be set to {}",
+                            "`${}` holds {}, so it can't be set to {}",
+                            shown_var(name),
                             existing.ty.describe(),
                             value.ty.describe()
                         ),

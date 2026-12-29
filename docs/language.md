@@ -189,10 +189,51 @@ read:end /pg/ { @us = hist(read.ns / 1000); }
   either.
 - A group is only a list: it can't have a predicate of its own. Use a
   filter in each block instead.
-- Groups, filters and pairs share one set of names, which can't be a
+- Groups, filters, [macros](#macros) and pairs share one set of names, which can't be a
   builtin's such as `comm`. Each must be declared above where it is used.
 
 `check` shows the probes each group stood for.
+
+## Macros
+
+`macro NAME(PARAMETERS) { ... }` names statements to use in several blocks:
+
+```
+macro time($since, unit, @into) {
+    if ($since != 0) { @into[comm] = hist((nsecs - $since) / unit); }
+}
+macro is_big(size) { size > 65536 }
+
+tracepoint:syscalls:sys_enter_read /is_big(args.count)/ { @start[tid] = nsecs; }
+tracepoint:syscalls:sys_exit_read {
+    $since = @start[tid];
+    time($since, 1000, @us);
+    delete(@start[tid]);
+}
+```
+
+How a parameter is written says what it takes:
+
+| Parameter | Takes |
+|---|---|
+| `$x` | A variable of the block, which the macro can also set |
+| `x` | An expression, evaluated each time the macro mentions it |
+| `@x` | A map, without a key |
+
+- A macro's value is its last expression, if no `;` follows it, as in
+  `macro next($n) { $n += 1; $n }`. Used as a statement, the value is
+  dropped, unless it is a call such as `printf(...)`, which runs.
+- What a macro does before giving its value runs before the statement that
+  uses it. So one that does more than give a value can't be in a predicate,
+  after `&&` or `||`, or in the branches of `?:`, where it might not be
+  wanted.
+- Other variables in a macro are its own, new for each use, and can't clash
+  with the block's. Maps that aren't parameters are the script's.
+- `break` and `continue` only work for loops inside the macro, and a macro
+  can't `return`.
+- Each use copies the macro, so it is checked against the probes of the
+  block that uses it. Errors point into the macro and say where it was
+  used. A macro can use those declared above it, but not itself.
 
 ## Values
 

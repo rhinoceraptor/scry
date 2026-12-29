@@ -5025,6 +5025,40 @@ mod tests {
         use crate::codegen::strategies::{FAKE, script};
 
         proptest! {
+            // Statements do the same in a macro as where it is used.
+            #[test]
+            fn macros_compile_as_what_they_stand_for(text in script(&FAKE)) {
+                let start = "$x = 1; $y = 2; ";
+                let mut macros = String::new();
+                let mut uses = String::new();
+                for (i, line) in text.lines().enumerate() {
+                    match line.split_once(start) {
+                        Some((head, body)) if !body.contains("return") => {
+                            let body = body.strip_suffix('}').unwrap();
+                            // The last statement is one, not a value.
+                            macros += &format!("macro b{i}($x, $y) {{ {body}; }}\n");
+                            uses += &format!("{head}{start}b{i}($x, $y); }}\n");
+                        }
+                        _ => uses += &format!("{line}\n"),
+                    }
+                }
+                let compiled = |text: &str| {
+                    let source = Source::new("-e", text).unwrap();
+                    let target = crate::types::target::FakeKernel { bpf_loop: true };
+                    parse(&source)
+                        .and_then(|script| types::check(&source, &script, &target))
+                        .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None))
+                        .map(|c| {
+                            let programs = c.object.programs.into_iter();
+                            programs
+                                .map(|p| (p.insns, p.callbacks.into_iter().map(|c| c.insns).collect::<Vec<_>>()))
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|d| d.message)
+                };
+                prop_assert_eq!(compiled(&text), compiled(&(macros + &uses)));
+            }
+
             #[test]
             fn compiles_any_script_or_says_why(text in script(&FAKE), bpf_loop in any::<bool>()) {
                 let source = Source::new("-e", text.as_str()).unwrap();
