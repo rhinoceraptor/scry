@@ -191,6 +191,15 @@ pub enum StmtKind {
         end: Expr,
         body: Block,
     },
+    /// `for ($key, ..., $value) in @map { ... }`: the body once for each
+    /// entry, with a variable for each part of its key and one for its
+    /// value.
+    ForMap {
+        vars: Vec<(String, Span)>,
+        map: Option<String>,
+        map_span: Span,
+        body: Block,
+    },
     /// `break`: leaves the innermost `for` loop.
     Break,
     /// `continue`: goes on to the next pass of the innermost `for` loop.

@@ -1452,3 +1452,58 @@ fn declared_sizes_override_map_entries() {
         .run();
     assert_eq!(run.refused()["code"], "map-memory-limit");
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn loops_through_maps_in_userspace() {
+    let ctx = setup();
+    let run = ctx
+        .trace(
+            r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                 @n = count(); @by[comm, args.fd] = sum(args.count); @last[tid] = comm;
+                 @stacks[kstack(3)] = count(); @pairs[args.fd] = (pid, comm);
+             }
+             END {
+                 for ($comm, $fd, $bytes) in @by { printf("%s %d %d\n", $comm, $fd, $bytes); }
+                 for ($tid, $comm) in @last { printf("last %s\n", $comm); }
+                 for ($stack, $n) in @stacks { printf("stack %d\n", $n); }
+                 for ($fd, $who) in @pairs { printf("%d %s\n", $fd, $who.1); }
+             }"#,
+        )
+        .command(dd(3))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.printed[0], "dd 0 2331\n");
+    assert_eq!(run.printed[1], "last dd\n");
+    assert_eq!(run.printed[2], "stack 3\n");
+    assert_eq!(run.printed[3], "0 dd\n");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn map_loops_go_from_smallest_to_largest() {
+    let ctx = setup();
+    let run = ctx
+        .trace(
+            r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                 @reads = @reads + 1;
+                 @by[@reads % 3] = sum(@reads);
+             }
+             END {
+                 normalize(@by, 1000);
+                 for ($k, $v) in @by {
+                     if ($k == 1) { continue; }
+                     printf("%d: %d\n", $k, $v);
+                     if ($k == 2) { break; }
+                     printf("%d again\n", $k);
+                 }
+                 clear(@by);
+             }"#,
+        )
+        .command(dd(6))
+        .run();
+    run.assert_ok();
+    // Sums of 1 + 4, 2 + 5 and 3 + 6, by the remainders 1, 2 and 0, as they
+    // are without `normalize()`.
+    assert_eq!(run.printed, ["2: 7\n"]);
+}

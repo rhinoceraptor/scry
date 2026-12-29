@@ -508,7 +508,10 @@ impl Parser<'_> {
                 }
                 _ => {
                     let stmt = self.stmt()?;
-                    let braced = matches!(stmt.kind, StmtKind::If { .. } | StmtKind::For { .. });
+                    let braced = matches!(
+                        stmt.kind,
+                        StmtKind::If { .. } | StmtKind::For { .. } | StmtKind::ForMap { .. }
+                    );
                     stmts.push(stmt);
                     // An `if` or `for` ends with its `}`, so it needs no `;`.
                     if braced {
@@ -534,6 +537,11 @@ impl Parser<'_> {
             && matches!(self.peek2()?.kind, TokenKind::Var(_))
         {
             return self.for_stmt();
+        }
+        if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "for")
+            && matches!(self.peek2()?.kind, TokenKind::LParen)
+        {
+            return self.for_map();
         }
         if matches!(&self.peek()?.kind, TokenKind::Ident(w) if w == "break" || w == "continue")
             && matches!(self.peek2()?.kind, TokenKind::Semi | TokenKind::RBrace)
@@ -612,6 +620,50 @@ impl Parser<'_> {
                 var,
                 start,
                 end,
+                body,
+            },
+            span,
+        })
+    }
+
+    // `for ($key, ..., $value) in @map { ... }`.
+    fn for_map(&mut self) -> Result<Stmt, Diagnostic> {
+        let start = self.bump()?.span;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let mut vars = Vec::new();
+        loop {
+            let token = self.bump()?;
+            let TokenKind::Var(var) = token.kind else {
+                return Err(self
+                    .unexpected(&token, "a variable for part of the key or for the value")
+                    .with_note("as in `for ($comm, $count) in @calls { ... }`"));
+            };
+            vars.push((var, token.span));
+            let token = self.bump()?;
+            match token.kind {
+                TokenKind::Comma => {}
+                TokenKind::RParen => break,
+                _ => return Err(self.unexpected(&token, "`,` or `)`")),
+            }
+        }
+        let word = self.bump()?;
+        if !matches!(&word.kind, TokenKind::Ident(w) if w == "in") {
+            return Err(self.unexpected(&word, "`in`, as in `for ($key, $value) in @map`"));
+        }
+        let token = self.bump()?;
+        let TokenKind::Map(map) = token.kind else {
+            return Err(self.unexpected(&token, "a map such as `@name`"));
+        };
+        self.loops += 1;
+        let body = self.block_after("`{` to start the loop's body");
+        self.loops -= 1;
+        let body = body?;
+        let span = start.to(body.span);
+        Ok(Stmt {
+            kind: StmtKind::ForMap {
+                vars,
+                map,
+                map_span: token.span,
                 body,
             },
             span,
@@ -1443,6 +1495,17 @@ mod tests {
                 expr(end),
                 block(body)
             ),
+            StmtKind::ForMap {
+                vars, map, body, ..
+            } => format!(
+                "(for {} @{} [{}])",
+                vars.iter()
+                    .map(|(name, _)| format!("${name}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                map.as_deref().unwrap_or_default(),
+                block(body)
+            ),
             StmtKind::Break => "break".to_string(),
             StmtKind::Continue => "continue".to_string(),
             StmtKind::Return => "return".to_string(),
@@ -2171,6 +2234,40 @@ mod tests {
             (
                 "let @a = hash(1) BEGIN {}",
                 "expected `;` to end the declaration, found `BEGIN`",
+            ),
+        ] {
+            assert_eq!(parse_err(text).message, message, "{text}");
+        }
+    }
+
+    #[test]
+    fn parses_loops_through_maps() {
+        assert_eq!(
+            parse_ok(
+                "END { for ($comm, $n) in @calls { print(@x); break; } for ($k, $v) in @ {} }"
+            ),
+            "(probe [END] (for $comm $n @calls [(print @x) break]) (for $k $v @ []))"
+        );
+        for (text, message) in [
+            (
+                "END { for () in @a {} }",
+                "expected a variable for part of the key or for the value, found `)`",
+            ),
+            (
+                "END { for ($k $v) in @a {} }",
+                "expected `,` or `)`, found `$v`",
+            ),
+            (
+                "END { for ($k, $v) of @a {} }",
+                "expected `in`, as in `for ($key, $value) in @map`, found `of`",
+            ),
+            (
+                "END { for ($k, $v) in x {} }",
+                "expected a map such as `@name`, found `x`",
+            ),
+            (
+                "END { for ($k, $v) in @a[1] {} }",
+                "expected `{` to start the loop's body, found `[`",
             ),
         ] {
             assert_eq!(parse_err(text).message, message, "{text}");

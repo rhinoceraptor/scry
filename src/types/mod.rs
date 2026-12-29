@@ -965,6 +965,15 @@ pub enum TypedStmt {
         body: Vec<TypedStmt>,
         span: Span,
     },
+    /// `for (...) in @map`: `body` once for each entry, with its key's
+    /// parts in the variables `keys` and its value in `value`.
+    MapLoop {
+        map: MapId,
+        keys: Vec<usize>,
+        value: usize,
+        body: Vec<TypedStmt>,
+        span: Span,
+    },
     /// One pass of a loop unrolled by the checker, whose `continue` jumps
     /// to its end.
     Pass { body: Vec<TypedStmt>, span: Span },
@@ -2366,7 +2375,7 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
                     handler.stmts = inner.stmts;
                 }
             }
-            TypedStmt::Pass { body, .. } => {
+            TypedStmt::Pass { body, .. } | TypedStmt::MapLoop { body, .. } => {
                 let mut inner = TypedBlock {
                     kind: BlockKind::Probe,
                     attach: Vec::new(),
@@ -2623,6 +2632,12 @@ impl Checker<'_> {
                     end,
                     body,
                 } => self.for_loop(var, start, end, body, stmt.span)?,
+                StmtKind::ForMap {
+                    vars,
+                    map,
+                    map_span,
+                    body,
+                } => vec![self.map_loop(vars, map, *map_span, body, stmt.span)?],
                 StmtKind::Break => vec![TypedStmt::Break { span: stmt.span }],
                 StmtKind::Continue => vec![TypedStmt::Continue { span: stmt.span }],
                 StmtKind::Return => vec![TypedStmt::Return { span: stmt.span }],
@@ -2669,16 +2684,7 @@ impl Checker<'_> {
     ) -> Result<Vec<TypedStmt>, Diagnostic> {
         let first = self.int_expr(start, "a loop's first value")?;
         let last = self.int_expr(end, "a loop's end")?;
-        if is_param(var)
-            || self.vars.iter().any(|v| v.name == var)
-            || self.counters.iter().any(|(name, _)| name == var)
-        {
-            return Err(Diagnostic::new(
-                Code::TypeMismatch,
-                span,
-                format!("`${var}` is already in use; name the loop's counter something else"),
-            ));
-        }
+        self.loop_var_is_new(var, span, "the loop's counter")?;
         let constant =
             |typed: &TypedExpr| is_constant(typed).then(|| evaluate::evaluate(typed, &[]) as i64);
         // In userspace, and in the kernel with `bpf_loop`, a loop the
@@ -2747,29 +2753,14 @@ impl Checker<'_> {
         let ty = Type::Int { signed };
         let counter = self.hidden_var(&format!("for {var}"), ty, span);
         let end_var = self.hidden_var(&format!("for {var} end"), ty, span);
-        let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
-        let types_before = self.var_types();
-        self.counters
-            .push((var.to_string(), LoopCounter::Var(counter, ty)));
-        self.in_loop = true;
-        self.loop_vars = types_before.len();
-        let outer_deepest = std::mem::replace(&mut self.deepest, self.unrolled);
-        let typed = self.stmts(&body.stmts);
+        let counters = vec![(var.to_string(), LoopCounter::Var(counter, ty))];
+        let (typed, deepest) = self.loop_body(counters, body)?;
         // What the loops around it and in it leave of the passes.
         let max_passes = if long {
             MAX_LONG_LOOP_PASSES
         } else {
-            MAX_LOOP_PASSES / self.deepest.max(1)
+            MAX_LOOP_PASSES / deepest.max(1)
         };
-        self.deepest = outer_deepest;
-        self.in_loop = false;
-        self.counters.pop();
-        let typed = typed?;
-        // The body may run no times, so a variable it sets isn't set after.
-        for (i, var) in self.vars.iter_mut().enumerate() {
-            var.set = before.get(i).copied().unwrap_or(false);
-        }
-        self.widen_vars_after_loop(&types_before);
         Ok(vec![TypedStmt::Loop {
             counter: Some(Counter {
                 var: counter,
@@ -2783,6 +2774,125 @@ impl Checker<'_> {
             body: typed,
             span,
         }])
+    }
+
+    // Refuses a loop's variable that is a script argument, or in use.
+    fn loop_var_is_new(&self, var: &str, span: Span, what: &str) -> Result<(), Diagnostic> {
+        if is_param(var)
+            || self.vars.iter().any(|v| v.name == var)
+            || self.counters.iter().any(|(name, _)| name == var)
+        {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                format!("`${var}` is already in use; name {what} something else"),
+            ));
+        }
+        Ok(())
+    }
+
+    // The body of a loop that runs as a loop, with its `counters`, and the
+    // most times it repeats a body with the unrolled loops around it and in
+    // it.
+    fn loop_body(
+        &mut self,
+        counters: Vec<(String, LoopCounter)>,
+        body: &ast::Block,
+    ) -> Result<(Vec<TypedStmt>, u64), Diagnostic> {
+        let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
+        let types_before = self.var_types();
+        let outer_counters = self.counters.len();
+        self.counters.extend(counters);
+        self.in_loop = true;
+        self.loop_vars = types_before.len();
+        let outer_deepest = std::mem::replace(&mut self.deepest, self.unrolled);
+        let typed = self.stmts(&body.stmts);
+        let deepest = std::mem::replace(&mut self.deepest, outer_deepest);
+        self.in_loop = false;
+        self.counters.truncate(outer_counters);
+        let typed = typed?;
+        // The body may run no times, so a variable it sets isn't set after.
+        for (i, var) in self.vars.iter_mut().enumerate() {
+            var.set = before.get(i).copied().unwrap_or(false);
+        }
+        self.widen_vars_after_loop(&types_before);
+        Ok((typed, deepest))
+    }
+
+    // `for ($key, ..., $value) in @map { ... }`.
+    fn map_loop(
+        &mut self,
+        vars: &[(String, Span)],
+        name: &Option<String>,
+        map_span: Span,
+        body: &ast::Block,
+        span: Span,
+    ) -> Result<TypedStmt, Diagnostic> {
+        if !self.context.in_userspace() {
+            return Err(unsupported(
+                span,
+                "only BEGIN, END and interval blocks can go through a map's entries so far",
+            ));
+        }
+        if self.in_loop {
+            return Err(unsupported(
+                span,
+                "a loop through a map can't be inside another loop whose bounds aren't constants",
+            ));
+        }
+        let Some(index) = self.maps.iter().position(|m| &m.name == name) else {
+            return Err(self.unknown_map(name, map_span));
+        };
+        let info = self.maps[index].clone();
+        if info.key.is_empty() {
+            return Err(unsupported(
+                map_span,
+                format!(
+                    "`{0}` has no key, so it holds one value: use `{0}` itself",
+                    info.display_name()
+                ),
+            ));
+        }
+        if vars.len() != info.key.len() + 1 {
+            let (first, last) = (vars[0].1, vars[vars.len() - 1].1);
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                first.to(last),
+                format!(
+                    "`{}`'s key is {}, so this needs {} variables: one for each part of the key, then one for the value",
+                    info.display_name(),
+                    describe_key(&info.key),
+                    info.key.len() + 1
+                ),
+            ));
+        }
+        let value = self.readable_value(info.value, name, map_span)?;
+        let mut ids = Vec::new();
+        let mut counters: Vec<(String, LoopCounter)> = Vec::new();
+        for ((var, at), &ty) in vars.iter().zip(info.key.iter().chain([&value])) {
+            self.loop_var_is_new(var, *at, "this one")?;
+            if counters.iter().any(|(name, _)| name == var) {
+                return Err(Diagnostic::new(
+                    Code::DuplicateName,
+                    *at,
+                    format!("this loop already has a `${var}`"),
+                ));
+            }
+            // Its own variable in each loop, since maps' types differ.
+            let id = self.hidden_var(&format!("for {var} at {}", at.start), ty, *at);
+            ids.push(id);
+            counters.push((var.clone(), LoopCounter::Var(id, ty)));
+        }
+        self.check_var_bytes(span)?;
+        let (body, _) = self.loop_body(counters, body)?;
+        let value = ids.pop().expect("a variable for the value");
+        Ok(TypedStmt::MapLoop {
+            map: MapId(index),
+            keys: ids,
+            value,
+            body,
+            span,
+        })
     }
 
     // A loop with constant bounds, checked and generated once per pass.
@@ -2877,6 +2987,7 @@ impl Checker<'_> {
     fn hidden_var(&mut self, name: &str, ty: Type, span: Span) -> usize {
         if let Some(id) = self.vars.iter().position(|v| v.name == name) {
             self.vars[id].ty = ty;
+            self.vars[id].size = ty.size();
             return id;
         }
         self.vars.push(VarInfo {
@@ -2884,7 +2995,7 @@ impl Checker<'_> {
             set: true,
             ty,
             widest: ty,
-            size: 8,
+            size: ty.size(),
             span,
         });
         self.vars.len() - 1
@@ -2943,7 +3054,11 @@ impl Checker<'_> {
                 return self.pair_end(*pair, handlers, stmt.span);
             }
             StmtKind::Assign { target, op, value } => (target, op, value),
-            StmtKind::For { .. } | StmtKind::Break | StmtKind::Continue | StmtKind::Return => {
+            StmtKind::For { .. }
+            | StmtKind::ForMap { .. }
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Return => {
                 unreachable!("stmts() checks these")
             }
             StmtKind::If {
@@ -3205,20 +3320,36 @@ impl Checker<'_> {
         span: Span,
     ) -> Result<(TypedExprKind, Type), Diagnostic> {
         let Some(existing) = self.maps.iter().find(|m| &m.name == name) else {
-            return Err(Diagnostic::new(
-                Code::UnknownName,
-                span,
-                format!("unknown map `{}`", map_name(name)),
-            )
-            .with_note(
-                "a map exists once a probe above assigns to it, as in `@start[tid] = nsecs`",
-            ));
+            return Err(self.unknown_map(name, span));
         };
         let value = existing.value;
+        let ty = self.readable_value(value, name, span)?;
+        let keys = self.read_keys(keys)?;
+        let map = self.map(name, &keys, value, span, span)?;
+        Ok((TypedExprKind::MapRead { map, keys }, ty))
+    }
+
+    fn unknown_map(&self, name: &Option<String>, span: Span) -> Diagnostic {
+        Diagnostic::new(
+            Code::UnknownName,
+            span,
+            format!("unknown map `{}`", map_name(name)),
+        )
+        .with_note("a map exists once a probe above assigns to it, as in `@start[tid] = nsecs`")
+    }
+
+    // The type of the values of map `name` as this block reads them, or why
+    // it can't.
+    fn readable_value(
+        &self,
+        value: MapValue,
+        name: &Option<String>,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
         // Userspace merges an aggregate's values from every CPU, as
         // `print()` does. A probe sees only its own CPU's.
         let userspace = self.context.in_userspace();
-        let ty = match value {
+        Ok(match value {
             MapValue::Value { signed } => Type::Int { signed },
             MapValue::Str { len } => Type::Str { len },
             MapValue::Tuple(elements) => Type::Tuple(elements),
@@ -3253,10 +3384,7 @@ impl Checker<'_> {
                 .with_note("BEGIN, END and interval blocks can read them, adding up every CPU's")
                 .with_note("a map that is assigned to, as in `@start[tid] = nsecs`, can be read anywhere"));
             }
-        };
-        let keys = self.read_keys(keys)?;
-        let map = self.map(name, &keys, value, span, span)?;
-        Ok((TypedExprKind::MapRead { map, keys }, ty))
+        })
     }
 
     // The keys of a map read or `has_key()`. In userspace they must be
@@ -4925,6 +5053,15 @@ impl Checker<'_> {
                 self.vars.len() - 1
             }
         };
+        self.check_var_bytes(span)?;
+        Ok(TypedStmt::Let {
+            var,
+            value,
+            span: stmt_span,
+        })
+    }
+
+    fn check_var_bytes(&self, span: Span) -> Result<(), Diagnostic> {
         let total: u32 = self.vars.iter().map(|v| v.size).sum();
         if total > MAX_VAR_BYTES {
             return Err(Diagnostic::new(
@@ -4936,11 +5073,7 @@ impl Checker<'_> {
             )
             .with_note("integers take 8 bytes, strings their length, and tuples the sum of their elements"));
         }
-        Ok(TypedStmt::Let {
-            var,
-            value,
-            span: stmt_span,
-        })
+        Ok(())
     }
 
     fn int_expr(&mut self, expr: &ast::Expr, what: &str) -> Result<TypedExpr, Diagnostic> {

@@ -623,6 +623,36 @@ impl Session<'_> {
                         passes += 1;
                     }
                 }
+                TypedStmt::MapLoop {
+                    map,
+                    keys,
+                    value,
+                    body,
+                    ..
+                } => {
+                    // The entries as they are now, in the order `print()`
+                    // shows them. Like other reads of the map, these ignore
+                    // `normalize()`.
+                    let mut entries = self.entries(map.0)?;
+                    entries.sort_by(|a, b| {
+                        (a.value.magnitude().cmp(&b.value.magnitude()))
+                            .then_with(|| a.key.cmp(&b.key))
+                    });
+                    for entry in entries {
+                        let Some(number) = entry.value.number() else {
+                            continue;
+                        };
+                        for (&var, part) in keys.iter().zip(entry.key) {
+                            set(vars, var, part);
+                        }
+                        set(vars, *value, number);
+                        match self.run_stmts(body, vars, emit)? {
+                            Flow::Next | Flow::Continue => {}
+                            Flow::Break => break,
+                            flow => return Ok(flow),
+                        }
+                    }
+                }
                 TypedStmt::Let { var, value, .. } => {
                     let value = self.read_maps(value, vars)?;
                     let value = evaluate_value(&value, vars, &self.shown);
@@ -843,20 +873,25 @@ impl Session<'_> {
         Ok(None)
     }
 
-    fn snapshot(&self, index: usize) -> Result<MapSnapshot> {
+    // Every entry of a map, merged across CPUs.
+    fn entries(&self, index: usize) -> Result<Vec<protocol::MapEntry>> {
         let compiled_map = &self.compiled.maps[index];
-        let name = compiled_map.info.display_name();
         let namer = self
             .stacks
             .as_ref()
             .map(|stacks| move |key, frames, image| stacks.name(key, frames, image));
-        let entries = maps::read_map(
+        maps::read_map(
             compiled_map,
             &self.maps[index],
             namer.as_ref().map(|n| n as maps::StackNamer),
             &self.shown,
         )
-        .with_context(|| format!("reading {name} failed"))?;
+        .with_context(|| format!("reading {} failed", compiled_map.info.display_name()))
+    }
+
+    fn snapshot(&self, index: usize) -> Result<MapSnapshot> {
+        let name = self.compiled.maps[index].info.display_name();
+        let entries = self.entries(index)?;
         let by = self.divisors[index];
         let evicted = self.evicted(index)?;
         let entries = if by > 1 {
@@ -1648,6 +1683,13 @@ fn written_value(found: Option<Value>, ty: Type, span: Span) -> TypedExprKind {
 // Evaluates an expression in userspace as the value it would have in an
 // event.
 fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Value {
+    // Part of a map's key, from a loop through the map, which the runtime
+    // has already made into what is shown, such as a stack's frames.
+    if let TypedExprKind::Var(var) = expr.kind
+        && !matches!(expr.ty, Type::Int { .. } | Type::Str { .. })
+    {
+        return vars[var].clone();
+    }
     match expr.ty {
         Type::Formatted(how) => shown.show(how, evaluate(expr, vars)),
         Type::Joined | Type::Bytes { .. } | Type::Prefix { .. } => {
@@ -1666,7 +1708,6 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Val
                     .map(|item| evaluate_value(item, vars, shown))
                     .collect(),
             ),
-            TypedExprKind::Var(var) => vars[*var].clone(),
             other => unreachable!("{other:?} isn't a tuple the runtime can evaluate"),
         },
     }

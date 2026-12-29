@@ -5378,3 +5378,81 @@ fn refuses_declarations_that_dont_fit_the_map() {
         assert_eq!(err.span.start, 0, "{text}");
     }
 }
+
+#[test]
+fn loops_through_maps_in_userspace() {
+    let script = check_ok(
+        "kprobe:vfs_read { @calls[comm, pid] = count(); @stacks[kstack] = count(); }
+         END {
+             for ($comm, $pid, $n) in @calls {
+                 if ($n < 10) { continue; }
+                 printf(\"%s %d %d\", $comm, $pid, $n + @calls[$comm, $pid]);
+             }
+             for ($stack, $n) in @stacks { printf(\"%d\", $n); }
+         }",
+    );
+    let [first, second] = &script.blocks[1].stmts[..] else {
+        panic!("{:?}", script.blocks[1].stmts)
+    };
+    let TypedStmt::MapLoop {
+        map, keys, value, ..
+    } = first
+    else {
+        panic!("{first:?}")
+    };
+    assert_eq!((map.0, &keys[..], *value), (0, &[0, 1][..], 2));
+    // Each loop has its own variables, though both call one `$n`.
+    assert!(matches!(
+        second,
+        TypedStmt::MapLoop { map: MapId(1), keys, value: 4, .. } if keys[..] == [3]
+    ));
+    assert_eq!(
+        script.blocks[1].var_types[..3],
+        [Type::Str { len: COMM_LEN }, Type::U64, Type::U64]
+    );
+}
+
+#[test]
+fn refuses_loops_through_maps_that_dont_fit() {
+    let maps = "kprobe:vfs_read { @n[comm, pid] = count(); @h[pid] = hist(pid); @one = count(); }";
+    for (body, code, message) in [
+        (
+            "for ($k, $v) in @n {}",
+            Code::WrongArgCount,
+            "`@n`'s key is (a string of up to 16 bytes, an integer), so this needs 3 variables: one for each part of the key, then one for the value",
+        ),
+        (
+            "for ($k, $v) in @h {}",
+            Code::Unsupported,
+            "`@h` holds `hist()` values, which aren't one number; `print()` shows them",
+        ),
+        (
+            "for ($v) in @one {}",
+            Code::Unsupported,
+            "`@one` has no key, so it holds one value: use `@one` itself",
+        ),
+        (
+            "for ($k, $v) in @no {}",
+            Code::UnknownName,
+            "unknown map `@no`",
+        ),
+        (
+            "for ($k, $k, $v) in @n {}",
+            Code::DuplicateName,
+            "this loop already has a `$k`",
+        ),
+        (
+            "$v = 1; for ($c, $p, $v) in @n {}",
+            Code::TypeMismatch,
+            "`$v` is already in use; name this one something else",
+        ),
+        (
+            "for ($c, $p, $v) in @n { for ($d, $q, $w) in @n {} }",
+            Code::Unsupported,
+            "a loop through a map can't be inside another loop whose bounds aren't constants",
+        ),
+    ] {
+        let err = check_err(&format!("{maps} END {{ {body} }}"));
+        assert_eq!((err.code, err.message.as_str()), (code, message), "{body}");
+    }
+}

@@ -235,9 +235,9 @@ fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
                 all.extend(all_stmts(then));
                 all.extend(all_stmts(otherwise));
             }
-            TypedStmt::Loop { body, .. } | TypedStmt::Pass { body, .. } => {
-                all.extend(all_stmts(body))
-            }
+            TypedStmt::Loop { body, .. }
+            | TypedStmt::MapLoop { body, .. }
+            | TypedStmt::Pass { body, .. } => all.extend(all_stmts(body)),
             _ => {}
         }
     }
@@ -1198,7 +1198,8 @@ impl Lower<'_> {
                 TypedStmt::Loop {
                     counter: Some(_), ..
                 } => true,
-                TypedStmt::Printf { .. }
+                TypedStmt::MapLoop { .. }
+                | TypedStmt::Printf { .. }
                 | TypedStmt::Exit { .. }
                 | TypedStmt::Let { .. }
                 | TypedStmt::Delete { .. }
@@ -1344,6 +1345,9 @@ impl Lower<'_> {
                     body,
                     span,
                 } => self.counted_loop(counter, body, exit, *span)?,
+                TypedStmt::MapLoop { .. } => {
+                    unreachable!("the type checker keeps loops through maps in userspace")
+                }
                 TypedStmt::If {
                     cond,
                     then,
