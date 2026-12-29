@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Mutex, OnceLock};
 
-use crate::btf::Btf;
+use crate::btf::{Btf, RAW_TRACEPOINT_PREFIX};
 use std::path::{Path, PathBuf};
 
 /// Whether a probe exists on the target.
@@ -141,6 +141,23 @@ pub trait Target {
     /// A kernel module's types: its split BTF, going on from the kernel's.
     fn module_btf(&self, module: &str) -> Result<&Btf, String> {
         Err(format!("this target has no BTF for module `{module}`"))
+    }
+
+    /// Every tracepoint a raw tracepoint probe can attach to, in name order,
+    /// with its module if it is in one, or why they can't be listed.
+    fn raw_tracepoints(&self) -> Result<Vec<(String, Option<String>)>, String> {
+        let names = self.btf()?.raw_tracepoint_names();
+        let mut names: Vec<_> = names.map(|name| (name.to_string(), None)).collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// The types describing the tracepoint `name`, from the kernel's BTF or
+    /// a module's, and the module, if it is in one. `None` if there is no
+    /// such tracepoint.
+    fn raw_tracepoint_btf(&self, name: &str) -> Result<Option<(&Btf, Option<String>)>, String> {
+        let btf = self.btf()?;
+        Ok(btf.raw_tracepoint_id(name).map(|_| (btf, None)))
     }
 
     /// The types describing a kernel function, from the kernel's BTF or
@@ -328,6 +345,35 @@ impl Target for LocalTarget {
         Ok(btf)
     }
 
+    fn raw_tracepoints(&self) -> Result<Vec<(String, Option<String>)>, String> {
+        let names = self.btf()?.raw_tracepoint_names();
+        let mut found: Vec<_> = names.map(|name| (name.to_string(), None)).collect();
+        for module in modules_naming(&format!("\0{RAW_TRACEPOINT_PREFIX}")) {
+            // One unloaded since it was listed is left out.
+            let Ok(btf) = self.module_btf(&module) else {
+                continue;
+            };
+            let names = btf.raw_tracepoint_names();
+            found.extend(names.map(|name| (name.to_string(), Some(module.clone()))));
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    fn raw_tracepoint_btf(&self, name: &str) -> Result<Option<(&Btf, Option<String>)>, String> {
+        let btf = self.btf()?;
+        if btf.raw_tracepoint_id(name).is_some() {
+            return Ok(Some((btf, None)));
+        }
+        for module in modules_naming(&format!("\0{RAW_TRACEPOINT_PREFIX}{name}\0")) {
+            let btf = self.module_btf(&module)?;
+            if btf.raw_tracepoint_id(name).is_some() {
+                return Ok(Some((btf, Some(module))));
+            }
+        }
+        Ok(None)
+    }
+
     fn tracepoints(&self) -> Result<Vec<(String, String)>, String> {
         let events = events_dir()?;
         let mut found = Vec::new();
@@ -404,6 +450,29 @@ pub fn is_module_name(name: &str) -> bool {
 // Whether a module has BTF, which its functions' arguments need.
 fn has_module_btf(module: &str) -> bool {
     is_module_name(module) && Path::new(BTF_DIR).join(module).exists()
+}
+
+// The modules whose BTF has `text` in it, in name order. Reading a module's
+// BTF into types costs far more than this, and few modules have tracepoints.
+fn modules_naming(text: &str) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(BTF_DIR) else {
+        return Vec::new();
+    };
+    let mut modules: Vec<String> = dir
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name != KERNEL && is_module_name(name))
+        .filter(|name| {
+            std::fs::read(Path::new(BTF_DIR).join(name))
+                .is_ok_and(|data| contains(&data, text.as_bytes()))
+        })
+        .collect();
+    modules.sort();
+    modules
+}
+
+fn contains(data: &[u8], text: &[u8]) -> bool {
+    data.windows(text.len()).any(|window| window == text)
 }
 
 // The first tracefs events directory we can read.
@@ -656,6 +725,16 @@ fn build_fake_btf() -> crate::btf::Btf {
     );
     let state = b.enum_with("state", 4, &[("STATE_ON", 1), ("STATE_OFF", 2)]);
     b.function("set_state", &[("to", state)], int);
+    b.raw_tracepoint(
+        "sched_switch",
+        &[
+            ("preempt", bool),
+            ("prev", task_ptr),
+            ("next", task_ptr),
+            ("prev_state", u32_),
+        ],
+    );
+    b.raw_tracepoint("sched_wakeup", &[("p", task_ptr)]);
     crate::btf::Btf::parse(&b.build()).unwrap()
 }
 

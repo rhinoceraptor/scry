@@ -1840,6 +1840,72 @@ fn reads_software_and_hardware_events() {
 }
 
 #[test]
+fn types_raw_tracepoint_arguments() {
+    // Names come from `__traceiter_NAME`, and the tracepoint's own data
+    // isn't one of them.
+    let script = check_ok(
+        "rt:sched_switch { @[args.prev->comm, args.next->pid, args.prev_state] = count(); }",
+    );
+    assert_eq!(
+        script.blocks[0].attach[0].name(),
+        "rawtracepoint:sched_switch"
+    );
+    let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
+        panic!()
+    };
+    // The fourth argument, in the fourth 8 bytes.
+    assert!(
+        matches!(&keys[2].kind, TypedExprKind::Load { ptr, offset: 24, size: 4, user: false }
+            if ptr.kind == TypedExprKind::Context),
+        "{:?}",
+        keys[2]
+    );
+    // A program for each, whose arguments can be in different places.
+    let script = check_ok("rawtracepoint:sched_* { @[probe] = count(); }");
+    let names: Vec<String> = script.blocks.iter().map(|b| b.attach[0].name()).collect();
+    assert_eq!(
+        names,
+        ["rawtracepoint:sched_switch", "rawtracepoint:sched_wakeup"]
+    );
+    for (text, code, message) in [
+        (
+            "rawtracepoint:nope { }",
+            Code::ProbeNotFound,
+            "tracepoint `nope` doesn't exist",
+        ),
+        (
+            "rawtracepoint:nope* { }",
+            Code::ProbeNotFound,
+            "no tracepoint on this host matches",
+        ),
+        (
+            "rawtracepoint:sched_switch { @[args.__data] = count(); }",
+            Code::UnknownName,
+            "has no argument `__data`",
+        ),
+        (
+            "rawtracepoint:sched_switch { @[retval] = count(); }",
+            Code::Unsupported,
+            "tracepoints have no return value",
+        ),
+    ] {
+        let err = check_err(text);
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+    let checked = check_with(
+        "rawtracepoint:sched_switch { @ = count(); }",
+        &FakeTarget::new(),
+    )
+    .unwrap();
+    assert_eq!(busy_probe_warnings(&checked.script).len(), 1);
+    let mut target = FakeTarget::new();
+    target.unknown = true;
+    let err = check_with("rawtracepoint:sched_switch { }", &target).unwrap_err();
+    assert_eq!(err.code, Code::ProbeUnverified);
+}
+
+#[test]
 fn reads_profile_rates() {
     let rate = |text: &str| {
         let script = check_ok(&format!("{text} {{ @[cpu] = count(); }}"));
@@ -2228,8 +2294,10 @@ fn rejects_bad_probes_before_touching_the_target() {
         ("tracepoint:..:x { }", Code::InvalidProbe),
         ("tracepoint:a:b:c { }", Code::InvalidProbe),
         ("tracepoint:raw_syscalls { }", Code::InvalidProbe),
-        ("rawtracepoint:sched_switch { }", Code::UnsupportedProbe),
-        ("rt:sched_switch { }", Code::UnsupportedProbe),
+        ("iter:task { }", Code::UnsupportedProbe),
+        ("it:task { }", Code::UnsupportedProbe),
+        ("rawtracepoint:sched:sched_switch { }", Code::InvalidProbe),
+        ("rt:a-b { }", Code::InvalidProbe),
         ("i:s:0 { }", Code::InvalidProbe),
         ("interval:s:0 { }", Code::InvalidProbe),
         ("interval:h:1 { }", Code::InvalidProbe),

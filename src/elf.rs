@@ -30,6 +30,7 @@ fn section_name(program: &Program) -> String {
     let kind = match program.attach.first().map_or("tracepoint", |a| a.kind()) {
         "profile" | "software" | "hardware" => "perf_event",
         "usdt" => "uprobe",
+        "rawtracepoint" => "tp_btf",
         kind => kind,
     };
     format!("{kind}/{}", program.name)

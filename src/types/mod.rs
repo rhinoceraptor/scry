@@ -202,6 +202,14 @@ pub enum AttachPoint {
     },
     /// `profile:hz:N` and the like: a timer on every CPU.
     Profile { rate: ProfileRate, span: Span },
+    /// `rawtracepoint:NAME`: a tracepoint, with the arguments the kernel
+    /// passes it rather than the record made from them.
+    RawTracepoint {
+        name: String,
+        /// The kernel module it is in, if it isn't in the kernel itself.
+        module: Option<String>,
+        span: Span,
+    },
     /// `software:EVENT:N` or `hardware:EVENT:N`: every `period` events on
     /// each CPU.
     Event {
@@ -336,6 +344,7 @@ impl AttachPoint {
                 name,
                 ..
             } => format!("usdt:{binary}:{provider}:{name}"),
+            AttachPoint::RawTracepoint { name, .. } => format!("rawtracepoint:{name}"),
             AttachPoint::Event {
                 kind,
                 event,
@@ -356,12 +365,13 @@ impl AttachPoint {
     }
 
     /// Whether each attach point of this kind gets a program of its own:
-    /// trampolines are loaded for one function, and each USDT site has its
+    /// trampolines are loaded for one function, raw tracepoint programs for
+    /// one tracepoint, and each USDT site has its
     /// own argument locations.
     pub fn one_per_program(&self) -> bool {
         match self {
             AttachPoint::Function { probe, .. } => probe.one_function_per_program(),
-            AttachPoint::Usdt { .. } => true,
+            AttachPoint::Usdt { .. } | AttachPoint::RawTracepoint { .. } => true,
             _ => false,
         }
     }
@@ -374,6 +384,7 @@ impl AttachPoint {
             | AttachPoint::User { span, .. }
             | AttachPoint::Usdt { span, .. }
             | AttachPoint::Event { span, .. }
+            | AttachPoint::RawTracepoint { span, .. }
             | AttachPoint::Profile { span, .. } => *span,
         }
     }
@@ -390,6 +401,7 @@ impl AttachPoint {
             AttachPoint::Usdt { .. } => "usdt",
             AttachPoint::Profile { .. } => "profile",
             AttachPoint::Event { kind, .. } => kind.name(),
+            AttachPoint::RawTracepoint { .. } => "rawtracepoint",
         }
     }
 }
@@ -1353,10 +1365,11 @@ pub const MAX_STR_LEN: usize = 256;
 /// How long a path `path()` gives unless told otherwise. A longer path
 /// doesn't come back shortened but empty, so this is more than for `str()`.
 pub const DEFAULT_PATH_LEN: usize = 128;
-const LATER_PROBES: [&str; 2] = ["rawtracepoint", "iter"];
+const LATER_PROBES: [&str; 1] = ["iter"];
 
 // The probe types this version supports.
-const PROBE_KINDS: [&str; 14] = [
+const PROBE_KINDS: [&str; 15] = [
+    "rawtracepoint",
     "tracepoint",
     "kprobe",
     "kretprobe",
@@ -1461,6 +1474,26 @@ pub fn function_fields(
             (Ok(trampoline_fields), retval)
         }
     }
+}
+
+/// The arguments of a raw tracepoint with signature `sig`. The program gets
+/// each in 8 bytes, as a trampoline does.
+pub fn raw_tracepoint_fields(btf: &crate::btf::Btf, sig: &crate::btf::Signature) -> Vec<Field> {
+    sig.params
+        .iter()
+        .enumerate()
+        .map(|(index, (name, ty))| {
+            let name = if name.is_empty() {
+                format!("arg{index}")
+            } else {
+                name.clone()
+            };
+            Field {
+                source: FieldSource::Slot,
+                ..btf_field(btf, name, *ty, 8 * index as u32)
+            }
+        })
+        .collect()
 }
 
 /// A USDT argument as a field: its place, size and signedness come from

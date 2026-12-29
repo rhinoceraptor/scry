@@ -24,6 +24,39 @@ const BUSY_TRACEPOINTS: &[&str] = &[
     "power:cpu_idle",
 ];
 
+// The same tracepoints by name alone, for raw tracepoints, which have no
+// category.
+const BUSY_RAW_TRACEPOINTS: &[&str] = &[
+    "sys_enter",
+    "sys_exit",
+    "sched_switch",
+    "sched_wakeup*",
+    "sched_waking",
+    "sched_stat_*",
+    "sched_migrate_task",
+    "irq_handler_*",
+    "softirq_*",
+    "tasklet_*",
+    "timer_*",
+    "hrtimer_*",
+    "kmalloc*",
+    "kfree",
+    "kmem_cache_*",
+    "mm_page_*",
+    "rss_stat",
+    "*_skb*",
+    "skb_*",
+    "net_dev_*",
+    "netif_*",
+    "napi_*",
+    "workqueue_*",
+    "page_fault_*",
+    "lock_*",
+    "contention_*",
+    "rcu_*",
+    "cpu_idle",
+];
+
 // Kernel functions that run very often, as globs.
 const BUSY_FUNCTIONS: &[&str] = &[
     "schedule",
@@ -59,6 +92,9 @@ pub fn busy_probe_warnings(script: &TypedScript) -> Vec<Diagnostic> {
         }
         AttachPoint::Function { function, .. } => {
             BUSY_FUNCTIONS.iter().any(|g| pattern::glob(g, function))
+        }
+        AttachPoint::RawTracepoint { name, .. } => {
+            BUSY_RAW_TRACEPOINTS.iter().any(|g| pattern::glob(g, name))
         }
         AttachPoint::Event { event, period, .. } => event.is_busy(*period),
         _ => false,

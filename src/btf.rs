@@ -54,6 +54,8 @@ pub struct Btf {
     values: Vec<EnumValue>,
     // This BTF's own functions.
     functions: OnceLock<HashMap<String, TypeId>>,
+    // Its own `btf_trace_NAME` typedefs, by NAME.
+    raw_tracepoints: OnceLock<HashMap<String, TypeId>>,
 }
 
 /// What a type is. Names are offsets into the string section; read them
@@ -166,6 +168,9 @@ pub struct FoundMember {
     pub bitfield_size: u32,
 }
 
+/// How the name of the typedef describing a tracepoint starts.
+pub const RAW_TRACEPOINT_PREFIX: &str = "btf_trace_";
+
 impl fmt::Debug for Btf {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "Btf {{ {} types }}", self.types.len())
@@ -271,6 +276,7 @@ impl Btf {
             params: Vec::new(),
             values: Vec::new(),
             functions: OnceLock::new(),
+            raw_tracepoints: OnceLock::new(),
         };
         let mut reader = Reader {
             data: type_section,
@@ -577,7 +583,12 @@ impl Btf {
         let Kind::Func { proto, .. } = self.kind(id) else {
             return None;
         };
-        let Kind::FuncProto { ret, params } = self.kind(*proto) else {
+        self.signature(*proto)
+    }
+
+    // A function prototype's parameters and return type.
+    fn signature(&self, proto: TypeId) -> Option<Signature> {
+        let Kind::FuncProto { ret, params } = self.kind(proto) else {
             return None;
         };
         let params = self
@@ -588,6 +599,67 @@ impl Btf {
             .map(|p| (self.name(p.name).to_string(), p.ty))
             .collect();
         Some(Signature { params, ret: *ret })
+    }
+
+    /// The names of the tracepoints this BTF describes itself, for raw
+    /// tracepoint probes, in no particular order.
+    pub fn raw_tracepoint_names(&self) -> impl Iterator<Item = &str> {
+        self.raw_tracepoint_index().keys().map(String::as_str)
+    }
+
+    fn raw_tracepoint_index(&self) -> &HashMap<String, TypeId> {
+        self.raw_tracepoints.get_or_init(|| {
+            let mut index = HashMap::new();
+            for (id, kind) in self.types.iter().enumerate() {
+                if let Kind::Typedef { name, .. } = kind
+                    && let Some(name) = self.name(*name).strip_prefix(RAW_TRACEPOINT_PREFIX)
+                {
+                    index
+                        .entry(name.to_string())
+                        .or_insert(self.first_type + id as TypeId);
+                }
+            }
+            index
+        })
+    }
+
+    /// The type ID the kernel knows the tracepoint `name` by, if this BTF
+    /// describes it itself.
+    pub fn raw_tracepoint_id(&self, name: &str) -> Option<TypeId> {
+        self.raw_tracepoint_index().get(name).copied()
+    }
+
+    /// What the tracepoint `name` is passed, if this BTF describes it
+    /// itself. `btf_trace_NAME` is a pointer to a function, whose parameters
+    /// have types but no names. `__traceiter_NAME` (Linux 5.10) is a
+    /// function with the same ones, named, and before it `__bpf_trace_NAME`,
+    /// for tracepoints that don't share it with others.
+    pub fn raw_tracepoint(&self, name: &str) -> Option<Signature> {
+        let pointer = self.resolve(self.raw_tracepoint_id(name)?);
+        let Kind::Ptr { to } = self.kind(pointer) else {
+            return None;
+        };
+        let mut signature = self.signature(self.resolve(*to))?;
+        for function in ["__traceiter_", "__bpf_trace_"] {
+            let named = self.function(&format!("{function}{name}"));
+            if let Some(named) = named
+                && named.params.len() == signature.params.len()
+                && named
+                    .params
+                    .iter()
+                    .zip(&signature.params)
+                    .all(|((_, a), (_, b))| self.resolve(*a) == self.resolve(*b))
+            {
+                signature.params = named.params;
+                break;
+            }
+        }
+        // The first is the tracepoint's own data, which programs don't get.
+        if signature.params.is_empty() {
+            return None;
+        }
+        signature.params.remove(0);
+        Some(signature)
     }
 
     /// Finds the member `name` of the struct or union `id`, looking inside
@@ -825,13 +897,32 @@ pub mod builder {
 
         /// A function with these parameters and return type.
         pub fn function(&mut self, name: &str, params: &[(&str, TypeId)], ret: TypeId) -> TypeId {
+            let proto = self.prototype(params, ret);
+            self.record(name, 12, 1, false, proto)
+        }
+
+        fn prototype(&mut self, params: &[(&str, TypeId)], ret: TypeId) -> TypeId {
             let proto = self.record("", 13, params.len() as u32, false, ret);
             for &(name, ty) in params {
                 let name = self.string(name);
                 self.word(name);
                 self.word(ty);
             }
-            self.record(name, 12, 1, false, proto)
+            proto
+        }
+
+        /// A tracepoint called `name` as the kernel describes it, with these
+        /// parameters after its own data.
+        pub fn raw_tracepoint(&mut self, name: &str, params: &[(&str, TypeId)]) {
+            let data = self.ptr(0);
+            let unnamed = params.iter().map(|(_, ty)| ("", *ty));
+            let unnamed: Vec<_> = std::iter::once(("", data)).chain(unnamed).collect();
+            let proto = self.prototype(&unnamed, 0);
+            let pointer = self.ptr(proto);
+            self.typedef(&format!("{}{name}", super::RAW_TRACEPOINT_PREFIX), pointer);
+            let params = params.iter().copied();
+            let named: Vec<_> = std::iter::once(("__data", data)).chain(params).collect();
+            self.function(&format!("__traceiter_{name}"), &named, 0);
         }
 
         pub fn build(&self) -> Vec<u8> {
@@ -981,6 +1072,39 @@ mod tests {
         assert_eq!(btf.resolve(*to), task);
         assert!(btf.member(*to, "parent").is_some());
         assert_eq!(btf.size(task), Some(40));
+    }
+
+    #[test]
+    fn names_what_tracepoints_are_passed() {
+        let mut b = builder::Builder::new();
+        let int = b.int("int", 4, true);
+        let long = b.int("long", 8, true);
+        b.raw_tracepoint("named", &[("cpu", int), ("delta", long)]);
+        b.raw_tracepoint("empty", &[]);
+        // Without the function that names them, as before Linux 5.10, or
+        // with one that doesn't match, they have no names.
+        let proto = b.function("unrelated", &[("", int), ("", long)], 0) - 1;
+        let pointer = b.ptr(proto);
+        b.typedef("btf_trace_unnamed", pointer);
+        b.function("__traceiter_unnamed", &[("__data", int), ("other", int)], 0);
+        // Not a function, so not a tracepoint we can use.
+        b.typedef("btf_trace_wrong", int);
+        let btf = Btf::parse(&b.build()).unwrap();
+        let params = |name| btf.raw_tracepoint(name).map(|sig| sig.params);
+        let owned = |list: &[(&str, TypeId)]| -> Vec<(String, TypeId)> {
+            list.iter().map(|(n, t)| (n.to_string(), *t)).collect()
+        };
+        assert_eq!(
+            params("named"),
+            Some(owned(&[("cpu", int), ("delta", long)]))
+        );
+        assert_eq!(params("empty"), Some(Vec::new()));
+        assert_eq!(params("unnamed"), Some(owned(&[("", long)])));
+        assert_eq!(params("wrong"), None);
+        assert_eq!(params("missing"), None);
+        let mut names: Vec<_> = btf.raw_tracepoint_names().collect();
+        names.sort();
+        assert_eq!(names, ["empty", "named", "unnamed", "wrong"]);
     }
 
     #[test]

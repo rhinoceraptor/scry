@@ -270,6 +270,9 @@ impl Checker<'_> {
             self.sampling_point(point, attach);
             return Ok(());
         }
+        if kind == "rawtracepoint" {
+            return self.raw_tracepoint(probe, attach);
+        }
         if kind == "uprobe" || kind == "uretprobe" {
             return self.uprobe(probe, kind == "uretprobe", attach);
         }
@@ -287,7 +290,7 @@ impl Checker<'_> {
             };
             return Err(Diagnostic::new(code, probe.span, message)
                 .with_note(
-                    "this version supports tracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, usdt, profile, software, hardware, interval, BEGIN and END probes",
+                    "this version supports tracepoint, rawtracepoint, kprobe, kretprobe, fentry, fexit, uprobe, uretprobe, usdt, profile, software, hardware, interval, BEGIN and END probes",
                 ));
         }
 
@@ -346,6 +349,94 @@ impl Checker<'_> {
             ));
         }
         self.tracepoint(category, name, lookup, probe.span, attach);
+        Ok(())
+    }
+
+    // Adds the raw tracepoints `probe` names: one, or every match of a
+    // wildcard. They come from the kernel's types rather than tracefs, so
+    // they have no category.
+    fn raw_tracepoint(
+        &mut self,
+        probe: &ast::Probe,
+        attach: &mut Vec<AttachPoint>,
+    ) -> Result<(), Diagnostic> {
+        let spec = probe.parts.join(":");
+        let invalid = |note: &str| {
+            Diagnostic::new(
+                Code::InvalidProbe,
+                probe.span,
+                format!("`{spec}` isn't a valid raw tracepoint"),
+            )
+            .with_note(note.to_string())
+        };
+        let [_, name] = probe.parts.as_slice() else {
+            return Err(invalid(
+                "a raw tracepoint is a name without a category, as in rawtracepoint:sched_switch",
+            ));
+        };
+        let unreadable = |reason: String| {
+            Diagnostic::new(
+                Code::ProbeUnverified,
+                probe.span,
+                format!("can't read the types `{spec}` needs: {reason}"),
+            )
+        };
+        let names = if name.contains(['*', '?']) {
+            let all = self.target.raw_tracepoints().map_err(unreadable)?;
+            all.into_iter()
+                .map(|(found, _)| found)
+                .filter(|found| pattern::glob(name, found))
+                .collect()
+        } else if is_tracefs_name(name) {
+            vec![name.clone()]
+        } else {
+            return Err(invalid("tracepoint names only use letters, digits and `_`"));
+        };
+        let mut found = false;
+        for name in names {
+            let types = self.target.raw_tracepoint_btf(&name).map_err(unreadable)?;
+            let Some((btf, module)) = types else {
+                continue;
+            };
+            found = true;
+            let point = AttachPoint::RawTracepoint {
+                name,
+                module: module.clone(),
+                span: probe.span,
+            };
+            let AttachPoint::RawTracepoint { name, .. } = &point else {
+                unreachable!("made above");
+            };
+            if attach.iter().any(|a| a.name() == point.name()) {
+                continue;
+            }
+            self.probes.push(ProbeArgs {
+                what: format!("raw tracepoint `{name}`"),
+                label: point.name(),
+                user_memory: false,
+                registers: false,
+                binary: None,
+                fields: btf
+                    .raw_tracepoint(name)
+                    .map(|sig| raw_tracepoint_fields(btf, &sig))
+                    .ok_or_else(|| format!("its BTF doesn't describe `{name}`")),
+                retval: Err("tracepoints have no return value".to_string()),
+                module,
+            });
+            attach.push(point);
+        }
+        if !found {
+            let missing = Diagnostic::new(
+                Code::ProbeNotFound,
+                probe.span,
+                if name.contains(['*', '?']) {
+                    format!("no tracepoint on this host matches `{spec}`")
+                } else {
+                    format!("tracepoint `{name}` doesn't exist on this host")
+                },
+            );
+            return Err(missing.with_note("`scry probes 'rawtracepoint:*'` lists them"));
+        }
         Ok(())
     }
 

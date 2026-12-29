@@ -1,6 +1,6 @@
-//! fentry and fexit programs on kernel module functions, loaded through
-//! `bpf(2)` ourselves: the kernel needs the module's BTF object as well as
-//! the function's type ID in it (`attach_btf_obj_fd`), which aya 0.16 only
+//! fentry, fexit and raw tracepoint programs on kernel modules, loaded
+//! through `bpf(2)` ourselves: the kernel needs the module's BTF object as
+//! well as the function's or tracepoint's type ID in it (`attach_btf_obj_fd`), which aya 0.16 only
 //! passes for extension programs.
 //!
 //! aya still parses the object and makes the maps; here the program's map
@@ -25,10 +25,16 @@ const BPF_BTF_GET_FD_BY_ID: libc::c_long = 19;
 const BPF_BTF_GET_NEXT_ID: libc::c_long = 23;
 
 const BPF_PROG_TYPE_TRACING: u32 = 26;
-const BPF_TRACE_FENTRY: u32 = 24;
-const BPF_TRACE_FEXIT: u32 = 25;
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 const BPF_PSEUDO_FUNC: u8 = 4;
+
+/// What a program attaches to, by the kernel's number for it.
+#[derive(Debug, Clone, Copy)]
+pub enum AttachType {
+    RawTracepoint = 23,
+    Fentry = 24,
+    Fexit = 25,
+}
 
 /// How much of the verifier's log we keep when it refuses a program.
 const LOG_SIZE: usize = 1 << 20;
@@ -39,12 +45,12 @@ pub struct Refused {
     pub log: String,
 }
 
-/// Loads `program`, an fentry program if `exit` is false, on the function
-/// with type `btf_id` in `module`'s BTF, and attaches it. `map_fd` gives
+/// Loads `program` on the function or tracepoint with type `btf_id` in
+/// `module`'s BTF, and attaches it. `map_fd` gives
 /// the fd of each of the object's maps.
 pub fn attach(
     program: &Program,
-    exit: bool,
+    attach_type: AttachType,
     module: &str,
     btf_id: u32,
     map_fd: &dyn Fn(usize) -> Result<RawFd>,
@@ -80,11 +86,7 @@ pub fn attach(
         prog_flags: 0,
         prog_name: name,
         prog_ifindex: 0,
-        expected_attach_type: if exit {
-            BPF_TRACE_FEXIT
-        } else {
-            BPF_TRACE_FENTRY
-        },
+        expected_attach_type: attach_type as u32,
         prog_btf_fd: program_btf.as_ref().map_or(0, |fd| fd.as_raw_fd() as u32),
         func_info_rec_size: if func_info.is_empty() { 0 } else { 8 },
         func_info: func_info.as_ptr() as u64,
@@ -111,7 +113,7 @@ pub fn attach(
         prog_fd: program_fd.as_raw_fd() as u32,
         pad: 0,
     };
-    let link = bpf(BPF_RAW_TRACEPOINT_OPEN, &attr).context("attaching the trampoline failed")?;
+    let link = bpf(BPF_RAW_TRACEPOINT_OPEN, &attr).context("attaching the program failed")?;
     Ok(Ok(link))
 }
 

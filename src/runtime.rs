@@ -20,6 +20,7 @@ use crate::types::events::EventKind;
 use crate::types::{Builtin, FunctionProbe, TypedExprKind};
 use std::fmt;
 use std::time::{Duration, Instant};
+use trampoline::AttachType;
 
 use anyhow::{Context, Result, bail, ensure};
 use aya::Ebpf;
@@ -1033,25 +1034,16 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
     let mut kernel_btf = None;
     let mut uprobes = Vec::new();
     for program in &compiled.object.programs {
-        // A trampoline on a module function is loaded with the module's BTF,
-        // which aya can't do.
-        if let [
-            AttachPoint::Function {
-                function,
-                probe: probe @ (FunctionProbe::Fentry | FunctionProbe::Fexit),
-                module: Some(module),
-                ..
-            },
-        ] = program.attach.as_slice()
-        {
+        // A trampoline on a module function, or a raw tracepoint in a
+        // module, is loaded with the module's BTF, which aya can't do.
+        if let Some((attach_type, module, name)) = in_module(program) {
             use crate::types::target::{LocalTarget, Target};
-            let btf_id = LocalTarget
-                .module_btf(module)
-                .map_err(anyhow::Error::msg)?
-                .function_id(function)
-                .with_context(|| {
-                    format!("module `{module}`'s BTF doesn't describe `{function}`")
-                })?;
+            let btf = LocalTarget.module_btf(module).map_err(anyhow::Error::msg)?;
+            let btf_id = match attach_type {
+                AttachType::RawTracepoint => btf.raw_tracepoint_id(name),
+                AttachType::Fentry | AttachType::Fexit => btf.function_id(name),
+            }
+            .with_context(|| format!("module `{module}`'s BTF doesn't describe `{name}`"))?;
             let map_fd = |index: usize| {
                 let name = &compiled.object.maps[index].name;
                 trampoline::map_fd(
@@ -1059,8 +1051,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                         .with_context(|| format!("map {name:?} is missing from the object"))?,
                 )
             };
-            let exit = *probe == FunctionProbe::Fexit;
-            match trampoline::attach(program, exit, module, btf_id, &map_fd)
+            match trampoline::attach(program, attach_type, module, btf_id, &map_fd)
                 .with_context(|| format!("attaching to {} failed", program.attach[0].name()))?
             {
                 Ok(link) => uprobes.push(link),
@@ -1076,7 +1067,8 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
             }
             continue;
         }
-        // A trampoline is loaded for the one function it attaches to.
+        // A trampoline is loaded for the one function it attaches to, and a
+        // raw tracepoint's program for its tracepoint.
         let function = match program.attach.as_slice() {
             [
                 AttachPoint::Function {
@@ -1088,6 +1080,13 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                         Some(aya::Btf::from_sys_fs().context("reading the kernel's BTF failed")?);
                 }
                 Some(function.as_str())
+            }
+            [AttachPoint::RawTracepoint { name, .. }] => {
+                if kernel_btf.is_none() {
+                    kernel_btf =
+                        Some(aya::Btf::from_sys_fs().context("reading the kernel's BTF failed")?);
+                }
+                Some(name.as_str())
             }
             _ => None,
         };
@@ -1105,6 +1104,10 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
             ),
             AyaProgram::FExit(p) => p.load(
                 function.expect("one function"),
+                kernel_btf.as_ref().expect("read above"),
+            ),
+            AyaProgram::BtfTracePoint(p) => p.load(
+                function.expect("one tracepoint"),
                 kernel_btf.as_ref().expect("read above"),
             ),
             other => bail!(
@@ -1247,6 +1250,9 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                 (AyaProgram::FEntry(p), AttachPoint::Function { .. }) => {
                     p.attach().with_context(failed)?;
                 }
+                (AyaProgram::BtfTracePoint(p), AttachPoint::RawTracepoint { .. }) => {
+                    p.attach().with_context(failed)?;
+                }
                 (AyaProgram::FExit(p), AttachPoint::Function { .. }) => {
                     p.attach().with_context(failed)?;
                 }
@@ -1259,6 +1265,36 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
         }
     }
     Ok(Loaded { ebpf, uprobes })
+}
+
+// How `program` attaches, the module it traces and the name of what it
+// traces there, if it has to be loaded with that module's BTF.
+fn in_module(program: &Program) -> Option<(AttachType, &str, &str)> {
+    match program.attach.as_slice() {
+        [
+            AttachPoint::Function {
+                function,
+                probe,
+                module: Some(module),
+                ..
+            },
+        ] => {
+            let attach_type = match probe {
+                FunctionProbe::Fentry => AttachType::Fentry,
+                FunctionProbe::Fexit => AttachType::Fexit,
+                FunctionProbe::Kprobe | FunctionProbe::Kretprobe => return None,
+            };
+            Some((attach_type, module, function))
+        }
+        [
+            AttachPoint::RawTracepoint {
+                name,
+                module: Some(module),
+                ..
+            },
+        ] => Some((AttachType::RawTracepoint, module, name)),
+        _ => None,
+    }
 }
 
 // Opens a perf event on each online CPU, for every process, and attaches

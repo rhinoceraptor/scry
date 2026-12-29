@@ -22,6 +22,7 @@ starting with `#!` is ignored, so scripts can be made executable.
 | Probe | Fires |
 |---|---|
 | `tracepoint:CATEGORY:NAME` | When the kernel passes that tracepoint. `scry probes` lists them |
+| `rawtracepoint:NAME` | The same, with the arguments the kernel passes the tracepoint: see [Raw tracepoints](#raw-tracepoints) |
 | `kprobe:FUNCTION` | When a kernel function is called. `kprobe:MODULE:FUNCTION` names its [module](#kernel-functions), here and in the next two |
 | `kretprobe:FUNCTION` | When a kernel function returns |
 | `fentry:FUNCTION`, `fexit:FUNCTION` | The same, through a BPF trampoline: cheaper, and `fexit` sees the arguments as well as the return value |
@@ -38,7 +39,7 @@ starting with `#!` is ignored, so scripts can be made executable.
 | `interval:s:N`, `interval:ms:N` | Every N seconds or milliseconds, from 10ms to 24 hours. Also written `interval:5s` |
 
 Each kind has a short name, which `check` shows in full: `k` (kprobe), `kr`
-(kretprobe), `f` (fentry), `fr` (fexit), `t` (tracepoint), `u` (uprobe), `ur`
+(kretprobe), `f` (fentry), `fr` (fexit), `t` (tracepoint), `rt` (rawtracepoint), `u` (uprobe), `ur`
 (uretprobe), `U` (usdt), `p` (profile), `s` (software), `h` (hardware) and
 `i` (interval), as in `k:vfs_read`. `scry probes` takes them too.
 
@@ -288,6 +289,29 @@ it misses calls, the run warns, before it starts and again after the
 results (`syscall-entry-cpus` in JSON). `scry doctor` runs the same test.
 On those kernels, `raw_syscalls:sys_enter` with a check of `args.id`,
 kprobes, and `sys_exit_*` tracepoints still see every call.
+
+### Raw tracepoints
+
+A tracepoint's `args` are fields of a record the kernel makes for it, which
+leaves things out. `rawtracepoint:NAME` sees what the kernel passes the
+tracepoint instead, often pointers to its own structs, and costs less, since
+no record is made:
+
+```
+rawtracepoint:sched_switch /args.prev->pid != 0/ {
+    @[args.prev->comm, args.prev->prio] = count();
+}
+```
+
+The name has no category. `scry probes -v 'rawtracepoint:sched_*'` lists
+them, with their arguments, which come from the kernel's BTF, or its
+module's. On Linux 5.8 and 5.9 most have no names there, so they are
+`args.arg0`, `args.arg1` and so on. The arguments differ between kernel
+versions more often than a tracepoint's fields do.
+
+System calls have only `rawtracepoint:sys_enter` and `sys_exit`, whose
+registers are in `args.regs`. Each tracepoint gets its own program, as with
+`fentry`.
 
 ### Kernel functions
 

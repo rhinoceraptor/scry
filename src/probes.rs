@@ -15,7 +15,8 @@ pub const MAX_PROBES: usize = 20_000;
 /// tracepoints. A leading `kprobe:`, `kretprobe:`, `fentry:` or `fexit:`
 /// searches kernel functions only, of one module with `kprobe:MODULE:`, and
 /// `tracepoint:` tracepoints only.
-/// `software:` and `hardware:` list the events the kernel and the CPU count.
+/// `rawtracepoint:` searches tracepoints by name alone, `software:` and
+/// `hardware:` list the events the kernel and the CPU count.
 /// Without any of these, tracepoints come first, then kernel functions as
 /// kprobes. A kind with wildcards, such as `k*probe:`, searches every kind
 /// it matches (see `by_kinds`).
@@ -31,6 +32,9 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
     }
     if let Some((kind @ ("uprobe" | "uretprobe"), rest)) = text.split_once(':') {
         return user_functions(kind, rest, with_args);
+    }
+    if let Some(("rawtracepoint", rest)) = text.split_once(':') {
+        return raw_tracepoints(rest, with_args);
     }
     if let Some(("usdt", rest)) = text.split_once(':') {
         return usdt_probes(rest, with_args);
@@ -63,6 +67,46 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
     Ok(found)
 }
 
+// `rawtracepoint:PATTERN`: tracepoints by name, with what the kernel passes
+// them.
+fn raw_tracepoints(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
+    let pattern = if text.contains(['*', '?']) {
+        text.to_string()
+    } else {
+        format!("*{text}*")
+    };
+    let mut found = Vec::new();
+    for (name, module) in LocalTarget.raw_tracepoints()? {
+        if !glob(&pattern, &name) {
+            continue;
+        }
+        if found.len() == MAX_PROBES {
+            break;
+        }
+        let args = with_args.then(|| {
+            let btf = match &module {
+                Some(module) => LocalTarget.module_btf(module),
+                None => LocalTarget.btf(),
+            };
+            btf.ok()
+                .and_then(|btf| Some((btf, btf.raw_tracepoint(&name)?)))
+                .map(|(btf, sig)| {
+                    crate::types::raw_tracepoint_fields(btf, &sig)
+                        .iter()
+                        .map(describe_field)
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        found.push(ProbeInfo {
+            name: format!("rawtracepoint:{name}"),
+            args,
+            retval: None,
+        });
+    }
+    Ok(found)
+}
+
 // `software:PATTERN` or `hardware:PATTERN`: the events, each with the period
 // it has by default. Whether this machine has a hardware counter for one
 // isn't known until a probe is attached.
@@ -84,8 +128,9 @@ fn counted_events(kind: EventKind, text: &str) -> Vec<ProbeInfo> {
 }
 
 /// The kinds of probe that a pattern's part before its first `:` can match
-/// with wildcards. Software and hardware events aren't among them, so that
-/// `s*:*` still means the tracepoint categories.
+/// with wildcards. Raw tracepoints, and software and hardware events, aren't
+/// among them, so that `r*:*`, `s*:*` and `h*:*` still mean the tracepoint
+/// categories.
 const KINDS: [&str; 8] = [
     "tracepoint",
     "kprobe",

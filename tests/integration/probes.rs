@@ -829,6 +829,58 @@ fn usdt() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn raw_tracepoints() {
+    let ctx = setup();
+    // The same exits through both kinds, with the task the raw one gets.
+    let script =
+        "rawtracepoint:sched_process_exit { @raw[args.p->comm, args.p->tgid == pid] = count(); }
+        tracepoint:sched:sched_process_exit { @cooked[args.comm] = count(); }";
+    let run = ctx.trace(script).command("/bin/true").run();
+    run.assert_ok();
+    assert_eq!(
+        run.entries("@raw"),
+        [json!({"key": ["true", 1], "count": 1})],
+        "the exit of the command"
+    );
+    assert_eq!(run.count("@cooked"), 1, "the tracepoint fired as well");
+    ctx.on(["probes", "-v", "rawtracepoint:sched_process_exit"])
+        .assert()
+        .success()
+        .stdout(contains("struct task_struct *"));
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn raw_tracepoints_in_modules() {
+    let ctx = setup();
+    if ctx
+        .vm
+        .sh("sudo modprobe bridge && test -e /sys/kernel/btf/bridge")
+        .status
+        .success()
+    {
+        ctx.vm
+            .will_undo("ip link del scry-dummy; ip link del scry-bridge");
+        ctx.vm.out("sudo ip link add scry-bridge type bridge && sudo ip link add scry-dummy type dummy && sudo ip link set scry-dummy master scry-bridge");
+    } else {
+        skip!("this VM has no bridge module with BTF");
+    }
+    // The kernel does the work in the process that asks for it.
+    let run = ctx
+        .trace("rawtracepoint:br_fdb_add { @[args.dev->name] = count(); }")
+        .command("bridge fdb add 02:00:00:00:00:01 dev scry-dummy master static")
+        .run();
+    ctx.vm.undo();
+    run.assert_ok();
+    assert_eq!(
+        run.entries("@"),
+        [json!({"key": ["scry-dummy"], "count": 1})],
+        "the entry added"
+    );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn software_events() {
     let ctx = setup();
     // Each cat faults in a few dozen pages at least, and each dd's sleep
