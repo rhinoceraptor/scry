@@ -1039,7 +1039,8 @@ inside another that runs as a loop.
 - In `BEGIN`, `END` and `interval` blocks, the map is read once when the
   loop starts, merged across CPUs, and goes from the smallest value to the
   largest, as `print()` shows it. Its values must be one number, a string or
-  a tuple, so not `hist()`, `lhist()` or `stats()`. The loop goes through
+  a tuple, so not `hist()` or `lhist()`. For `stats()`, the variable's numbers
+  are [`$s.count`, `$s.avg` and `$s.total`](#looking-in-maps). The loop goes through
   every entry, however many. Values are as recorded, without
   `normalize()`.
 - In probes, this needs Linux 5.13, and only works for
@@ -1122,7 +1123,8 @@ interval:s:5 { printf("%d threads seen\n", len(@seen)); }
 `BEGIN`, `END` and `interval` blocks can also read maps and use
 `has_key()`. They read aggregates too: the total of `count()` and `sum()`
 over every CPU, the smallest of `min()`, the largest of `max()` and the mean
-of `avg()`, as printed. A key that isn't there reads as 0. Keys there are
+of `avg()`, as printed. A `stats()` map's numbers are read one at a time, as
+`@s[key].count`, `@s[key].avg` and `@s[key].total`. A key that isn't there reads as 0. Keys there are
 integers and strings. Each statement reads the
 map as it is when it runs, and `normalize()` doesn't change what is read.
 Probes can read only assigned values, since each CPU keeps its own part of

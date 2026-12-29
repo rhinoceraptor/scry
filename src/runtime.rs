@@ -37,7 +37,7 @@ use crate::codegen::lower::{
 use crate::elf::build_object;
 use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::syntax::span::Span;
-use crate::types::{AttachPoint, Keep, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
+use crate::types::{AttachPoint, Keep, Stat, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
 use signals::StopSignals;
 
 /// The map memory a run may use unless the user raises it, in bytes.
@@ -639,8 +639,18 @@ impl Session<'_> {
                             .then_with(|| a.key.cmp(&b.key))
                     });
                     for entry in entries {
-                        let Some(number) = entry.value.number() else {
-                            continue;
+                        let number = match entry.value {
+                            // The tuple the checker gave the variable, in the
+                            // order of `Stat`.
+                            Aggregate::Stats {
+                                count,
+                                average,
+                                total,
+                            } => Value::Tuple(vec![Value::Uint(count), average, total]),
+                            other => match other.number() {
+                                Some(number) => number,
+                                None => continue,
+                            },
                         };
                         for (&var, part) in keys.iter().zip(entry.key) {
                             set(vars, var, part);
@@ -770,8 +780,9 @@ impl Session<'_> {
         for child in crate::types::children_mut(expr) {
             self.fill_reads(child, vars)?;
         }
-        let (TypedExprKind::MapRead { map, keys } | TypedExprKind::HasKey { map, keys }) =
-            &expr.kind
+        let (TypedExprKind::MapRead { map, keys }
+        | TypedExprKind::HasKey { map, keys }
+        | TypedExprKind::MapStat { map, keys, .. }) = &expr.kind
         else {
             return Ok(());
         };
@@ -783,10 +794,21 @@ impl Session<'_> {
         let key = maps::encode_key(compiled, &keys);
         let found = maps::lookup(compiled, &self.maps[map.0], &key, &self.shown)
             .with_context(|| format!("reading {} failed", compiled.info.display_name()))?;
-        let found = if matches!(expr.kind, TypedExprKind::HasKey { .. }) {
-            Some(Value::Uint(u64::from(found.is_some())))
-        } else {
-            found.flatten().and_then(Aggregate::number)
+        let found = match expr.kind {
+            TypedExprKind::HasKey { .. } => Some(Value::Uint(u64::from(found.is_some()))),
+            TypedExprKind::MapStat { stat, .. } => match found.flatten() {
+                Some(Aggregate::Stats {
+                    count,
+                    average,
+                    total,
+                }) => Some(match stat {
+                    Stat::Count => Value::Uint(count),
+                    Stat::Avg => average,
+                    Stat::Total => total,
+                }),
+                _ => None,
+            },
+            _ => found.flatten().and_then(Aggregate::number),
         };
         // A key that isn't there, or holds nothing yet, reads as 0 or an
         // empty string.

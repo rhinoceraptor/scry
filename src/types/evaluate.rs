@@ -41,6 +41,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
         | TypedExprKind::ReadBytes(_)
         | TypedExprKind::MapRead { .. }
         | TypedExprKind::HasKey { .. }
+        | TypedExprKind::MapStat { .. }
         | TypedExprKind::OpenStart { .. }
         | TypedExprKind::Arg { .. }
         | TypedExprKind::Load { .. }

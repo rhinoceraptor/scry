@@ -653,6 +653,21 @@ fn script_arguments() {
 
 #[test]
 #[ignore = "needs a test VM"]
+fn numbers_of_stats() {
+    let ctx = setup();
+    let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ { @s[comm] = stats(args.count); @one = stats(-5); }
+    END {
+        printf("%d %d %d\n", @s["dd"].count, @s["dd"].avg, @s["dd"].total);
+        printf("%d %d\n", @s["no"].count, @one.total);
+        for ($comm, $s) in @s { printf("%s %d %d %d\n", $comm, $s.count, $s.avg, $s.total); }
+    }"#;
+    let run = ctx.trace(script).command(dd(3)).run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["3 777 2331\n", "0 -15\n", "dd 3 777 2331\n"]);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
 fn named_options() {
     let ctx = setup();
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == getopt("count", 1)/ {

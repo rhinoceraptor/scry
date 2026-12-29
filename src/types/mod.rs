@@ -1065,6 +1065,47 @@ pub enum StartPart {
     Open,
 }
 
+/// The numbers a `stats()` map keeps for each key, in the order a loop's
+/// variable holds them as a tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stat {
+    Count,
+    Avg,
+    Total,
+}
+
+impl Stat {
+    const ALL: [Stat; 3] = [Stat::Count, Stat::Avg, Stat::Total];
+
+    /// The field's name in a script.
+    fn name(self) -> &'static str {
+        match self {
+            Stat::Count => "count",
+            Stat::Avg => "avg",
+            Stat::Total => "total",
+        }
+    }
+
+    // The type of the number, where the values are signed or not.
+    fn ty(self, signed: bool) -> Type {
+        match self {
+            Stat::Count => Type::U64,
+            Stat::Avg | Stat::Total => Type::Int { signed },
+        }
+    }
+
+    fn named(field: &str, span: Span) -> Result<Stat, Diagnostic> {
+        let found = Stat::ALL.into_iter().find(|s| s.name() == field);
+        found.ok_or_else(|| {
+            Diagnostic::new(
+                Code::UnknownName,
+                span,
+                format!("`stats()` values have no `.{field}`, only `.count`, `.avg` and `.total`"),
+            )
+        })
+    }
+}
+
 /// What [`TypedStmt::Clear`] keeps of a map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
@@ -1209,6 +1250,13 @@ pub enum TypedExprKind {
     /// puts the count in before running the block.
     MapLen {
         map: MapId,
+    },
+    /// `@map[keys].count` and the like: one number of an entry of a
+    /// `stats()` map, or 0 without one. Userspace only.
+    MapStat {
+        map: MapId,
+        keys: Vec<TypedExpr>,
+        stat: Stat,
     },
     /// Part of pair number `pair`'s latest open start for `keys`, in a probe:
     /// `read[tid].ns`, `read[tid].fd` or `has_key(read[tid])`. 0, or an
@@ -2209,6 +2257,7 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         TypedExprKind::Element { tuple, .. } => vec![&**tuple],
         TypedExprKind::MapRead { keys, .. }
         | TypedExprKind::HasKey { keys, .. }
+        | TypedExprKind::MapStat { keys, .. }
         | TypedExprKind::OpenStart { keys, .. }
         | TypedExprKind::Tuple(keys) => keys.iter().collect(),
         TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
@@ -2259,6 +2308,7 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         TypedExprKind::Element { tuple, .. } => vec![&mut **tuple],
         TypedExprKind::MapRead { keys, .. }
         | TypedExprKind::HasKey { keys, .. }
+        | TypedExprKind::MapStat { keys, .. }
         | TypedExprKind::OpenStart { keys, .. }
         | TypedExprKind::Tuple(keys) => keys.iter_mut().collect(),
         TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
@@ -2449,6 +2499,9 @@ enum LoopCounter {
     Constant(u64),
     // The variable with this id, of this type.
     Var(usize, Type),
+    // The variable with this id, which holds a `stats()` map's values as a
+    // tuple of each [`Stat`], signed or not.
+    Stats(usize, bool),
 }
 
 /// The most times `for` loops, nested ones multiplied, repeat a body. An
@@ -2981,7 +3034,14 @@ impl Checker<'_> {
                 ),
             ));
         }
-        let value = self.readable_value(info.value, name, map_span)?;
+        let stats = match info.value {
+            MapValue::Stats { signed } if userspace => Some(signed),
+            _ => None,
+        };
+        let value = match stats {
+            Some(signed) => Type::tuple(&Stat::ALL.map(|stat| stat.ty(signed))),
+            None => self.readable_value(info.value, name, map_span)?,
+        };
         let mut ids = Vec::new();
         let mut counters: Vec<(String, LoopCounter)> = Vec::new();
         for ((var, at), &ty) in vars.iter().zip(info.key.iter().chain([&value])) {
@@ -3013,6 +3073,12 @@ impl Checker<'_> {
             let id = self.hidden_var(&format!("for {var} at {}", at.start), ty, *at);
             ids.push(id);
             counters.push((var.clone(), LoopCounter::Var(id, ty)));
+        }
+        if let Some(signed) = stats
+            && let Some((_, counter)) = counters.last_mut()
+            && let LoopCounter::Var(id, _) = *counter
+        {
+            *counter = LoopCounter::Stats(id, signed);
         }
         self.check_var_bytes(span)?;
         let (body, _) = self.loop_body(counters, body)?;
@@ -3511,6 +3577,56 @@ impl Checker<'_> {
         Ok((TypedExprKind::MapRead { map, keys }, ty))
     }
 
+    // `@map[keys].count`, `$value.count` in a loop through a `stats()` map,
+    // and the like. `None` if `base` isn't a `stats()` value.
+    #[inline(never)]
+    fn stat(
+        &mut self,
+        base: &ast::Expr,
+        field: &str,
+        span: Span,
+    ) -> Result<Option<(TypedExprKind, Type)>, Diagnostic> {
+        match &base.kind {
+            ExprKind::Var(var) => {
+                let Some(&(_, LoopCounter::Stats(id, signed))) =
+                    self.counters.iter().find(|(name, _)| name == var)
+                else {
+                    return Ok(None);
+                };
+                let stat = Stat::named(field, span)?;
+                let tuple = TypedExpr {
+                    kind: TypedExprKind::Var(id),
+                    ty: self.vars[id].ty,
+                    span: base.span,
+                };
+                let element = TypedExprKind::Element {
+                    tuple: Box::new(tuple),
+                    index: stat as usize,
+                };
+                Ok(Some((element, stat.ty(signed))))
+            }
+            ExprKind::Map { name, keys } => {
+                let Some(value @ MapValue::Stats { signed }) =
+                    self.maps.iter().find(|m| &m.name == name).map(|m| m.value)
+                else {
+                    return Ok(None);
+                };
+                if !self.context.in_userspace() {
+                    // Says why a probe can't read it.
+                    self.readable_value(value, name, span)?;
+                }
+                let stat = Stat::named(field, span)?;
+                let keys = self.read_keys(keys)?;
+                let map = self.map(name, &keys, value, base.span, span)?;
+                Ok(Some((
+                    TypedExprKind::MapStat { map, keys, stat },
+                    stat.ty(signed),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn unknown_map(&self, name: &Option<String>, span: Span) -> Diagnostic {
         Diagnostic::new(
             Code::UnknownName,
@@ -3543,6 +3659,15 @@ impl Checker<'_> {
                 if userspace =>
             {
                 Type::Int { signed }
+            }
+            MapValue::Stats { .. } if userspace => {
+                return Err(unsupported(
+                    span,
+                    format!(
+                        "`{}` holds `stats()` values, which aren't one number; read one with `.count`, `.avg` or `.total`",
+                        map_name(name)
+                    ),
+                ));
             }
             _ if userspace => {
                 return Err(unsupported(
@@ -5427,6 +5552,15 @@ impl Checker<'_> {
             } if self.pair_field(base, field, expr.span).is_some() => self
                 .pair_field(base, field, expr.span)
                 .expect("checked above")?,
+            ExprKind::Field {
+                base,
+                field,
+                arrow: false,
+            } if matches!(base.kind, ExprKind::Map { .. } | ExprKind::Var(_))
+                && let Some(stat) = self.stat(base, field, expr.span)? =>
+            {
+                stat
+            }
             ExprKind::Field { .. } if self.kernel_place(expr)?.is_some() => {
                 let place = self.kernel_place(expr)?.expect("checked above");
                 self.finish_place(place, expr.span)?
@@ -5907,6 +6041,15 @@ impl Checker<'_> {
                 match counter {
                     LoopCounter::Constant(value) => (TypedExprKind::Int(value), Type::I64),
                     LoopCounter::Var(id, ty) => (TypedExprKind::Var(id), ty),
+                    LoopCounter::Stats(..) => {
+                        let var = shown_var(name);
+                        return Err(unsupported(
+                            expr.span,
+                            format!(
+                                "`${var}` holds `stats()` values, which aren't one number; read one with `${var}.count`, `${var}.avg` or `${var}.total`"
+                            ),
+                        ));
+                    }
                 }
             }
             ExprKind::Var(name) => match self.vars.iter().position(|v| v.name == *name) {

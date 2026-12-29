@@ -5517,6 +5517,60 @@ fn loops_through_maps_in_userspace() {
 }
 
 #[test]
+fn reads_the_numbers_of_stats() {
+    let checked = check_ok(
+        "kprobe:vfs_read { @s[pid] = stats(-1); @one = stats(pid); }
+        END {
+            print(@s[1].count);
+            print(@one.total);
+            for ($pid, $s) in @s { print($s.avg); }
+        }",
+    );
+    let [
+        TypedStmt::Printf { args: count, .. },
+        TypedStmt::Printf { args: total, .. },
+        TypedStmt::MapLoop { body, value, .. },
+    ] = &checked.blocks[1].stmts[..]
+    else {
+        panic!("{:?}", checked.blocks[1].stmts);
+    };
+    let is_stat = |expr: &TypedExpr, wanted| matches!(expr.kind, TypedExprKind::MapStat { stat, .. } if stat == wanted);
+    assert!(is_stat(&count[0], Stat::Count) && count[0].ty == Type::U64);
+    assert!(is_stat(&total[0], Stat::Total) && total[0].ty == Type::U64);
+    let TypedStmt::Printf { args: average, .. } = &body[0] else {
+        panic!("{body:?}");
+    };
+    assert_eq!(average[0].ty, Type::I64);
+    assert!(matches!(
+        &average[0].kind,
+        TypedExprKind::Element { tuple, index: 1 } if tuple.kind == TypedExprKind::Var(*value)
+    ));
+}
+
+#[test]
+fn refuses_stats_that_arent_there() {
+    let maps = "kprobe:vfs_read { @s[pid] = stats(pid); @n[pid] = count(); }";
+    for (block, message) in [
+        ("END { print(@s[1].max); }", "have no `.max`, only"),
+        ("END { printf(\"%d\", @s[1]); }", "read one with `.count`"),
+        ("END { print(@n[1].count); }", "has no members"),
+        ("END { for ($k, $v) in @s { print($v); } }", "`$v.total`"),
+        ("END { for ($k, $v) in @s { print($v.0); } }", "`$v.total`"),
+        (
+            "END { for ($k, $v) in @n { print($v.count); } }",
+            "has no members",
+        ),
+        (
+            "kprobe:vfs_write { print(@s[1].count); }",
+            "a probe can't read them",
+        ),
+    ] {
+        let err = check_err(&format!("{maps} {block}"));
+        assert!(err.message.contains(message), "{block}: {}", err.message);
+    }
+}
+
+#[test]
 fn refuses_loops_through_maps_that_dont_fit() {
     let maps = "kprobe:vfs_read { @n[comm, pid] = count(); @h[pid] = hist(pid); @one = count(); }";
     for (body, code, message) in [

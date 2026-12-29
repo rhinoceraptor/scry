@@ -3498,6 +3498,9 @@ impl Lower<'_> {
             } => self.search(haystack, needle, *index, expr.span)?,
             TypedExprKind::Avenrun(_) => unreachable!("kglobal() is only in userspace blocks"),
             TypedExprKind::MapLen { .. } => unreachable!("len() is only in userspace blocks"),
+            TypedExprKind::MapStat { .. } => {
+                unreachable!("aggregates are only read in userspace blocks")
+            }
             TypedExprKind::Builtin(Builtin::Nsecs) => {
                 self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
             }
