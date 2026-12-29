@@ -1,0 +1,85 @@
+//! Functions the traced host gives the answer to: a constant found while
+//! checking, such as `kaddr()`, or a value it shows as text, such as
+//! `ksym()`.
+
+use super::*;
+
+/// The functions [`Checker::host_function`] checks.
+pub(super) const HOST_FUNCTIONS: [&str; 2] = ["ksym", "kaddr"];
+
+impl Checker<'_> {
+    #[inline(never)]
+    pub(super) fn host_function(
+        &mut self,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        match name {
+            "ksym" => self.shown_as(Formatted::KernelSymbol, name, args, span),
+            "kaddr" => {
+                let symbol = literal(name, "vfs_read", args, span)?;
+                let address = self
+                    .target
+                    .kernel_address(symbol)
+                    .map_err(|why| cant_find(span, name, symbol, &why))?;
+                Ok((TypedExprKind::Int(address), Type::U64))
+            }
+            _ => unreachable!("not a host function: {name}"),
+        }
+    }
+
+    // `name(x)`, an integer shown as text.
+    fn shown_as(
+        &mut self,
+        how: Formatted,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                format!("`{name}()` takes one integer"),
+            ));
+        };
+        let value = self.int_expr(arg, &format!("the argument of `{name}()`"))?;
+        Ok((value.kind, Type::Formatted(how)))
+    }
+}
+
+// The one argument of a function that takes a string literal.
+fn literal<'a>(
+    name: &str,
+    example: &str,
+    args: &'a [ast::Expr],
+    span: Span,
+) -> Result<&'a str, Diagnostic> {
+    match args {
+        [
+            ast::Expr {
+                kind: ExprKind::Str(text),
+                ..
+            },
+        ] => Ok(text),
+        [other] => Err(Diagnostic::new(
+            Code::TypeMismatch,
+            other.span,
+            format!("`{name}()` takes a string literal, as in `{name}(\"{example}\")`"),
+        )),
+        _ => Err(Diagnostic::new(
+            Code::WrongArgCount,
+            span,
+            format!("`{name}()` takes one string, as in `{name}(\"{example}\")`"),
+        )),
+    }
+}
+
+fn cant_find(span: Span, name: &str, what: &str, why: &str) -> Diagnostic {
+    Diagnostic::new(
+        Code::ProbeUnverified,
+        span,
+        format!("can't resolve `{name}(\"{what}\")`: {why}"),
+    )
+}

@@ -78,6 +78,12 @@ pub trait Target {
         Ok(4)
     }
 
+    /// The address of a kernel symbol, for `kaddr()`, or why it can't be
+    /// given.
+    fn kernel_address(&self, symbol: &str) -> Result<u64, String> {
+        Err(format!("the kernel has no symbol `{symbol}`"))
+    }
+
     /// The kernel module a function is in, if it isn't in the kernel
     /// itself. A module's name is made of ASCII letters, digits, `_` and
     /// `-`.
@@ -150,6 +156,10 @@ impl Target for LocalTarget {
         aya::util::nr_cpus()
             .map(|cpus| u64::from(cpus.get()))
             .map_err(|(path, err)| format!("can't read {path}: {err}"))
+    }
+
+    fn kernel_address(&self, symbol: &str) -> Result<u64, String> {
+        crate::kallsyms::address_of(symbol)
     }
 
     // The functions BTF describes. When tracefs can be read, only those

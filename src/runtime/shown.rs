@@ -1,6 +1,6 @@
 //! Shows [`Type::Formatted`] values as text: user IDs as names, IPv4
-//! addresses in dotted form, times as `strftime()` formats them, and kernel
-//! enums' values as their names. This happens on the traced host, so names
+//! addresses in dotted form, times as `strftime()` formats them, kernel
+//! enums' values as their names, and kernel addresses as symbols. This happens on the traced host, so names
 //! come from its `/etc/passwd`, times from its clock and time zone.
 //!
 //! [`Type::Formatted`]: crate::types::Type::Formatted
@@ -9,6 +9,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::io::Read;
 
+use crate::kallsyms::{Include, KernelSymbols};
 use crate::protocol::Value;
 use crate::timefmt::{self, Moment};
 use crate::types::{EnumNames, Formatted};
@@ -26,6 +27,8 @@ pub struct Shown {
     wall_offset: i128,
     /// User names by ID, read the first time one is needed.
     users: OnceCell<HashMap<u32, Vec<u8>>>,
+    /// The kernel's symbols, read the first time one is needed.
+    kernel: OnceCell<KernelSymbols>,
 }
 
 impl Shown {
@@ -37,6 +40,7 @@ impl Shown {
             wall_offset: i128::from(clock_ns(libc::CLOCK_REALTIME))
                 - i128::from(clock_ns(libc::CLOCK_MONOTONIC)),
             users: OnceCell::new(),
+            kernel: OnceCell::new(),
         }
     }
 
@@ -68,6 +72,10 @@ impl Shown {
                     _ => value.to_string(),
                 }
             }
+            Formatted::KernelSymbol => self
+                .kernel
+                .get_or_init(|| KernelSymbols::read(Include::All))
+                .name(value),
             // A value the enum doesn't name, such as flags combined, shows
             // as the number.
             Formatted::Enum { names } => {
@@ -159,6 +167,16 @@ mod tests {
             shown.show(Formatted::User, 4242),
             Value::Str(b"4242".to_vec())
         );
+    }
+
+    #[test]
+    fn shows_kernel_symbols() {
+        let shown = Shown::default();
+        let symbols = KernelSymbols::parse("ffffffff81001000 t do_one\n", Include::All);
+        shown.kernel.set(symbols).unwrap();
+        let show = |address| shown.show(Formatted::KernelSymbol, address);
+        assert_eq!(show(0xffffffff81001000), Value::Str(b"do_one".to_vec()));
+        assert_eq!(show(0), Value::Str(b"0x0".to_vec()));
     }
 
     #[test]

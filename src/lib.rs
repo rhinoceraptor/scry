@@ -8,6 +8,7 @@ pub mod flamegraph;
 pub mod format;
 pub mod input;
 pub mod ir;
+pub mod kallsyms;
 pub mod output;
 pub mod probes;
 pub mod protocol;

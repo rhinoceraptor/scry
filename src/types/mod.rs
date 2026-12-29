@@ -7,6 +7,7 @@
 
 mod busy;
 mod evaluate;
+mod host;
 mod pairs;
 pub mod pattern;
 mod places;
@@ -600,6 +601,8 @@ pub enum Formatted {
     /// A kernel enum's value, as its name in [`TypedScript::enums`] at
     /// this index.
     Enum { names: u32 },
+    /// A kernel address, as a symbol: `ksym(x)`.
+    KernelSymbol,
 }
 
 /// The names a kernel enum gives its values. A signed enum's values are
@@ -627,6 +630,7 @@ impl Type {
             Type::Bytes { address: false, .. } | Type::Prefix { .. } => "buf".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "strftime".to_string(),
             Type::Formatted(Formatted::Enum { .. }) => "enum".to_string(),
+            Type::Formatted(Formatted::KernelSymbol) => "ksym".to_string(),
             Type::Joined => "join".to_string(),
             Type::Tuple(elements) => {
                 let names: Vec<String> = elements.iter().map(|e| e.name()).collect();
@@ -700,6 +704,7 @@ impl Type {
             Type::Formatted(Formatted::Ipv4) => "an IP address".to_string(),
             Type::Formatted(Formatted::Time { .. }) => "a formatted time".to_string(),
             Type::Formatted(Formatted::Enum { .. }) => "an enum's name".to_string(),
+            Type::Formatted(Formatted::KernelSymbol) => "a kernel symbol".to_string(),
             Type::Joined => "joined strings".to_string(),
             Type::Bytes { address: true, .. } => "an IP address".to_string(),
             Type::Prefix { max } => format!("a buffer of up to {max} bytes"),
@@ -1106,7 +1111,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 36] = [
+pub const FUNCTIONS: [&str; 38] = [
     // Aggregates.
     "count",
     "sum",
@@ -1135,6 +1140,8 @@ pub const FUNCTIONS: [&str; 36] = [
     "kglobal",
     "syscall",
     "usym",
+    "ksym",
+    "kaddr",
     "join",
     "strftime",
     "strncmp",
@@ -4768,6 +4775,9 @@ impl Checker<'_> {
             }
             ExprKind::Call { name, args } if name == "syscall" || name == "usym" => {
                 self.symbol_name(name, args, expr.span)?
+            }
+            ExprKind::Call { name, args } if host::HOST_FUNCTIONS.contains(&name.as_str()) => {
+                self.host_function(name, args, expr.span)?
             }
             ExprKind::Call { name, args } if name == "ntop" => {
                 let [arg] = args.as_slice() else {

@@ -1116,3 +1116,20 @@ fn several_probes_in_a_block_and_userspace_builtins() {
         "a block on two probes"
     );
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn kernel_symbols_and_addresses() {
+    let ctx = setup();
+    let script = r#"BEGIN { printf("%s\n", ksym(kaddr("vfs_read"))); }
+    kprobe:vfs_read /comm == "cat"/ {
+        @[ksym(curtask->sched_class), ((struct task_struct *)kaddr("init_task"))->comm] = count();
+    }"#;
+    let run = ctx.trace(script).command("cat /etc/hostname").run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["vfs_read\n"]);
+    assert_eq!(
+        run.value("@")["key"],
+        json!(["fair_sched_class", "swapper/0"])
+    );
+}

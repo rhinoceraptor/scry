@@ -504,6 +504,7 @@ else: no arithmetic, comparisons or variables.
 | `username` | The user's name, or the ID if it has none |
 | `syscall(id)` | Native syscall name on the traced host, or the number if unknown. Compat processes can use different numbers. |
 | `usym(ptr)` | User function, offset and file in the process that hit the probe. Uses the same symbols as user stacks and falls back to the address. |
+| `ksym(addr)` | Kernel symbol, such as a function pointer's target: `vfs_read`, or `vfs_read+0x10` for an address inside it, with `[module]` after a module's. Falls back to the address |
 | `ntop(x)` | An address as the kernel keeps it, in network byte order: an IPv4 integer such as `sk->__sk_common.skc_daddr` as `10.1.2.3`, or a 4- or 16-byte array or struct, such as a tracepoint's `args.daddr_v6` or `sk->__sk_common.skc_v6_daddr`, as `10.1.2.3` or `2001:db8::1` |
 | `strftime(format, t)` | A time from `nsecs`, formatted with `%Y %y %m %d %e %H %M %S %j %a %A %b %B %p %z %Z %F %T %D %R %s %%`, and `%f` for microseconds. Only in `printf`: as a map key it would make an entry per event |
 
@@ -591,6 +592,7 @@ A cast binds like `-x`, so `(u32)x + 1` casts only `x`.
 | `offsetof(struct NAME, member)` | A member's byte offset in the struct; `a.b` names one inside another. A constant |
 | `container_of(p, struct NAME, member)` | The struct that `p`, a pointer to its `member`, is in: `(struct NAME *)((u64)p - offsetof(struct NAME, member))` |
 | `is_err(p)` | 1 if `p` is an error number the kernel returns as a pointer, as its `IS_ERR()` says, else 0 |
+| `kaddr("NAME")` | The address of a kernel function or variable, from `/proc/kallsyms`, as in `((struct task_struct *)kaddr("init_task"))->comm`. A constant. Needs root, and a name only one symbol has. Per-CPU variables are refused |
 | `pton("10.1.2.3")` | An IPv4 address as the kernel keeps it, to compare with one such as `sk->__sk_common.skc_daddr`. IPv6 isn't supported yet |
 
 ### Operators

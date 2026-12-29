@@ -23,6 +23,7 @@ use aya::maps::Map;
 
 use crate::codegen::lower::{BUILD_ID_FRAME_SIZE, MAX_STACK_DEPTH};
 
+use crate::kallsyms::{Include, KernelSymbols};
 use crate::protocol::Value;
 use crate::symbols::SymbolTable;
 
@@ -154,7 +155,7 @@ impl Stacks {
             Some(image) => ips().map(|ip| self.users.frame(image, ip)).collect(),
             None => {
                 let mut kernel = self.kernel.borrow_mut();
-                let symbols = kernel.get_or_insert_with(KernelSymbols::read);
+                let symbols = kernel.get_or_insert_with(|| KernelSymbols::read(Include::Functions));
                 ips().map(|ip| symbols.frame(ip)).collect()
             }
         };
@@ -435,51 +436,6 @@ fn lost_reason(errno: u64) -> String {
     }
 }
 
-/// Kernel symbols from `/proc/kallsyms`, sorted by address.
-struct KernelSymbols {
-    symbols: Vec<(u64, String)>,
-}
-
-impl KernelSymbols {
-    fn read() -> KernelSymbols {
-        let text = std::fs::read_to_string("/proc/kallsyms").unwrap_or_default();
-        KernelSymbols::parse(&text)
-    }
-
-    fn parse(text: &str) -> KernelSymbols {
-        let mut symbols: Vec<(u64, String)> = text
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                let address = u64::from_str_radix(parts.next()?, 16).ok()?;
-                let kind = parts.next()?;
-                let name = parts.next()?;
-                // Addresses are all zero without the privilege to see them.
-                if address == 0 || !matches!(kind, "t" | "T" | "w" | "W") {
-                    return None;
-                }
-                Some(match parts.next() {
-                    Some(module) => (address, format!("{name} {module}")),
-                    None => (address, name.to_string()),
-                })
-            })
-            .collect();
-        symbols.sort_by_key(|(address, _)| *address);
-        KernelSymbols { symbols }
-    }
-
-    fn frame(&self, ip: u64) -> String {
-        let at = self.symbols.partition_point(|(address, _)| *address <= ip);
-        match at.checked_sub(1).map(|i| &self.symbols[i]) {
-            Some((address, name)) => match name.split_once(' ') {
-                Some((name, module)) => format!("{name}+{:#x} {module}", ip - address),
-                None => format!("{name}+{:#x}", ip - address),
-            },
-            None => format!("{ip:#x}"),
-        }
-    }
-}
-
 /// An executable mapping into a process.
 #[derive(Debug)]
 struct Mapping {
@@ -573,25 +529,6 @@ fn parse_mappings(text: &str) -> Vec<Mapping> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_kernel_addresses() {
-        let symbols = KernelSymbols::parse(
-            "ffffffff81000000 T _stext\n\
-             ffffffff81001000 t do_one\n\
-             ffffffff81002000 D some_data\n\
-             ffffffffc0000000 t ext4_read [ext4]\n",
-        );
-        assert_eq!(symbols.frame(0xffffffff81001010), "do_one+0x10");
-        assert_eq!(symbols.frame(0xffffffff81002010), "do_one+0x1010");
-        assert_eq!(symbols.frame(0xffffffffc0000004), "ext4_read+0x4 [ext4]");
-        assert_eq!(symbols.frame(0x1000), "0x1000");
-        assert!(
-            KernelSymbols::parse("0000000000000000 T _stext\n")
-                .symbols
-                .is_empty()
-        );
-    }
 
     #[test]
     fn reads_executable_mappings() {

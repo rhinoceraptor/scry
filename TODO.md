@@ -9,8 +9,6 @@ scripts and arbitrary file reads are out of scope.
 Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear aliases (the probe short names and the map-call spellings below), and keep scry's own `for $i in`, `self->` and the rest: no `while`, `unroll`, `++`/`--` or scratch `let`. New helpers go into the `BpfHelperFunction` allowlist.
 
 Values shown as text, symbols and addresses:
-- [ ] `ksym(addr)`, resolved on the host from kallsyms with the kernel-frame symbolizer.
-- [ ] `kaddr("sym")`, a kallsyms constant at check time (a new `Target` method).
 - [ ] `uaddr("sym")` in uprobe and usdt blocks. Refuse it for PIE binaries unless the run is pinned to one process.
 - [ ] `reg("name")` in kprobe and uprobe blocks, with register names kept in `arch.rs`.
 - [ ] `strerror(n)`, `signal_name(n)` and `macaddr(buf)`, as new `Formatted` variants with tables on the host.

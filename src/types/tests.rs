@@ -167,6 +167,13 @@ impl Target for FakeTarget {
             .ok_or_else(|| format!("no BTF for module `{module}`"))
     }
 
+    fn kernel_address(&self, symbol: &str) -> Result<u64, String> {
+        match symbol {
+            "init_task" => Ok(0xffff_ffff_8240_0000),
+            _ => Err(format!("the kernel has no symbol `{symbol}`")),
+        }
+    }
+
     fn user_binaries(&self, pattern: &str) -> Result<Vec<std::path::PathBuf>, String> {
         let found: Vec<std::path::PathBuf> = ["/bin/fake", "/bin/other"]
             .into_iter()
@@ -4234,4 +4241,33 @@ fn identifies_process_images_from_btf() {
 
     // Without the fields, stacks are named by process ID alone.
     assert!(super::places::image_identity(&FakeTarget::new()).is_none());
+}
+
+#[test]
+fn checks_kernel_symbols() {
+    let script = check_ok(&format!(r#"{SYS_ENTER} {{ @[ksym(args.id)] = count(); }}"#));
+    assert_eq!(
+        script.maps[0].key,
+        [Type::Formatted(Formatted::KernelSymbol)]
+    );
+    let script = check_ok(&format!(
+        r#"{SYS_ENTER} {{ @ = sum(kaddr("init_task") + 8); }}"#
+    ));
+    let TypedExprKind::Binary { lhs, .. } = &first_key(&script).kind else {
+        panic!("{:?}", first_key(&script));
+    };
+    assert_eq!(lhs.kind, TypedExprKind::Int(0xffff_ffff_8240_0000));
+    // Neither describes the traced event, so other blocks have them too.
+    check_ok(r#"BEGIN { printf("%s\n", ksym(kaddr("init_task"))); }"#);
+    for (text, code) in [
+        (r#"kaddr("nope")"#, Code::ProbeUnverified),
+        ("kaddr(1)", Code::TypeMismatch),
+        ("kaddr()", Code::WrongArgCount),
+        ("ksym()", Code::WrongArgCount),
+        ("ksym(comm)", Code::TypeMismatch),
+        ("ksym(1) + 1", Code::TypeMismatch),
+    ] {
+        let err = check_err(&format!("{SYS_ENTER} {{ @[{text}] = count(); }}"));
+        assert_eq!(err.code, code, "{text}: {}", err.message);
+    }
 }
