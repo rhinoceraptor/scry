@@ -332,6 +332,7 @@ impl Checker<'_> {
                 set: true,
                 name: format!("{}.{name}", decl.name),
                 ty,
+                widest: ty,
                 size,
                 span,
             });

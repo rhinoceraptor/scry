@@ -2283,8 +2283,11 @@ struct VarInfo {
     // Whether it is set on every path to here. After an `if` that sets it
     // on one side only, it isn't.
     set: bool,
-    // The type it was last set to.
+    // The type it was last set to, or that holds what every path to here
+    // set it to.
     ty: Type,
+    // The type that holds everything it was ever set to.
+    widest: Type,
     // The bytes it needs for the largest value it is set to.
     size: u32,
     // Where it was first set, for error notes.
@@ -2569,6 +2572,7 @@ impl Checker<'_> {
         let counter = self.hidden_var(&format!("for {var}"), ty, span);
         let end_var = self.hidden_var(&format!("for {var} end"), ty, span);
         let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
+        let types_before = self.var_types();
         self.counters
             .push((var.to_string(), LoopCounter::Var(counter, ty)));
         self.in_loop = true;
@@ -2588,6 +2592,7 @@ impl Checker<'_> {
         for (i, var) in self.vars.iter_mut().enumerate() {
             var.set = before.get(i).copied().unwrap_or(false);
         }
+        self.widen_vars_after_loop(&types_before);
         Ok(vec![TypedStmt::Loop {
             counter: Some(Counter {
                 var: counter,
@@ -2617,12 +2622,14 @@ impl Checker<'_> {
         self.unrolled = outer.saturating_mul(passes).max(outer);
         self.deepest = self.deepest.max(self.unrolled);
         let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
+        let types_before = self.var_types();
         let mut typed = Vec::new();
         let mut result = Ok(());
         for value in first..last.max(first) {
             self.counters
                 .push((var.to_string(), LoopCounter::Constant(value as u64)));
             let pass_before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
+            let pass_types = self.var_types();
             let pass = self.stmts(&body.stmts);
             self.counters.pop();
             match pass {
@@ -2632,6 +2639,7 @@ impl Checker<'_> {
                     for (i, var) in self.vars.iter_mut().enumerate() {
                         var.set = pass_before.get(i).copied().unwrap_or(false);
                     }
+                    self.widen_vars_after_loop(&pass_types);
                     typed.push(TypedStmt::Pass { body: pass, span });
                 }
                 Ok(pass) => typed.extend(pass),
@@ -2655,11 +2663,37 @@ impl Checker<'_> {
         for (i, var) in self.vars.iter_mut().enumerate() {
             var.set = before.get(i).copied().unwrap_or(false);
         }
+        self.widen_vars_after_loop(&types_before);
         Ok(vec![TypedStmt::Loop {
             counter: None,
             body: typed,
             span,
         }])
+    }
+
+    fn var_types(&self) -> Vec<Type> {
+        self.vars.iter().map(|v| v.ty).collect()
+    }
+
+    // Where two paths meet, a variable's type must hold what either left in
+    // it: as `self.vars` has it, or as `other` does.
+    fn widen_vars(&mut self, other: &[Type]) {
+        for (var, &other) in self.vars.iter_mut().zip(other) {
+            if let Some(widened) = var.ty.widen(other) {
+                var.ty = widened;
+            }
+        }
+    }
+
+    // After a loop, which can end after any pass, or none, or partway
+    // through one. `before` is the variables' types before it.
+    fn widen_vars_after_loop(&mut self, before: &[Type]) {
+        self.widen_vars(before);
+        for var in &mut self.vars {
+            if let Type::Str { .. } = var.ty {
+                var.ty = var.widest;
+            }
+        }
     }
 
     // A variable the script can't name, such as a loop's end: its id.
@@ -2672,6 +2706,7 @@ impl Checker<'_> {
             name: name.to_string(),
             set: true,
             ty,
+            widest: ty,
             size: 8,
             span,
         });
@@ -2689,10 +2724,15 @@ impl Checker<'_> {
     ) -> Result<TypedStmt, Diagnostic> {
         let cond = self.int_expr(cond, "an `if` condition")?;
         let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
+        let types_before = self.var_types();
         let then = self.stmts(&then.stmts)?;
         let after_then: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
+        let then_types = self.var_types();
         for (i, var) in self.vars.iter_mut().enumerate() {
             var.set = before.get(i).copied().unwrap_or(false);
+            if let Some(ty) = types_before.get(i) {
+                var.ty = *ty;
+            }
         }
         let otherwise = match otherwise {
             Some(block) => self.stmts(&block.stmts)?,
@@ -2710,6 +2750,7 @@ impl Checker<'_> {
                 _ => in_then && var.set,
             };
         }
+        self.widen_vars(&then_types);
         Ok(TypedStmt::If {
             cond,
             then,
@@ -4616,6 +4657,7 @@ impl Checker<'_> {
                 } else {
                     value.ty
                 };
+                existing.widest = existing.widest.widen(existing.ty).unwrap_or(existing.ty);
                 existing.size = existing.size.max(existing.ty.size());
                 existing.set = true;
                 id
@@ -4625,6 +4667,7 @@ impl Checker<'_> {
                     name: name.to_string(),
                     set: true,
                     ty: value.ty,
+                    widest: value.ty,
                     size,
                     span,
                 });

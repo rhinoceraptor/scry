@@ -617,7 +617,8 @@ pub fn compile_in(
     // Keys and records are built at the start of scratch, and scratch
     // variables go after them.
     // A string's or a tuple's update has its value after the key. A tuple
-    // written out for a variable is built there too, before it is copied.
+    // written out for a variable is built there too, before it is copied,
+    // and so is a string worked out from the variable it is assigned to.
     let vars_base = maps
         .iter()
         .map(|m| {
@@ -635,6 +636,16 @@ pub fn compile_in(
                 .filter(|t| matches!(t, Type::Tuple(_)))
                 .map(|t| t.size())
         }))
+        .chain(
+            kernel_blocks()
+                .flat_map(|b| all_stmts(&b.stmts))
+                .filter_map(|stmt| match stmt {
+                    TypedStmt::Let { var, value, .. } if reads_var(value, *var) => {
+                        Some(value.ty.size())
+                    }
+                    _ => None,
+                }),
+        )
         .max()
         .unwrap_or(0)
         .max(largest_record)
@@ -738,6 +749,7 @@ pub fn compile_in(
                 b: Builder::new(block.span),
                 vars,
                 var_types: &block.var_types,
+                var_sizes: &block.vars,
                 strings_base: strings_base as i16,
                 compare_level: 0,
                 maps: &maps,
@@ -939,72 +951,37 @@ fn literal_words(bytes: &[u8], len: u32) -> Vec<u64> {
 // How deeply string comparisons nest in a block: 0 without any, 1 with
 // comparisons whose operands have none, and so on.
 fn block_compare_depth(block: &TypedBlock) -> u32 {
-    let mut exprs: Vec<&TypedExpr> = block.predicate.iter().collect();
-    for stmt in all_stmts(&block.stmts) {
-        match stmt {
-            TypedStmt::If { cond, .. } => exprs.push(cond),
-            TypedStmt::PairStart { keys, captures, .. } => {
-                exprs.extend(keys);
-                exprs.extend(captures);
-            }
-            TypedStmt::PairEnd { keys, handlers, .. } => {
-                exprs.extend(keys);
-                exprs.extend(handlers.iter().flat_map(|h| &h.predicate));
-            }
-            TypedStmt::Update { keys, value, .. } => {
-                exprs.extend(keys);
-                exprs.extend(value);
-            }
-            TypedStmt::Printf { args, .. } => exprs.extend(args),
-            TypedStmt::Let { value, .. } => exprs.push(value),
-            TypedStmt::Delete { keys, .. } => exprs.extend(keys),
-            TypedStmt::Loop {
-                counter: Some(counter),
-                ..
-            } => exprs.extend([&counter.start, &counter.end]),
-            TypedStmt::Loop { counter: None, .. }
-            | TypedStmt::Pass { .. }
-            | TypedStmt::Break { .. }
-            | TypedStmt::Continue { .. }
-            | TypedStmt::Return { .. }
-            | TypedStmt::Exit { .. }
-            | TypedStmt::Print { .. }
-            | TypedStmt::PrintOpen { .. }
-            | TypedStmt::Clear { .. }
-            | TypedStmt::Normalize { .. }
-            | TypedStmt::Printa { .. } => {}
-        }
+    fn depth(expr: &TypedExpr) -> u32 {
+        let inner = crate::types::children(expr)
+            .into_iter()
+            .map(depth)
+            .max()
+            .unwrap_or(0);
+        inner + u32::from(uses_string_area(expr))
     }
-    exprs.into_iter().map(compare_depth).max().unwrap_or(0)
+    let mut deepest = 0;
+    crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
+        deepest = deepest.max(depth(e))
+    });
+    deepest
 }
 
-fn compare_depth(expr: &TypedExpr) -> u32 {
+// Whether an expression copies strings into an area of its own while it is
+// worked out.
+fn uses_string_area(expr: &TypedExpr) -> bool {
     match &expr.kind {
-        TypedExprKind::Binary { lhs, rhs, .. } => {
-            let inner = compare_depth(lhs).max(compare_depth(rhs));
-            inner + u32::from(!lhs.ty.is_int())
-        }
-        TypedExprKind::StrNcmp { lhs, rhs, .. } => compare_depth(lhs).max(compare_depth(rhs)) + 1,
-        TypedExprKind::Unary { operand, .. } | TypedExprKind::Swap { operand, .. } => {
-            compare_depth(operand)
-        }
-        TypedExprKind::Cond {
-            cond,
-            then,
-            otherwise,
-        } => compare_depth(cond)
-            .max(compare_depth(then))
-            .max(compare_depth(otherwise)),
-        TypedExprKind::ReadPrefix { ptr, len, .. } => compare_depth(ptr).max(compare_depth(len)),
-        TypedExprKind::ReadStr { ptr, .. }
-        | TypedExprKind::ReadBytes(BytesFrom::Memory { ptr, .. }) => compare_depth(ptr),
-        TypedExprKind::MapRead { keys, .. }
-        | TypedExprKind::HasKey { keys, .. }
-        | TypedExprKind::OpenStart { keys, .. } => {
-            keys.iter().map(compare_depth).max().unwrap_or(0)
-        }
-        _ => 0,
+        TypedExprKind::Binary { lhs, .. } => !lhs.ty.is_int(),
+        TypedExprKind::StrNcmp { .. } => true,
+        _ => false,
     }
+}
+
+// Whether `expr` reads variable `var`.
+fn reads_var(expr: &TypedExpr, var: usize) -> bool {
+    expr.kind == TypedExprKind::Var(var)
+        || crate::types::children(expr)
+            .into_iter()
+            .any(|child| reads_var(child, var))
 }
 
 struct Lower<'a> {
@@ -1012,6 +989,8 @@ struct Lower<'a> {
     // Where each scratch variable of the block is in scratch, and its type.
     vars: Vec<i16>,
     var_types: &'a [Type],
+    // How many bytes each has.
+    var_sizes: &'a [u32],
     // Where string comparisons copy their operands, and how many
     // comparisons are under way, one inside another.
     strings_base: i16,
@@ -2538,10 +2517,21 @@ impl Lower<'_> {
             // Setting a variable to itself changes nothing, and zeroing it
             // first would empty it.
             Type::Str { .. } if value.kind == TypedExprKind::Var(var) => {}
+            // Zero the whole slot, even if this string is shorter: after an
+            // `if`, the variable is read as its longest string, and what an
+            // earlier one left behind would end up in a key.
+            Type::Str { len } if reads_var(value, var) => {
+                // Build it at the start of scratch first, since zeroing the
+                // variable would empty what is read.
+                let size = value.ty.size();
+                self.zero_scratch(size);
+                self.string(value, 0, len as i32)?;
+                self.b.set_span(span);
+                self.zero_range(off, self.var_sizes[var]);
+                self.copy_words(Reg::R7, 0, off, size);
+            }
             Type::Str { len } => {
-                // Zero the whole slot, so an earlier, longer string leaves
-                // nothing behind to end up in a key.
-                self.zero_range(off, (len as u32).next_multiple_of(8));
+                self.zero_range(off, self.var_sizes[var]);
                 self.string(value, off, len as i32)?;
             }
             Type::Tuple(_) if value.kind == TypedExprKind::Var(var) => {}

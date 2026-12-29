@@ -5256,6 +5256,37 @@ mod tests {
         assert_eq!(keys, [expected]);
     }
 
+    // Needs root. A string variable keeps what it was set to when it is set
+    // from itself, or to strings of different lengths on the way.
+    #[test]
+    #[ignore]
+    fn keeps_string_variables_whole_in_the_kernel() {
+        let pid = std::process::id();
+        let script = format!(
+            r#"tracepoint:raw_syscalls:sys_enter /pid == {pid} && comm == "syscaller"/ {{
+                $s = "ab"; $s = $s == "ab" ? "yes" : "no";
+                $shorter = "x"; if (pid == {pid}) {{ $shorter = comm; }} else {{ $shorter = "y"; }}
+                $longer = comm; if (pid == {pid}) {{ $longer = "z"; }}
+                $left = "x"; for $i in 0..3 {{ if ($i == 1) {{ $left = comm; }} if (cpu >= 0) {{ if ($i == 1) {{ break; }} }} $left = "y"; }}
+                @[$s, $shorter, $longer, $left] = count();
+                @byte[curtask->comm[comm == "syscaller"]] = count();
+            }}"#
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let messages = run_briefly(&compiled);
+        let keys = |name: &str| -> Vec<Vec<Value>> {
+            snapshots(&messages)
+                .into_iter()
+                .filter(|m| m.name == name)
+                .flat_map(|m| m.entries.iter().map(|e| e.key.clone()))
+                .collect()
+        };
+        let expected =
+            ["yes", "syscaller", "z", "syscaller"].map(|s| Value::Str(s.as_bytes().to_vec()));
+        assert_eq!(keys("@"), [expected.to_vec()]);
+        assert_eq!(keys("@byte"), [[Value::Uint(b'y'.into())]]);
+    }
+
     // Needs root. `self->x` keeps a value per thread from one probe to the
     // next, and isn't printed with the results.
     #[test]
