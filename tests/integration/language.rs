@@ -1267,7 +1267,7 @@ fn user_and_kernel_pointers() {
     let script = r#"kprobe:do_sys_openat2 /str(uptr(args.filename)) == "/etc/hostname"/ {
         @open[str(args.filename), buf(uptr(args.filename) + 5, 4)] = count();
     }
-    tracepoint:syscalls:sys_enter_newfstat { @comm[((struct task_struct *)kptr(curtask))->comm] = count(); }
+    tracepoint:syscalls:sys_enter_openat { @comm[((struct task_struct *)kptr(curtask))->comm] = count(); }
     tracepoint:syscalls:sys_enter_clock_nanosleep {
         @sleep[((struct __kernel_timespec *)uptr(args.rqtp))->tv_nsec / 1000000] = count();
     }"#;
