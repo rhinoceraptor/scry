@@ -174,6 +174,13 @@ impl Target for FakeTarget {
         }
     }
 
+    fn cgroup_id(&self, path: &str) -> Result<u64, String> {
+        match path {
+            "/system.slice" => Ok(4242),
+            _ => Err(format!("{path} doesn't exist")),
+        }
+    }
+
     fn user_binaries(&self, pattern: &str) -> Result<Vec<std::path::PathBuf>, String> {
         let found: Vec<std::path::PathBuf> = ["/bin/fake", "/bin/other"]
             .into_iter()
@@ -4318,4 +4325,25 @@ fn checks_errors_signals_and_mac_addresses() {
         let err = check_err(text);
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
+}
+
+#[test]
+fn checks_cgroups() {
+    let script = check_ok(&format!(
+        r#"{SYS_ENTER} /cgroup == cgroupid("/system.slice")/ {{ @[cgroup_path(cgroup)] = count(); }}"#
+    ));
+    assert_eq!(script.maps[0].key, [Type::Formatted(Formatted::Cgroup)]);
+    let Some(TypedExprKind::Binary { rhs, .. }) =
+        script.blocks[0].predicate.as_ref().map(|p| &p.kind)
+    else {
+        panic!("{:?}", script.blocks[0].predicate);
+    };
+    assert_eq!(rhs.kind, TypedExprKind::Int(4242));
+    let err = check_err(r#"BEGIN { print(cgroupid("/nope")); }"#);
+    assert_eq!(err.code, Code::ProbeUnverified);
+    assert!(
+        err.message.contains("/nope doesn't exist"),
+        "{}",
+        err.message
+    );
 }

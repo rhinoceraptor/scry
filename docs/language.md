@@ -218,7 +218,7 @@ Tuples keep several of them together.
 | `uid`, `gid` | Its user and group IDs |
 | `username` | Its user's name, from the traced host's `/etc/passwd`. See below |
 | `comm` | Its name, up to 15 characters |
-| `cgroup` | Its cgroup v2 ID, as in `/sys/fs/cgroup` inode numbers |
+| `cgroup` | Its cgroup v2 ID, as in `/sys/fs/cgroup` inode numbers. `cgroup_path(cgroup)` shows its path |
 | `curtask` | Its `struct task_struct *`, for reading members: `curtask->prio` |
 | `nsecs` | Nanoseconds since boot (`CLOCK_MONOTONIC`, which stops during suspend) |
 | `elapsed` | Nanoseconds since the run started |
@@ -506,6 +506,7 @@ else: no arithmetic, comparisons or variables.
 | `usym(ptr)` | User function, offset and file in the process that hit the probe. Uses the same symbols as user stacks and falls back to the address. |
 | `ksym(addr)` | Kernel symbol, such as a function pointer's target: `vfs_read`, or `vfs_read+0x10` for an address inside it, with `[module]` after a module's. Falls back to the address |
 | `ntop(x)` | An address as the kernel keeps it, in network byte order: an IPv4 integer such as `sk->__sk_common.skc_daddr` as `10.1.2.3`, or a 4- or 16-byte array or struct, such as a tracepoint's `args.daddr_v6` or `sk->__sk_common.skc_v6_daddr`, as `10.1.2.3` or `2001:db8::1` |
+| `cgroup_path(id)` | The path of a cgroup v2 ID, such as `cgroup`: `/system.slice/ssh.service`, from the hierarchy's root. Found when the value is shown, so a cgroup removed before then shows as its ID |
 | `macaddr(x)` | A MAC address: the first 6 bytes of an array, such as `args.dev->perm_addr`, or behind a pointer, such as `args.dev->dev_addr`, as `52:54:00:12:34:56` |
 | `strerror(n)` | What an error number means, such as `No such file or directory`. Takes the number or its negative, as system calls and kernel functions return it, and the kernel's own such as `ERESTARTSYS`. Others show as the number |
 | `signal_name(n)` | The signal's name, such as `SIGKILL`, or the number if it has none |
@@ -596,6 +597,7 @@ A cast binds like `-x`, so `(u32)x + 1` casts only `x`.
 | `container_of(p, struct NAME, member)` | The struct that `p`, a pointer to its `member`, is in: `(struct NAME *)((u64)p - offsetof(struct NAME, member))` |
 | `is_err(p)` | 1 if `p` is an error number the kernel returns as a pointer, as its `IS_ERR()` says, else 0 |
 | `kaddr("NAME")` | The address of a kernel function or variable, from `/proc/kallsyms`, as in `((struct task_struct *)kaddr("init_task"))->comm`. A constant. Needs root, and a name only one symbol has. Per-CPU variables are refused |
+| `cgroupid("/PATH")` | The ID of a cgroup v2 directory, to compare with `cgroup`, as in `/cgroup == cgroupid("/system.slice/ssh.service")/`. The path is from the hierarchy's root, or whole, starting `/sys/fs/cgroup`. A constant, for the cgroup itself and not those below it |
 | `pton("10.1.2.3")` | An IPv4 address as the kernel keeps it, to compare with one such as `sk->__sk_common.skc_daddr`. IPv6 isn't supported yet |
 
 ### Operators

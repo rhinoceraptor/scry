@@ -1,14 +1,15 @@
 //! Shows [`Type::Formatted`] values as text: user IDs as names, IPv4
 //! addresses in dotted form, times as `strftime()` formats them, kernel
-//! enums' values as their names, and kernel addresses as symbols. This happens on the traced host, so names
+//! enums' values as their names, kernel addresses as symbols, and so on. This happens on the traced host, so names
 //! come from its `/etc/passwd`, times from its clock and time zone.
 //!
 //! [`Type::Formatted`]: crate::types::Type::Formatted
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::io::Read;
 
+use crate::cgroups::Cgroups;
 use crate::kallsyms::{Include, KernelSymbols};
 use crate::protocol::Value;
 use crate::timefmt::{self, Moment};
@@ -16,6 +17,9 @@ use crate::types::{EnumNames, Formatted};
 
 /// The most of `/etc/passwd` read to find user names.
 const MAX_PASSWD_BYTES: u64 = 4 << 20;
+
+/// The most cgroup paths kept.
+const MAX_CGROUPS: usize = 10_000;
 
 #[derive(Debug, Default)]
 pub struct Shown {
@@ -29,6 +33,11 @@ pub struct Shown {
     users: OnceCell<HashMap<u32, Vec<u8>>>,
     /// The kernel's symbols, read the first time one is needed.
     kernel: OnceCell<KernelSymbols>,
+    /// The cgroup hierarchy, if there is one, opened when first needed.
+    cgroups: OnceCell<Option<Cgroups>>,
+    /// Paths found by cgroup ID, which outlive the cgroups. The kernel
+    /// doesn't use an ID again.
+    cgroup_paths: RefCell<HashMap<u64, Vec<u8>>>,
 }
 
 impl Shown {
@@ -41,6 +50,8 @@ impl Shown {
                 - i128::from(clock_ns(libc::CLOCK_MONOTONIC)),
             users: OnceCell::new(),
             kernel: OnceCell::new(),
+            cgroups: OnceCell::new(),
+            cgroup_paths: RefCell::default(),
         }
     }
 
@@ -82,6 +93,10 @@ impl Shown {
             Formatted::Signal => {
                 crate::names::signal(value).unwrap_or_else(|| (value as i64).to_string())
             }
+            Formatted::Cgroup => match self.cgroup_path(value) {
+                Some(path) => return Value::Str(path),
+                None => value.to_string(),
+            },
             // A value the enum doesn't name, such as flags combined, shows
             // as the number.
             Formatted::Enum { names } => {
@@ -93,6 +108,20 @@ impl Shown {
             }
         };
         Value::Str(text.into_bytes())
+    }
+
+    fn cgroup_path(&self, id: u64) -> Option<Vec<u8>> {
+        let mut paths = self.cgroup_paths.borrow_mut();
+        if let Some(path) = paths.get(&id) {
+            return Some(path.clone());
+        }
+        let cgroups = self.cgroups.get_or_init(|| Cgroups::open().ok());
+        let path = cgroups.as_ref()?.path(id)?;
+        if paths.len() >= MAX_CGROUPS {
+            paths.clear();
+        }
+        paths.insert(id, path.clone());
+        Some(path)
     }
 }
 
@@ -198,6 +227,19 @@ mod tests {
         assert_eq!(show(Formatted::Error, -4000), "-4000");
         assert_eq!(show(Formatted::Signal, 9), "SIGKILL");
         assert_eq!(show(Formatted::Signal, 0), "0");
+    }
+
+    #[test]
+    fn shows_cgroups_already_found_and_unknown_ones() {
+        let shown = Shown::default();
+        shown.cgroups.set(None).unwrap();
+        shown
+            .cgroup_paths
+            .borrow_mut()
+            .insert(42, b"/system.slice".to_vec());
+        let show = |id| shown.show(Formatted::Cgroup, id);
+        assert_eq!(show(42), Value::Str(b"/system.slice".to_vec()));
+        assert_eq!(show(43), Value::Str(b"43".to_vec()));
     }
 
     #[test]

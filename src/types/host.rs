@@ -5,8 +5,15 @@
 use super::*;
 
 /// The functions [`Checker::host_function`] checks.
-pub(super) const HOST_FUNCTIONS: [&str; 5] =
-    ["ksym", "kaddr", "strerror", "signal_name", "macaddr"];
+pub(super) const HOST_FUNCTIONS: [&str; 7] = [
+    "ksym",
+    "kaddr",
+    "strerror",
+    "signal_name",
+    "macaddr",
+    "cgroup_path",
+    "cgroupid",
+];
 
 impl Checker<'_> {
     #[inline(never)]
@@ -20,6 +27,15 @@ impl Checker<'_> {
             "ksym" => self.shown_as(Formatted::KernelSymbol, name, args, span),
             "strerror" => self.shown_as(Formatted::Error, name, args, span),
             "signal_name" => self.shown_as(Formatted::Signal, name, args, span),
+            "cgroup_path" => self.shown_as(Formatted::Cgroup, name, args, span),
+            "cgroupid" => {
+                let path = literal(name, "/system.slice/ssh.service", args, span)?;
+                let id = self
+                    .target
+                    .cgroup_id(path)
+                    .map_err(|why| cant_find(span, name, path, &why))?;
+                Ok((TypedExprKind::Int(id), Type::U64))
+            }
             "macaddr" => self.mac_address(args, span),
             "kaddr" => {
                 let symbol = literal(name, "vfs_read", args, span)?;

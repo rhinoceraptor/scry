@@ -1164,3 +1164,21 @@ fn errors_signals_and_mac_addresses() {
         "the loopback interface's: {macs:?}"
     );
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn cgroup_ids_and_paths() {
+    let ctx = setup();
+    let script = r#"BEGIN { printf("%s %s %s\n", cgroup_path(cgroupid("/system.slice")),
+                           cgroup_path(cgroupid("/sys/fs/cgroup")), cgroup_path(123456789)); }
+    tracepoint:syscalls:sys_exit_execve { @[cgroup_path(cgroup), cgroup == cgroupid("/")] = count(); }"#;
+    let run = ctx.trace(script).command("cat /proc/self/cgroup").run();
+    run.assert_ok();
+    assert_eq!(run.printed, ["/system.slice / 123456789\n"]);
+    let path = run.value("@")["key"][0].as_str().unwrap().to_string();
+    assert!(path.starts_with("/user.slice/"), "ssh's session: {path}");
+    let run = ctx
+        .trace(r#"BEGIN { print(cgroupid("/no-such.slice")); }"#)
+        .run();
+    assert_eq!(run.refused()["code"], "probe-unverified");
+}

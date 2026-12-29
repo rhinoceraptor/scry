@@ -610,6 +610,8 @@ pub enum Formatted {
     Error,
     /// A signal's number, as its name: `signal_name(x)`.
     Signal,
+    /// A cgroup v2 ID, as its path: `cgroup_path(x)`.
+    Cgroup,
 }
 
 /// The names a kernel enum gives its values. A signed enum's values are
@@ -633,6 +635,7 @@ impl Type {
             Type::Formatted(Formatted::User) => "username".to_string(),
             Type::Formatted(Formatted::Error) => "strerror".to_string(),
             Type::Formatted(Formatted::Signal) => "signal_name".to_string(),
+            Type::Formatted(Formatted::Cgroup) => "cgroup_path".to_string(),
             Type::Bytes {
                 len: MAC_LEN,
                 address: true,
@@ -721,6 +724,7 @@ impl Type {
             Type::Joined => "joined strings".to_string(),
             Type::Formatted(Formatted::Error) => "an error's meaning".to_string(),
             Type::Formatted(Formatted::Signal) => "a signal's name".to_string(),
+            Type::Formatted(Formatted::Cgroup) => "a cgroup's path".to_string(),
             Type::Bytes {
                 len: MAC_LEN,
                 address: true,
@@ -1130,7 +1134,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 41] = [
+pub const FUNCTIONS: [&str; 43] = [
     // Aggregates.
     "count",
     "sum",
@@ -1164,6 +1168,8 @@ pub const FUNCTIONS: [&str; 41] = [
     "strerror",
     "signal_name",
     "macaddr",
+    "cgroup_path",
+    "cgroupid",
     "join",
     "strftime",
     "strncmp",

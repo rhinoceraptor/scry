@@ -1,6 +1,7 @@
 pub mod approval;
 pub mod arch;
 pub mod btf;
+pub mod cgroups;
 pub mod codegen;
 pub mod doctor;
 pub mod elf;

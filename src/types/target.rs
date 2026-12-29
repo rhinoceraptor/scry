@@ -84,6 +84,12 @@ pub trait Target {
         Err(format!("the kernel has no symbol `{symbol}`"))
     }
 
+    /// The ID of the cgroup at `path`, for `cgroupid()`, or why it can't be
+    /// given.
+    fn cgroup_id(&self, path: &str) -> Result<u64, String> {
+        Err(format!("{path} doesn't exist"))
+    }
+
     /// The kernel module a function is in, if it isn't in the kernel
     /// itself. A module's name is made of ASCII letters, digits, `_` and
     /// `-`.
@@ -160,6 +166,10 @@ impl Target for LocalTarget {
 
     fn kernel_address(&self, symbol: &str) -> Result<u64, String> {
         crate::kallsyms::address_of(symbol)
+    }
+
+    fn cgroup_id(&self, path: &str) -> Result<u64, String> {
+        crate::cgroups::Cgroups::open()?.id(path)
     }
 
     // The functions BTF describes. When tracefs can be read, only those
