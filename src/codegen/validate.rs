@@ -6,7 +6,8 @@
 //! in `lower`, `ir` or `Insn::encode` can't hide from it. It keeps its own
 //! copy of the helper allowlist for the same reason.
 //!
-//! What it proves, for every function (a program or a `bpf_loop` callback):
+//! What it proves, for every function (a program, or a callback of
+//! `bpf_loop` or `bpf_for_each_map_elem`):
 //!
 //! - Every instruction is one of the forms codegen emits, with the fields it
 //!   doesn't use set to zero, as the kernel requires.
@@ -100,6 +101,7 @@ pub const ALLOWED_HELPERS: &[(i32, &str)] = &[
     (127, "bpf_seq_write"),
     (130, "bpf_ringbuf_output"),
     (147, "bpf_d_path"),
+    (164, "bpf_for_each_map_elem"),
     (181, "bpf_loop"),
 ];
 
@@ -762,6 +764,7 @@ mod tests {
             ProbeReadUserStr,
             ProbeReadKernelStr,
             RingbufOutput,
+            ForEachMapElem,
             Loop,
             GetPrandomU32,
             GetNumaNodeId,
@@ -776,7 +779,8 @@ mod tests {
                 | GetCurrentPidTgid | GetCurrentUidGid | GetCurrentComm | GetCurrentTask
                 | GetStack | GetCurrentCgroupId | GetNsCurrentPidTgid | ProbeReadUser
                 | ProbeReadKernel | ProbeReadUserStr | ProbeReadKernelStr | RingbufOutput
-                | Loop | GetPrandomU32 | GetNumaNodeId | Jiffies64 | DPath | SeqWrite => {}
+                | ForEachMapElem | Loop | GetPrandomU32 | GetNumaNodeId | Jiffies64 | DPath
+                | SeqWrite => {}
             }
         }
         all
@@ -1165,6 +1169,7 @@ mod tests {
         main.spans = vec![Span::new(0, 0); main.insns.len()];
         let insns = vec![store(callback), mov(Reg::R0, 0), Insn::Exit];
         main.callbacks = vec![crate::codegen::Callback {
+            kind: crate::codegen::CallbackKind::Loop,
             spans: vec![Span::new(0, 0); insns.len()],
             insns,
         }];

@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::codegen::Program;
 use crate::codegen::insn::{INSN_SIZE, Insn};
-use crate::elf::{BTF_CALLBACK, BTF_PROGRAM, LICENSE, function_btf};
+use crate::elf::{BTF_PROGRAM, LICENSE, callback_btf, function_btf};
 
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
@@ -67,7 +67,8 @@ pub fn attach(
     let mut func_info: Vec<[u32; 2]> = Vec::new();
     if program_btf.is_some() {
         func_info.push([0, BTF_PROGRAM]);
-        func_info.extend(callbacks.iter().map(|&slot| [slot, BTF_CALLBACK]));
+        let kinds = program.callbacks.iter().map(|c| callback_btf(c.kind));
+        func_info.extend(callbacks.iter().zip(kinds).map(|(&slot, ty)| [slot, ty]));
     }
     let mut name = [0u8; 16];
     for (to, from) in name.iter_mut().zip(program.name.bytes().take(15)) {

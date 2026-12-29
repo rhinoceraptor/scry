@@ -921,6 +921,44 @@ kprobe:vfs_read { @start[tid] = nsecs; @calls[comm, pid] = count(); }
 - A declaration can come before or after the blocks that use the map. One
   for a map that isn't used only warns.
 
+### Going through a map
+
+`for ($key, $value) in @name { ... }` runs its body once for each entry. A
+key of several parts gets a variable for each part, before the one for the
+value:
+
+```
+kprobe:vfs_read { @calls[comm, pid] = count(); }
+
+interval:s:10 {
+    for ($comm, $pid, $n) in @calls {
+        if ($n > 1000) { printf("%s (%d) read %d times\n", $comm, $pid, $n); }
+    }
+    clear(@calls);
+}
+```
+
+The variables can't be set, and hold only inside the loop. `break`,
+`continue` and `return` work as in other loops, and the loop can't be
+inside another that runs as a loop.
+
+- In `BEGIN`, `END` and `interval` blocks, the map is read once when the
+  loop starts, merged across CPUs, and goes from the smallest value to the
+  largest, as `print()` shows it. Its values must be one number, a string or
+  a tuple, so not `hist()`, `lhist()` or `stats()`. The loop goes through
+  every entry, however many. Values are as recorded, without
+  `normalize()`.
+- In probes, this needs Linux 5.13, and only works for
+  [assigned values](#assigned-values), since each CPU keeps its own part of
+  an aggregate. Entries come in no particular order, and other CPUs can
+  change the map meanwhile. The body can't assign to the map, and can only
+  delete the entry it is at, as in `delete(@start[$tid])`. The map may have
+  room for at most 10,000 entries, counting its size and not what is in it:
+  declare a smaller one if `--map-entries` is more.
+
+A loop in a probe goes through the whole map each time the probe fires, so
+keep it to probes that fire rarely, or use an `interval` block.
+
 ### Assigned values
 
 Any other value assigned to a map is kept as it is, shared by all CPUs, so

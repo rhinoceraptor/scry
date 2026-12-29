@@ -15,7 +15,7 @@
 mod strings;
 
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size, SwapWidth};
-use super::{Callback, MapDef, MapType, Object, Program, validate};
+use super::{Callback, CallbackKind, MapDef, MapType, Object, Program, validate};
 use crate::ir::{Builder, Label};
 use crate::protocol::Process;
 use crate::syntax::ast::{BinaryOp, UnaryOp};
@@ -23,9 +23,9 @@ use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 use crate::types::AttachPoint;
 use crate::types::{
-    BlockKind, Builtin, BytesFrom, Counter, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_NESTING,
-    MAX_STR_LEN, MapInfo, MapValue, PairInfo, StartPart, Type, TypedBlock, TypedExpr,
-    TypedExprKind, TypedScript, TypedStmt, operation_is_signed, reads_var,
+    BlockKind, Builtin, BytesFrom, Counter, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_LONG_LOOP_PASSES,
+    MAX_NESTING, MAX_STR_LEN, MapInfo, MapValue, PairInfo, StartPart, Type, TypedBlock, TypedExpr,
+    TypedExprKind, TypedScript, TypedStmt, all_stmts, operation_is_signed, reads_var,
 };
 use std::time::Duration;
 
@@ -212,37 +212,11 @@ impl Compiled {
     }
 }
 
-/// Every statement in `stmts`, with those in pair handlers, outer first.
 // Why a `bpf_loop` callback stopped early, in the flag it sets for the
 // program.
 const STOP_BREAK: i32 = 1;
 const STOP_EXIT: i32 = 2;
 const STOP_RETURN: i32 = 3;
-
-fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
-    let mut all = Vec::new();
-    for stmt in stmts {
-        all.push(stmt);
-        match stmt {
-            TypedStmt::PairEnd { handlers, .. } => {
-                for handler in handlers {
-                    all.extend(all_stmts(&handler.stmts));
-                }
-            }
-            TypedStmt::If {
-                then, otherwise, ..
-            } => {
-                all.extend(all_stmts(then));
-                all.extend(all_stmts(otherwise));
-            }
-            TypedStmt::Loop { body, .. }
-            | TypedStmt::MapLoop { body, .. }
-            | TypedStmt::Pass { body, .. } => all.extend(all_stmts(body)),
-            _ => {}
-        }
-    }
-    all
-}
 
 /// An `interval` block to run every `period` while the probes are attached.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,6 +475,8 @@ pub fn compile_in(
         });
         maps.push(map);
     }
+
+    check_map_loops(script, &maps, &defs)?;
 
     let errors = MapId(defs.len());
     defs.push(MapDef {
@@ -883,6 +859,39 @@ pub fn compile_in(
     })
 }
 
+// Refuses a loop in a probe through a map with room for more entries than
+// a loop there can go through.
+fn check_map_loops(
+    script: &TypedScript,
+    maps: &[CompiledMap],
+    defs: &[MapDef],
+) -> Result<(), Diagnostic> {
+    let kernel_blocks = script.blocks.iter().filter(|b| b.kind == BlockKind::Probe);
+    for stmt in kernel_blocks.flat_map(|b| all_stmts(&b.stmts)) {
+        let TypedStmt::MapLoop { map, span, .. } = stmt else {
+            continue;
+        };
+        let entries = defs[maps[map.0].map.0].max_entries;
+        if u64::from(entries) <= MAX_LONG_LOOP_PASSES {
+            continue;
+        }
+        let name = maps[map.0].info.display_name();
+        let error = Diagnostic::new(
+            Code::Unsupported,
+            *span,
+            format!(
+                "`{name}` can hold {entries} entries, but a loop in a probe goes through at most {MAX_LONG_LOOP_PASSES}"
+            ),
+        );
+        return Err(error
+            .with_note(format!(
+                "give the map less room, as in `let {name} = hash({MAX_LONG_LOOP_PASSES});`"
+            ))
+            .with_note("or loop in an `interval` or `END` block, which has no such limit"));
+    }
+    Ok(())
+}
+
 // The errors map holds a counter per map, lost events, each pair's
 // counters, then loops stopped after their most passes.
 fn cut_loops_index(maps: usize, pairs: usize) -> u32 {
@@ -1091,6 +1100,19 @@ struct Lower<'a> {
     cut_loops_index: u32,
     // The functions `bpf_loop` calls, lowered so far.
     callbacks: Vec<Callback>,
+}
+
+// What a loop's callback is called for.
+#[derive(Clone, Copy)]
+enum Each<'a> {
+    /// A pass of a counted loop.
+    Pass(&'a Counter),
+    /// An entry of a map, put in the variables `keys` and `value`.
+    Entry {
+        map: &'a CompiledMap,
+        keys: &'a [usize],
+        value: usize,
+    },
 }
 
 impl Lower<'_> {
@@ -1345,8 +1367,19 @@ impl Lower<'_> {
                     body,
                     span,
                 } => self.counted_loop(counter, body, exit, *span)?,
-                TypedStmt::MapLoop { .. } => {
-                    unreachable!("the type checker keeps loops through maps in userspace")
+                TypedStmt::MapLoop {
+                    map,
+                    keys,
+                    value,
+                    body,
+                    span,
+                } => {
+                    let entry = Each::Entry {
+                        map: &maps[map.0],
+                        keys,
+                        value: *value,
+                    };
+                    self.map_loop(entry, map.0, body, exit, *span)?
                 }
                 TypedStmt::If {
                     cond,
@@ -1586,13 +1619,7 @@ impl Lower<'_> {
         self.b.bind(fits);
         self.mov(Reg::R1, Operand::Reg(Reg::R2));
 
-        let func = self.callbacks.len();
-        let has = |kind: fn(&TypedStmt) -> bool| all_stmts(body).into_iter().any(kind);
-        let has_exit = has(|s| matches!(s, TypedStmt::Exit { .. }));
-        let has_return = has(|s| matches!(s, TypedStmt::Return { .. }));
-        let callback = self.lower_callback(counter, body, span)?;
-        self.callbacks.push(callback);
-
+        let func = self.lower_callback(Each::Pass(counter), body, span)?;
         self.b.emit(Insn::LoadFunc { dst: Reg::R2, func });
         self.store_u64(Reg::R10, context, Reg::R6);
         self.b.emit(Insn::StoreImm {
@@ -1606,18 +1633,7 @@ impl Lower<'_> {
         self.mov(Reg::R4, Operand::Imm(0));
         self.b.emit(Insn::Call(BpfHelperFunction::Loop));
 
-        self.load_u64(Reg::R1, Reg::R10, stop);
-        if has_exit {
-            self.b
-                .jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(STOP_EXIT), exit);
-        }
-        if has_return {
-            let (end, used) = self.returns.last_mut().expect("blocks set where to return");
-            *used = true;
-            let end = *end;
-            self.b
-                .jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(STOP_RETURN), end);
-        }
+        self.leave_loop(stop, body, exit);
         // A loop that stopped early wasn't cut short.
         self.b.jump_if(JmpOp::Ne, Reg::R1, Operand::Imm(0), done);
         self.load_u64(Reg::R1, Reg::R10, wanted);
@@ -1634,22 +1650,72 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // The callback for `callback_loop`: `long f(u64 index, void *ctx)`, with
-    // `ctx` pointing at the program's context slot, then its stop flag. It
-    // returns 0 to go on and 1 to stop.
+    // A loop through a map's entries: `bpf_for_each_map_elem` calls the body
+    // for each, with the same two stack slots as `callback_loop`'s.
+    fn map_loop(
+        &mut self,
+        entry: Each,
+        map: usize,
+        body: &[TypedStmt],
+        exit: Label,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let previous = self.b.set_span(span);
+        let stop = self.push_temp(span)?;
+        let context = self.push_temp(span)?;
+        let func = self.lower_callback(entry, body, span)?;
+        self.b.emit(Insn::LoadMap {
+            dst: Reg::R1,
+            map: self.maps[map].map,
+        });
+        self.b.emit(Insn::LoadFunc { dst: Reg::R2, func });
+        self.store_u64(Reg::R10, context, Reg::R6);
+        self.store_imm_u64(stop, 0);
+        self.mov(Reg::R3, Operand::Reg(Reg::R10));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(context.into()));
+        self.mov(Reg::R4, Operand::Imm(0));
+        self.b.emit(Insn::Call(BpfHelperFunction::ForEachMapElem));
+        self.leave_loop(stop, body, exit);
+        self.temps -= 2;
+        self.b.set_span(previous);
+        Ok(())
+    }
+
+    // After a helper that ran `body` as a callback: goes on to where its
+    // `exit()` or `return` leads, by the flag at `stop`, which is left in
+    // r1.
+    fn leave_loop(&mut self, stop: i16, body: &[TypedStmt], exit: Label) {
+        let has = |kind: fn(&TypedStmt) -> bool| all_stmts(body).into_iter().any(kind);
+        self.load_u64(Reg::R1, Reg::R10, stop);
+        if has(|s| matches!(s, TypedStmt::Exit { .. })) {
+            self.b
+                .jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(STOP_EXIT), exit);
+        }
+        if has(|s| matches!(s, TypedStmt::Return { .. })) {
+            let (end, used) = self.returns.last_mut().expect("blocks set where to return");
+            *used = true;
+            let end = *end;
+            self.b
+                .jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(STOP_RETURN), end);
+        }
+    }
+
+    // The callback for `callback_loop` or `map_loop`, as an index into
+    // `callbacks`. Its last argument points at the program's context slot,
+    // then its stop flag.
     fn lower_callback(
         &mut self,
-        counter: &Counter,
+        each: Each,
         body: &[TypedStmt],
         span: Span,
-    ) -> Result<Callback, Diagnostic> {
+    ) -> Result<usize, Diagnostic> {
         let program = std::mem::replace(&mut self.b, Builder::new(span));
         let temps = std::mem::replace(&mut self.temps, 0);
         let most_temps = std::mem::replace(&mut self.most_temps, 0);
         let breaks = std::mem::take(&mut self.breaks);
         let continues = std::mem::take(&mut self.continues);
         let returns = std::mem::take(&mut self.returns);
-        let lowered = self.callback_body(counter, body, span);
+        let lowered = self.callback_body(each, body, span);
         self.breaks = breaks;
         self.continues = continues;
         self.returns = returns;
@@ -1659,26 +1725,53 @@ impl Lower<'_> {
         let callback = std::mem::replace(&mut self.b, program);
         lowered?;
         let lowered = callback.finish()?;
-        Ok(Callback {
+        self.callbacks.push(Callback {
+            kind: match each {
+                Each::Pass(_) => CallbackKind::Loop,
+                Each::Entry { .. } => CallbackKind::MapElement,
+            },
             insns: lowered.insns,
             spans: lowered.spans,
-        })
+        });
+        Ok(self.callbacks.len() - 1)
+    }
+
+    // The start of a `map_loop` callback, which has the entry's key and
+    // value at r8 and r9: copies them into the loop's variables. The body
+    // can then delete the entry.
+    fn read_entry(&mut self, map: &CompiledMap, keys: &[usize], value: usize) {
+        for (&var, &(ty, off)) in keys.iter().zip(&map.key.fields) {
+            self.copy_words(Reg::R8, off as i16, self.vars[var], ty.size());
+        }
+        let var = self.vars[value];
+        self.copy_words(Reg::R9, 0, var, value_size(map.info.value));
     }
 
     fn callback_body(
         &mut self,
-        counter: &Counter,
+        each: Each,
         body: &[TypedStmt],
         span: Span,
     ) -> Result<(), Diagnostic> {
         let slots = self.push_temp(span)?;
-        self.store_u64(Reg::R10, slots, Reg::R2);
-        self.load_u64(Reg::R6, Reg::R2, 0);
+        let context = match each {
+            Each::Pass(_) => Reg::R2,
+            Each::Entry { .. } => {
+                self.mov(Reg::R8, Operand::Reg(Reg::R2));
+                self.mov(Reg::R9, Operand::Reg(Reg::R3));
+                Reg::R4
+            }
+        };
+        self.store_u64(Reg::R10, slots, context);
+        self.load_u64(Reg::R6, context, 0);
         let failed = self.b.label();
         self.lookup_array(self.scratch, 0);
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), failed);
         self.mov(Reg::R7, Operand::Reg(Reg::R0));
 
+        if let Each::Entry { map, keys, value } = each {
+            self.read_entry(map, keys, value);
+        }
         let (broke, exited, next) = (self.b.label(), self.b.label(), self.b.label());
         let returned = self.b.label();
         self.breaks.push((broke, false));
@@ -1696,10 +1789,12 @@ impl Lower<'_> {
         // another pass, and the kernel refuses code that can't be reached.
         if !ended || continued {
             self.b.bind(next);
-            let var = self.vars[counter.var];
-            self.load_u64(Reg::R0, Reg::R7, var);
-            self.alu(AluOp::Add, Reg::R0, Operand::Imm(1));
-            self.store_u64(Reg::R7, var, Reg::R0);
+            if let Each::Pass(counter) = each {
+                let var = self.vars[counter.var];
+                self.load_u64(Reg::R0, Reg::R7, var);
+                self.alu(AluOp::Add, Reg::R0, Operand::Imm(1));
+                self.store_u64(Reg::R7, var, Reg::R0);
+            }
             self.mov(Reg::R0, Operand::Imm(0));
             self.b.emit(Insn::Exit);
         }
@@ -4302,6 +4397,38 @@ mod tests {
         let text = listing(&compiled.object.programs[0]);
         assert!(!text.contains("r7"), "{text}");
         assert!(!text.contains("bpf_map_update_elem"), "{text}");
+    }
+
+    #[test]
+    fn loops_through_maps_with_a_callback() {
+        let compile_for = |text: &str| {
+            let source = Source::new("-e", text).unwrap();
+            let target = crate::types::target::FakeKernel { bpf_loop: true };
+            parse(&source)
+                .and_then(|script| types::check(&source, &script, &target))
+                .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None))
+        };
+        let text = "kprobe:vfs_read { @a[comm, tid] = 1; }
+             kprobe:vfs_write { for ($c, $t, $v) in @a { if ($v == 1) { delete(@a[$c, $t]); } } }";
+        let compiled = compile_for(text).unwrap();
+        let program = &compiled.object.programs[1];
+        assert_eq!(program.callbacks.len(), 1);
+        assert_eq!(program.callbacks[0].kind, CallbackKind::MapElement);
+        let calls = |insns: &[Insn], helper| {
+            let call = Insn::Call(helper);
+            insns.iter().filter(|i| **i == call).count()
+        };
+        assert_eq!(calls(&program.insns, BpfHelperFunction::ForEachMapElem), 1);
+        let body = &program.callbacks[0].insns;
+        assert_eq!(calls(body, BpfHelperFunction::MapDeleteElem), 1);
+
+        // A probe has to get through the whole map.
+        let err = compile_for(&format!("let @a = hash(10001); {text}")).unwrap_err();
+        assert_eq!(
+            err.message,
+            "`@a` can hold 10001 entries, but a loop in a probe goes through at most 10000"
+        );
+        compile_for(&format!("let @a = lruhash(10000); {text}")).unwrap();
     }
 
     #[test]

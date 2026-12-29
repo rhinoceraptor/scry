@@ -146,7 +146,7 @@ pub fn script(fields: &'static Fields) -> impl Strategy<Value = String> {
         "interval:s:1 { print(@s); exit(); }",
     ]);
     let prelude = format!(
-        "{} {{ @v = 1; @m[1] = 1; @n[\"\", 1] = 1; @s[1] = sum(1); self->t = 1; }}",
+        "{} {{ @v = 1; @m[1] = 1; @n[\"\", 1] = 1; @s[1] = sum(1); @t[1] = (1, comm); self->t = 1; }}",
         fields.prelude
     );
     (prop::collection::vec(block, 1..4), end)
@@ -258,7 +258,11 @@ fn statement(probe: &'static Probe) -> impl Strategy<Value = String> {
         let block = prop::collection::vec(inner, 0..3).prop_map(|s| s.join(" "));
         let branch = (int_expr(), block.clone(), block.clone())
             .prop_map(|(cond, then, other)| format!("if ({cond}) {{ {then} }} else {{ {other} }}"));
-        prop_oneof![branch, for_loop(probe, block)]
+        prop_oneof![
+            branch,
+            for_loop(probe, block.clone()),
+            map_loop(probe, block)
+        ]
     })
 }
 
@@ -287,6 +291,24 @@ fn for_loop(
             format!("for {var} in {start}..{end} {{ {leave} @m[{var}] = {value}; {body} }}")
         },
     )
+}
+
+// A loop through a map's entries around `block`, which may delete the entry
+// it is at and leave early. `block` may change the map itself, which is
+// refused.
+fn map_loop(
+    probe: &'static Probe,
+    block: impl Strategy<Value = String>,
+) -> impl Strategy<Value = String> {
+    let map = prop::sample::select(vec![
+        ("$k", "@m", "delete(@m[$k]);"),
+        ("$s, $k", "@n", "delete(@n[$s, $k]); printf(\"%s\", $s);"),
+        ("$k", "@t", "$z = $v.1;"),
+    ]);
+    let leave = prop::sample::select(vec!["", "break;", "continue;", "return;", "exit();"]);
+    (map, leave, block, int_expr(probe)).prop_map(|((keys, map, own), leave, body, cond)| {
+        format!("for ({keys}, $v) in {map} {{ if ({cond}) {{ {own} {leave} }} {body} }}")
+    })
 }
 
 /// The variables [`arithmetic`] reads, and the cast each is given when set,

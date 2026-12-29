@@ -13,7 +13,7 @@ use object::{
 };
 
 use crate::codegen::insn::{INSN_SIZE, Insn};
-use crate::codegen::{MapDef, Object, Program};
+use crate::codegen::{CallbackKind, MapDef, Object, Program};
 
 /// The license string embedded in every generated program.
 ///
@@ -144,7 +144,13 @@ pub fn build_object(object: &Object) -> Result<Vec<u8>, object::write::Error> {
     }
 
     if has_callbacks {
-        let offsets: Vec<u64> = callback_symbols.iter().flatten().map(|&(o, _)| o).collect();
+        let kinds = object.programs.iter().flat_map(|p| &p.callbacks);
+        let offsets: Vec<(u64, CallbackKind)> = callback_symbols
+            .iter()
+            .flatten()
+            .zip(kinds)
+            .map(|(&(offset, _), callback)| (offset, callback.kind))
+            .collect();
         let (btf, btf_ext) = function_btf(&section_names, &offsets);
         let section = elf.add_section(Vec::new(), b".BTF".to_vec(), SectionKind::Metadata);
         elf.append_section_data(section, &btf, 4);
@@ -208,14 +214,28 @@ const BTF_INT_SIGNED: u32 = 1 << 24;
 const BTF_FUNC_STATIC: u32 = 0;
 // The type IDs `function_btf` gives the programs and the callbacks.
 pub(crate) const BTF_PROGRAM: u32 = 6;
-pub(crate) const BTF_CALLBACK: u32 = 4;
+pub(crate) const BTF_LOOP: u32 = 4;
+pub(crate) const BTF_MAP_ELEMENT: u32 = 8;
+
+/// The type ID `function_btf` gives callbacks of `kind`.
+pub(crate) fn callback_btf(kind: CallbackKind) -> u32 {
+    match kind {
+        CallbackKind::Loop => BTF_LOOP,
+        CallbackKind::MapElement => BTF_MAP_ELEMENT,
+    }
+}
 
 // The BTF the kernel needs to accept a callback: a type for every function,
 // in `.BTF`, and in `.BTF.ext` which function starts where. All programs
-// share one type, `long scry_program(void *ctx)`, and all callbacks
-// another, `long scry_loop(long index, void *ctx)`. Both are static, as
+// share one type, `long scry_program(void *ctx)`, and the callbacks have
+// one for each helper that calls them: `long scry_loop(long index, void
+// *ctx)` and `long scry_map_element(void *map, void *key, void *value, void
+// *ctx)`. All are static, as
 // the kernel requires of a callback.
-pub(crate) fn function_btf(section_names: &[String], callbacks: &[u64]) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn function_btf(
+    section_names: &[String],
+    callbacks: &[(u64, CallbackKind)],
+) -> (Vec<u8>, Vec<u8>) {
     let mut strings = vec![0u8];
     let mut string = |text: &str| {
         let offset = strings.len() as u32;
@@ -234,7 +254,7 @@ pub(crate) fn function_btf(section_names: &[String], callbacks: &[u64]) -> (Vec<
         BTF_INT_SIGNED | 64,
     ]);
     words(&[0, info(BTF_KIND_PTR, 0), 0]);
-    // 3, 4: the callbacks' prototype and function.
+    // 3, 4: `bpf_loop` callbacks' prototype and function.
     let (index, ctx) = (string("index"), string("ctx"));
     words(&[0, info(BTF_KIND_FUNC_PROTO, 2), 1, index, 1, ctx, 2]);
     words(&[string("scry_loop"), info(BTF_KIND_FUNC, BTF_FUNC_STATIC), 3]);
@@ -244,6 +264,15 @@ pub(crate) fn function_btf(section_names: &[String], callbacks: &[u64]) -> (Vec<
         string("scry_program"),
         info(BTF_KIND_FUNC, BTF_FUNC_STATIC),
         5,
+    ]);
+    // 7, 8: `bpf_for_each_map_elem` callbacks'.
+    let (map, key, value) = (string("map"), string("key"), string("value"));
+    words(&[0, info(BTF_KIND_FUNC_PROTO, 4), 1]);
+    words(&[map, 2, key, 2, value, 2, ctx, 2]);
+    words(&[
+        string("scry_map_element"),
+        info(BTF_KIND_FUNC, BTF_FUNC_STATIC),
+        7,
     ]);
 
     // func_info: a record size, then for each section its name, how many
@@ -259,9 +288,9 @@ pub(crate) fn function_btf(section_names: &[String], callbacks: &[u64]) -> (Vec<
     }
     put(string(".text"));
     put(callbacks.len() as u32);
-    for &offset in callbacks {
+    for &(offset, kind) in callbacks {
         put(offset as u32);
-        put(BTF_CALLBACK);
+        put(callback_btf(kind));
     }
 
     let mut btf = Vec::new();
@@ -477,6 +506,7 @@ mod tests {
             Insn::Exit,
         ];
         program.callbacks.push(Callback {
+            kind: CallbackKind::MapElement,
             spans: vec![Span::new(0, 0); callback.len()],
             insns: callback.clone(),
         });
@@ -513,6 +543,6 @@ mod tests {
             .iter()
             .map(|r| (r.insn_off, r.type_id))
             .collect();
-        assert_eq!(records, [(0, BTF_PROGRAM), (own as u32, BTF_CALLBACK)]);
+        assert_eq!(records, [(0, BTF_PROGRAM), (own as u32, BTF_MAP_ELEMENT)]);
     }
 }

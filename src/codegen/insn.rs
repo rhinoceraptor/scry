@@ -77,6 +77,9 @@ pub enum BpfHelperFunction {
     /// Writes a `struct path`'s path (Linux 5.10). The kernel allows it in
     /// trampolines on a few functions only.
     DPath = 147,
+    /// Runs a callback for each entry of one of our maps (Linux 5.13). Only
+    /// emitted where the target has it, for loops through maps.
+    ForEachMapElem = 164,
     /// Runs a callback up to a given number of times (Linux 5.17). Only
     /// emitted where the target has it, for long loops.
     Loop = 181,
@@ -108,6 +111,7 @@ impl BpfHelperFunction {
             BpfHelperFunction::SeqWrite => "bpf_seq_write",
             BpfHelperFunction::RingbufOutput => "bpf_ringbuf_output",
             BpfHelperFunction::DPath => "bpf_d_path",
+            BpfHelperFunction::ForEachMapElem => "bpf_for_each_map_elem",
             BpfHelperFunction::Loop => "bpf_loop",
         }
     }
@@ -222,7 +226,7 @@ pub enum Insn {
     /// sets `BPF_PSEUDO_MAP_FD` and the fd at load time.
     LoadMap { dst: Reg, map: MapId },
     /// Loads the address of the program's callback number `func` into
-    /// `dst`, for `bpf_loop`. Pseudo-instruction for `ld_imm64`: the ELF
+    /// `dst`, for `bpf_loop` or `bpf_for_each_map_elem`. Pseudo-instruction for `ld_imm64`: the ELF
     /// builder adds a relocation to the callback's symbol, and aya links the
     /// callback in and sets `BPF_PSEUDO_FUNC` and the offset.
     LoadFunc { dst: Reg, func: usize },

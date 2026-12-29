@@ -1507,3 +1507,63 @@ fn map_loops_go_from_smallest_to_largest() {
     // are without `normalize()`.
     assert_eq!(run.printed, ["2: 7\n"]);
 }
+
+#[test]
+#[ignore = "needs a test VM"]
+fn loops_through_maps_in_probes() {
+    let ctx = setup();
+    // Each read adds an entry to each map, and each write goes through them:
+    // integers, strings and tuples, with keys of one and two parts.
+    let run = ctx
+        .trace(
+            r#"let @lru = lruhash(100);
+             tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                 @i = @i + 1; @ints[@i] = @i * 10; @strings[comm, @i] = comm;
+                 @tuples[@i] = (@i, comm); @lru[@i] = @i;
+             }
+             tracepoint:syscalls:sys_enter_write /args.count == 777 && @i == 3/ {
+                 for ($k, $v) in @ints { @sum = sum($k + $v); delete(@ints[$k]); }
+                 for ($c, $i, $v) in @strings {
+                     if ($i == 2) { continue; }
+                     @found[$c, $v, $i] = count();
+                 }
+                 for ($k, $v) in @tuples { @parts[$v.1] = sum($v.0); }
+                 for ($k, $v) in @lru { @passes = count(); break; }
+                 for ($k, $v) in @lru { @passes = count(); return; }
+                 @never = count();
+             }"#,
+        )
+        .command(dd(3))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.value("@sum")["sum"], 66, "1 + 10 + 2 + 20 + 3 + 30");
+    assert!(run.map("@ints").is_none(), "every entry was deleted");
+    assert_eq!(
+        run.sorted_entries("@found"),
+        [
+            json!({"key": ["dd", "dd", 1], "count": 1}),
+            json!({"key": ["dd", "dd", 3], "count": 1}),
+        ]
+    );
+    assert_eq!(run.entries("@parts"), [json!({"key": ["dd"], "sum": 6})]);
+    assert_eq!(run.value("@passes")["count"], 2, "one before each leaves");
+    assert!(run.map("@never").is_none(), "return left the block");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn exits_from_a_loop_through_a_map() {
+    let ctx = setup();
+    let run = ctx
+        .trace(
+            r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
+                 @m[tid] = nsecs;
+                 for ($k, $v) in @m { printf("once\n"); exit(); }
+             }"#,
+        )
+        .command(dd(1000))
+        .run();
+    run.assert_ok();
+    assert_eq!(run.finished()["reason"], "exit");
+    assert_eq!(run.printed[0], "once\n");
+}

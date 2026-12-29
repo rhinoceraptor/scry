@@ -26,15 +26,26 @@ pub struct Program {
     /// The script span each instruction came from, one per instruction.
     pub spans: Vec<Span>,
     pub attach: Vec<AttachPoint>,
-    /// Functions that `bpf_loop` calls, referred to by `Insn::LoadFunc`.
+    /// Functions that `bpf_loop` and `bpf_for_each_map_elem` call, referred to by `Insn::LoadFunc`.
     /// aya appends them after the program's own instructions, in order.
     pub callbacks: Vec<Callback>,
 }
 
-/// A function the program passes to `bpf_loop`: `long f(u64 index, void
-/// *ctx)`, returning 0 to go on and 1 to stop.
+/// Which helper calls a [`Callback`], and so what it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackKind {
+    /// `bpf_loop`: `long f(u64 index, void *ctx)`.
+    Loop,
+    /// `bpf_for_each_map_elem`: `long f(struct bpf_map *map, void *key,
+    /// void *value, void *ctx)`.
+    MapElement,
+}
+
+/// A function the program passes to a helper that runs it many times. It
+/// returns 0 to go on and 1 to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Callback {
+    pub kind: CallbackKind,
     pub insns: Vec<Insn>,
     /// The script span each instruction came from, one per instruction.
     pub spans: Vec<Span>,

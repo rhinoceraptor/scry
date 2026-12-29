@@ -5456,3 +5456,76 @@ fn refuses_loops_through_maps_that_dont_fit() {
         assert_eq!((err.code, err.message.as_str()), (code, message), "{body}");
     }
 }
+
+#[test]
+fn loops_through_maps_in_probes() {
+    let mut target = FakeTarget::new();
+    target.bpf_loop = true;
+    let check = |text: &str| check_with(text, &target).map(|c| c.script);
+    // The map's key is only known, and only as long as it gets, further
+    // down.
+    let script = check(
+        "kprobe:vfs_write {
+             for ($name, $ns) in @start { @seen[$name] = $ns; delete(@start[$name]); }
+         }
+         kprobe:vfs_read { @start[comm] = nsecs; @start[str(args.file->f_path.dentry->d_name.name)] = 1; }
+         END { print(@seen); }",
+    )
+    .unwrap();
+    let block = &script.blocks[0];
+    assert!(
+        matches!(&block.stmts[0], TypedStmt::MapLoop { body, .. } if body.len() == 2),
+        "{:?}",
+        block.stmts
+    );
+    let start = script.maps.iter().find(|m| m.display_name() == "@start");
+    let name = start.unwrap().key[0];
+    assert!(
+        matches!(name, Type::Str { len } if len > COMM_LEN),
+        "{name:?}"
+    );
+    assert_eq!(block.var_types[0], name);
+    let seen = script.maps.iter().find(|m| m.display_name() == "@seen");
+    assert_eq!(seen.unwrap().key[0], name);
+
+    let maps = "kprobe:vfs_read { @a[pid, tid] = 1; @n[pid] = count(); @b[ntop(args.file->f_mode), pid] = 1; }";
+    for (body, message) in [
+        (
+            "for ($p, $t, $v) in @a { @a[$p, $t] = 2; }",
+            "a loop through `@a` can't assign to it",
+        ),
+        (
+            "for ($p, $t, $v) in @a { if ($v) { delete(@a[$t, $p]); } }",
+            "a loop through `@a` can't delete other entries of it",
+        ),
+        (
+            "for ($p, $v) in @n { }",
+            "`@n` holds `count()` values, which each CPU keeps apart, so a probe can't read them",
+        ),
+        ("for ($p, $v) in @none { }", "unknown map `@none`"),
+    ] {
+        let err = check(&format!("{maps} kprobe:vfs_write {{ {body} }}")).unwrap_err();
+        assert_eq!(err.message, message, "{body}");
+    }
+    let err = check_err(&format!(
+        "{maps} kprobe:vfs_write {{ for ($p, $t, $v) in @a {{ }} }}"
+    ));
+    assert_eq!(
+        err.message,
+        "a loop through a map in a probe needs Linux 5.13 or later"
+    );
+    // Each pass makes the strings longer, which makes the maps' longer.
+    let err = check(
+        "kprobe:vfs_read { @a[comm] = 1; }
+         kprobe:vfs_write {
+             for ($k, $v) in @a { @b[str_concat($k, \"-\")] = 1; }
+             for ($k, $v) in @b { @a[str_concat($k, \"-\")] = 1; }
+         }",
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("ever longer strings"),
+        "{}",
+        err.message
+    );
+}

@@ -1833,23 +1833,56 @@ pub fn check_with_params(
 ) -> Result<Checked, Diagnostic> {
     let substituted = probes::with_params(script, params)?;
     let script = substituted.as_ref().unwrap_or(script);
-    // A `delete()` above the map's first assignment can't be checked until
-    // the map is known, so the first pass passes over it. If there was one,
-    // a second pass checks it against the maps the first found.
-    let checked = check_pass(source, script, target, params, process, None)?;
-    if !checked.deferred {
-        return Ok(checked.checked);
+    // The checker goes in order, so it can come to a map before all there is
+    // to know about it: a `delete()` or a loop above its first assignment,
+    // or a loop above one that makes its strings longer. Then it checks the
+    // script again with the maps the last pass found, until they stay the
+    // same. Only loops can need more than two passes.
+    let mut later: Option<Vec<MapInfo>> = None;
+    for _ in 0..MAX_PASSES {
+        let pass = check_pass(source, script, target, params, process, later.as_deref());
+        let settled = match &later {
+            None => !pass.deferred,
+            Some(later) => same_maps(later, &pass.maps),
+        };
+        if settled {
+            // A map that is still missing is what made the rest fail.
+            return match pass.missing {
+                Some(missing) => Err(missing),
+                None => pass.checked,
+            };
+        }
+        later = Some(pass.maps);
     }
-    let maps = checked.checked.script.maps;
-    Ok(check_pass(source, script, target, params, process, Some(&maps))?.checked)
+    let span = script.probes.first().map_or(Span::new(0, 0), |b| b.span);
+    Err(unsupported(
+        span,
+        "the script's loops through maps put ever longer strings in the maps they go through",
+    ))
 }
 
-// One pass of the checker, and whether it passed over a `delete()` of a map
-// it didn't know yet. `later` holds the maps the first pass found, for the
-// second.
+// The most passes the checker makes over a script.
+const MAX_PASSES: usize = 8;
+
+// Whether two passes found the same maps, with the same types.
+fn same_maps(a: &[MapInfo], b: &[MapInfo]) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|a| {
+            b.iter()
+                .any(|b| a.name == b.name && a.key == b.key && a.value == b.value)
+        })
+}
+
+// One pass of the checker.
 struct Pass {
-    checked: Checked,
+    checked: Result<Checked, Diagnostic>,
+    // The maps it found, up to any error.
+    maps: Vec<MapInfo>,
+    // Whether it needed to know a map better than it did.
     deferred: bool,
+    // The first use of a map that no pass had found yet, which this one
+    // passed over.
+    missing: Option<Diagnostic>,
 }
 
 fn check_pass(
@@ -1859,10 +1892,11 @@ fn check_pass(
     params: &[String],
     process: Option<u32>,
     later: Option<&[MapInfo]>,
-) -> Result<Pass, Diagnostic> {
+) -> Pass {
     let mut checker = Checker {
         later,
         deferred: false,
+        missing: None,
         source,
         target,
         params,
@@ -1892,90 +1926,13 @@ fn check_pass(
         loop_vars: 0,
         deepest: 1,
     };
-    let probes = pair_blocks(script)?;
-    // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
-    // a map that a later probe creates.
-    let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; probes.len()];
-    // Whether each pair's key names the probe, with `func` or `probe`.
-    let mut keyed_by_probe = vec![false; script.pairs.len()];
-    for userspace in [false, true] {
-        for (index, block) in probes.iter().enumerate() {
-            if block_kind(block).in_userspace() == userspace {
-                let mut split = Vec::new();
-                for typed in checker.block(block)? {
-                    if let Some(
-                        TypedStmt::PairStart { pair, keys, .. }
-                        | TypedStmt::PairEnd { pair, keys, .. },
-                    ) = typed.stmts.first()
-                    {
-                        keyed_by_probe[*pair] |= names_probe(keys);
-                    }
-                    split.extend(split_by_probe(typed, block)?);
-                }
-                blocks[index] = Some(split);
-            }
-        }
+    let checked = checker.script(script);
+    Pass {
+        checked,
+        maps: checker.maps,
+        deferred: checker.deferred,
+        missing: checker.missing,
     }
-    let blocks: Vec<TypedBlock> = blocks.into_iter().flat_map(Option::unwrap).collect();
-    let mut sides = Vec::new();
-    for (index, pair) in script.pairs.iter().enumerate() {
-        sides.push(check_pair_probes(
-            index,
-            pair,
-            &blocks,
-            keyed_by_probe[index],
-            &mut checker.warnings,
-        )?);
-    }
-    let handlers: Vec<usize> = (0..script.pairs.len())
-        .map(|index| {
-            blocks
-                .iter()
-                .find_map(|b| match b.stmts.first() {
-                    Some(TypedStmt::PairEnd { pair, handlers, .. }) if *pair == index => {
-                        Some(handlers.len())
-                    }
-                    _ => None,
-                })
-                .unwrap_or(0)
-        })
-        .collect();
-    checker.apply_map_decls(&script.maps)?;
-    let deferred = checker.deferred;
-    let checked = Checked {
-        script: TypedScript {
-            image: places::image_identity(target),
-            blocks,
-            maps: checker.maps,
-            formats: checker.formats,
-            time_formats: checker.time_formats,
-            enums: checker.enums,
-            pairs: checker
-                .pairs
-                .into_iter()
-                .zip(sides)
-                .enumerate()
-                .map(|(index, (p, (start, end)))| PairInfo {
-                    handlers: handlers[index],
-                    start,
-                    end,
-                    key: p.key.unwrap_or_default(),
-                    captures: p
-                        .decl
-                        .captures
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .collect(),
-                    capture_types: p.captures,
-                    nested: p.decl.nested,
-                    name: p.decl.name,
-                    span: p.decl.span,
-                })
-                .collect(),
-        },
-        warnings: checker.warnings,
-    };
-    Ok(Pass { checked, deferred })
 }
 
 // Replaces `probe` in a block with the name of its probe. A kernel block
@@ -2112,6 +2069,32 @@ pub fn always_leaves(stmt: &TypedStmt) -> bool {
         } => then.iter().any(always_leaves) && otherwise.iter().any(always_leaves),
         _ => always_stops(stmt),
     }
+}
+
+/// Every statement in `stmts`, with those in pair handlers, outer first.
+pub fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
+    let mut all = Vec::new();
+    for stmt in stmts {
+        all.push(stmt);
+        match stmt {
+            TypedStmt::PairEnd { handlers, .. } => {
+                for handler in handlers {
+                    all.extend(all_stmts(&handler.stmts));
+                }
+            }
+            TypedStmt::If {
+                then, otherwise, ..
+            } => {
+                all.extend(all_stmts(then));
+                all.extend(all_stmts(otherwise));
+            }
+            TypedStmt::Loop { body, .. }
+            | TypedStmt::MapLoop { body, .. }
+            | TypedStmt::Pass { body, .. } => all.extend(all_stmts(body)),
+            _ => {}
+        }
+    }
+    all
 }
 
 /// Whether `stmts` can `break` out of the loop they are in: a `break` that
@@ -2403,11 +2386,12 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
 
 struct Checker<'a> {
     source: &'a Source,
-    // In the second pass, the maps the first pass found, so a `delete()`
-    // above a map's first assignment can be checked.
+    // After the first pass, the maps the last pass found, for a `delete()`
+    // or a loop above what gives a map its types.
     later: Option<&'a [MapInfo]>,
-    // Whether the first pass passed over such a `delete()`.
+    // See [`Pass`].
     deferred: bool,
+    missing: Option<Diagnostic>,
     target: &'a dyn Target,
     maps: Vec<MapInfo>,
     formats: Vec<FormatInfo>,
@@ -2498,6 +2482,91 @@ struct ProbeArgs {
 }
 
 impl Checker<'_> {
+    // Checks the whole script, up to the first error.
+    fn script(&mut self, script: &ast::Script) -> Result<Checked, Diagnostic> {
+        let probes = pair_blocks(script)?;
+        // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
+        // a map that a later probe creates.
+        let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; probes.len()];
+        // Whether each pair's key names the probe, with `func` or `probe`.
+        let mut keyed_by_probe = vec![false; script.pairs.len()];
+        for userspace in [false, true] {
+            for (index, block) in probes.iter().enumerate() {
+                if block_kind(block).in_userspace() == userspace {
+                    let mut split = Vec::new();
+                    for typed in self.block(block)? {
+                        if let Some(
+                            TypedStmt::PairStart { pair, keys, .. }
+                            | TypedStmt::PairEnd { pair, keys, .. },
+                        ) = typed.stmts.first()
+                        {
+                            keyed_by_probe[*pair] |= names_probe(keys);
+                        }
+                        split.extend(split_by_probe(typed, block)?);
+                    }
+                    blocks[index] = Some(split);
+                }
+            }
+        }
+        let blocks: Vec<TypedBlock> = blocks.into_iter().flat_map(Option::unwrap).collect();
+        let mut sides = Vec::new();
+        for (index, pair) in script.pairs.iter().enumerate() {
+            sides.push(check_pair_probes(
+                index,
+                pair,
+                &blocks,
+                keyed_by_probe[index],
+                &mut self.warnings,
+            )?);
+        }
+        let handlers: Vec<usize> = (0..script.pairs.len())
+            .map(|index| {
+                blocks
+                    .iter()
+                    .find_map(|b| match b.stmts.first() {
+                        Some(TypedStmt::PairEnd { pair, handlers, .. }) if *pair == index => {
+                            Some(handlers.len())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            })
+            .collect();
+        self.apply_map_decls(&script.maps)?;
+        Ok(Checked {
+            script: TypedScript {
+                image: places::image_identity(self.target),
+                blocks,
+                maps: self.maps.clone(),
+                formats: std::mem::take(&mut self.formats),
+                time_formats: std::mem::take(&mut self.time_formats),
+                enums: std::mem::take(&mut self.enums),
+                pairs: std::mem::take(&mut self.pairs)
+                    .into_iter()
+                    .zip(sides)
+                    .enumerate()
+                    .map(|(index, (p, (start, end)))| PairInfo {
+                        handlers: handlers[index],
+                        start,
+                        end,
+                        key: p.key.unwrap_or_default(),
+                        captures: p
+                            .decl
+                            .captures
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect(),
+                        capture_types: p.captures,
+                        nested: p.decl.nested,
+                        name: p.decl.name,
+                        span: p.decl.span,
+                    })
+                    .collect(),
+            },
+            warnings: std::mem::take(&mut self.warnings),
+        })
+    }
+
     // Checks a block. Probes that each get a program of their own, where
     // `args` can be in a different place for each, are checked one at a
     // time, giving a block each.
@@ -2828,11 +2897,13 @@ impl Checker<'_> {
         body: &ast::Block,
         span: Span,
     ) -> Result<TypedStmt, Diagnostic> {
-        if !self.context.in_userspace() {
+        let userspace = self.context.in_userspace();
+        if !userspace && !self.target.has_for_each_map_elem() {
             return Err(unsupported(
                 span,
-                "only BEGIN, END and interval blocks can go through a map's entries so far",
-            ));
+                "a loop through a map in a probe needs Linux 5.13 or later",
+            )
+            .with_note("BEGIN, END and interval blocks can loop through maps on any kernel"));
         }
         if self.in_loop {
             return Err(unsupported(
@@ -2840,10 +2911,33 @@ impl Checker<'_> {
                 "a loop through a map can't be inside another loop whose bounds aren't constants",
             ));
         }
-        let Some(index) = self.maps.iter().position(|m| &m.name == name) else {
-            return Err(self.unknown_map(name, map_span));
+        let known = self.maps.iter().position(|m| &m.name == name);
+        // In a probe the variables get their room from the map's types, which
+        // code further down can still widen, or give it in the first place.
+        // By the time userspace blocks are checked, the types are final.
+        let found = if userspace {
+            known.map(|index| self.maps[index].clone())
+        } else {
+            self.deferred = true;
+            self.later_map(name)
+                .or(known.map(|index| &self.maps[index]))
+                .cloned()
         };
-        let info = self.maps[index].clone();
+        let Some(info) = found else {
+            let error = self.unknown_map(name, map_span);
+            if userspace {
+                return Err(error);
+            }
+            self.defer(error);
+            return Ok(TypedStmt::Pass {
+                body: Vec::new(),
+                span,
+            });
+        };
+        let index = known.unwrap_or_else(|| {
+            self.maps.push(info.clone());
+            self.maps.len() - 1
+        });
         if info.key.is_empty() {
             return Err(unsupported(
                 map_span,
@@ -2871,6 +2965,22 @@ impl Checker<'_> {
         let mut counters: Vec<(String, LoopCounter)> = Vec::new();
         for ((var, at), &ty) in vars.iter().zip(info.key.iter().chain([&value])) {
             self.loop_var_is_new(var, *at, "this one")?;
+            if !userspace
+                && matches!(
+                    ty,
+                    Type::UserSymbol | Type::Joined | Type::Bytes { .. } | Type::Prefix { .. }
+                )
+            {
+                return Err(unsupported(
+                    map_span,
+                    format!(
+                        "`{}`'s key holds {}, which a probe can't keep in a variable",
+                        info.display_name(),
+                        ty.describe()
+                    ),
+                )
+                .with_note("BEGIN, END and interval blocks can loop through this map"));
+            }
             if counters.iter().any(|(name, _)| name == var) {
                 return Err(Diagnostic::new(
                     Code::DuplicateName,
@@ -2886,13 +2996,61 @@ impl Checker<'_> {
         self.check_var_bytes(span)?;
         let (body, _) = self.loop_body(counters, body)?;
         let value = ids.pop().expect("a variable for the value");
+        let map = MapId(index);
+        self.keep_loops_map(&body, map, &ids)?;
         Ok(TypedStmt::MapLoop {
-            map: MapId(index),
+            map,
             keys: ids,
             value,
             body,
             span,
         })
+    }
+
+    // Refuses statements in a loop through `map` that change it, other than
+    // deleting the entry at hand, whose key is in the variables `keys`: an
+    // entry added meanwhile may or may not get its own pass, and a deleted
+    // one may already have had it.
+    fn keep_loops_map(
+        &self,
+        body: &[TypedStmt],
+        map: MapId,
+        keys: &[usize],
+    ) -> Result<(), Diagnostic> {
+        for stmt in all_stmts(body) {
+            let at_hand = |deleted: &[TypedExpr]| {
+                let vars = keys.iter().map(|&k| TypedExprKind::Var(k));
+                deleted.iter().map(|k| k.kind.clone()).eq(vars)
+            };
+            let (span, does) = match stmt {
+                TypedStmt::Update { map: m, span, .. } if *m == map => (span, "assign to"),
+                TypedStmt::Delete { map: m, keys, span } if *m == map && !at_hand(keys) => {
+                    (span, "delete other entries of")
+                }
+                _ => continue,
+            };
+            return Err(unsupported(
+                *span,
+                format!(
+                    "a loop through `{}` can't {does} it",
+                    self.maps[map.0].display_name()
+                ),
+            )
+            .with_note("it can delete the entry it is at, by the loop's own variables"));
+        }
+        Ok(())
+    }
+
+    // The map called `name`, if the last pass found it.
+    fn later_map(&self, name: &Option<String>) -> Option<&MapInfo> {
+        self.later?.iter().find(|m| &m.name == name)
+    }
+
+    // Leaves a use of a map that isn't known yet to a later pass. `error`
+    // is what is wrong if none finds it.
+    fn defer(&mut self, error: Diagnostic) {
+        self.deferred = true;
+        self.missing.get_or_insert(error);
     }
 
     // A loop with constant bounds, checked and generated once per pass.
@@ -4081,30 +4239,23 @@ impl Checker<'_> {
         }
         let value = match self.maps.iter().find(|m| &m.name == name) {
             Some(existing) => existing.value,
-            // Assigned further down: the first pass leaves it for the
-            // second, which knows the map.
-            None if self.later.is_none() => {
-                self.deferred = true;
-                return Ok(TypedStmt::Delete {
-                    map: MapId(usize::MAX),
-                    keys: Vec::new(),
-                    span,
-                });
-            }
-            None => match self
-                .later
-                .unwrap_or_default()
-                .iter()
-                .find(|m| &m.name == name)
-            {
+            // Assigned further down, as an earlier pass found, or a later
+            // one will.
+            None => match self.later_map(name) {
                 Some(later) => later.value,
                 None => {
-                    return Err(Diagnostic::new(
+                    let error = Diagnostic::new(
                         Code::UnknownName,
                         arg.span,
                         format!("unknown map `{}`", map_name(name)),
                     )
-                    .with_note("no probe assigns to it, as in `@name[key] = count()`"));
+                    .with_note("no probe assigns to it, as in `@name[key] = count()`");
+                    self.defer(error);
+                    return Ok(TypedStmt::Delete {
+                        map: MapId(usize::MAX),
+                        keys: Vec::new(),
+                        span,
+                    });
                 }
             },
         };

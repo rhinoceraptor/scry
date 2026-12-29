@@ -65,6 +65,12 @@ pub trait Target {
         false
     }
 
+    /// Whether the kernel has the `bpf_for_each_map_elem` helper (Linux
+    /// 5.13), for loops through maps in probes.
+    fn has_for_each_map_elem(&self) -> bool {
+        self.has_bpf_loop()
+    }
+
     /// Whether kprobe and tracepoint programs can call `bpf_jiffies64`,
     /// for `jiffies`. Linux 5.8 has the helper, but only 5.10 and later let
     /// tracing programs call it.
@@ -209,6 +215,11 @@ impl Target for LocalTarget {
     fn has_bpf_loop(&self) -> bool {
         crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
             .is_some_and(|version| version >= (5, 17))
+    }
+
+    fn has_for_each_map_elem(&self) -> bool {
+        crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
+            .is_some_and(|version| version >= (5, 13))
     }
 
     fn btf(&self) -> Result<&Btf, String> {
