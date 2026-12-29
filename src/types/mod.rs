@@ -1284,6 +1284,13 @@ pub enum TypedExprKind {
         through: Option<u32>,
         offset: u32,
     },
+    /// `socket_cookie(sk)`: the cookie of the socket that the value at `slot`
+    /// in the context points to, or if `through`, that the pointer that far
+    /// into what it points to does.
+    SocketCookie {
+        slot: u32,
+        through: Option<u32>,
+    },
     /// Bytes copied whole, as many as the expression's [`Type::Bytes`] says.
     ReadBytes(BytesFrom),
     /// A bounded copy of just the requested prefix.
@@ -1468,7 +1475,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 }
 
 /// Every function a script can call.
-pub const FUNCTIONS: [&str; 59] = [
+pub const FUNCTIONS: [&str; 60] = [
     // Aggregates.
     "count",
     "sum",
@@ -1523,6 +1530,7 @@ pub const FUNCTIONS: [&str; 59] = [
     "str_concat",
     "memcmp",
     "path",
+    "socket_cookie",
     "len",
     "has_key",
     "bswap",
@@ -2385,6 +2393,7 @@ pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
         | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
         | TypedExprKind::DataLocArg { .. }
         | TypedExprKind::Path { .. }
+        | TypedExprKind::SocketCookie { .. }
         | TypedExprKind::Avenrun(_)
         | TypedExprKind::MapLen { .. }
         | TypedExprKind::Var(_) => Vec::new(),
@@ -2436,6 +2445,7 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
         | TypedExprKind::ReadBytes(BytesFrom::Context { .. })
         | TypedExprKind::DataLocArg { .. }
         | TypedExprKind::Path { .. }
+        | TypedExprKind::SocketCookie { .. }
         | TypedExprKind::Avenrun(_)
         | TypedExprKind::MapLen { .. }
         | TypedExprKind::Var(_) => Vec::new(),
@@ -5794,6 +5804,9 @@ impl Checker<'_> {
             }
             ExprKind::Call { name, args } if name == "getopt" => self.getopt(args, expr.span)?,
             ExprKind::Call { name, args } if name == "path" => self.path(args, expr.span)?,
+            ExprKind::Call { name, args } if name == "socket_cookie" => {
+                self.socket_cookie(args, expr.span)?
+            }
             ExprKind::Call { name, args } if name == "join" => {
                 let [ptr] = args.as_slice() else {
                     return Err(Diagnostic::new(

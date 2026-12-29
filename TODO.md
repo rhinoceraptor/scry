@@ -8,8 +8,6 @@ scripts and arbitrary file reads are out of scope.
 
 Gaps against bpftrace 0.27.1, roughly in order of cost. Add only cheap, clear aliases (the probe short names and the map-call spellings below), and keep scry's own `for $i in`, `self->` and the rest: no `while`, `unroll`, `++`/`--` or scratch `let`. New helpers go into the `BpfHelperFunction` allowlist.
 
-- [ ] Decide on `socket_cookie(sk)` (helper 46). The check failed: tracing programs can call it only since 5.12, and kprobes never. It also isn't read-only: it gives a socket with no cookie one (`atomic64_cmpxchg` on `sk->sk_cookie`), so it needs an exception to "observe only". `sk->__sk_common.skc_cookie.counter` reads the cookie in any kernel probe, but is 0 until something asks for it.
-
 Left out on purpose: `system`, `signal`, `override` and `write_user` (observe only); `kfunc::`/`helper::` calls and `kprobe:0xADDR` (would bypass the allowlist); `cat()` and `skboutput()` (file access); `#include`, C definitions and `.bpf.c` imports (types come from BTF); `config = {}` blocks (limits stay CLI flags covered by `--approved`); `comptime`, `typeof`, `static_assert` and `test:`/`bench:` probes (not needed for incidents); `watchpoint` and `dw_ustack` (need debug registers or DWARF).
 
 ## Probes and stacks

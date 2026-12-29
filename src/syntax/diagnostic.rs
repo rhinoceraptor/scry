@@ -37,6 +37,9 @@ pub enum Code {
     /// A USDT probe guarded by a semaphore, which the kernel raises in the
     /// traced processes while it is attached.
     UsdtSemaphore,
+    /// `socket_cookie()`, with which the kernel gives a socket a cookie if it
+    /// has none.
+    SocketCookie,
     UnsupportedProbe,
     ProbeNotFound,
     ProbeUnverified,
@@ -103,6 +106,7 @@ impl Code {
             Code::UnreachableCode => "unreachable-code",
             Code::UnusedMap => "unused-map",
             Code::UsdtSemaphore => "usdt-semaphore",
+            Code::SocketCookie => "socket-cookie",
             Code::VerifierRejected => "verifier-rejected",
         }
     }

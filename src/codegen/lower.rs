@@ -3726,6 +3726,7 @@ impl Lower<'_> {
                     self.alu(AluOp::Arsh, Reg::R0, Operand::Imm(shift));
                 }
             }
+            TypedExprKind::SocketCookie { slot, through } => self.socket_cookie(*slot, *through),
             TypedExprKind::Builtin(Builtin::Comm)
             | TypedExprKind::CharArrayArg { .. }
             | TypedExprKind::DataLocArg { .. }
@@ -3884,6 +3885,31 @@ impl Lower<'_> {
             self.alu(AluOp::Xor, Reg::R2, Operand::Imm(1));
         }
         self.b.bind(positive);
+    }
+
+    // Reads into r0 the cookie of the socket that the pointer at `slot` in the
+    // context points to, or if `through`, that the pointer that far into it
+    // does. The pointers are loaded directly, as for `path()`, so that the
+    // verifier knows their types.
+    fn socket_cookie(&mut self, slot: u32, through: Option<u32>) {
+        self.load_u64(Reg::R1, Reg::R6, slot as i16);
+        if let Some(through) = through {
+            // The kernel makes this 0 if the address is bad.
+            self.load_u64(Reg::R1, Reg::R1, through as i16);
+        }
+        // The helper follows the pointer without checking it, and the
+        // verifier lets a function's arguments and return value through. Many
+        // kernel functions return an error as a pointer: the last 4095
+        // addresses.
+        let (failed, done) = (self.b.label(), self.b.label());
+        self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), failed);
+        self.b
+            .jump_if(JmpOp::Ge, Reg::R1, Operand::Imm(-4095), failed);
+        self.b.emit(Insn::Call(BpfHelperFunction::GetSocketCookie));
+        self.b.jump(done);
+        self.b.bind(failed);
+        self.mov(Reg::R0, Operand::Imm(0));
+        self.b.bind(done);
     }
 
     // Sets r0 to 1 if `dst op src`, otherwise 0.
@@ -4293,6 +4319,38 @@ mod tests {
             slot += insn.slots();
         }
         out
+    }
+
+    // Null and error pointers never get to the helper.
+    #[test]
+    fn checks_the_pointer_socket_cookie_follows() {
+        let text = "fentry:inet_sendmsg { @[socket_cookie(args.sock->sk)] = count(); }";
+        let source = Source::new("-e", text).unwrap();
+        let checked = types::check(
+            &source,
+            &parse(&source).unwrap(),
+            &crate::types::target::FakeKernel { bpf_loop: true },
+        )
+        .unwrap();
+        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap();
+        let program = &compiled.object.programs[0];
+        let lines: Vec<String> = program.insns.iter().map(|i| i.to_string()).collect();
+        let call = lines
+            .iter()
+            .position(|l| l == "call bpf_get_socket_cookie")
+            .unwrap();
+        assert_eq!(
+            lines[call - 4..=call + 2],
+            [
+                "r1 = *(u64 *)(r6 + 0)",
+                "r1 = *(u64 *)(r1 + 24)",
+                "if r1 == 0 goto +3",
+                "if r1 >= -4095 goto +2",
+                "call bpf_get_socket_cookie",
+                "goto +1",
+                "r0 = 0",
+            ]
+        );
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub fn evaluate(expr: &TypedExpr, vars: &[Value]) -> u64 {
         | TypedExprKind::Join { .. }
         | TypedExprKind::StrConcat { .. }
         | TypedExprKind::Path { .. }
+        | TypedExprKind::SocketCookie { .. }
         | TypedExprKind::ReadStr { .. } => {
             panic!(
                 "{:?} describes an event, so it can't be evaluated in userspace",

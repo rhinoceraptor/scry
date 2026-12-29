@@ -487,10 +487,6 @@ whose pointers are to user memory (`uprobe`, `uretprobe`, `usdt`, and
 `syscalls` tracepoints) refuse one unless it says whose memory it is in,
 as below.
 
-A socket's cookie, the number `ss -e` shows as `sk:` in hexadecimal, is
-`args.sk->__sk_common.skc_cookie.counter`. It is 0 until something asks the
-kernel for it, as `ss -e` does: scry only reads it, and doesn't make one.
-
 ### User and kernel memory
 
 scry takes a pointer to be the kernel's or the process's by where it came
@@ -791,6 +787,32 @@ For `fentry` and `fexit`, the kernel allows this in only a few functions: `filp_
 `security_file_open`, `security_file_permission` and
 `security_inode_getattr`. In any other the run stops before it starts, and
 says so. `check` can't tell, because it doesn't load anything.
+
+### `socket_cookie()`
+
+`socket_cookie(sk)` is a socket's cookie: a number the kernel gives it, which
+no other socket gets until the host restarts. Unlike the address in `sk`, which
+a later socket can have again, it tells connections apart for as long as you
+trace. `ss -e` shows it as `sk:`, in hexadecimal.
+
+```
+fentry:tcp_sendmsg { @bytes[socket_cookie(args.sk)] = sum(args.size); }
+fexit:inet_csk_accept { @accepted[socket_cookie(retval)] = count(); }
+```
+
+It works in `fentry` and `fexit` probes on Linux 5.12 and later. It isn't only
+a read: the kernel gives a socket a cookie the first time something asks for
+it, so `check` and `run` warn when a script uses it (`socket-cookie`).
+
+Because the kernel may write to the socket, scry only passes it one the traced
+function is using: an argument such as `args.sk`, or `args.sock->sk` of a
+`struct socket`, in `fentry`, and `retval` in `fexit`. An `fexit` probe can't
+use the arguments, since the function may have freed the socket: take the cookie
+in `fentry` and keep it with `self->cookie = socket_cookie(args.sk)`. A null
+pointer, or an error returned as a pointer, gives 0.
+
+`args.sk->__sk_common.skc_cookie.counter` reads the cookie without making one,
+in any kernel probe and on any kernel. It is 0 until something has asked for it.
 
 ### Values shown as text
 
@@ -1380,5 +1402,8 @@ memory:
 ## What scry never does
 
 scry only observes. It has no way to change what the system does: no
-`system()`, no sending signals, no changing return values or memory. It
+`system()`, no sending signals, no changing return values or memory. The two
+exceptions, which it warns about, are the semaphore of a
+[guarded USDT probe](#user-programs) and the ID
+[`socket_cookie()`](#socket_cookie) may give a socket. It
 never pins BPF objects, so everything it loads goes away when it exits.

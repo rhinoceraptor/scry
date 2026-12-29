@@ -5943,6 +5943,83 @@ mod tests {
         assert!(!err.to_string().contains("bug in scry"), "{err}");
     }
 
+    // Needs root. `socket_cookie()` of a function's argument, through a
+    // `struct socket`, and of a returned socket, against what the process gets
+    // for its own sockets, including when scry asked first. A failed accept
+    // returns a null socket, which has none.
+    #[test]
+    #[ignore]
+    fn reads_socket_cookies() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+        if !crate::types::target::Target::has_socket_cookie(&LocalTarget) {
+            return;
+        }
+        let cookie = |stream: &TcpStream| -> u64 {
+            let mut cookie = 0u64;
+            let mut len = size_of::<u64>() as libc::socklen_t;
+            // SAFETY: the kernel writes at most `len` bytes to `cookie`.
+            let result = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_COOKIE,
+                    (&raw mut cookie).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            cookie
+        };
+        let pid = std::process::id();
+        let mine = format!("pid == {pid} && comm == \"cookies\"");
+        let script = format!(
+            "fentry:tcp_sendmsg /{mine}/ {{ @sent[socket_cookie(args.sk)] = count(); }}
+             fentry:inet_sendmsg /{mine}/ {{ @through[socket_cookie(args.sock->sk)] = count(); }}
+             fexit:inet_csk_accept /{mine}/ {{ @accepted[socket_cookie(retval)] = count(); }}"
+        );
+        let compiled = compile_with(&script, &LocalTarget, DEFAULT_MAP_ENTRIES);
+        let worker = thread::Builder::new()
+            .name("cookies".to_string())
+            .spawn(move || {
+                wait_for_attach();
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (server, _) = listener.accept().unwrap();
+                listener.set_nonblocking(true).unwrap();
+                listener.accept().unwrap_err();
+                // Only now does anything but scry ask for the cookies.
+                client.write_all(b"one").unwrap();
+                let cookies = (cookie(&client), cookie(&server));
+                client.write_all(b"two").unwrap();
+                cookies
+            })
+            .unwrap();
+        let messages = run_briefly(&compiled);
+        let (client, server) = worker.join().unwrap();
+        assert_ne!(client, server);
+        let counts = |name: &str| -> Vec<(u64, Aggregate)> {
+            let mut counts: Vec<_> = snapshots(&messages)
+                .into_iter()
+                .filter(|m| m.name == name)
+                .flat_map(|m| &m.entries)
+                .map(|e| match &e.key[..] {
+                    [Value::Uint(cookie)] => (*cookie, e.value.clone()),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            counts.sort_by_key(|(cookie, _)| *cookie);
+            counts
+        };
+        assert_eq!(counts("@sent"), [(client, Aggregate::Count(2))]);
+        assert_eq!(counts("@through"), [(client, Aggregate::Count(2))]);
+        assert_eq!(
+            counts("@accepted"),
+            [(0, Aggregate::Count(1)), (server, Aggregate::Count(1))]
+        );
+    }
+
     // Needs root. `self->x` keeps a value per thread from one probe to the
     // next, and isn't printed with the results.
     #[test]

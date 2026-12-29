@@ -96,6 +96,12 @@ pub trait Target {
         true
     }
 
+    /// Whether `fentry` and `fexit` programs can call
+    /// `bpf_get_socket_cookie` (Linux 5.12), for `socket_cookie()`.
+    fn has_socket_cookie(&self) -> bool {
+        true
+    }
+
     /// How many CPUs the kernel could bring online, which is what `ncpus`
     /// is.
     fn possible_cpus(&self) -> Result<u64, String> {
@@ -256,6 +262,11 @@ impl Target for LocalTarget {
     fn has_d_path(&self) -> bool {
         crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
             .is_some_and(|version| version >= (5, 10))
+    }
+
+    fn has_socket_cookie(&self) -> bool {
+        crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
+            .is_some_and(|version| version >= (5, 12))
     }
 
     fn possible_cpus(&self) -> Result<u64, String> {
@@ -795,6 +806,22 @@ fn build_fake_btf() -> crate::btf::Btf {
     );
     let vma = [("vma", vma_ptr, 128, 0)];
     b.composite("bpf_iter__task_vma", 24, false, &[&task[..], &vma].concat());
+    // A `struct tcp_sock` starts with a `struct sock`, and that with a
+    // `struct sock_common`.
+    let sock_common = b.composite("sock_common", 16, false, &[("skc_cookie", u64_, 64, 0)]);
+    let sock = b.composite("sock", 24, false, &[("__sk_common", sock_common, 0, 0)]);
+    let sock_ptr = b.ptr(sock);
+    let tcp_sock = b.composite("tcp_sock", 32, false, &[("sk", sock, 0, 0)]);
+    let tcp_sock_ptr = b.ptr(tcp_sock);
+    let socket = b.composite("socket", 32, false, &[("sk", sock_ptr, 192, 0)]);
+    let socket_ptr = b.ptr(socket);
+    let sk_buff = b.composite("sk_buff", 32, false, &[("sk", sock_ptr, 192, 0)]);
+    let sk_buff_ptr = b.ptr(sk_buff);
+    b.function("tcp_sendmsg", &[("sk", sock_ptr), ("size", size_t)], int);
+    b.function("tcp_push", &[("size", size_t), ("tp", tcp_sock_ptr)], 0);
+    b.function("inet_sendmsg", &[("sock", socket_ptr)], int);
+    b.function("kfree_skb", &[("skb", sk_buff_ptr)], 0);
+    b.function("inet_csk_accept", &[("sk", sock_ptr)], sock_ptr);
     crate::btf::Btf::parse(&b.build()).unwrap()
 }
 

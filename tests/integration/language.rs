@@ -5,7 +5,7 @@ use predicates::str::contains;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::support::{dd, setup, skip};
+use crate::support::{dd, json_lines, setup, skip};
 
 #[test]
 #[ignore = "needs a test VM"]
@@ -577,6 +577,38 @@ fn paths() {
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("doesn't allow `path()`"), "{message}");
     }
+}
+
+// `check` and `run` say that it can change a socket, and a cookie taken as a
+// function starts can be kept until it returns.
+#[test]
+#[ignore = "needs a test VM"]
+fn socket_cookies() {
+    let ctx = setup();
+    let script = "fentry:tcp_sendmsg { self->cookie = socket_cookie(args.sk); }
+    fexit:tcp_sendmsg /self->cookie/ {
+        @same[args.sk->__sk_common.skc_cookie.counter == self->cookie] = sum(retval);
+        delete(self->cookie);
+    }";
+    let warns = |messages: &[Value]| {
+        messages
+            .iter()
+            .filter(|m| m["type"] == "warning" && m["code"] == "socket-cookie")
+            .count()
+    };
+    let check = ctx.on(["check", "--json", "-e", script]).output().unwrap();
+    assert!(check.status.success());
+    assert_eq!(warns(&json_lines(&check.stdout)), 1);
+    let run = ctx
+        .trace(script)
+        .command("exec bash -c 'exec 3<>/dev/tcp/127.0.0.1/22; echo hello >&3'")
+        .run();
+    run.assert_ok();
+    assert_eq!(warns(&run.messages), 1, "{:?}", run.messages);
+    let entries = run.entries("@same");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["key"], json!([1]));
+    assert_eq!(entries[0]["sum"], 6);
 }
 
 #[test]

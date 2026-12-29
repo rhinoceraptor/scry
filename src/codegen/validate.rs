@@ -73,8 +73,9 @@ const R10: u8 = 10;
 const BPF_LOOP: i32 = 181;
 
 /// The helpers that emitted code may call, by their number in the kernel
-/// UAPI. None of them changes the traced system: they read it, or write
-/// only to our own maps and ring buffer, or call our own callback.
+/// UAPI. They read the traced system, or write only to our own maps and
+/// ring buffer, or call our own callback. The one exception is
+/// `bpf_get_socket_cookie`, which gives a socket a cookie if it has none.
 ///
 /// This is a second copy of `BpfHelperFunction`. A test checks that the two
 /// agree, so adding a helper means changing both.
@@ -90,6 +91,7 @@ pub const ALLOWED_HELPERS: &[(i32, &str)] = &[
     (16, "bpf_get_current_comm"),
     (35, "bpf_get_current_task"),
     (42, "bpf_get_numa_node_id"),
+    (46, "bpf_get_socket_cookie"),
     (67, "bpf_get_stack"),
     (80, "bpf_get_current_cgroup_id"),
     (112, "bpf_probe_read_user"),
@@ -771,6 +773,7 @@ mod tests {
             Jiffies64,
             DPath,
             SeqWrite,
+            GetSocketCookie,
         ];
         // Stops compiling when a helper is added without being listed above.
         for helper in &all {
@@ -780,7 +783,7 @@ mod tests {
                 | GetStack | GetCurrentCgroupId | GetNsCurrentPidTgid | ProbeReadUser
                 | ProbeReadKernel | ProbeReadUserStr | ProbeReadKernelStr | RingbufOutput
                 | ForEachMapElem | Loop | GetPrandomU32 | GetNumaNodeId | Jiffies64 | DPath
-                | SeqWrite => {}
+                | SeqWrite | GetSocketCookie => {}
             }
         }
         all

@@ -3846,6 +3846,95 @@ fn checks_path() {
 }
 
 #[test]
+fn checks_socket_cookie() {
+    let cookie = |text: &str| {
+        let source = Source::new("-e", text).unwrap();
+        let checked = check(&source, &parse(&source).unwrap(), &FakeTarget::new()).unwrap();
+        // It isn't only a read, so each use says so, once.
+        let codes: Vec<_> = checked.warnings.iter().map(|w| w.code).collect();
+        assert_eq!(codes, [Code::SocketCookie], "{text}");
+        let script = checked.script;
+        let key = first_key(&script).clone();
+        assert_eq!(key.ty, Type::U64);
+        key.kind
+    };
+    let direct = |slot| TypedExprKind::SocketCookie {
+        slot,
+        through: None,
+    };
+    for (text, kind) in [
+        (
+            "fentry:tcp_sendmsg { @[socket_cookie(args.sk)] = count(); }",
+            direct(0),
+        ),
+        (
+            "fentry:tcp_push { @[socket_cookie(args.tp)] = count(); }",
+            direct(8),
+        ),
+        // After the one argument.
+        (
+            "fexit:inet_csk_accept { @[socket_cookie(retval)] = count(); }",
+            direct(8),
+        ),
+        (
+            "fentry:inet_sendmsg { @[socket_cookie(args.sock->sk)] = count(); }",
+            TypedExprKind::SocketCookie {
+                slot: 0,
+                through: Some(24),
+            },
+        ),
+    ] {
+        assert_eq!(cookie(text), kind, "{text}");
+    }
+
+    for (text, message) in [
+        (
+            "kprobe:tcp_sendmsg { @[socket_cookie(args.sk)] = count(); }",
+            "only works in fentry and fexit probes, not kprobe `tcp_sendmsg`",
+        ),
+        (
+            "fexit:tcp_sendmsg { @[socket_cookie(args.sk)] = count(); }",
+            "may have freed the socket",
+        ),
+        (
+            "fexit:inet_sendmsg { @[socket_cookie(args.sock->sk)] = count(); }",
+            "may have freed the socket",
+        ),
+        (
+            "fentry:kfree_skb { @[socket_cookie(args.skb->sk)] = count(); }",
+            "has to come straight from the probe",
+        ),
+        (
+            "fentry:tcp_sendmsg { @[socket_cookie((struct sock *)args.size)] = count(); }",
+            "has to come straight from the probe",
+        ),
+        (
+            "fentry:tcp_sendmsg { $sk = args.sk; @[socket_cookie($sk)] = count(); }",
+            "takes a pointer to a `struct sock`",
+        ),
+        (
+            "fentry:inet_sendmsg { @[socket_cookie(args.sock)] = count(); }",
+            "takes a pointer to a `struct sock`",
+        ),
+        (
+            "fentry:tcp_sendmsg { @[socket_cookie(args.size)] = count(); }",
+            "takes a pointer to a `struct sock`",
+        ),
+        (
+            "fentry:tcp_sendmsg { @[socket_cookie()] = count(); }",
+            "takes a pointer to a `struct sock`",
+        ),
+        (
+            "BEGIN { print(socket_cookie(1)); }",
+            "BEGIN, END and interval blocks",
+        ),
+    ] {
+        let err = check_err(text);
+        assert!(err.message.contains(message), "{text}: {}", err.message);
+    }
+}
+
+#[test]
 fn checks_formatted_values() {
     let script = check_ok(
         "kprobe:vfs_read {

@@ -62,6 +62,10 @@ pub enum BpfHelperFunction {
     GetCurrentComm = 16,
     GetCurrentTask = 35,
     GetNumaNodeId = 42,
+    /// Gives a socket's cookie (tracing programs since Linux 5.12). The one
+    /// helper here that can change something outside our own maps and
+    /// output: a socket that has no cookie yet gets one.
+    GetSocketCookie = 46,
     GetStack = 67,
     GetCurrentCgroupId = 80,
     Jiffies64 = 118,
@@ -99,6 +103,7 @@ impl BpfHelperFunction {
             BpfHelperFunction::GetSmpProcessorId => "bpf_get_smp_processor_id",
             BpfHelperFunction::GetPrandomU32 => "bpf_get_prandom_u32",
             BpfHelperFunction::GetNumaNodeId => "bpf_get_numa_node_id",
+            BpfHelperFunction::GetSocketCookie => "bpf_get_socket_cookie",
             BpfHelperFunction::Jiffies64 => "bpf_jiffies64",
             BpfHelperFunction::GetCurrentPidTgid => "bpf_get_current_pid_tgid",
             BpfHelperFunction::GetCurrentComm => "bpf_get_current_comm",
@@ -894,6 +899,7 @@ mod tests {
         assert_eq!(call(BpfHelperFunction::Loop), 181);
         assert_eq!(call(BpfHelperFunction::GetPrandomU32), 7);
         assert_eq!(call(BpfHelperFunction::GetNumaNodeId), 42);
+        assert_eq!(call(BpfHelperFunction::GetSocketCookie), 46);
         assert_eq!(call(BpfHelperFunction::Jiffies64), 118);
     }
 

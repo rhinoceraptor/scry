@@ -205,6 +205,39 @@ fn has_cast(expr: &ast::Expr) -> bool {
     }
 }
 
+// Whether `expr` is `retval` or a member reached from it.
+fn from_retval(expr: &ast::Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Field { base, .. } => from_retval(base),
+        ExprKind::Ident(name) => name == "retval",
+        _ => false,
+    }
+}
+
+// Whether `ty` is a `struct sock_common`, or a struct whose first member is
+// one or starts with one, as `struct sock` and `struct tcp_sock` do.
+fn starts_with_sock(btf: &crate::btf::Btf, ty: crate::btf::TypeId) -> bool {
+    use crate::btf::Kind;
+    let Some(common) = btf.struct_id("sock_common") else {
+        return false;
+    };
+    let mut ty = btf.resolve(ty);
+    // Each is inside the last, so this ends, but BTF is the host's word.
+    for _ in 0..16 {
+        if ty == common {
+            return true;
+        }
+        let Kind::Struct(composite) = btf.kind(ty) else {
+            return false;
+        };
+        match btf.members(composite).first() {
+            Some(first) if first.bit_offset == 0 => ty = btf.resolve(first.ty),
+            _ => return false,
+        }
+    }
+    false
+}
+
 // `ptr + offset`, as an address.
 pub(super) fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
     if offset == 0 {
@@ -551,6 +584,112 @@ impl Checker<'_> {
             },
             Type::Str { len },
         ))
+    }
+
+    // `socket_cookie(sk)`: `sk` is a pointer to a `struct sock`, or to a struct
+    // that starts with one. The kernel gives the socket a cookie if it has
+    // none, without checking that the socket is still there, and the verifier
+    // doesn't either. So this only takes sockets the traced function is using:
+    // its arguments as it starts, and what it returns.
+    #[inline(never)]
+    pub(super) fn socket_cookie(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        use crate::btf::Kind;
+        self.refuse_reads_in_userspace(span)?;
+        let usage = |code, span| {
+            Diagnostic::new(
+                code,
+                span,
+                "`socket_cookie()` takes a pointer to a `struct sock`, as in `socket_cookie(args.sk)` or `socket_cookie(args.sock->sk)`",
+            )
+        };
+        let [arg] = args else {
+            return Err(usage(Code::WrongArgCount, span));
+        };
+        let read_only = "`sk->__sk_common.skc_cookie.counter` reads the cookie in any kernel probe, and is 0 if the socket has none yet";
+        let trampoline =
+            |p: &&ProbeArgs| p.label.starts_with("fentry:") || p.label.starts_with("fexit:");
+        if let Some(probe) = self.probes.iter().find(|p| !trampoline(p)) {
+            return Err(unsupported(
+                span,
+                format!(
+                    "`socket_cookie()` only works in fentry and fexit probes, not {}",
+                    probe.what
+                ),
+            )
+            .with_note(read_only));
+        }
+        if !self.target.has_socket_cookie() {
+            return Err(
+                unsupported(span, "`socket_cookie()` needs Linux 5.12 or later")
+                    .with_note(read_only),
+            );
+        }
+        let Some(place) = self.kernel_place(arg)? else {
+            return Err(usage(Code::TypeMismatch, arg.span));
+        };
+        let btf = self.btf(span)?;
+        match btf.kind(btf.resolve(place.ty)) {
+            Kind::Ptr { to } if starts_with_sock(btf, *to) => {}
+            _ => return Err(usage(Code::TypeMismatch, arg.span)),
+        }
+        let indirect = || {
+            unsupported(
+                arg.span,
+                "what `socket_cookie()` is given has to come straight from the probe",
+            )
+            .with_note("such as `args.sk`, `args.sock->sk` of a `struct socket`, or `retval`: the kernel writes to the socket if it has no cookie, so scry only passes it one that the function is using")
+            .with_note(read_only)
+        };
+        if place.user || has_cast(arg) {
+            return Err(indirect());
+        }
+        let (ptr, through) = match place.place {
+            Location::Value(ptr) => (ptr, None),
+            // A `struct socket` keeps its `sk` for as long as it is open. Other
+            // structs can point to a socket that is gone.
+            Location::Memory { ptr, offset } => {
+                let ExprKind::Field {
+                    base, arrow: true, ..
+                } = &arg.kind
+                else {
+                    return Err(indirect());
+                };
+                let Some(base) = self.kernel_place(base)? else {
+                    return Err(indirect());
+                };
+                let btf = self.btf(span)?;
+                match btf.kind(btf.resolve(base.ty)) {
+                    Kind::Ptr { to } if btf.struct_id("socket") == Some(btf.resolve(*to)) => {
+                        (ptr, Some(offset))
+                    }
+                    _ => return Err(indirect()),
+                }
+            }
+            Location::Bits { .. } => return Err(indirect()),
+        };
+        let Some((TypedExprKind::Context, slot)) = pointer_at(&ptr) else {
+            return Err(indirect());
+        };
+        if !from_retval(arg) && self.probes.iter().any(|p| p.label.starts_with("fexit:")) {
+            return Err(unsupported(
+                arg.span,
+                "`socket_cookie()` can't take a function's arguments in fexit probes: the function may have freed the socket",
+            )
+            .with_note("take the cookie in an fentry probe, and keep it for the fexit probe with `self->cookie = socket_cookie(...)`"));
+        }
+        self.warnings.push(
+            Diagnostic::warning(
+                Code::SocketCookie,
+                span,
+                "`socket_cookie()` changes sockets that have no cookie yet: the kernel gives them one",
+            )
+            .with_note("the cookie is an ID that stays until the socket is closed, and does nothing else; `ss -e` gives sockets one too"),
+        );
+        Ok((TypedExprKind::SocketCookie { slot, through }, Type::U64))
     }
 
     // Where `expr` is, if it has a kernel type: `args.NAME` of a kernel

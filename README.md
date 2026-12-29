@@ -174,8 +174,9 @@ scry flamegraph --host web1 --folded > web1.folded
 
 - Observe only, scry can't change what the system does
   - no signals, no changed return values, no writes to memory, no running commands.
-  - The one exception is for a USDT probe guarded by a semaphore, the kernel raises
-    the semaphore while the probe is attached.
+  - There are two exceptions, and scry warns about both. For a USDT probe guarded
+    by a semaphore, the kernel raises the semaphore while the probe is attached.
+    For `socket_cookie()`, the kernel gives a socket an ID if it has none.
 - Always bounded, every run has a cap on probes, map memory and printed events
 - Leaves nothing behind, scry remote executes via a memfd like a rootkit
 - Trace output is untrusted, control characters in traced strings are escaped
