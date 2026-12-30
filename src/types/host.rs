@@ -1,7 +1,7 @@
-//! Functions the traced host gives the answer to: a constant found while
-//! checking, such as `kaddr()`, a value it shows as text, such as `ksym()`,
-//! a register, named as its architecture does, or a stack, whose frames it
-//! names.
+//! Functions that depend on the traced host. Some become a constant while the
+//! script is checked, such as `kaddr()`. Others return a value that the host
+//! shows as text, such as `ksym()`, a register, whose name depends on the
+//! architecture, or a stack, whose frames the host names.
 
 use super::*;
 
@@ -52,8 +52,9 @@ impl Checker<'_> {
             "uaddr" => self.user_address(args, span),
             "reg" => self.register(args, span),
             "kstack" | "ustack" => self.stack(name, args, span),
-            // What reads through the address, such as `str()` or `->`, looks
-            // at which of these it was. By itself it is the address.
+            // By itself, the result is only the address. Functions and
+            // operators that read through it, such as `str()` or `->`, check
+            // which of the two it was.
             "kptr" | "uptr" => {
                 let [arg] = args else {
                     return Err(Diagnostic::new(
@@ -78,7 +79,7 @@ impl Checker<'_> {
         }
     }
 
-    // `name(x)`, an integer shown as text.
+    // Checks `name(x)`, whose result is an integer that is shown as text.
     fn shown_as(
         &mut self,
         how: Formatted,
@@ -97,8 +98,8 @@ impl Checker<'_> {
         Ok((value.kind, Type::Formatted(how)))
     }
 
-    // `uaddr("main")`: a symbol of the program or library the block's
-    // probes are in.
+    // Checks `uaddr("main")`, the address of a symbol in the program or
+    // library that the block's probes are in.
     fn user_address(
         &mut self,
         args: &[ast::Expr],
@@ -134,7 +135,7 @@ impl Checker<'_> {
         Ok((TypedExprKind::Int(address), Type::U64))
     }
 
-    // `reg("rax")`: a register as the probe found it.
+    // Checks `reg("rax")`, the value of a register when the probe fired.
     fn register(
         &mut self,
         args: &[ast::Expr],
@@ -168,8 +169,8 @@ impl Checker<'_> {
         Ok((TypedExprKind::Arg { offset, size: 8 }, Type::U64))
     }
 
-    // `kstack(8)`, `kstack(perf)` or `kstack(perf, 8)`: how many frames to
-    // keep, and how to show them.
+    // Checks `kstack(8)`, `kstack(perf)` or `kstack(perf, 8)`. The arguments
+    // say how many frames to keep and how to show them.
     fn stack(
         &mut self,
         name: &str,
@@ -226,8 +227,9 @@ impl Checker<'_> {
         ))
     }
 
-    // `macaddr(x)`: the first 6 bytes of an array, since the kernel keeps
-    // hardware addresses in longer ones too, or behind a pointer.
+    // Checks `macaddr(x)`, which uses the first 6 bytes of an array. The array
+    // can be longer, or behind a pointer, because the kernel also stores
+    // hardware addresses in those ways.
     fn mac_address(
         &mut self,
         args: &[ast::Expr],
@@ -267,7 +269,7 @@ impl Checker<'_> {
     }
 }
 
-// The one argument of a function that takes a string literal.
+// Returns the argument of a function that takes a single string literal.
 fn literal<'a>(
     name: &str,
     example: &str,

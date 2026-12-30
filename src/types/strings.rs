@@ -7,9 +7,9 @@ use super::*;
 pub(super) const STRING_FUNCTIONS: [&str; 5] =
     ["strlen", "str_concat", "strcontains", "strstr", "memcmp"];
 
-/// The most work a search can be: the length of the string it looks in
-/// times that of the string to find. Each place the string could be is
-/// compared by code of its own.
+/// The most work that a search may take, which is the length of the string
+/// that it looks in, times the length of the string to find. We generate
+/// separate code to compare each position.
 pub const MAX_SEARCH: usize = 16 << 10;
 
 impl Checker<'_> {
@@ -41,8 +41,8 @@ impl Checker<'_> {
                     ));
                 };
                 let (lhs, rhs) = (self.string_arg(name, lhs)?, self.string_arg(name, rhs)?);
-                // A `char` array can be full, with no NUL, so the lengths
-                // are added up as they are.
+                // A `char` array can be full, with no NUL, so nothing is
+                // subtracted from the lengths.
                 let len = string_len(&lhs) + string_len(&rhs);
                 if len > MAX_STR_LEN {
                     return Err(Diagnostic::new(
@@ -143,8 +143,9 @@ impl Checker<'_> {
         })
     }
 
-    // One side of a `memcmp()` of `count` bytes: an array, struct or string
-    // at least that long, or the memory a pointer points to.
+    // Checks one side of a `memcmp()` of `count` bytes. This is an array,
+    // struct or string with at least that many bytes, or the memory that a
+    // pointer points to.
     fn memory(&mut self, arg: &ast::Expr, count: usize) -> Result<TypedExpr, Diagnostic> {
         let read = |from| TypedExpr {
             kind: TypedExprKind::ReadBytes(from),
@@ -200,8 +201,8 @@ fn string_len(expr: &TypedExpr) -> usize {
     }
 }
 
-/// Whether `expr` joins something to variable `var`, so that assigning it
-/// to `var` makes it longer each time.
+/// Whether `expr` appends something to variable `var`. Assigning `expr` to
+/// `var` then makes the string longer each time.
 pub(super) fn appends_to(expr: &TypedExpr, var: usize) -> bool {
     let joined = matches!(expr.kind, TypedExprKind::StrConcat { .. }) && reads_var(expr, var);
     joined || children(expr).into_iter().any(|c| appends_to(c, var))

@@ -1,9 +1,11 @@
-//! Pairs: two probes matched by a key. Each pair becomes a block for its
-//! start probe and one for its end probe, which runs its handlers.
+//! Pairs, which are two probes matched by a key. Each pair becomes two blocks:
+//! one for its start probe, and one for its end probe, which also runs its
+//! handlers.
 
 use super::*;
 
-// Whether `keys` say which probe fired, with `func` or `probe`.
+// Whether `keys` includes the name of the probe that fired, through `func` or
+// `probe`.
 pub(super) fn names_probe(keys: &[TypedExpr]) -> bool {
     let stmt = TypedStmt::PairStart {
         pair: 0,
@@ -21,9 +23,9 @@ pub(super) fn names_probe(keys: &[TypedExpr]) -> bool {
     found
 }
 
-// Refuses a pair that starts and ends at the same probe, and warns about
-// one whose sides both have several probes but whose key doesn't say
-// which fired.
+// Refuses a pair that starts and ends at the same probe. Also warns about a
+// pair that has several probes on both sides, if its key doesn't say which of
+// them fired.
 pub(super) fn check_pair_probes(
     index: usize,
     pair: &ast::Pair,
@@ -72,17 +74,17 @@ pub(super) fn check_pair_probes(
     Ok((starts, ends))
 }
 
-/// The most pairs a script can have.
+/// The most pairs that a script can have.
 pub const MAX_PAIRS: usize = 16;
-/// The most starts a nested pair keeps open for one key.
+/// The most open starts that a nested pair keeps for one key.
 pub const MAX_NESTING: u32 = 8;
-/// The most values a pair can keep.
+/// The most values that a pair can keep.
 pub const MAX_CAPTURES: usize = 8;
 
-// The script's blocks in source order, with each pair's `NAME:end`
-// handlers taken out and two blocks made for each pair: one for its start
-// probe, where it is declared, and one for its end probe, which runs the
-// handlers, where the last of them is.
+// Returns the script's blocks in source order, with the `NAME:end` handlers of
+// pairs replaced by two blocks for each pair. The block for the start probe is
+// at the position of the pair's declaration. The block for the end probe,
+// which runs the handlers, is at the position of the last handler.
 pub(super) fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, Diagnostic> {
     if let Some(pair) = script.pairs.get(MAX_PAIRS) {
         return Err(Diagnostic::new(
@@ -134,7 +136,8 @@ pub(super) fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, 
         script.pairs.iter().position(|p| p.name == parts[0])
     };
     let mut handlers: Vec<Vec<ast::ProbeBlock>> = vec![Vec::new(); script.pairs.len()];
-    // Each block, with where it goes: its own place, or a pair's.
+    // Each block with its position, which is either its own or comes from a
+    // pair.
     let mut placed: Vec<(u32, ast::ProbeBlock)> = Vec::new();
     for block in &script.probes {
         let Some(pair) = pair_of(block) else {
@@ -216,26 +219,26 @@ pub(super) fn pair_blocks(script: &ast::Script) -> Result<Vec<ast::ProbeBlock>, 
             ),
         ));
     }
-    // Stable, so a pair's start comes before its end.
+    // This sort is stable, so a pair's start stays before its end.
     placed.sort_by_key(|(at, _)| *at);
     Ok(placed.into_iter().map(|(_, block)| block).collect())
 }
 
-// Unifies a pair's key types: integers as map keys do, and strings to the
-// longer one, since each side's string is zero-padded to it.
+// A pair, with what checking its probes has found out about it so far.
 pub(super) struct PairState {
     pub(super) decl: ast::Pair,
-    // The key's types, once a side has been checked.
+    // The types of the key, once a side has been checked.
     pub(super) key: Option<Vec<Type>>,
-    // The kept values' types, once the start has been checked.
+    // The types of the kept values, once the start has been checked.
     pub(super) captures: Vec<Type>,
-    // The kernel type of each kept value that is a pointer with one, so
-    // handlers can follow it, as in `read.file->f_pos`.
+    // The kernel type of each kept value that is a pointer with a known type.
+    // Handlers can then read through it, as in `read.file->f_pos`.
     pub(super) capture_btf: Vec<Option<crate::btf::TypeId>>,
 }
 
 impl Checker<'_> {
-    // A pair's key at one of its probes, checked against the other side's.
+    // Checks a pair's key at one of its probes against the key at the other
+    // one.
     pub(super) fn pair_key(
         &mut self,
         pair: usize,
@@ -318,8 +321,9 @@ impl Checker<'_> {
     ) -> Result<TypedStmt, Diagnostic> {
         let keys = self.pair_key(pair, false)?;
         let decl = self.pairs[pair].decl.clone();
-        // The duration and kept values are variables the handlers read as
-        // `NAME.ns` and `NAME.field`; `$` names can't hold a `.`.
+        // The duration and the kept values are variables that the handlers
+        // read as `NAME.ns` and `NAME.field`. The name of a `$` variable can't
+        // contain a `.`, so these can't clash.
         let mut vars = Vec::new();
         let types = std::iter::once(Type::U64).chain(self.pairs[pair].captures.clone());
         let names = std::iter::once("ns").chain(decl.captures.iter().map(|(n, _)| n.as_str()));
@@ -337,7 +341,8 @@ impl Checker<'_> {
         }
         self.current_pair = Some(pair);
         let mut typed = Vec::new();
-        // An earlier handler that always calls `exit()` ends the program.
+        // Whether an earlier handler always calls `exit()`, which ends the
+        // program.
         let mut exited = false;
         for handler in handlers {
             if exited {
@@ -356,7 +361,7 @@ impl Checker<'_> {
                 None => None,
             };
             let stmts = self.stmts(&handler.body.stmts)?;
-            // Each handler's variables are its own, as each block's are.
+            // Each handler has its own variables, as each block does.
             for var in &mut self.vars[first_var..] {
                 var.name.insert(0, '\0');
             }
@@ -377,7 +382,7 @@ impl Checker<'_> {
         })
     }
 
-    // The kernel type of `expr` if it is a pointer with one.
+    // Returns the kernel type of `expr`, if it is a pointer with a known type.
     pub(super) fn pointer_type(
         &mut self,
         expr: &ast::Expr,
@@ -390,21 +395,22 @@ impl Checker<'_> {
             btf.kind(btf.resolve(place.ty)),
             crate::btf::Kind::Ptr { .. }
         );
-        // Kept as a number, since the handler would take it for the
-        // kernel's: `uptr()` there says what it is.
+        // Keep this as a plain number, because the handler would treat a typed
+        // pointer as one to kernel memory. The handler can use `uptr()` on it.
         if place.user {
             return Ok(None);
         }
-        // A module's own type means nothing in the end's block, which may
-        // use another module's types: such a pointer is kept as a number.
+        // The block of the pair's end may use the types of another module,
+        // where this module's type IDs mean something else. So keep a pointer
+        // to one of this module's types as a plain number.
         let module_type = btf
             .base()
             .is_some_and(|base| place.ty as usize >= base.len());
         Ok((is_pointer && !module_type).then_some(place.ty))
     }
 
-    // A kept pointer read in its pair's handler, as a place to follow:
-    // the `read.file` of `read.file->f_pos`.
+    // Returns the place that a kept pointer points to, for use in a handler.
+    // This is the `read.file` in `read.file->f_pos`.
     pub(super) fn kept_pointer(
         &self,
         base: &ast::Expr,
@@ -434,9 +440,9 @@ impl Checker<'_> {
         })
     }
 
-    // `NAME[keys].field` or `NAME[keys].ns`, with `field`, or
-    // `has_key(NAME[keys])` without: the latest open start for the key, in
-    // a probe. `start` is `NAME[keys]`.
+    // Checks an expression that reads the latest open start for a key in a
+    // probe. With `field`, this is `NAME[keys].field` or `NAME[keys].ns`.
+    // Without it, this is `has_key(NAME[keys])`. `start` is `NAME[keys]`.
     pub(super) fn open_start(
         &mut self,
         start: &ast::Expr,
@@ -498,8 +504,8 @@ impl Checker<'_> {
                     )
                     .with_note(format!("it has {}", fields.join(", "))));
                 };
-                // A kept pointer is a plain number here: following it would
-                // need the start's kernel types.
+                // A kept pointer is only a plain number here. Reading through
+                // it would need the kernel types from the start.
                 (StartPart::Kept(index), self.pairs[pair].captures[index])
             }
         };
@@ -513,8 +519,8 @@ impl Checker<'_> {
         ))
     }
 
-    // `NAME.ns` or `NAME.field` in a `NAME:end` handler, if `base` names a
-    // pair.
+    // Checks `NAME.ns` or `NAME.field` in a `NAME:end` handler. Returns `None`
+    // if `base` isn't the name of a pair.
     pub(super) fn pair_field(
         &self,
         base: &ast::Expr,
@@ -554,7 +560,8 @@ impl Checker<'_> {
         })
     }
 
-    // `print(open(NAME))`: the starts of a pair with no end yet.
+    // Checks `print(open(NAME))`, which prints the starts of a pair that have
+    // no end yet.
     pub(super) fn print_open(
         &mut self,
         args: &[ast::Expr],
@@ -584,7 +591,7 @@ impl Checker<'_> {
     }
 }
 
-/// The pair and the keys of `expr`, if it is `NAME[keys]` for a pair.
+/// Returns the pair and the keys, if `expr` is `NAME[keys]` for a pair.
 pub(super) fn open_start_of<'e>(
     expr: &'e ast::Expr,
     pairs: &[PairState],

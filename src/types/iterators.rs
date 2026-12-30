@@ -1,5 +1,5 @@
-//! `iter` probes, which the kernel runs once for each thing of a kind it
-//! has, such as each task, when we ask it to, rather than on an event.
+//! `iter` probes. The kernel runs them once for each object of a kind, such as
+//! each task, when we ask it to, rather than when something happens.
 
 use super::places::btf_field;
 use super::tracepoint::{Field, FieldSource};
@@ -8,7 +8,7 @@ use super::{
 };
 use crate::btf::Btf;
 
-/// What an `iter` probe goes through.
+/// The kinds of object that an `iter` probe can go through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IteratorKind {
     /// Every thread.
@@ -19,17 +19,18 @@ pub enum IteratorKind {
     TaskVma,
 }
 
-/// An iterator's arguments, and where its program finds what it needs
+/// The arguments of an iterator, and the offsets of what its program needs
 /// itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
     pub fields: Vec<Field>,
-    /// Where in the context the pointer to the object is. It is null when
-    /// the kernel runs the program once more, after the last one.
+    /// The offset in the context of the pointer to the object. The kernel runs
+    /// the program once more after the last object, and the pointer is then
+    /// null.
     pub object: u32,
-    /// Where in the context the pointer to its task is.
+    /// The offset in the context of the pointer to the object's task.
     pub task: u32,
-    /// Where in a `struct task_struct` the process ID is.
+    /// The offset in a `struct task_struct` of the process ID.
     pub tgid: u32,
 }
 
@@ -40,7 +41,8 @@ impl IteratorKind {
         IteratorKind::TaskVma,
     ];
 
-    /// The name in a probe, and in the kernel's `bpf_iter_NAME`.
+    /// The name of the iterator in a probe, and in the kernel's
+    /// `bpf_iter_NAME`.
     pub fn name(self) -> &'static str {
         match self {
             IteratorKind::Task => "task",
@@ -53,7 +55,7 @@ impl IteratorKind {
         Self::ALL.into_iter().find(|i| i.name() == name)
     }
 
-    /// The first Linux version that has it.
+    /// The first Linux version that has the iterator.
     pub fn since(self) -> &'static str {
         match self {
             IteratorKind::Task | IteratorKind::TaskFile => "5.8",
@@ -61,11 +63,11 @@ impl IteratorKind {
         }
     }
 
-    /// What the program is passed, from the kernel's types, or `None` if
-    /// the kernel doesn't have this iterator.
+    /// What the program gets from the kernel, according to the kernel's types.
+    /// `None` if the kernel doesn't have this iterator.
     pub fn context(self, btf: &Btf) -> Option<Context> {
         let context = btf.struct_id(&format!("bpf_iter__{}", self.name()))?;
-        // The object is the last.
+        // The object comes last.
         let names: &[&str] = match self {
             IteratorKind::Task => &["task"],
             IteratorKind::TaskFile => &["task", "fd", "file"],
@@ -94,14 +96,15 @@ impl IteratorKind {
     }
 }
 
-/// Whether the kernel lets iterators call `bpf_d_path`, for `path()`: since
-/// Linux 5.12, like this iterator.
+/// Whether the kernel lets iterators call `bpf_d_path`, for `path()`. It has
+/// since Linux 5.12, which also added this iterator.
 pub fn has_path(btf: &Btf) -> bool {
     btf.struct_id("bpf_iter__task_vma").is_some()
 }
 
-/// Refuses what would describe scry in an `iter` block: the program runs in
-/// the process that asks for it, which is scry, whatever it is passed.
+/// Refuses builtins in an `iter` block that would describe scry. The program
+/// always runs in the process that reads the iterator, which is scry,
+/// regardless of the object.
 pub(super) fn check_block(block: &TypedBlock) -> Result<(), Diagnostic> {
     if !matches!(block.attach.as_slice(), [AttachPoint::Iter { .. }, ..]) {
         return Ok(());
@@ -125,8 +128,8 @@ pub(super) fn check_block(block: &TypedBlock) -> Result<(), Diagnostic> {
     }
 }
 
-// Whether `expr` itself, leaving out what it is made from, reads the current
-// task or its memory.
+// Whether `expr` itself reads the current task or its memory. This doesn't
+// look at the expressions inside it.
 fn describes_current_task(expr: &TypedExpr) -> bool {
     if matches!(expr.ty, Type::Stack { .. } | Type::UserSymbol) {
         return true;

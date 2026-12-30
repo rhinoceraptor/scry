@@ -1,7 +1,7 @@
 //! What the type checker needs to know about the host being traced.
 //!
-//! Keeping this behind a trait lets the checker run in unit tests without
-//! root, and later lets `check` run against a remote host's answers.
+//! This is a trait so that unit tests can run the checker without root, on
+//! made-up hosts.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -10,14 +10,14 @@ use std::sync::{Mutex, OnceLock};
 use crate::btf::{Btf, RAW_TRACEPOINT_PREFIX};
 use std::path::{Path, PathBuf};
 
-/// Whether a probe exists on the target.
+/// The result of looking up a probe on the target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
     /// The probe exists. For a tracepoint, this holds its `format` file.
     Found(String),
     Missing,
-    /// We couldn't tell, usually because tracefs is only readable by root.
-    /// The reason is shown to the user.
+    /// We couldn't find out, usually because only root can read tracefs. The
+    /// reason is shown to the user.
     Unknown(String),
 }
 
@@ -26,29 +26,29 @@ pub enum Lookup {
 pub struct BpfFunction {
     /// The program's ID.
     pub program: u32,
-    /// The function's type ID in the program's own BTF.
+    /// The type ID of the function in the program's own BTF.
     pub type_id: u32,
-    /// The name its BTF gives it. It comes from whoever loaded the program,
-    /// but the kernel only accepts a C identifier.
+    /// The name of the function in the program's BTF. It comes from whoever
+    /// loaded the program, but the kernel only accepts C identifiers.
     pub name: String,
 }
 
-/// Answers questions about the host being traced.
+/// Answers questions about the host being traced. Where a method returns an
+/// error, it is the reason why the answer isn't known.
 pub trait Target {
     /// Looks up `tracepoint:category:name`. Callers must only pass names made
     /// of ASCII letters, digits and `_`, because they become path components.
     fn tracepoint(&self, category: &str, name: &str) -> Lookup;
 
-    /// Every tracepoint, as `(category, name)` in name order, or why they
-    /// can't be listed.
+    /// Returns every tracepoint as `(category, name)`, in name order.
     fn tracepoints(&self) -> Result<Vec<(String, String)>, String>;
 
-    /// The kernel's types, from BTF, or why they can't be read.
+    /// Returns the kernel's types from BTF.
     fn btf(&self) -> Result<&Btf, String> {
         Err("this target has no BTF".to_string())
     }
 
-    /// The file a uprobe names, as a path, and its functions. See
+    /// Finds the file for a uprobe. Returns its path and its functions. See
     /// [`crate::symbols::find_binary`].
     fn user_functions(&self, name: &str) -> Result<(PathBuf, crate::symbols::SymbolTable), String> {
         let path = crate::symbols::find_binary(name)?;
@@ -56,36 +56,37 @@ pub trait Target {
         Ok((path, table))
     }
 
-    /// The files a uprobe's file names, where it has wildcards. See
+    /// Finds the files for a uprobe whose file part has wildcards. See
     /// [`crate::symbols::find_binaries`].
     fn user_binaries(&self, pattern: &str) -> Result<Vec<PathBuf>, String> {
         crate::symbols::find_binaries(pattern)
     }
 
-    /// The kernel functions that can be traced, in name order, or why they
-    /// can't be listed. Kernel modules' functions are included.
+    /// Returns the kernel functions that can be traced, in name order. This
+    /// includes the functions of kernel modules.
     fn kernel_functions(&self) -> Result<Vec<String>, String> {
         let mut names: Vec<String> = self.btf()?.function_names().map(str::to_string).collect();
         names.sort();
         Ok(names)
     }
 
-    /// Whether the kernel has the `bpf_loop` helper (Linux 5.17), so a
-    /// loop's body can be verified once, as a callback, and run many
-    /// times. Without it, loops are bounded by what the verifier follows.
+    /// Whether the kernel has the `bpf_loop` helper (Linux 5.17). With it, the
+    /// verifier checks the body of a loop once, as a callback, however many
+    /// times it runs. Without it, loops are limited to what the verifier can
+    /// follow.
     fn has_bpf_loop(&self) -> bool {
         false
     }
 
-    /// Whether the kernel has the `bpf_for_each_map_elem` helper (Linux
-    /// 5.13), for loops through maps in probes.
+    /// Whether the kernel has the `bpf_for_each_map_elem` helper (Linux 5.13),
+    /// which is needed for loops through maps in probes.
     fn has_for_each_map_elem(&self) -> bool {
         self.has_bpf_loop()
     }
 
-    /// Whether kprobe and tracepoint programs can call `bpf_jiffies64`,
-    /// for `jiffies`. Linux 5.8 has the helper, but only 5.10 and later let
-    /// tracing programs call it.
+    /// Whether kprobe and tracepoint programs can call `bpf_jiffies64`, for
+    /// `jiffies`. Linux 5.8 has the helper, but tracing programs can only call
+    /// it since 5.10.
     fn has_jiffies64(&self) -> bool {
         true
     }
@@ -102,26 +103,25 @@ pub trait Target {
         true
     }
 
-    /// How many CPUs the kernel could bring online, which is what `ncpus`
-    /// is.
+    /// Returns how many CPUs the kernel could bring online, for `ncpus`.
     fn possible_cpus(&self) -> Result<u64, String> {
         Ok(4)
     }
 
-    /// The address of a kernel symbol, for `kaddr()`, or why it can't be
-    /// given.
+    /// Returns the address of a kernel symbol, for `kaddr()`.
     fn kernel_address(&self, symbol: &str) -> Result<u64, String> {
         Err(format!("the kernel has no symbol `{symbol}`"))
     }
 
-    /// How many bytes a kernel function takes, in `module` if one is given,
-    /// for `kprobe:FUNCTION+OFFSET`, or why it can't be told.
+    /// Returns the size of a kernel function in bytes, for
+    /// `kprobe:FUNCTION+OFFSET`. If a module is given, the function must be in
+    /// it.
     fn kernel_function_size(&self, _module: Option<&str>, name: &str) -> Result<u64, String> {
         Err(format!("the kernel has no symbol `{name}`"))
     }
 
-    /// Refuses an address in `binary`, whose functions are in `table`,
-    /// unless an instruction starts there. See [`crate::instructions`].
+    /// Refuses an address in `binary` unless an instruction starts there.
+    /// `table` has the functions of `binary`. See [`crate::instructions`].
     fn check_instruction(
         &self,
         binary: &Path,
@@ -131,9 +131,9 @@ pub trait Target {
         crate::instructions::check(&crate::symbols::read_elf(binary)?, table, address)
     }
 
-    /// The address of a symbol of `binary`, for `uaddr()`, or why it can't
-    /// be given. One that isn't loaded at a fixed address has one only in
-    /// `process`.
+    /// Returns the address of a symbol of `binary`, for `uaddr()`. If `binary`
+    /// isn't loaded at a fixed address, this is the address in `process`,
+    /// which is then needed.
     fn user_address(
         &self,
         binary: &Path,
@@ -143,38 +143,38 @@ pub trait Target {
         crate::addresses::of_symbol(binary, symbol, process)
     }
 
-    /// The ID of the cgroup at `path`, for `cgroupid()`, or why it can't be
-    /// given.
+    /// Returns the ID of the cgroup at `path`, for `cgroupid()`.
     fn cgroup_id(&self, path: &str) -> Result<u64, String> {
         Err(format!("{path} doesn't exist"))
     }
 
-    /// The kernel module a function is in, if it isn't in the kernel
-    /// itself. A module's name is made of ASCII letters, digits, `_` and
-    /// `-`.
+    /// Returns the kernel module that a function is in, or `None` if it is in
+    /// the kernel itself. The name of a module only has ASCII letters, digits,
+    /// `_` and `-`.
     fn function_module(&self, _function: &str) -> Option<String> {
         None
     }
 
-    /// The traceable functions of a kernel module, or of the kernel itself
-    /// if it is [`KERNEL`], in name order, or why they can't be listed.
+    /// Returns the functions of a kernel module that can be traced, or those
+    /// of the kernel itself for [`KERNEL`], in name order.
     fn functions_in(&self, _module: &str) -> Result<Vec<String>, String> {
         Err("this target can't list a module's functions".to_string())
     }
 
-    /// The functions of loaded BPF programs that `fentry:bpf:NAME` can
-    /// attach to, or why they can't be listed.
+    /// Returns the functions of loaded BPF programs that `fentry:bpf:NAME` can
+    /// attach to.
     fn bpf_functions(&self) -> Result<Vec<BpfFunction>, String> {
         Err("this target can't list BPF programs".to_string())
     }
 
-    /// A kernel module's types: its split BTF, going on from the kernel's.
+    /// Returns the types of a kernel module, from its split BTF, which extends
+    /// the kernel's.
     fn module_btf(&self, module: &str) -> Result<&Btf, String> {
         Err(format!("this target has no BTF for module `{module}`"))
     }
 
-    /// Every tracepoint a raw tracepoint probe can attach to, in name order,
-    /// with its module if it is in one, or why they can't be listed.
+    /// Returns every tracepoint that a raw tracepoint probe can attach to, in
+    /// name order, with its module if it is in one.
     fn raw_tracepoints(&self) -> Result<Vec<(String, Option<String>)>, String> {
         let names = self.btf()?.raw_tracepoint_names();
         let mut names: Vec<_> = names.map(|name| (name.to_string(), None)).collect();
@@ -182,16 +182,16 @@ pub trait Target {
         Ok(names)
     }
 
-    /// The types describing the tracepoint `name`, from the kernel's BTF or
-    /// a module's, and the module, if it is in one. `None` if there is no
-    /// such tracepoint.
+    /// Returns the types that describe the tracepoint `name`, from the BTF of
+    /// the kernel or of a module, and the module if it is in one. Returns
+    /// `None` if there is no such tracepoint.
     fn raw_tracepoint_btf(&self, name: &str) -> Result<Option<(&Btf, Option<String>)>, String> {
         let btf = self.btf()?;
         Ok(btf.raw_tracepoint_id(name).map(|_| (btf, None)))
     }
 
-    /// The types describing a kernel function, from the kernel's BTF or
-    /// its module's, and the module, if it is in one.
+    /// Returns the types that describe a kernel function, from the BTF of the
+    /// kernel or of its module, and the module if it is in one.
     fn function_btf(&self, function: &str) -> Result<(&Btf, Option<String>), String> {
         let btf = self.btf()?;
         if btf.function(function).is_some() {
@@ -210,24 +210,25 @@ pub trait Target {
     }
 }
 
-/// What a probe calls the kernel itself where it could name a module, as in
+/// The name for the kernel itself in the place of a module in a probe, as in
 /// `fentry:vmlinux:vfs_read`.
 pub const KERNEL: &str = "vmlinux";
 
-/// What a probe says where it could name a module, to trace a BPF program
-/// instead, as in `fentry:bpf:NAME`.
+/// The word that is used in the place of a module in a probe to trace a BPF
+/// program instead, as in `fentry:bpf:NAME`.
 pub const BPF: &str = "bpf";
 
-/// Where the kernel's own BTF and its modules' are.
+/// The directory with the BTF of the kernel and its modules.
 pub const BTF_DIR: &str = "/sys/kernel/btf";
 
 /// The machine we're running on, read through tracefs.
 pub struct LocalTarget;
 
-/// The largest format file we read. Real ones are a few KiB.
+/// The largest format file that we read. Real ones are a few KiB.
 const MAX_FORMAT_SIZE: u64 = 64 << 10;
 
-/// Where tracefs is usually mounted, newest location first.
+/// The directories where tracefs is usually mounted, starting with the newest
+/// location.
 pub const TRACEFS_EVENTS: [&str; 2] = [
     "/sys/kernel/tracing/events",
     "/sys/kernel/debug/tracing/events",
@@ -238,8 +239,9 @@ impl Target for LocalTarget {
         tracepoint_in(TRACEFS_EVENTS.iter().map(PathBuf::from), category, name)
     }
 
-    // By the kernel's version. A distribution kernel with the helper
-    // backported is taken to lack it, which only means shorter loops.
+    // This checks the version of the kernel. If a distribution has backported
+    // the helper, we assume that it isn't there, which only means shorter
+    // loops.
     fn has_bpf_loop(&self) -> bool {
         crate::remote::preflight::kernel_version(&crate::doctor::kernel_release())
             .is_some_and(|version| version >= (5, 17))
@@ -287,10 +289,10 @@ impl Target for LocalTarget {
         crate::cgroups::Cgroups::open()?.id(path)
     }
 
-    // The functions BTF describes. When tracefs can be read, only those
-    // that ftrace can trace too: the others are `notrace`, or inlined
-    // everywhere, and attaching to them fails. Modules' functions come
-    // from tracefs too, for modules with BTF.
+    // Lists the functions in BTF. If tracefs can be read, this only returns
+    // those that ftrace can also trace. Attaching to the others fails, because
+    // they are `notrace` or inlined everywhere. The functions of modules with
+    // BTF also come from tracefs.
     fn kernel_functions(&self) -> Result<Vec<String>, String> {
         let btf = self.btf()?;
         let mut names: Vec<String> = match traceable_functions() {
@@ -333,7 +335,8 @@ impl Target for LocalTarget {
                 let mut modules = HashMap::new();
                 for (name, module) in traceable_functions().unwrap_or_default() {
                     if let Some(module) = module {
-                        // A name in two modules: the first is kept.
+                        // If two modules have a function with this name, keep
+                        // the first.
                         modules
                             .entry(name.clone())
                             .or_insert_with(|| module.clone());
@@ -364,9 +367,9 @@ impl Target for LocalTarget {
         crate::runtime::programs::functions()
     }
 
-    // Each module's BTF is read once and kept for the life of the process,
-    // like the kernel's: it refers to the kernel's for everything but the
-    // module's own types.
+    // The BTF of each module is read once and kept until the process exits,
+    // like the kernel's. It only has the module's own types, and refers to the
+    // kernel's BTF for all others.
     fn module_btf(&self, module: &str) -> Result<&Btf, String> {
         static MODULES: Mutex<Option<HashMap<String, &'static Btf>>> = Mutex::new(None);
         if !is_module_name(module) || module == KERNEL {
@@ -397,7 +400,7 @@ impl Target for LocalTarget {
         let names = self.btf()?.raw_tracepoint_names();
         let mut found: Vec<_> = names.map(|name| (name.to_string(), None)).collect();
         for module in modules_naming(&format!("\0{RAW_TRACEPOINT_PREFIX}")) {
-            // One unloaded since it was listed is left out.
+            // Leave out a module that was unloaded after it was listed.
             let Ok(btf) = self.module_btf(&module) else {
                 continue;
             };
@@ -435,7 +438,7 @@ impl Target for LocalTarget {
     }
 }
 
-// This machine's kernel types, read once.
+// Returns the kernel types of this machine, which are only read once.
 fn local_vmlinux() -> Result<&'static Btf, String> {
     static VMLINUX: OnceLock<Result<Btf, String>> = OnceLock::new();
     VMLINUX
@@ -444,12 +447,12 @@ fn local_vmlinux() -> Result<&'static Btf, String> {
         .map_err(Clone::clone)
 }
 
-// A function's name, and its module if it is in one.
+// The name of a function, and its module if it is in one.
 type TraceableFunction = (String, Option<String>);
 
-// The functions ftrace can trace, each with its module if it is in one,
-// or `None` if tracefs can't be read. Read once: a kernel has tens of
-// thousands.
+// Returns the functions that ftrace can trace, or `None` if tracefs can't be
+// read. This is only read once, because a kernel has tens of thousands of
+// them.
 fn traceable_functions() -> Option<&'static [TraceableFunction]> {
     static FUNCTIONS: OnceLock<Option<Vec<TraceableFunction>>> = OnceLock::new();
     FUNCTIONS
@@ -463,8 +466,9 @@ fn traceable_functions() -> Option<&'static [TraceableFunction]> {
         .as_deref()
 }
 
-// Lines of `available_filter_functions`: `NAME`, or `NAME [MODULE]` for a
-// module's function. Names that aren't plain identifiers are skipped.
+// Parses the lines of `available_filter_functions`, which are `NAME`, or
+// `NAME [MODULE]` for the function of a module. Names that aren't plain
+// identifiers are skipped.
 fn parse_filter_functions(list: &str) -> Vec<TraceableFunction> {
     list.lines()
         .filter_map(|line| {
@@ -486,8 +490,8 @@ fn parse_filter_functions(list: &str) -> Vec<TraceableFunction> {
         .collect()
 }
 
-/// Whether `name` could be a kernel module's, and so is safe as a path
-/// component.
+/// Whether `name` could be the name of a kernel module, which makes it safe to
+/// use as a path component.
 pub fn is_module_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -495,13 +499,15 @@ pub fn is_module_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-// Whether a module has BTF, which its functions' arguments need.
+// Whether a module has BTF, which is needed to read the arguments of its
+// functions.
 fn has_module_btf(module: &str) -> bool {
     is_module_name(module) && Path::new(BTF_DIR).join(module).exists()
 }
 
-// The modules whose BTF has `text` in it, in name order. Reading a module's
-// BTF into types costs far more than this, and few modules have tracepoints.
+// Returns the modules whose BTF contains `text`, in name order. Few modules
+// have tracepoints, and this is much faster than parsing the BTF of all
+// modules into types.
 fn modules_naming(text: &str) -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(BTF_DIR) else {
         return Vec::new();
@@ -523,7 +529,7 @@ fn contains(data: &[u8], text: &[u8]) -> bool {
     data.windows(text.len()).any(|window| window == text)
 }
 
-// The first tracefs events directory we can read.
+// Returns the first tracefs events directory that we can read.
 fn events_dir() -> Result<PathBuf, String> {
     let mut first_error = None;
     for dir in TRACEFS_EVENTS.iter().map(PathBuf::from) {
@@ -538,7 +544,7 @@ fn events_dir() -> Result<PathBuf, String> {
     Err(first_error.unwrap_or_else(|| "tracefs isn't mounted".to_string()))
 }
 
-// The subdirectories of `dir` with plain names, sorted.
+// Returns the subdirectories of `dir` that have plain names, sorted.
 fn sorted_dirs(dir: &Path) -> io::Result<Vec<String>> {
     let mut names: Vec<String> = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
@@ -591,7 +597,8 @@ pub fn read_format(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-/// Describes a failure to read `path`, suggesting root when that's why.
+/// Describes a failure to read `path`. Suggests running as root if that would
+/// help.
 pub fn describe(path: &Path, err: &io::Error) -> String {
     if err.kind() == io::ErrorKind::PermissionDenied {
         format!(
@@ -609,7 +616,7 @@ pub fn is_tracefs_name(part: &str) -> bool {
     !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// A target for tests where every tracepoint exists, with the same
+/// A target for tests on which every tracepoint exists and has the same
 /// arguments: `int a`, `unsigned char b`, `short c`, `char name[13]`,
 /// `const char *path` and `long big`.
 #[cfg(test)]
@@ -639,8 +646,8 @@ impl Target for EveryTracepoint {
     }
 }
 
-/// A few kernel functions and structs, with types as Linux has them,
-/// shortened.
+/// BTF with a few kernel functions and structs, whose types are simplified
+/// versions of Linux's.
 #[cfg(test)]
 pub fn fake_btf() -> &'static crate::btf::Btf {
     static BTF: std::sync::OnceLock<crate::btf::Btf> = std::sync::OnceLock::new();
@@ -754,7 +761,7 @@ fn build_fake_btf() -> crate::btf::Btf {
     );
     b.function("by_value", &[("ts", ts)], bool);
     b.function("unnamed", &[("", int)], int);
-    // task_struct points to itself, so its pointer comes first.
+    // task_struct points to itself, so create the pointer first.
     let pid_t = b.typedef("pid_t", int);
     let comm = b.array(char, 16);
     let task_ptr = b.next_id() + 1;
@@ -806,7 +813,7 @@ fn build_fake_btf() -> crate::btf::Btf {
     );
     let vma = [("vma", vma_ptr, 128, 0)];
     b.composite("bpf_iter__task_vma", 24, false, &[&task[..], &vma].concat());
-    // A `struct tcp_sock` starts with a `struct sock`, and that with a
+    // A `struct tcp_sock` starts with a `struct sock`, which starts with a
     // `struct sock_common`.
     let sock_common = b.composite("sock_common", 16, false, &[("skc_cookie", u64_, 64, 0)]);
     let sock = b.composite("sock", 24, false, &[("__sk_common", sock_common, 0, 0)]);
@@ -825,8 +832,8 @@ fn build_fake_btf() -> crate::btf::Btf {
     crate::btf::Btf::parse(&b.build()).unwrap()
 }
 
-/// [`EveryTracepoint`] with [`fake_btf`]'s kernel functions and structs,
-/// and `bpf_loop` if asked for.
+/// Like [`EveryTracepoint`], but also with the kernel functions and structs
+/// from [`fake_btf`], and with `bpf_loop` if that is set.
 #[cfg(test)]
 pub struct FakeKernel {
     pub bpf_loop: bool,

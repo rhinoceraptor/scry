@@ -1,8 +1,8 @@
-//! Warnings about probes that fire very often with nothing filtering them.
+//! Warnings about probes that fire very often in blocks with no predicate.
 
 use super::*;
 
-// Tracepoints that fire very often on a busy host, as globs over
+// Tracepoints that fire very often on a busy host, as wildcard patterns for
 // `CATEGORY:NAME`.
 const BUSY_TRACEPOINTS: &[&str] = &[
     "raw_syscalls:*",
@@ -24,8 +24,7 @@ const BUSY_TRACEPOINTS: &[&str] = &[
     "power:cpu_idle",
 ];
 
-// The same tracepoints by name alone, for raw tracepoints, which have no
-// category.
+// The same tracepoints without their categories, for raw tracepoints.
 const BUSY_RAW_TRACEPOINTS: &[&str] = &[
     "sys_enter",
     "sys_exit",
@@ -57,7 +56,7 @@ const BUSY_RAW_TRACEPOINTS: &[&str] = &[
     "cpu_idle",
 ];
 
-// Kernel functions that run very often, as globs.
+// Kernel functions that run very often, as wildcard patterns.
 const BUSY_FUNCTIONS: &[&str] = &[
     "schedule",
     "__schedule",
@@ -81,9 +80,10 @@ const BUSY_FUNCTIONS: &[&str] = &[
     "handle_mm_fault",
 ];
 
-/// Warns about each kernel block with no predicate on a probe that fires
-/// very often, such as `raw_syscalls:sys_enter`, which slows the whole host
-/// down. Not needed with `-p`, which filters every probe.
+/// Warns about each kernel block that has no predicate and is on a probe that
+/// fires very often, such as `raw_syscalls:sys_enter`, because it slows down
+/// the whole host. This isn't needed with `-p`, which limits every probe to
+/// one process.
 pub fn busy_probe_warnings(script: &TypedScript) -> Vec<Diagnostic> {
     let busy = |point: &AttachPoint| match point {
         AttachPoint::Tracepoint { category, name, .. } => {
@@ -102,7 +102,8 @@ pub fn busy_probe_warnings(script: &TypedScript) -> Vec<Diagnostic> {
     };
     let mut warnings: Vec<Diagnostic> = Vec::new();
     for block in &script.blocks {
-        // A pair's end can't have a predicate; its start is what to filter.
+        // The end of a pair can't have a predicate. The predicate belongs on
+        // its start.
         let is_pair_end = matches!(block.stmts.first(), Some(TypedStmt::PairEnd { .. }));
         if block.kind != BlockKind::Probe || block.predicate.is_some() || is_pair_end {
             continue;
@@ -110,7 +111,8 @@ pub fn busy_probe_warnings(script: &TypedScript) -> Vec<Diagnostic> {
         let Some(point) = block.attach.iter().find(|p| busy(p)) else {
             continue;
         };
-        // Blocks split by probe share a span: warn once.
+        // Blocks that were split by probe have the same span, so only warn
+        // once.
         if warnings.iter().any(|w| w.span == point.span()) {
             continue;
         }
