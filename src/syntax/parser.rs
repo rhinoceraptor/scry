@@ -2581,7 +2581,7 @@ mod tests {
     // a debug build.
     #[test]
     fn checks_and_compiles_the_deepest_scripts_allowed() {
-        use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
+        use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, Options, compile};
         use crate::types::{check, target::FakeKernel};
 
         let shapes: [(&str, &str, &str); 7] = [
@@ -2628,7 +2628,7 @@ mod tests {
                 let script = parse(&source).unwrap();
                 let target = FakeKernel { bpf_loop: true };
                 if let Ok(checked) = check(&source, &script, &target) {
-                    let _ = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None);
+                    let _ = compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES));
                 }
             })
             .unwrap();
@@ -3205,13 +3205,13 @@ mod tests {
         }
 
         fn assert_sound_here(text: &str) -> Result<(), TestCaseError> {
-            use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
+            use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, Options, compile};
             use crate::types::{check, target::FakeKernel};
 
             let source = Source::new("-e", text).unwrap();
             let result = parse(&source)
                 .and_then(|script| check(&source, &script, &FakeKernel { bpf_loop: true }))
-                .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
+                .and_then(|checked| compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)));
             if let Err(diagnostic) = result {
                 prop_assert!(diagnostic.span.start <= diagnostic.span.end);
                 prop_assert!(

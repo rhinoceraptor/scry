@@ -16,6 +16,7 @@ mod layout;
 mod strings;
 
 pub use layout::{ErrorsLayout, PairCounter};
+use layout::{ScratchLayout, block_compare_depth};
 
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size, SwapWidth};
 use super::{Callback, CallbackKind, MapDef, MapType, Object, Program, validate};
@@ -29,7 +30,7 @@ use crate::types::{
     BlockKind, Builtin, BytesFrom, Counter, JOIN_ARG_LEN, JOIN_ARGS, Keep, MAX_LONG_LOOP_PASSES,
     MAX_NESTING, MAX_STR_LEN, MapInfo, MapValue, PairInfo, SeriesValue, StartPart, Type,
     TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt, all_stmts, operation_is_signed,
-    reads_var,
+    reads_var, visit_exprs,
 };
 use std::time::Duration;
 
@@ -276,7 +277,7 @@ impl CompiledMap {
     /// runtime uses `bpf(2)` directly. In the kernel, an update builds the
     /// value in scratch after the key.
     pub fn is_raw(&self) -> bool {
-        matches!(self.info.value, MapValue::Str { .. } | MapValue::Tuple(_))
+        self.info.value.is_raw()
     }
 
     /// The layout of the map's tuples, if it holds tuples.
@@ -376,48 +377,322 @@ pub struct PidNamespace {
     pub ino: u64,
 }
 
-/// Compiles `script` into an [`Object`] ready for the ELF builder. Each keyed
-/// map holds up to `map_entries` entries. Probes do nothing in the processes
-/// listed in `exclude`, whose IDs are kernel tgids, which userspace calls
-/// process IDs. With `only`, they do nothing in any other process.
-pub fn compile(
-    script: &TypedScript,
-    map_entries: u32,
-    exclude: &[Process],
-    only: Option<u32>,
-) -> Result<Compiled, Diagnostic> {
-    compile_in(script, map_entries, exclude, only, None, false)
+/// How to compile a script.
+#[derive(Debug, Clone, Copy)]
+pub struct Options<'a> {
+    /// The most entries in each map with a key, unless its declaration says
+    /// otherwise. This must be above 0.
+    pub map_entries: u32,
+    /// The processes in which probes do nothing, of which there can be at most
+    /// [`MAX_EXCLUDED`]. Their IDs are kernel tgids, which userspace calls
+    /// process IDs.
+    pub exclude: &'a [Process],
+    /// The only process in which probes do anything.
+    pub only: Option<u32>,
+    /// The PID namespace that the IDs in `exclude` and `only` are from, if it
+    /// isn't the root one.
+    pub namespace: Option<PidNamespace>,
+    /// Whether user stacks record each frame as a build ID and an offset in
+    /// the file. Stacks can then be named after their process has exited, at
+    /// the cost of four times the memory and a build ID lookup for every
+    /// frame.
+    pub build_ids: bool,
 }
 
-/// Like [`compile`], but with options for containers and for stacks.
-///
-/// If `namespace` is given, the process IDs in `exclude` and `only` are from
-/// that PID namespace rather than the root one.
-///
-/// With `build_ids`, user stacks record each frame as a build ID and an offset
-/// in the file. Stacks can then be named after their process has exited, at
-/// the cost of four times the memory and a build ID lookup for every frame.
-pub fn compile_in(
-    script: &TypedScript,
-    map_entries: u32,
-    exclude: &[Process],
-    only: Option<u32>,
-    namespace: Option<PidNamespace>,
-    build_ids: bool,
-) -> Result<Compiled, Diagnostic> {
+impl Options<'_> {
+    /// Options to trace every process.
+    pub fn new(map_entries: u32) -> Options<'static> {
+        Options {
+            map_entries,
+            exclude: &[],
+            only: None,
+            namespace: None,
+            build_ids: false,
+        }
+    }
+}
+
+/// Compiles `script` into an [`Object`] ready for the ELF builder.
+pub fn compile(script: &TypedScript, options: &Options) -> Result<Compiled, Diagnostic> {
+    let &Options {
+        map_entries,
+        exclude,
+        only,
+        namespace,
+        build_ids,
+    } = options;
     assert!(map_entries > 0, "maps need at least one entry");
     assert!(
         exclude.len() <= MAX_EXCLUDED,
         "too many processes to exclude"
     );
-    let excluded_pids: Vec<u32> = exclude.iter().map(|p| p.pid).collect();
-    let mut maps: Vec<CompiledMap> = Vec::new();
-    let mut defs = Vec::new();
+    let mut defs = MapDefs(Vec::new());
     let errors_layout = ErrorsLayout::new(script.maps.len(), script.pairs.len());
+    let maps = plan_maps(script, map_entries, errors_layout, &mut defs)?;
+    check_map_loops(script, &maps, &defs.0)?;
+    let errors = defs.push(MapDef {
+        name: "errors".to_string(),
+        kind: MapType::PerCpuArray,
+        key_size: 4,
+        value_size: 8,
+        max_entries: errors_layout.size(&maps),
+    });
+    let pairs = plan_pairs(script, map_entries, &mut defs)?;
+
+    let formats: Vec<CompiledFormat> = script
+        .formats
+        .iter()
+        .map(|f| CompiledFormat {
+            text: f.text.clone(),
+            args: KeyLayout::new(&f.args),
+            report: f.report.clone(),
+        })
+        .collect();
+    let sends_events = kernel_stmts(script).any(|stmt| {
+        matches!(
+            stmt,
+            TypedStmt::Printf { .. }
+                | TypedStmt::Exit { .. }
+                | TypedStmt::Print { .. }
+                | TypedStmt::PrintOpen { .. }
+                | TypedStmt::Clear { .. }
+                | TypedStmt::Normalize { .. }
+                | TypedStmt::Printa { .. }
+        )
+    });
+    let ring = sends_events.then(|| {
+        defs.push(MapDef {
+            name: "events".to_string(),
+            kind: MapType::RingBuf,
+            key_size: 0,
+            value_size: 0,
+            max_entries: RING_BUFFER_SIZE,
+        })
+    });
+
+    let mut uses_elapsed = false;
+    for block in kernel_blocks(script) {
+        visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
+            uses_elapsed |= e.kind == TypedExprKind::Builtin(Builtin::Elapsed);
+        });
+    }
+    let start = uses_elapsed.then(|| defs.push(MapDef::one_u64("start")));
+    let probes: usize = kernel_blocks(script).map(|b| b.attach.len()).sum();
+    let stopped = (probes >= STOP_FLAG_PROBES).then(|| defs.push(MapDef::one_u64("stopped")));
+
+    let stack_types = || {
+        script
+            .maps
+            .iter()
+            .flat_map(|m| &m.key)
+            .chain(script.pairs.iter().flat_map(|p| &p.capture_types))
+            .filter(|t| matches!(t, Type::Stack { .. }))
+    };
+    let build_ids = build_ids && stack_types().any(|t| matches!(t, Type::Stack { user: true, .. }));
+    // Values are sized for user stacks. Kernel stacks use the start of one.
+    let stack_size = MAX_STACK_DEPTH * if build_ids { BUILD_ID_FRAME_SIZE } else { 8 };
+    let stacks = stack_types().next().map(|_| {
+        defs.push(MapDef {
+            name: "stacks".to_string(),
+            kind: MapType::Hash,
+            key_size: 8,
+            value_size: stack_size,
+            // Room for as many stacks as the largest map with stacks in its
+            // key can hold.
+            max_entries: script
+                .maps
+                .iter()
+                .filter(|m| m.key.iter().any(|t| matches!(t, Type::Stack { .. })))
+                .filter_map(|m| m.declared)
+                .map(|(_, entries)| entries)
+                .fold(map_entries, u32::max),
+        })
+    });
+
+    let layout = ScratchLayout::new(
+        script,
+        &maps,
+        &pairs,
+        largest_record(script, &formats),
+        if stacks.is_some() { stack_size } else { 0 },
+    )?;
+    let scratch = defs.push(MapDef {
+        name: "scratch".to_string(),
+        kind: MapType::PerCpuArray,
+        key_size: 4,
+        value_size: layout.size,
+        max_entries: 1,
+    });
+
+    let excluded_pids: Vec<u32> = exclude.iter().map(|p| p.pid).collect();
+    let programs = kernel_blocks(script)
+        .enumerate()
+        .map(|(index, block)| {
+            let mut vars = Vec::new();
+            let mut off = layout.vars;
+            for &size in &block.vars {
+                vars.push(off);
+                off += size as i16;
+            }
+            Lower {
+                b: Builder::new(block.span),
+                vars,
+                var_types: &block.var_types,
+                var_sizes: &block.vars,
+                layout,
+                compare_level: 0,
+                maps: &maps,
+                errors,
+                errors_layout,
+                formats: &formats,
+                ring,
+                stacks,
+                build_ids,
+                image: script.image.as_ref(),
+                start,
+                stopped,
+                read_level: 0,
+                pairs: &pairs,
+                scratch,
+                iterator: matches!(block.attach.as_slice(), [AttachPoint::Iter { .. }, ..]),
+                exclude: &excluded_pids,
+                only,
+                namespace,
+                temps: 0,
+                most_temps: 0,
+                callback_temps: 0,
+                breaks: Vec::new(),
+                continues: Vec::new(),
+                returns: Vec::new(),
+                callbacks: Vec::new(),
+            }
+            .block(index, block)
+        })
+        .collect::<Result<_, _>>()?;
+    let userspace = |kind| {
+        script
+            .blocks
+            .iter()
+            .filter(|b| b.kind == kind)
+            .flat_map(|b| b.stmts.iter().cloned())
+            .collect()
+    };
+
+    let object = Object {
+        programs,
+        maps: defs.0,
+    };
+    // `runtime::load` checks every object before loading it. Debug builds also
+    // check it here, so that every test that compiles a script runs the check,
+    // even without root.
+    if cfg!(debug_assertions)
+        && let Err(violation) = validate::object(&object)
+    {
+        panic!("{violation}");
+    }
+
+    Ok(Compiled {
+        object,
+        maps,
+        errors,
+        formats,
+        time_formats: script.time_formats.clone(),
+        enums: script.enums.clone(),
+        ring,
+        stacks,
+        build_ids,
+        start,
+        stopped,
+        begin: userspace(BlockKind::Begin),
+        end: userspace(BlockKind::End),
+        intervals: script
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::Interval { period } => Some(Interval {
+                    period,
+                    stmts: b.stmts.clone(),
+                }),
+                _ => None,
+            })
+            .collect(),
+        excluded: exclude.to_vec(),
+        only,
+        pairs,
+    })
+}
+
+// The maps of an object, in the order in which the kernel creates them.
+struct MapDefs(Vec<MapDef>);
+
+impl MapDefs {
+    fn push(&mut self, def: MapDef) -> MapId {
+        self.0.push(def);
+        MapId(self.0.len() - 1)
+    }
+}
+
+impl MapDef {
+    // An array with one `u64`, which the runtime writes and programs read.
+    fn one_u64(name: &str) -> MapDef {
+        MapDef {
+            name: name.to_string(),
+            kind: MapType::Array,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 1,
+        }
+    }
+}
+
+// The blocks that run in the kernel.
+fn kernel_blocks(script: &TypedScript) -> impl Iterator<Item = &TypedBlock> {
+    script.blocks.iter().filter(|b| b.kind == BlockKind::Probe)
+}
+
+// Every statement in the blocks that run in the kernel, as in [`all_stmts`].
+fn kernel_stmts(script: &TypedScript) -> impl Iterator<Item = &TypedStmt> {
+    kernel_blocks(script).flat_map(|b| all_stmts(&b.stmts))
+}
+
+// Returns the size of the largest record that a probe sends to userspace.
+fn largest_record(script: &TypedScript, formats: &[CompiledFormat]) -> u32 {
+    // The record of an action on a map has a value after its header.
+    let acts_on_maps = kernel_stmts(script).any(|stmt| {
+        matches!(
+            stmt,
+            TypedStmt::Print { .. }
+                | TypedStmt::Clear { .. }
+                | TypedStmt::Normalize { .. }
+                | TypedStmt::Printa { .. }
+        )
+    });
+    formats
+        .iter()
+        .map(|f| RECORD_HEADER_SIZE + f.args.size)
+        .max()
+        .unwrap_or(RECORD_HEADER_SIZE)
+        .max(if acts_on_maps {
+            RECORD_HEADER_SIZE + 8
+        } else {
+            0
+        })
+}
+
+// Plans the kernel's map for each of the script's maps, and adds them to
+// `defs`, which must be empty: programs refer to these maps by their index in
+// the script. Fails if a key is too large.
+fn plan_maps(
+    script: &TypedScript,
+    map_entries: u32,
+    errors_layout: ErrorsLayout,
+    defs: &mut MapDefs,
+) -> Result<Vec<CompiledMap>, Diagnostic> {
+    let mut maps = Vec::new();
     for (index, info) in script.maps.iter().enumerate() {
         let mut key = KeyLayout::new(&info.key);
-        let raw = matches!(info.value, MapValue::Str { .. } | MapValue::Tuple(_));
-        if info.key.is_empty() && (info.deleted || raw) && !info.value.has_buckets() {
+        if info.key.is_empty() && (info.deleted || info.value.is_raw()) && !info.value.has_buckets()
+        {
             // Use a one-entry hash with a key of 8 zero bytes. A delete then
             // empties it on every CPU. Strings and tuples also use this,
             // because they are read through `bpf(2)`, like those in maps with
@@ -476,18 +751,16 @@ pub fn compile_in(
         });
         maps.push(map);
     }
+    Ok(maps)
+}
 
-    check_map_loops(script, &maps, &defs)?;
-
-    let errors = MapId(defs.len());
-    defs.push(MapDef {
-        name: "errors".to_string(),
-        kind: MapType::PerCpuArray,
-        key_size: 4,
-        value_size: 8,
-        max_entries: errors_layout.size(&maps),
-    });
-
+// Plans the map of open starts for each of the script's pairs, and adds them
+// to `defs`. Fails if a key is too large.
+fn plan_pairs(
+    script: &TypedScript,
+    map_entries: u32,
+    defs: &mut MapDefs,
+) -> Result<Vec<CompiledPair>, Diagnostic> {
     let mut pairs = Vec::new();
     for (index, info) in script.pairs.iter().enumerate() {
         let key = KeyLayout::new(&info.key);
@@ -501,365 +774,16 @@ pub fn compile_in(
                 ),
             ));
         }
-        defs.push(MapDef {
+        let map = defs.push(MapDef {
             name: format!("pair{index}"),
             kind: MapType::Hash,
             key_size: key.size,
             value_size: CompiledPair::new(info, MapId(0)).map_value_size(),
             max_entries: map_entries,
         });
-        pairs.push(CompiledPair::new(info, MapId(defs.len() - 1)));
+        pairs.push(CompiledPair::new(info, map));
     }
-
-    let formats: Vec<CompiledFormat> = script
-        .formats
-        .iter()
-        .map(|f| CompiledFormat {
-            text: f.text.clone(),
-            args: KeyLayout::new(&f.args),
-            report: f.report.clone(),
-        })
-        .collect();
-    let kernel_blocks = || script.blocks.iter().filter(|b| b.kind == BlockKind::Probe);
-    let sends_events = kernel_blocks()
-        .flat_map(|b| all_stmts(&b.stmts))
-        .any(|stmt| {
-            matches!(
-                stmt,
-                TypedStmt::Printf { .. }
-                    | TypedStmt::Exit { .. }
-                    | TypedStmt::Print { .. }
-                    | TypedStmt::PrintOpen { .. }
-                    | TypedStmt::Clear { .. }
-                    | TypedStmt::Normalize { .. }
-                    | TypedStmt::Printa { .. }
-            )
-        });
-    let prints = kernel_blocks()
-        .flat_map(|b| all_stmts(&b.stmts))
-        .any(|stmt| {
-            matches!(
-                stmt,
-                TypedStmt::Print { .. }
-                    | TypedStmt::Clear { .. }
-                    | TypedStmt::Normalize { .. }
-                    | TypedStmt::Printa { .. }
-            )
-        });
-    let ring = sends_events.then(|| {
-        defs.push(MapDef {
-            name: "events".to_string(),
-            kind: MapType::RingBuf,
-            key_size: 0,
-            value_size: 0,
-            max_entries: RING_BUFFER_SIZE,
-        });
-        MapId(defs.len() - 1)
-    });
-
-    let mut uses_elapsed = false;
-    for block in kernel_blocks() {
-        crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
-            uses_elapsed |= e.kind == TypedExprKind::Builtin(Builtin::Elapsed);
-        });
-    }
-    let start = uses_elapsed.then(|| {
-        defs.push(MapDef {
-            name: "start".to_string(),
-            kind: MapType::Array,
-            key_size: 4,
-            value_size: 8,
-            max_entries: 1,
-        });
-        MapId(defs.len() - 1)
-    });
-    let probes: usize = kernel_blocks().map(|b| b.attach.len()).sum();
-    let stopped = (probes >= STOP_FLAG_PROBES).then(|| {
-        defs.push(MapDef {
-            name: "stopped".to_string(),
-            kind: MapType::Array,
-            key_size: 4,
-            value_size: 8,
-            max_entries: 1,
-        });
-        MapId(defs.len() - 1)
-    });
-    let uses_stacks = script
-        .maps
-        .iter()
-        .flat_map(|m| &m.key)
-        .chain(script.pairs.iter().flat_map(|p| &p.capture_types))
-        .any(|t| matches!(t, Type::Stack { .. }));
-    let build_ids = build_ids
-        && script
-            .maps
-            .iter()
-            .flat_map(|m| &m.key)
-            .chain(script.pairs.iter().flat_map(|p| &p.capture_types))
-            .any(|t| matches!(t, Type::Stack { user: true, .. }));
-    // Values are sized for user stacks. Kernel stacks use the start of one.
-    let stack_size = MAX_STACK_DEPTH * if build_ids { BUILD_ID_FRAME_SIZE } else { 8 };
-    let stacks = uses_stacks.then(|| {
-        defs.push(MapDef {
-            name: "stacks".to_string(),
-            kind: MapType::Hash,
-            key_size: 8,
-            value_size: stack_size,
-            // Room for as many stacks as the largest map with stacks in its
-            // key can hold.
-            max_entries: script
-                .maps
-                .iter()
-                .filter(|m| m.key.iter().any(|t| matches!(t, Type::Stack { .. })))
-                .filter_map(|m| m.declared)
-                .map(|(_, entries)| entries)
-                .fold(map_entries, u32::max),
-        });
-        MapId(defs.len() - 1)
-    });
-
-    let scratch = MapId(defs.len());
-    let largest_record = formats
-        .iter()
-        .map(|f| RECORD_HEADER_SIZE + f.args.size)
-        .max()
-        .unwrap_or(RECORD_HEADER_SIZE)
-        .max(if prints { RECORD_HEADER_SIZE + 8 } else { 0 });
-    // The start of scratch is used to build keys and records, and the scratch
-    // variables come after it. This part must be large enough for:
-    //
-    // - keys, each followed by its value when updating a map of strings or
-    //   tuples
-    // - tuples that are written out to assign to a variable, before they are
-    //   copied there
-    // - strings calculated from the variable that they are assigned to
-    let vars_base = maps
-        .iter()
-        .map(|m| {
-            m.kernel_key_size()
-                + if m.is_raw() {
-                    value_size(m.info.value)
-                } else {
-                    0
-                }
-        })
-        .chain(pairs.iter().map(|p| p.key.size))
-        .chain(kernel_blocks().flat_map(|b| {
-            b.var_types
-                .iter()
-                .filter(|t| matches!(t, Type::Tuple(_)))
-                .map(|t| t.size())
-        }))
-        .chain(
-            kernel_blocks()
-                .flat_map(|b| all_stmts(&b.stmts))
-                .filter_map(|stmt| match stmt {
-                    TypedStmt::Let { var, value, .. } if reads_var(value, *var) => {
-                        Some(value.ty.size())
-                    }
-                    _ => None,
-                }),
-        )
-        .max()
-        .unwrap_or(0)
-        .max(largest_record)
-        .next_multiple_of(8);
-    // After the variables comes space for string comparisons to copy their
-    // operands to. Each level of nested comparisons has two areas.
-    let strings_base = vars_base
-        + kernel_blocks()
-            .map(|b| b.vars.iter().sum::<u32>())
-            .max()
-            .unwrap_or(0);
-    let mut compare_depth = 0;
-    for block in kernel_blocks() {
-        let depth = block_compare_depth(block);
-        if depth > MAX_COMPARE_DEPTH {
-            return Err(Diagnostic::new(
-                Code::ExpressionTooComplex,
-                block.span,
-                format!(
-                    "string functions and comparisons are nested {depth} deep, over the limit of {MAX_COMPARE_DEPTH}"
-                ),
-            ));
-        }
-        compare_depth = compare_depth.max(depth);
-    }
-    // Next is the space where the frames of a stack are read.
-    let mut string_area = COMPARE_AREA;
-    for block in kernel_blocks() {
-        crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
-            if strings::finds_variable(e) {
-                string_area = strings::SEARCH_AREA;
-            }
-        });
-    }
-    let stack_base = strings_base + compare_depth * string_area;
-    // The key of a map read comes after that. It needs its own space because
-    // maps can be read while keys and records are being built.
-    let lookup_base = stack_base + if uses_stacks { stack_size } else { 0 };
-    // That space must fit the key of any map that a probe reads (which can
-    // only be a shared map) or checks with `has_key()`, and of any pair whose
-    // open starts are read by a probe.
-    let mut looked_in = vec![false; maps.len()];
-    let mut starts_read = vec![false; pairs.len()];
-    for block in &script.blocks {
-        crate::types::visit_exprs(
-            &block.stmts,
-            block.predicate.as_ref(),
-            &mut |e| match &e.kind {
-                TypedExprKind::HasKey { map, .. } => looked_in[map.0] = true,
-                TypedExprKind::OpenStart { pair, .. } => starts_read[*pair] = true,
-                _ => {}
-            },
-        );
-    }
-    let lookup_size = maps
-        .iter()
-        .zip(&looked_in)
-        .filter(|(m, looked)| m.is_shared() || **looked)
-        .map(|(m, _)| m.key.size)
-        .chain(
-            pairs
-                .iter()
-                .zip(&starts_read)
-                .filter(|(_, read)| **read)
-                .map(|(p, _)| p.key.size),
-        )
-        .max()
-        .unwrap_or(0);
-    // A read inside the key of another read builds its own key in the next
-    // area.
-    let mut read_depth = 0;
-    for block in kernel_blocks() {
-        let depth = block_read_depth(block);
-        if depth > MAX_READ_DEPTH {
-            return Err(Diagnostic::new(
-                Code::ExpressionTooComplex,
-                block.span,
-                format!("map reads are nested {depth} deep, over the limit of {MAX_READ_DEPTH}"),
-            ));
-        }
-        read_depth = read_depth.max(depth);
-    }
-    // The start time and kept values of a pair are built at the end of
-    // scratch.
-    let pair_base = lookup_base + lookup_size * read_depth.max(1);
-    // The start of a nested pair also needs room to build an empty stack.
-    let pair_size = pairs
-        .iter()
-        .map(|p| p.value.size + if p.info.nested { p.map_value_size() } else { 0 })
-        .max()
-        .unwrap_or(0);
-    let scratch_size = pair_base + pair_size;
-    defs.push(MapDef {
-        name: "scratch".to_string(),
-        kind: MapType::PerCpuArray,
-        key_size: 4,
-        value_size: scratch_size,
-        max_entries: 1,
-    });
-
-    let programs = kernel_blocks()
-        .enumerate()
-        .map(|(index, block)| {
-            let mut vars = Vec::new();
-            let mut off = vars_base;
-            for size in &block.vars {
-                vars.push(off as i16);
-                off += size;
-            }
-            Lower {
-                b: Builder::new(block.span),
-                vars,
-                var_types: &block.var_types,
-                var_sizes: &block.vars,
-                strings_base: strings_base as i16,
-                string_area: string_area as i16,
-                compare_level: 0,
-                maps: &maps,
-                errors,
-                errors_layout,
-                formats: &formats,
-                ring,
-                stacks,
-                build_ids,
-                image: script.image.as_ref(),
-                start,
-                stopped,
-                stack_base: stack_base as i16,
-                lookup_base: lookup_base as i16,
-                lookup_size: lookup_size as i16,
-                read_level: 0,
-                pair_base: pair_base as i16,
-                pairs: &pairs,
-                scratch,
-                iterator: matches!(block.attach.as_slice(), [AttachPoint::Iter { .. }, ..]),
-                exclude: &excluded_pids,
-                only,
-                namespace,
-                temps: 0,
-                most_temps: 0,
-                callback_temps: 0,
-                breaks: Vec::new(),
-                continues: Vec::new(),
-                returns: Vec::new(),
-                callbacks: Vec::new(),
-            }
-            .block(index, block)
-        })
-        .collect::<Result<_, _>>()?;
-    let userspace = |kind| {
-        script
-            .blocks
-            .iter()
-            .filter(|b| b.kind == kind)
-            .flat_map(|b| b.stmts.iter().cloned())
-            .collect()
-    };
-
-    let object = Object {
-        programs,
-        maps: defs,
-    };
-    // `runtime::load` checks every object before loading it. Debug builds also
-    // check it here, so that every test that compiles a script runs the check,
-    // even without root.
-    if cfg!(debug_assertions)
-        && let Err(violation) = validate::object(&object)
-    {
-        panic!("{violation}");
-    }
-
-    Ok(Compiled {
-        object,
-        maps,
-        errors,
-        formats,
-        time_formats: script.time_formats.clone(),
-        enums: script.enums.clone(),
-        ring,
-        stacks,
-        build_ids,
-        start,
-        stopped,
-        begin: userspace(BlockKind::Begin),
-        end: userspace(BlockKind::End),
-        intervals: script
-            .blocks
-            .iter()
-            .filter_map(|b| match b.kind {
-                BlockKind::Interval { period } => Some(Interval {
-                    period,
-                    stmts: b.stmts.clone(),
-                }),
-                _ => None,
-            })
-            .collect(),
-        excluded: exclude.to_vec(),
-        only,
-        pairs,
-    })
+    Ok(pairs)
 }
 
 // Refuses a loop in a probe through a map that can hold more entries than such
@@ -869,8 +793,7 @@ fn check_map_loops(
     maps: &[CompiledMap],
     defs: &[MapDef],
 ) -> Result<(), Diagnostic> {
-    let kernel_blocks = script.blocks.iter().filter(|b| b.kind == BlockKind::Probe);
-    for stmt in kernel_blocks.flat_map(|b| all_stmts(&b.stmts)) {
+    for stmt in kernel_stmts(script) {
         let TypedStmt::MapLoop { map, span, .. } = stmt else {
             continue;
         };
@@ -915,39 +838,6 @@ const BPF_NOEXIST: i32 = 1;
 
 /// The multiplier of the stack hash: 2^64 divided by the golden ratio.
 const STACK_HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
-
-/// How deeply string comparisons and functions can nest.
-const MAX_COMPARE_DEPTH: u32 = 4;
-
-/// How deeply map reads can be nested in a probe, with one inside the key of
-/// another.
-const MAX_READ_DEPTH: u32 = 4;
-
-// Returns how deeply map reads are nested in a block: 1 for `@a[tid]`, 2 for
-// `@a[@b[tid]]`.
-fn block_read_depth(block: &TypedBlock) -> u32 {
-    fn depth(expr: &TypedExpr) -> u32 {
-        let inner = crate::types::children(expr)
-            .into_iter()
-            .map(depth)
-            .max()
-            .unwrap_or(0);
-        match expr.kind {
-            TypedExprKind::MapRead { .. }
-            | TypedExprKind::HasKey { .. }
-            | TypedExprKind::OpenStart { .. } => inner + 1,
-            _ => inner,
-        }
-    }
-    let mut deepest = 0;
-    crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
-        deepest = deepest.max(depth(e))
-    });
-    deepest
-}
-/// The size of the scratch space for one level of string comparisons, which
-/// holds two operands of the longest string.
-const COMPARE_AREA: u32 = 2 * MAX_STR_LEN as u32;
 
 // Where one side of a string comparison is.
 enum StringOperand {
@@ -1001,36 +891,6 @@ fn literal_words(bytes: &[u8], len: u32) -> Vec<u64> {
         .collect()
 }
 
-// Returns how deeply string comparisons are nested in a block: 0 if there are
-// none, 1 if no comparison has another one in its operands, and so on.
-fn block_compare_depth(block: &TypedBlock) -> u32 {
-    fn depth(expr: &TypedExpr) -> u32 {
-        let inner = crate::types::children(expr)
-            .into_iter()
-            .map(depth)
-            .max()
-            .unwrap_or(0);
-        inner + u32::from(uses_string_area(expr))
-    }
-    let mut deepest = 0;
-    crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
-        deepest = deepest.max(depth(e))
-    });
-    deepest
-}
-
-// Whether evaluating an expression copies strings into an area of its own.
-fn uses_string_area(expr: &TypedExpr) -> bool {
-    match &expr.kind {
-        TypedExprKind::Binary { lhs, .. } => !lhs.ty.is_int(),
-        TypedExprKind::StrNcmp { .. }
-        | TypedExprKind::StrLen(_)
-        | TypedExprKind::StrConcat { .. }
-        | TypedExprKind::StrSearch { .. } => true,
-        _ => false,
-    }
-}
-
 struct Lower<'a> {
     b: Builder,
     // The position in scratch of each of the block's variables.
@@ -1038,12 +898,9 @@ struct Lower<'a> {
     var_types: &'a [Type],
     // The size in bytes of each variable.
     var_sizes: &'a [u32],
-    // Where string comparisons copy their operands, and how many
-    // comparisons are under way, one inside another.
-    strings_base: i16,
+    layout: ScratchLayout,
+    // How many string comparisons are under way, one inside another.
     compare_level: i16,
-    // The size of the space for each level of string comparisons.
-    string_area: i16,
     maps: &'a [CompiledMap],
     errors: MapId,
     errors_layout: ErrorsLayout,
@@ -1057,16 +914,8 @@ struct Lower<'a> {
     image: Option<&'a TypedExpr>,
     start: Option<MapId>,
     stopped: Option<MapId>,
-    // Where in scratch the frames of a stack are read.
-    stack_base: i16,
-    // Where the key of a map read is built, in scratch, and how much room
-    // one takes. A read in a read's key uses the next area.
-    lookup_base: i16,
-    lookup_size: i16,
     // How many map reads are under way, one inside another's key.
     read_level: i16,
-    // Where in scratch the start time and kept values of a pair are built.
-    pair_base: i16,
     pairs: &'a [CompiledPair],
     scratch: MapId,
     // Whether the block is for an iterator.
@@ -1189,7 +1038,7 @@ impl Lower<'_> {
         let maps = self.maps;
         // Reading a map that has a key builds the key in scratch.
         let mut reads_keyed_map = false;
-        crate::types::visit_exprs(
+        visit_exprs(
             &block.stmts,
             block.predicate.as_ref(),
             &mut |e| match &e.kind {
@@ -1901,7 +1750,7 @@ impl Lower<'_> {
         let previous = self.b.set_span(span);
         let compiled = &self.pairs[pair];
         let (map, key, value) = (compiled.map, compiled.key.clone(), compiled.value.clone());
-        let base = self.pair_base;
+        let base = self.layout.pair;
         // Strings need zeros in the bytes after their end.
         self.zero_range(base, value.size);
         let kept = KeyLayout {
@@ -1948,7 +1797,7 @@ impl Lower<'_> {
     fn nested_push(&mut self, pair: usize) {
         let compiled = &self.pairs[pair];
         let (map, record, size) = (compiled.map, compiled.value.size, compiled.map_value_size());
-        let base = self.pair_base;
+        let base = self.layout.pair;
         let (found, too_deep, done) = (self.b.label(), self.b.label(), self.b.label());
         self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
@@ -2459,7 +2308,7 @@ impl Lower<'_> {
         keys: &[TypedExpr],
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let base = self.lookup_base + self.read_level * self.lookup_size;
+        let base = self.layout.lookup + self.read_level * self.layout.lookup_size;
         self.zero_range(base, layout.size);
         self.read_level += 1;
         let written = self.write_values(base, layout, keys, span);
@@ -3442,7 +3291,7 @@ impl Lower<'_> {
     // reserves it until the caller lowers `compare_level` again. Anything
     // evaluated before that uses the space after it.
     fn enter_string_area(&mut self) -> i16 {
-        let area = self.strings_base + self.compare_level * self.string_area;
+        let area = self.layout.strings + self.compare_level * self.layout.string_area;
         self.compare_level += 1;
         area
     }
@@ -4096,7 +3945,7 @@ impl Lower<'_> {
         // the hash or the saved frames.
         self.mov(Reg::R1, Operand::Reg(Reg::R6));
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
-        self.alu(AluOp::Add, Reg::R2, Operand::Imm(self.stack_base.into()));
+        self.alu(AluOp::Add, Reg::R2, Operand::Imm(self.layout.stack.into()));
         let build_ids = user && self.build_ids;
         let frame_size = if build_ids { BUILD_ID_FRAME_SIZE } else { 8 };
         let words = (u32::from(depth) * frame_size / 8) as i16;
@@ -4121,7 +3970,7 @@ impl Lower<'_> {
                 size: Size::U64,
                 dst: Reg::R2,
                 src: Reg::R7,
-                off: self.stack_base + 8 * word,
+                off: self.layout.stack + 8 * word,
             });
             self.alu(AluOp::Xor, Reg::R1, Operand::Reg(Reg::R2));
             self.alu(AluOp::Mul, Reg::R1, Operand::Reg(Reg::R4));
@@ -4144,7 +3993,7 @@ impl Lower<'_> {
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.alu(AluOp::Add, Reg::R2, Operand::Imm(off.into()));
         self.mov(Reg::R3, Operand::Reg(Reg::R7));
-        self.alu(AluOp::Add, Reg::R3, Operand::Imm(self.stack_base.into()));
+        self.alu(AluOp::Add, Reg::R3, Operand::Imm(self.layout.stack.into()));
         self.mov(Reg::R4, Operand::Imm(BPF_NOEXIST));
         self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
         self.b.jump(done);
@@ -4203,7 +4052,7 @@ mod tests {
         let source = Source::new("-e", text).unwrap();
         let result = parse(&source)
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
-            .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
+            .and_then(|checked| compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
     }
 
@@ -4213,13 +4062,12 @@ mod tests {
         let source = Source::new("-e", text).unwrap();
         let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
         let calls = |namespace| {
-            let compiled = compile_in(
+            let compiled = compile(
                 &checked.script,
-                DEFAULT_MAP_ENTRIES,
-                &[],
-                None,
-                namespace,
-                false,
+                &Options {
+                    namespace,
+                    ..Options::new(DEFAULT_MAP_ENTRIES)
+                },
             )
             .unwrap();
             let listing = listing(&compiled.object.programs[0]);
@@ -4284,7 +4132,7 @@ mod tests {
             .unwrap()
             .script;
         let stores = |script: &TypedScript| {
-            let compiled = compile(script, DEFAULT_MAP_ENTRIES, &[], None).unwrap();
+            let compiled = compile(script, &Options::new(DEFAULT_MAP_ENTRIES)).unwrap();
             let listing = listing(&compiled.object.programs[0]);
             listing.matches("*(u32 *)(r7").count()
         };
@@ -4305,8 +4153,14 @@ mod tests {
         let checked = parse(&source)
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
             .unwrap();
-        let compiled =
-            compile_in(&checked.script, DEFAULT_MAP_ENTRIES, &[], None, None, true).unwrap();
+        let compiled = compile(
+            &checked.script,
+            &Options {
+                build_ids: true,
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
+        )
+        .unwrap();
         assert!(compiled.build_ids);
         let def = &compiled.object.maps[compiled.stacks.unwrap().0];
         assert_eq!(def.value_size, 32 * 127);
@@ -4324,8 +4178,14 @@ mod tests {
         let checked = parse(&source)
             .and_then(|script| types::check(&source, &script, &EveryTracepoint))
             .unwrap();
-        let compiled =
-            compile_in(&checked.script, DEFAULT_MAP_ENTRIES, &[], None, None, true).unwrap();
+        let compiled = compile(
+            &checked.script,
+            &Options {
+                build_ids: true,
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
+        )
+        .unwrap();
         assert!(!compiled.build_ids);
     }
 
@@ -4371,7 +4231,7 @@ mod tests {
             &crate::types::target::FakeKernel { bpf_loop: true },
         )
         .unwrap();
-        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap();
+        let compiled = compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)).unwrap();
         let program = &compiled.object.programs[0];
         let lines: Vec<String> = program.insns.iter().map(|i| i.to_string()).collect();
         let call = lines
@@ -4403,7 +4263,7 @@ mod tests {
             &crate::types::target::FakeKernel { bpf_loop: true },
         )
         .unwrap();
-        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap();
+        let compiled = compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)).unwrap();
         let program = &compiled.object.programs[0];
         assert_eq!(program.callbacks.len(), 1);
         let listing = listing(program);
@@ -4452,7 +4312,7 @@ mod tests {
                 &crate::types::target::FakeKernel { bpf_loop: true },
             )
             .unwrap();
-            compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None)
+            compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES))
         };
         // 480 bytes for the program, and 32 for the callback.
         let compiled = compile_nested(57).unwrap();
@@ -4580,7 +4440,7 @@ mod tests {
             let target = crate::types::target::FakeKernel { bpf_loop: true };
             parse(&source)
                 .and_then(|script| types::check(&source, &script, &target))
-                .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None))
+                .and_then(|checked| compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)))
         };
         let text = "kprobe:vfs_read { @a[comm, tid] = 1; }
              kprobe:vfs_write { for ($c, $t, $v) in @a { if ($v == 1) { delete(@a[$c, $t]); } } }";
@@ -4749,7 +4609,14 @@ mod tests {
             pid,
             name: Vec::new(),
         });
-        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &exclude, None).unwrap();
+        let compiled = compile(
+            &checked.script,
+            &Options {
+                exclude: &exclude,
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
+        )
+        .unwrap();
         let text = listing(&compiled.object.programs[0]);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[1].contains("call"), "{text}");
@@ -4802,7 +4669,10 @@ mod tests {
             .iter()
             .find(|d| d.name == "scratch")
             .unwrap();
-        assert_eq!(scratch.value_size, RECORD_HEADER_SIZE + COMPARE_AREA);
+        assert_eq!(
+            scratch.value_size,
+            RECORD_HEADER_SIZE + layout::COMPARE_AREA
+        );
 
         // The result is known at compile time for two literals, or for a
         // literal that is too long to match.
@@ -4871,7 +4741,7 @@ mod tests {
         );
         let source = Source::new("-e", &text).unwrap();
         let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
-        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap_err();
+        let err = compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)).unwrap_err();
         assert_eq!(err.code, Code::MapKeyTooLarge);
         assert!(err.message.contains("136 bytes"), "{}", err.message);
 
@@ -4955,7 +4825,7 @@ mod tests {
         let source_text = "tracepoint:a:b { @x[tid] = 1; @y = @x[@x[@x[@x[@x[tid]]]]]; }";
         let source = Source::new("-e", source_text).unwrap();
         let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
-        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap_err();
+        let err = compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)).unwrap_err();
         assert_eq!(err.code, Code::ExpressionTooComplex);
         assert!(err.message.contains("nested 5 deep"), "{}", err.message);
     }
@@ -5164,7 +5034,7 @@ mod tests {
             let expr = (0..n).fold("1".to_string(), |acc, _| format!("1 + ({acc})"));
             let source = Source::new("-e", format!("tracepoint:a:b /{expr}/ {{ }}")).unwrap();
             let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint);
-            compile(&checked.unwrap().script, DEFAULT_MAP_ENTRIES, &[], None)
+            compile(&checked.unwrap().script, &Options::new(DEFAULT_MAP_ENTRIES))
         };
         // Use the stack that scry gives scripts, because the frames of a debug
         // build are large.
@@ -5184,7 +5054,7 @@ mod tests {
         )
         .unwrap();
         let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
-        let err = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None).unwrap_err();
+        let err = compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)).unwrap_err();
         assert_eq!(err.code, Code::MapKeyTooLarge);
         assert_eq!(
             err.message,
@@ -5193,7 +5063,7 @@ mod tests {
 
         let source = Source::new("-e", "tracepoint:a:b { @[pid] = count(); }").unwrap();
         let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint).unwrap();
-        let compiled = compile(&checked.script, 10, &[], None).unwrap();
+        let compiled = compile(&checked.script, &Options::new(10)).unwrap();
         assert_eq!(compiled.object.maps[0].max_entries, 10);
     }
 
@@ -5228,7 +5098,7 @@ mod tests {
                     let target = crate::types::target::FakeKernel { bpf_loop: true };
                     parse(&source)
                         .and_then(|script| types::check(&source, &script, &target))
-                        .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None))
+                        .and_then(|checked| compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)))
                         .map(|c| {
                             let programs = c.object.programs.into_iter();
                             programs
@@ -5246,7 +5116,7 @@ mod tests {
                 let target = crate::types::target::FakeKernel { bpf_loop };
                 let result = parse(&source)
                     .and_then(|script| types::check(&source, &script, &target))
-                    .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
+                    .and_then(|checked| compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)));
                 let compiled = match result {
                     Ok(compiled) => compiled,
                     Err(diagnostic) => {

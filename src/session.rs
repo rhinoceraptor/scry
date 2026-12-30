@@ -6,7 +6,7 @@
 //! here, or sent back over SSH as frames.
 
 use crate::approval::{self, PlanIdentity};
-use crate::codegen::lower::{Compiled, MAX_EXCLUDED, PidNamespace, compile_in};
+use crate::codegen::lower::{Compiled, MAX_EXCLUDED, Options, PidNamespace, compile};
 use crate::protocol::{Action, CheckStatus, PairMeta, Plan, Process, Reply, Request};
 use crate::runtime::{self, MapMemoryLimit, VerifierRejected, map_metas};
 use crate::syntax::ast::Script;
@@ -177,21 +177,19 @@ fn prepare_here(
     }
     types::check_probe_limit(&checked.script, limits.max_probes)
         .map_err(|d| script_error(d, emit))?;
-    let map_entries = limits.map_entries;
     let exclude = if request.include_self {
         Vec::new()
     } else {
         own_processes()
     };
-    compile_in(
-        &checked.script,
-        map_entries,
-        &exclude,
-        pid,
-        pid_namespace(),
-        request.build_ids,
-    )
-    .map_err(|d| script_error(d, emit))
+    let options = Options {
+        map_entries: limits.map_entries,
+        exclude: &exclude,
+        only: pid,
+        namespace: pid_namespace(),
+        build_ids: request.build_ids,
+    };
+    compile(&checked.script, &options).map_err(|d| script_error(d, emit))
 }
 
 /// The inode of the root PID namespace (`PROC_PID_INIT_INO`).

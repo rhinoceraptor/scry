@@ -127,7 +127,12 @@ fn compile_probe(tid: i32) -> Result<crate::codegen::lower::Compiled> {
     let source = Source::new("-e", &text).map_err(|_| anyhow!("the test probe is too long"))?;
     parse(&source)
         .and_then(|script| crate::types::check(&source, &script, &LocalTarget))
-        .and_then(|checked| crate::codegen::lower::compile(&checked.script, 4096, &[], None))
+        .and_then(|checked| {
+            crate::codegen::lower::compile(
+                &checked.script,
+                &crate::codegen::lower::Options::new(4096),
+            )
+        })
         .map_err(|d| anyhow!("{}", d.message))
 }
 

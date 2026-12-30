@@ -643,6 +643,12 @@ impl MapValue {
         self.is_hist() || matches!(self, MapValue::Tseries { .. })
     }
 
+    /// Whether the map holds strings or tuples, whose size differs from map to
+    /// map.
+    pub fn is_raw(self) -> bool {
+        matches!(self, MapValue::Str { .. } | MapValue::Tuple(_))
+    }
+
     /// Whether the map is a histogram.
     pub fn is_hist(self) -> bool {
         matches!(

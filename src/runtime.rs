@@ -1854,7 +1854,7 @@ mod tests {
 
     use super::*;
     use crate::codegen::insn::{AluOp, Insn, Operand, Reg};
-    use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
+    use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, Options, compile};
     use crate::protocol::Process;
     use crate::syntax::parser::parse;
     use crate::syntax::span::Source;
@@ -1915,7 +1915,7 @@ mod tests {
         let source = Source::new("-e", text).unwrap();
         let result = parse(&source)
             .and_then(|script| check(&source, &script, target))
-            .and_then(|checked| compile(&checked.script, map_entries, &[], None));
+            .and_then(|checked| compile(&checked.script, &Options::new(map_entries)));
         result.unwrap_or_else(|d| panic!("{}", d.render(&source)))
     }
 
@@ -2776,7 +2776,7 @@ mod tests {
                     // Expanding `vfs_*` in this VM needs a higher limit than
                     // the default.
                     crate::types::check_probe_limit(&checked.script, 256)?;
-                    compile(&checked.script, 128, &[], None)
+                    compile(&checked.script, &Options::new(128))
                 })
                 .map_err(|d| d.render(&source))
                 .and_then(|compiled| {
@@ -2866,7 +2866,7 @@ mod tests {
             let source = Source::new("-e", text.as_str()).unwrap();
             let compiled = parse(&source)
                 .and_then(|script| check(&source, &script, &Kernel { bpf_loop }))
-                .and_then(|checked| compile(&checked.script, 128, &[], None));
+                .and_then(|checked| compile(&checked.script, &Options::new(128)));
             let Ok(compiled) = compiled else {
                 refused += 1;
                 continue;
@@ -2979,7 +2979,7 @@ mod tests {
             let source = Source::new("-e", text.as_str()).unwrap();
             let compiled = match parse(&source)
                 .and_then(|script| check(&source, &script, &LocalTarget))
-                .and_then(|checked| compile(&checked.script, 128, &[], None))
+                .and_then(|checked| compile(&checked.script, &Options::new(128)))
             {
                 Ok(compiled) => compiled,
                 Err(diagnostic) => {
@@ -3435,7 +3435,7 @@ mod tests {
             let source = Source::new("-e", text).unwrap();
             parse(&source)
                 .and_then(|script| check(&source, &script, &LocalTarget))
-                .and_then(|checked| compile(&checked.script, 128, &[], None))
+                .and_then(|checked| compile(&checked.script, &Options::new(128)))
         };
         for statement in [
             "@v = 1; ",
@@ -4605,7 +4605,7 @@ mod tests {
             .and_then(|script| {
                 crate::types::check_with_params(&source, &script, &LocalTarget, &[], Some(pid))
             })
-            .and_then(|checked| compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], None));
+            .and_then(|checked| compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)));
         let compiled = checked.unwrap_or_else(|d| panic!("{}", d.render(&source)));
         let worker = thread::spawn(|| {
             std::hint::black_box(&SCRY_USER_VARIABLE);
@@ -4711,7 +4711,14 @@ mod tests {
         let checked = parse(&source)
             .and_then(|s| check(&source, &s, &LocalTarget))
             .unwrap_or_else(|d| panic!("{}", d.render(&source)));
-        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], Some(pid)).unwrap();
+        let compiled = compile(
+            &checked.script,
+            &Options {
+                only: Some(pid),
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
+        )
+        .unwrap();
         let worker = thread::spawn(|| {
             wait_for_attach();
             let target: extern "C" fn(u64, *const u8) -> u64 =
@@ -5311,7 +5318,14 @@ mod tests {
         let checked = check(&source, &parse(&source).unwrap(), &LocalTarget).unwrap();
         let ours = std::process::id();
         let count_ours = |exclude: &[Process]| {
-            let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, exclude, None).unwrap();
+            let compiled = compile(
+                &checked.script,
+                &Options {
+                    exclude,
+                    ..Options::new(DEFAULT_MAP_ENTRIES)
+                },
+            )
+            .unwrap();
             let messages = run_briefly(&compiled);
             // An empty map isn't sent, which is fine because it counted
             // nothing.
@@ -5355,7 +5369,14 @@ mod tests {
             .and_then(|s| check(&source, &s, &LocalTarget))
             .unwrap_or_else(|d| panic!("{}", d.render(&source)));
         let ours = std::process::id();
-        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], Some(ours)).unwrap();
+        let compiled = compile(
+            &checked.script,
+            &Options {
+                only: Some(ours),
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
+        )
+        .unwrap();
         let worker = thread::spawn(|| {
             wait_for_attach();
             for _ in 0..3 {
@@ -5525,9 +5546,10 @@ mod tests {
             .unwrap_or_else(|d| panic!("{}", d.render(&source)));
         let compiled = compile(
             &checked.script,
-            DEFAULT_MAP_ENTRIES,
-            &[],
-            Some(std::process::id()),
+            &Options {
+                only: Some(std::process::id()),
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
         )
         .unwrap();
         let worker = thread::spawn(|| {
@@ -5592,9 +5614,10 @@ mod tests {
         let mut command = command::HeldCommand::spawn("/bin/true; exit 3").unwrap();
         let compiled = compile(
             &checked.script,
-            DEFAULT_MAP_ENTRIES,
-            &[],
-            Some(command.pid()),
+            &Options {
+                only: Some(command.pid()),
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
         )
         .unwrap();
         let mut messages = Vec::new();
@@ -6251,9 +6274,10 @@ mod tests {
             .unwrap_or_else(|d| panic!("{}", d.render(&source)));
         let compiled = compile(
             &checked.script,
-            DEFAULT_MAP_ENTRIES,
-            &[],
-            Some(std::process::id()),
+            &Options {
+                only: Some(std::process::id()),
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
         )
         .unwrap();
         let worker = thread::spawn(|| {
@@ -6319,9 +6343,10 @@ mod tests {
             .unwrap_or_else(|d| panic!("{}", d.render(&source)));
         let compiled = compile(
             &checked.script,
-            DEFAULT_MAP_ENTRIES,
-            &[],
-            Some(std::process::id()),
+            &Options {
+                only: Some(std::process::id()),
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
         )
         .unwrap();
         let worker = thread::spawn(|| {
@@ -6384,9 +6409,10 @@ mod tests {
             .unwrap_or_else(|d| panic!("{}", d.render(&source)));
         let compiled = compile(
             &checked.script,
-            DEFAULT_MAP_ENTRIES,
-            &[],
-            Some(std::process::id()),
+            &Options {
+                only: Some(std::process::id()),
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
         )
         .unwrap();
         let worker = thread::spawn(|| {
@@ -6466,7 +6492,14 @@ mod tests {
         let source = Source::new("-e", script).unwrap();
         let checked = check(&source, &parse(&source).unwrap(), &LocalTarget).unwrap();
         let ours = std::process::id();
-        let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, &[], Some(ours)).unwrap();
+        let compiled = compile(
+            &checked.script,
+            &Options {
+                only: Some(ours),
+                ..Options::new(DEFAULT_MAP_ENTRIES)
+            },
+        )
+        .unwrap();
         let messages = run_briefly(&compiled);
         let keys: Vec<_> = snapshots(&messages)
             .iter()
@@ -6482,7 +6515,7 @@ mod tests {
     #[test]
     #[ignore]
     fn compares_process_ids_in_a_namespace() {
-        use crate::codegen::lower::{PidNamespace, compile_in};
+        use crate::codegen::lower::PidNamespace;
         use std::os::unix::fs::MetadataExt;
         let script = "tracepoint:raw_syscalls:sys_enter { @[pid] = count(); }";
         let source = Source::new("-e", script).unwrap();
@@ -6502,13 +6535,14 @@ mod tests {
             name: b"tests".to_vec(),
         };
         let pids = |exclude: &[Process], only: Option<u32>, namespace| -> Vec<u64> {
-            let compiled = compile_in(
+            let compiled = compile(
                 &checked.script,
-                DEFAULT_MAP_ENTRIES,
-                exclude,
-                only,
-                Some(namespace),
-                false,
+                &Options {
+                    exclude,
+                    only,
+                    namespace: Some(namespace),
+                    ..Options::new(DEFAULT_MAP_ENTRIES)
+                },
             )
             .unwrap();
             snapshots(&run_briefly(&compiled))
