@@ -5821,6 +5821,169 @@ impl Checker<'_> {
         Ok((value.kind, ty))
     }
 
+    // Checks a call to a function that gives a value. This is separate from
+    // `expr` to keep that function's frame small, because it recurses for
+    // every level of an expression.
+    #[inline(never)]
+    fn call(
+        &mut self,
+        expr: &ast::Expr,
+        name: &str,
+        args: &[ast::Expr],
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let span = expr.span;
+        match name {
+            "user_field" => self.user_field(args, span),
+            "str" => self.read_str(args, span),
+            "has_key" => self.has_key(args, span),
+            "strncmp" => self.strncmp(args, span),
+            "getopt" => self.getopt(args, span),
+            "path" => self.path(args, span),
+            "socket_cookie" => self.socket_cookie(args, span),
+            "join" => self.join(args, span),
+            "buf" => self.buf(args, span),
+            "syscall" | "usym" => self.symbol_name(name, args, span),
+            "ntop" => self.ntop(args, span),
+            "strftime" => self.strftime(args, span),
+            "kglobal" => self.kglobal(args, span),
+            "len" => self.map_len(args, span),
+            "bswap" => self.bswap(args, span),
+            "sizeof" => Ok((TypedExprKind::Int(self.size_of(args, span)?), Type::U64)),
+            "offsetof" => Ok((TypedExprKind::Int(self.offset_of(args, span)?), Type::U64)),
+            "pton" => Ok((TypedExprKind::Int(pton(args, span)?), Type::U64)),
+            "container_of" | "is_err" => Err(misplaced_type(expr)),
+            "pid" | "tid" => self.id_in_namespace(name, args, span),
+            _ if strings::STRING_FUNCTIONS.contains(&name) => {
+                self.string_function(name, args, span)
+            }
+            _ if host::HOST_FUNCTIONS.contains(&name) => self.host_function(name, args, span),
+            _ if AGGREGATES.contains(&name) => Err(aggregate_outside_assignment(name, span)),
+            _ if STATEMENTS.contains(&name) => Err(Diagnostic::new(
+                Code::TypeMismatch,
+                span,
+                format!("`{name}()` gives no value, so it must be a statement of its own"),
+            )),
+            _ => Err(Diagnostic::new(
+                Code::UnknownFunction,
+                span,
+                format!("unknown function `{name}()`"),
+            )
+            .with_note(format!("the functions are {}", FUNCTIONS.join(", ")))),
+        }
+    }
+
+    // Checks `join(args.argv)`, an array of string pointers.
+    #[inline(never)]
+    fn join(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [ptr] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`join()` takes an array of string pointers, as in `join(args.argv)`",
+            ));
+        };
+        let (ptr, user) = self.pointer(ptr, "join")?;
+        Ok((
+            TypedExprKind::Join {
+                ptr: Box::new(ptr),
+                user,
+            },
+            Type::Joined,
+        ))
+    }
+
+    // Checks `ntop(x)`, which shows an IPv4 or IPv6 address.
+    #[inline(never)]
+    fn ntop(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [arg] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`ntop()` takes an address as the kernel keeps it, as in `ntop(sk->__sk_common.skc_daddr)` or `ntop(args.daddr_v6)`",
+            ));
+        };
+        let address = match self.bytes_of(arg, "ntop")? {
+            // An array or struct, such as `u8 daddr_v6[16]` or a
+            // `struct in6_addr`, which userspace shows as text.
+            ByteSource::Bytes {
+                from,
+                len: len @ (4 | 16),
+            } => {
+                return Ok((
+                    TypedExprKind::ReadBytes(from),
+                    Type::Bytes { len, address: true },
+                ));
+            }
+            ByteSource::Bytes { len, .. } => {
+                return Err(Diagnostic::new(
+                    Code::TypeMismatch,
+                    arg.span,
+                    format!(
+                        "`ntop()` takes a 4-byte IPv4 or 16-byte IPv6 address, but this is {len} bytes"
+                    ),
+                ));
+            }
+            ByteSource::Value(typed) => self.require_int(typed, "the argument of `ntop()`")?,
+        };
+        // The 32 bits of the address, which userspace shows as text.
+        let mask = TypedExpr::uint(0xffff_ffff, address.span);
+        Ok((
+            TypedExprKind::Binary {
+                op: BinaryOp::BitAnd,
+                lhs: Box::new(address),
+                rhs: Box::new(mask),
+            },
+            Type::Formatted(Formatted::Ipv4),
+        ))
+    }
+
+    // Checks `strftime("%H:%M:%S", nsecs)`.
+    #[inline(never)]
+    fn strftime(
+        &mut self,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<(TypedExprKind, Type), Diagnostic> {
+        let [format, time] = args else {
+            return Err(Diagnostic::new(
+                Code::WrongArgCount,
+                span,
+                "`strftime()` takes a format and a time from `nsecs`, as in `strftime(\"%H:%M:%S\", nsecs)`",
+            ));
+        };
+        let ExprKind::Str(text) = &format.kind else {
+            return Err(Diagnostic::new(
+                Code::TypeMismatch,
+                format.span,
+                "`strftime()`'s format must be a string literal",
+            ));
+        };
+        crate::timefmt::check(text)
+            .map_err(|message| Diagnostic::new(Code::InvalidFormat, format.span, message))?;
+        let time = self.int_expr(time, "`strftime()`'s time")?;
+        let index = match self.time_formats.iter().position(|f| f == text) {
+            Some(index) => index,
+            None => {
+                self.time_formats.push(text.clone());
+                self.time_formats.len() - 1
+            }
+        };
+        Ok((
+            time.kind,
+            Type::Formatted(Formatted::Time {
+                format: index as u32,
+            }),
+        ))
+    }
+
     fn expr(&mut self, expr: &ast::Expr) -> Result<TypedExpr, Diagnostic> {
         let (kind, ty) = match &expr.kind {
             // Literals are signed, unless they only fit in an unsigned
@@ -5863,9 +6026,7 @@ impl Checker<'_> {
                 base,
                 field,
                 arrow: false,
-            } if self.pair_field(base, field, expr.span).is_some() => self
-                .pair_field(base, field, expr.span)
-                .expect("checked above")?,
+            } if let Some(part) = self.pair_field(base, field, expr.span) => part?,
             ExprKind::Field {
                 base,
                 field,
@@ -5875,8 +6036,7 @@ impl Checker<'_> {
             {
                 stat
             }
-            ExprKind::Field { .. } if self.kernel_place(expr)?.is_some() => {
-                let place = self.kernel_place(expr)?.expect("checked above");
+            ExprKind::Field { .. } if let Some(place) = self.kernel_place(expr)? => {
                 self.finish_place(place, expr.span)?
             }
             ExprKind::Field { base, field, arrow } => {
@@ -5907,162 +6067,15 @@ impl Checker<'_> {
                 }
                 field_value(&found)
             }
-            ExprKind::Index { .. } if self.kernel_place(expr)?.is_some() => {
-                let place = self.kernel_place(expr)?.expect("checked above");
+            ExprKind::Index { .. } if let Some(place) = self.kernel_place(expr)? => {
                 self.finish_place(place, expr.span)?
             }
             ExprKind::Index { base, index } => match &index[..] {
                 [index] => self.tracepoint_element(base, index, expr.span)?,
                 _ => return Err(places::one_index(expr.span)),
             },
-            ExprKind::Call { name, args } if name == "user_field" => {
-                self.user_field(args, expr.span)?
-            }
-            ExprKind::Call { name, args } if name == "str" => self.read_str(args, expr.span)?,
-            ExprKind::Call { name, args } if name == "has_key" => self.has_key(args, expr.span)?,
-            ExprKind::Call { name, args } if name == "strncmp" => self.strncmp(args, expr.span)?,
-            ExprKind::Call { name, args } if strings::STRING_FUNCTIONS.contains(&name.as_str()) => {
-                self.string_function(name, args, expr.span)?
-            }
-            ExprKind::Call { name, args } if name == "getopt" => self.getopt(args, expr.span)?,
-            ExprKind::Call { name, args } if name == "path" => self.path(args, expr.span)?,
-            ExprKind::Call { name, args } if name == "socket_cookie" => {
-                self.socket_cookie(args, expr.span)?
-            }
-            ExprKind::Call { name, args } if name == "join" => {
-                let [ptr] = args.as_slice() else {
-                    return Err(Diagnostic::new(
-                        Code::WrongArgCount,
-                        expr.span,
-                        "`join()` takes an array of string pointers, as in `join(args.argv)`",
-                    ));
-                };
-                let (ptr, user) = self.pointer(ptr, "join")?;
-                (
-                    TypedExprKind::Join {
-                        ptr: Box::new(ptr),
-                        user,
-                    },
-                    Type::Joined,
-                )
-            }
-            ExprKind::Call { name, args } if name == "buf" => {
-                let (kind, ty) = self.buf(args, expr.span)?;
-                return Ok(TypedExpr {
-                    kind,
-                    ty,
-                    span: expr.span,
-                });
-            }
-            ExprKind::Call { name, args } if name == "syscall" || name == "usym" => {
-                self.symbol_name(name, args, expr.span)?
-            }
-            ExprKind::Call { name, args } if host::HOST_FUNCTIONS.contains(&name.as_str()) => {
-                self.host_function(name, args, expr.span)?
-            }
-            ExprKind::Call { name, args } if name == "ntop" => {
-                let [arg] = args.as_slice() else {
-                    return Err(Diagnostic::new(
-                        Code::WrongArgCount,
-                        expr.span,
-                        "`ntop()` takes an address as the kernel keeps it, as in `ntop(sk->__sk_common.skc_daddr)` or `ntop(args.daddr_v6)`",
-                    ));
-                };
-                let address = match self.bytes_of(arg, "ntop")? {
-                    // An array or struct, such as `u8 daddr_v6[16]` or a
-                    // `struct in6_addr`, which userspace shows as text.
-                    ByteSource::Bytes {
-                        from,
-                        len: len @ (4 | 16),
-                    } => {
-                        return Ok(TypedExpr {
-                            kind: TypedExprKind::ReadBytes(from),
-                            ty: Type::Bytes { len, address: true },
-                            span: expr.span,
-                        });
-                    }
-                    ByteSource::Bytes { len, .. } => {
-                        return Err(Diagnostic::new(
-                            Code::TypeMismatch,
-                            arg.span,
-                            format!(
-                                "`ntop()` takes a 4-byte IPv4 or 16-byte IPv6 address, but this is {len} bytes"
-                            ),
-                        ));
-                    }
-                    ByteSource::Value(typed) => {
-                        self.require_int(typed, "the argument of `ntop()`")?
-                    }
-                };
-                // The 32 bits of the address, which userspace shows as text.
-                let span = address.span;
-                (
-                    TypedExprKind::Binary {
-                        op: BinaryOp::BitAnd,
-                        lhs: Box::new(address),
-                        rhs: Box::new(TypedExpr {
-                            kind: TypedExprKind::Int(0xffff_ffff),
-                            ty: Type::U64,
-                            span,
-                        }),
-                    },
-                    Type::Formatted(Formatted::Ipv4),
-                )
-            }
-            ExprKind::Call { name, args } if name == "strftime" => {
-                let [format, time] = args.as_slice() else {
-                    return Err(Diagnostic::new(
-                        Code::WrongArgCount,
-                        expr.span,
-                        "`strftime()` takes a format and a time from `nsecs`, as in `strftime(\"%H:%M:%S\", nsecs)`",
-                    ));
-                };
-                let ExprKind::Str(text) = &format.kind else {
-                    return Err(Diagnostic::new(
-                        Code::TypeMismatch,
-                        format.span,
-                        "`strftime()`'s format must be a string literal",
-                    ));
-                };
-                crate::timefmt::check(text).map_err(|message| {
-                    Diagnostic::new(Code::InvalidFormat, format.span, message)
-                })?;
-                let time = self.int_expr(time, "`strftime()`'s time")?;
-                let index = match self.time_formats.iter().position(|f| f == text) {
-                    Some(index) => index,
-                    None => {
-                        self.time_formats.push(text.clone());
-                        self.time_formats.len() - 1
-                    }
-                };
-                (
-                    time.kind,
-                    Type::Formatted(Formatted::Time {
-                        format: index as u32,
-                    }),
-                )
-            }
-            ExprKind::Call { name, args } if name == "kglobal" => self.kglobal(args, expr.span)?,
-            ExprKind::Call { name, args } if name == "len" => self.map_len(args, expr.span)?,
-            ExprKind::Call { name, args } if name == "bswap" => self.bswap(args, expr.span)?,
-            ExprKind::Call { name, args } if name == "sizeof" => (
-                TypedExprKind::Int(self.size_of(args, expr.span)?),
-                Type::U64,
-            ),
-            ExprKind::Call { name, args } if name == "offsetof" => (
-                TypedExprKind::Int(self.offset_of(args, expr.span)?),
-                Type::U64,
-            ),
-            ExprKind::Call { name, args } if name == "pton" => {
-                (TypedExprKind::Int(pton(args, expr.span)?), Type::U64)
-            }
-            ExprKind::Call { name, .. } if name == "container_of" || name == "is_err" => {
-                return Err(misplaced_type(expr));
-            }
+            ExprKind::Call { name, args } => self.call(expr, name, args)?,
             ExprKind::StructType(_) => return Err(misplaced_type(expr)),
-            ExprKind::Call { name, args } if name == "pid" || name == "tid" => {
-                self.id_in_namespace(name, args, expr.span)?
-            }
             ExprKind::Ident(name) if name == "retval" => self.retval(expr.span)?,
             ExprKind::Cast {
                 to: ast::CastType::Int { size, signed },
@@ -6186,24 +6199,6 @@ impl Checker<'_> {
                     },
                     ty,
                 )
-            }
-            ExprKind::Call { name, .. } if AGGREGATES.contains(&name.as_str()) => {
-                return Err(aggregate_outside_assignment(name, expr.span));
-            }
-            ExprKind::Call { name, .. } if STATEMENTS.contains(&name.as_str()) => {
-                return Err(Diagnostic::new(
-                    Code::TypeMismatch,
-                    expr.span,
-                    format!("`{name}()` gives no value, so it must be a statement of its own"),
-                ));
-            }
-            ExprKind::Call { name, .. } => {
-                return Err(Diagnostic::new(
-                    Code::UnknownFunction,
-                    expr.span,
-                    format!("unknown function `{name}()`"),
-                )
-                .with_note(format!("the functions are {}", FUNCTIONS.join(", "))));
             }
             ExprKind::Str(text) => {
                 if text.contains('\0') {
