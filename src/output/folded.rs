@@ -22,17 +22,17 @@ pub(super) fn foldable(map: &MapMeta) -> bool {
 
 /// The entry's folded stack and its count, or `None` if its value isn't a
 /// count or a sum that is at least zero. An entry whose count is zero is
-/// left out too, as a box with no width. `root` is put before the key's own
-/// parts, when there is one. Keys that differ only in their frames' offsets
+/// left out too, as a box with no width. `roots` are put before the key's
+/// own parts. Keys that differ only in their frames' offsets
 /// give the same stack, which the caller adds up.
-pub(super) fn fold(entry: &MapEntry, root: Option<&str>) -> Option<(String, u64)> {
+pub(super) fn fold(entry: &MapEntry, roots: &[&str]) -> Option<(String, u64)> {
     let count = count(&entry.value)?;
     if count == 0 {
         return None;
     }
-    let mut frames: Vec<String> = root
+    let mut frames: Vec<String> = roots
+        .iter()
         .map(|root| clean(&escape(root.as_bytes())))
-        .into_iter()
         .collect();
     for part in &entry.key {
         push_part(part, &mut frames);
@@ -140,7 +140,7 @@ mod tests {
     }
 
     fn line(entry: &MapEntry, root: Option<&str>) -> Option<String> {
-        fold(entry, root).map(|(stack, count)| format!("{stack} {count}"))
+        fold(entry, root.as_slice()).map(|(stack, count)| format!("{stack} {count}"))
     }
 
     #[test]

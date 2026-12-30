@@ -22,6 +22,7 @@ use crate::syntax::diagnostic::{Diagnostic, Severity};
 use crate::syntax::span::Source;
 
 mod folded;
+pub mod hosts;
 
 /// The version of the JSON output. Bump it on any change a consumer would
 /// misread. Every JSON line carries it.
@@ -55,6 +56,8 @@ pub struct Output<'a> {
     warnings: Vec<String>,
     // Folded lines start with the map's name when several maps print them.
     folded_roots: bool,
+    // The host the output is from, when a run has several.
+    host: Option<String>,
 }
 
 impl<'a> Output<'a> {
@@ -68,7 +71,24 @@ impl<'a> Output<'a> {
             declared: HashSet::new(),
             warnings: Vec::new(),
             folded_roots: false,
+            host: None,
         }
+    }
+
+    /// Output from one of several hosts, which JSON lines name as `host`
+    /// and folded lines start with. Text is told apart by
+    /// [`hosts::HostWriter`].
+    pub fn for_host(self, host: &str) -> Output<'a> {
+        Output {
+            host: Some(host.to_string()),
+            ..self
+        }
+    }
+
+    /// Ends the output, writing out anything held back.
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.out.flush()?;
+        self.status.flush()
     }
 
     pub fn message(&mut self, message: &Message) -> io::Result<()> {
@@ -635,11 +655,12 @@ impl<'a> Output<'a> {
         let Message::Map(snapshot) = message else {
             return self.human_message(message);
         };
-        let root = self.folded_roots.then_some(snapshot.name.as_str());
+        let map = self.folded_roots.then_some(snapshot.name.as_str());
+        let roots: Vec<&str> = self.host.as_deref().into_iter().chain(map).collect();
         let mut stacks: HashMap<String, u64> = HashMap::new();
         let mut unfolded = 0;
         for entry in &snapshot.entries {
-            match folded::fold(entry, root) {
+            match folded::fold(entry, &roots) {
                 Some((stack, count)) => {
                     let total = stacks.entry(stack).or_default();
                     *total = total.saturating_add(count);
@@ -683,6 +704,9 @@ impl<'a> Output<'a> {
         // Put the schema first in every object, so a reader sees it early.
         let mut object = serde_json::Map::new();
         object.insert("schema".to_string(), json!(SCHEMA));
+        if let Some(host) = &self.host {
+            object.insert("host".to_string(), json!(host));
+        }
         if let Json::Object(fields) = &mut value {
             object.append(fields);
         }
@@ -1987,6 +2011,44 @@ mod tests {
                 "notes": ["a note"],
             })
         );
+    }
+
+    #[test]
+    fn says_which_of_several_hosts_output_is_from() {
+        let map = |name: &str| MapMeta {
+            name: name.to_string(),
+            key_types: Vec::new(),
+            value: "count()".to_string(),
+            kind: "percpuhash".to_string(),
+            max_entries: 1,
+            declared: false,
+        };
+        let snapshot = Message::Map(MapSnapshot {
+            name: "@a".to_string(),
+            entries: vec![MapEntry {
+                key: vec![Value::Str(b"sh".to_vec())],
+                value: Aggregate::Count(3),
+            }],
+            failed_updates: 0,
+            evicted: false,
+            divided_by: None,
+        });
+        let render = |format, maps: Vec<MapMeta>| {
+            let (mut out, mut status) = (Vec::new(), Vec::new());
+            let mut output = Output::new(format, &mut out, &mut status).for_host("web;1");
+            output.folded_roots = maps.len() > 1;
+            output.message(&snapshot).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        // The host is one frame, whatever it is called.
+        assert_eq!(render(Format::Folded, vec![map("@a")]), "web:1;sh 3\n");
+        assert_eq!(
+            render(Format::Folded, vec![map("@a"), map("@b")]),
+            "web:1;@a;sh 3\n"
+        );
+        let json: Json = serde_json::from_str(&render(Format::Json, Vec::new())).unwrap();
+        assert_eq!(json["host"], "web;1");
+        assert_eq!(json["type"], "map");
     }
 
     #[test]
