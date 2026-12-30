@@ -128,8 +128,8 @@ pub const KERNEL: Fields = Fields {
 pub fn script(fields: &'static Fields) -> impl Strategy<Value = String> {
     let block = (0..fields.probes.len()).prop_flat_map(move |i| {
         let probe = &fields.probes[i];
-        // Filters can't use variables, because a filter runs before the block
-        // sets any.
+        // Predicates can't use variables, because a predicate runs before the
+        // block sets any.
         let filter = prop_oneof![
             Just(String::new()),
             int_expr(probe)
