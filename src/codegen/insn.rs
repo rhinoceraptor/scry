@@ -62,9 +62,10 @@ pub enum BpfHelperFunction {
     GetCurrentComm = 16,
     GetCurrentTask = 35,
     GetNumaNodeId = 42,
-    /// Gives a socket's cookie (tracing programs since Linux 5.12). The one
-    /// helper here that can change something outside our own maps and
-    /// output: a socket that has no cookie yet gets one.
+    /// Returns a socket's cookie (allowed in tracing programs since Linux
+    /// 5.12). This is the only helper here that can change something outside
+    /// our own maps and output: the kernel assigns a cookie to a socket that
+    /// doesn't have one yet.
     GetSocketCookie = 46,
     GetStack = 67,
     GetCurrentCgroupId = 80,
@@ -74,18 +75,18 @@ pub enum BpfHelperFunction {
     ProbeReadKernel = 113,
     ProbeReadUserStr = 114,
     ProbeReadKernelStr = 115,
-    /// Writes to the output of the iterator the program is part of, which
-    /// only the process reading it sees.
+    /// Writes to the output of the iterator that the program belongs to. Only
+    /// the process reading the iterator sees it.
     SeqWrite = 127,
     RingbufOutput = 130,
-    /// Writes a `struct path`'s path (Linux 5.10). The kernel allows it in
-    /// trampolines on a few functions only.
+    /// Writes the path of a `struct path` to a buffer (Linux 5.10). The kernel
+    /// only allows it in trampolines on a few functions.
     DPath = 147,
-    /// Runs a callback for each entry of one of our maps (Linux 5.13). Only
-    /// emitted where the target has it, for loops through maps.
+    /// Runs a callback for each entry of one of our maps (Linux 5.13), for
+    /// loops through maps. Only emitted if the target has it.
     ForEachMapElem = 164,
-    /// Runs a callback up to a given number of times (Linux 5.17). Only
-    /// emitted where the target has it, for long loops.
+    /// Runs a callback up to a given number of times (Linux 5.17), for long
+    /// loops. Only emitted if the target has it.
     Loop = 181,
 }
 
@@ -200,8 +201,8 @@ pub enum Insn {
     /// `dst = -dst`
     Neg64 { dst: Reg },
     /// Reverses the order of the low `width` bytes of `dst` and clears the
-    /// rest: `BPF_END` to big-endian, which swaps on our little-endian
-    /// targets.
+    /// rest. This is `BPF_END` converting to big-endian, which always swaps
+    /// because our targets are little-endian.
     Swap { dst: Reg, width: SwapWidth },
     /// `dst = imm`, for constants that don't fit a sign-extended 32-bit immediate. Two slots.
     LoadImm64 { dst: Reg, imm: u64 },
@@ -230,10 +231,11 @@ pub enum Insn {
     /// Pseudo-instruction for `ld_imm64`. We emit `src_reg` = 0 and both immediate slots of 0, aya
     /// sets `BPF_PSEUDO_MAP_FD` and the fd at load time.
     LoadMap { dst: Reg, map: MapId },
-    /// Loads the address of the program's callback number `func` into
-    /// `dst`, for `bpf_loop` or `bpf_for_each_map_elem`. Pseudo-instruction for `ld_imm64`: the ELF
-    /// builder adds a relocation to the callback's symbol, and aya links the
-    /// callback in and sets `BPF_PSEUDO_FUNC` and the offset.
+    /// Loads the address of the program's callback number `func` into `dst`,
+    /// for `bpf_loop` or `bpf_for_each_map_elem`. Pseudo-instruction for
+    /// `ld_imm64`: the ELF builder adds a relocation to the callback's symbol,
+    /// then aya links the callback in and sets `BPF_PSEUDO_FUNC` and the
+    /// offset.
     LoadFunc { dst: Reg, func: usize },
     /// Jump `off` slots, counted from the instruction after the jump.
     Ja { off: i16 },
@@ -433,19 +435,19 @@ impl Insn {
         }
     }
 
-    /// The most slots the kernel may rewrite this instruction into after
-    /// verifying it, rounded up generously. A jump's 16-bit offset must
-    /// still fit once the instructions it spans have grown, or the kernel
-    /// refuses the program ("cannot be patched due to 16-bit range").
+    /// The most slots that the kernel may rewrite this instruction into after
+    /// verifying it, rounded up generously. A jump's 16-bit offset must still
+    /// fit once the instructions it spans have grown, or the kernel refuses
+    /// the program ("cannot be patched due to 16-bit range").
     ///
-    /// - It inlines map lookups (about 8 slots for an array) and a few
-    ///   other helpers, and may inline all of `bpf_loop` (about 18).
-    /// - It guards division and modulo by a register against 0 (about 4).
-    /// - It turns some context loads into two, in `perf_event` programs.
+    /// - Map lookups are inlined (about 8 slots for an array), as are a few
+    ///   other helpers and possibly all of `bpf_loop` (about 18).
+    /// - Division and modulo by a register are guarded against 0 (about 4).
+    /// - Some context loads in `perf_event` programs become two.
     ///
-    /// This assumes root, which bypasses the kernel's Spectre hardening
-    /// and its extra instructions, and 64-bit arithmetic, which needs no
-    /// zero-extension on x86_64 or arm64.
+    /// This assumes that we run as root, which avoids the extra instructions
+    /// of the kernel's Spectre hardening, and that arithmetic is 64-bit, which
+    /// needs no zero-extension on x86_64 or arm64.
     pub fn most_patched_slots(&self) -> usize {
         match *self {
             Insn::Call(BpfHelperFunction::Loop) => 32,
@@ -610,10 +612,11 @@ fn raw(code: u8, dst: Reg, src: Reg, off: i16, imm: i32) -> [u8; INSN_SIZE] {
 mod proofs {
     use super::*;
 
-    // Every instruction encodes to its slots, with the class, registers,
-    // offset and immediate where the eBPF instruction format puts them,
-    // worked out here rather than taken from `encode`. The property test
-    // samples instructions; this covers them all.
+    // Checks that every instruction encodes to the right number of slots, with
+    // the class, registers, offset and immediate where the eBPF instruction
+    // format puts them. The expected values are worked out here rather than
+    // taken from `encode`. The property test only samples instructions, while
+    // this covers all of them.
     #[kani::proof]
     #[kani::unwind(17)]
     fn puts_each_field_in_its_place() {
@@ -1062,9 +1065,9 @@ mod tests {
             ]
         }
 
-        // What each instruction's first slot should hold, worked out from the
-        // eBPF instruction format rather than from `encode`: the class, the
-        // registers, the offset and the immediate.
+        // Returns what each instruction's first slot should hold: the class,
+        // the registers, the offset and the immediate. They are worked out
+        // from the eBPF instruction format rather than from `encode`.
         fn expected(insn: Insn) -> (u8, Reg, Reg, i16, i32) {
             let operand = |src| match src {
                 Operand::Reg(reg) => (reg, 0),

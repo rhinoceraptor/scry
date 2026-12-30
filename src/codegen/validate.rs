@@ -1,50 +1,52 @@
-//! An independent check of the bytecode that codegen emits, run on every
+//! An independent check of the bytecode emitted by codegen, run on every
 //! object before it is loaded.
 //!
 //! It decodes the encoded bytes with its own opcode table, taken from the
-//! kernel's instruction-set documentation rather than from `insn`, so a bug
-//! in `lower`, `ir` or `Insn::encode` can't hide from it. It keeps its own
-//! copy of the helper allowlist for the same reason.
+//! kernel's instruction-set documentation rather than from `insn`, so that it
+//! also catches bugs in `lower`, `ir` and `Insn::encode`. It has its own copy
+//! of the helper allowlist for the same reason.
 //!
-//! What it proves, for every function (a program, or a callback of
-//! `bpf_loop` or `bpf_for_each_map_elem`):
+//! It checks these things for every function, which is either a program or a
+//! callback of `bpf_loop` or `bpf_for_each_map_elem`:
 //!
-//! - Every instruction is one of the forms codegen emits, with the fields it
-//!   doesn't use set to zero, as the kernel requires.
-//! - Every helper call is on [`ALLOWED_HELPERS`], so nothing that changes
-//!   the system can run.
+//! - Every instruction has one of the forms emitted by codegen. The fields
+//!   that it doesn't use are zero, as the kernel requires.
+//! - Every helper call is on [`ALLOWED_HELPERS`], so nothing that changes the
+//!   system can run.
 //! - r10, the frame pointer, is never written.
 //! - Loads and stores through r10 stay inside the 512-byte stack and are
-//!   aligned to their size, and so do the pointers into the stack that
+//!   aligned to their size. The same goes for the pointers into the stack that
 //!   codegen builds for helpers, as `rX = r10; rX += off`.
 //! - Every jump lands on the start of an instruction in the same function,
-//!   nothing runs off the end, and every instruction can be reached.
-//! - Every jump still fits its 16-bit offset once the kernel has grown the
-//!   instructions it spans, as it does after verifying a program: inlining
-//!   map lookups and some helpers, guarding division by a register, and
-//!   turning some context loads into two. Each instruction counts as the
-//!   most it may grow to, rounded up generously, assuming root.
+//!   control never runs off the end, and every instruction can be reached.
+//! - Every jump still fits its 16-bit offset if the kernel grows the
+//!   instructions it spans. After verifying a program, the kernel inlines map
+//!   lookups and some helpers, guards division by a register, and turns some
+//!   context loads into two. Each instruction is counted at the most slots it
+//!   may grow to, rounded up generously and assuming that we run as root.
 //! - Every map and callback reference exists.
 //!
-//! And for every program with its callbacks:
+//! It also checks every program together with its callbacks:
 //!
-//! - It holds at most `BPF_COMPLEXITY_LIMIT_INSNS` instructions, callbacks
-//!   included, as the kernel counts them once they're linked in.
-//! - The program's stack and its deepest callback's fit in 512 bytes
-//!   together, each rounded up to 32 bytes. Linux 6.8 counts a `bpf_loop`
-//!   callback's stack with its caller's like this, and refuses a program
+//! - They have at most `BPF_COMPLEXITY_LIMIT_INSNS` instructions in total,
+//!   which is how the kernel counts them once they are linked.
+//! - The program's stack and its deepest callback's stack fit in 512 bytes
+//!   together, each rounded up to 32 bytes. Linux 6.8 counts the stack of a
+//!   `bpf_loop` callback with its caller's in this way, and refuses a program
 //!   over the limit with "combined stack size of 2 calls is N. Too large".
 //!
-//! It doesn't prove what only the kernel's verifier can: that registers are
-//! set before they're read, that pointers are null-checked, that pointers
-//! derived from r10 stay inside the stack once they're moved on from where
-//! codegen built them, or that loops end. Codegen emits backward jumps for
-//! counted loops, which the verifier bounds. The stack depth it works out
-//! is the deepest offset the bytecode names, which is what the kernel
-//! finds for codegen's layout, where helpers only write at or above the
-//! pointers they're given.
+//! Only the kernel's verifier can check the rest: that registers are set
+//! before they are read, that pointers are null-checked, that pointers derived
+//! from r10 stay inside the stack when they are moved again after codegen
+//! built them, and that loops end. Codegen emits backward jumps for counted
+//! loops, and the verifier makes sure those are bounded.
 //!
-//! It checks the bytes as `Insn::encode` writes them, before aya or
+//! The stack depth calculated here is the deepest offset named in the
+//! bytecode. For the code emitted by codegen, that is also the depth found by
+//! the kernel, because helpers only write at or above the pointers passed to
+//! them.
+//!
+//! The bytes are checked as written by `Insn::encode`, before aya or
 //! `runtime/trampoline.rs` fill in map fds and callback offsets. Those only
 //! change the `src` register and immediate of an `ld_imm64`.
 
@@ -58,8 +60,8 @@ use crate::syntax::span::Span;
 /// included.
 const STACK_SIZE: i64 = 512;
 
-/// The kernel rounds each function's stack up to a multiple of this when
-/// it adds them up.
+/// The kernel rounds each function's stack up to a multiple of this before
+/// adding them together.
 const STACK_ROUNDING: i64 = 32;
 
 /// The most instructions the kernel accepts in one program
@@ -72,10 +74,10 @@ const R10: u8 = 10;
 /// `bpf_loop`'s helper number.
 const BPF_LOOP: i32 = 181;
 
-/// The helpers that emitted code may call, by their number in the kernel
-/// UAPI. They read the traced system, or write only to our own maps and
-/// ring buffer, or call our own callback. The one exception is
-/// `bpf_get_socket_cookie`, which gives a socket a cookie if it has none.
+/// The helpers that generated code may call, by their number in the kernel
+/// UAPI. They only read the traced system, write to our own maps and ring
+/// buffer, or call our own callbacks. The one exception is
+/// `bpf_get_socket_cookie`, which assigns a cookie to a socket that has none.
 ///
 /// This is a second copy of `BpfHelperFunction`. A test checks that the two
 /// agree, so adding a helper means changing both.
@@ -114,10 +116,10 @@ fn is_allowed(number: i32) -> bool {
         .any(|&(allowed, _)| allowed == number)
 }
 
-/// Something in an object that codegen should never have emitted.
+/// Something in an object that codegen should never emit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
-    /// The program or callback that holds the instruction.
+    /// The program or callback that contains the instruction.
     pub function: String,
     /// The instruction's slot in that function.
     pub slot: usize,
@@ -138,8 +140,8 @@ impl fmt::Display for Violation {
 
 impl std::error::Error for Violation {}
 
-/// Checks every program in `object`, and every callback, as the module
-/// documentation describes.
+/// Checks every program and callback in `object`, as described in the module
+/// documentation.
 pub fn object(object: &Object) -> Result<(), Violation> {
     let maps = object.maps.len();
     for program in &object.programs {
@@ -152,11 +154,11 @@ pub fn object(object: &Object) -> Result<(), Violation> {
             callbacks,
         )?;
         let mut slots = main.slots;
-        // The callback with the deepest stack: its depth and its name.
+        // The depth and name of the callback with the deepest stack.
         let mut deepest: Option<(i64, String)> = None;
         for (index, callback) in program.callbacks.iter().enumerate() {
             let name = program.callback_name(index);
-            // A callback can't pass a callback of its own.
+            // A callback can't pass a callback of its own to a helper.
             let summary = function(&name, &callback.insns, &callback.spans, maps, 0)?;
             slots += summary.slots;
             if deepest
@@ -191,23 +193,24 @@ pub fn object(object: &Object) -> Result<(), Violation> {
     Ok(())
 }
 
-// A function's stack depth as the kernel counts it towards a program's
-// total: at least 1 byte, rounded up.
+// A function's stack depth as the kernel counts it towards the program's
+// total: at least 1 byte, then rounded up.
 fn rounded(depth: i64) -> i64 {
     (depth.max(1) + STACK_ROUNDING - 1) / STACK_ROUNDING * STACK_ROUNDING
 }
 
-/// What a function that passed its check needs.
+/// The size of a function that passed its check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
     /// How many instruction slots it takes.
     pub slots: usize,
-    /// How many bytes of stack it uses: the deepest offset below r10 that it
-    /// names.
+    /// How many bytes of stack it uses, which is the deepest offset below r10
+    /// that it names.
     pub stack: i64,
 }
 
-// Checks one function's references, then its encoded bytes.
+// Checks the map and callback references of one function, then its encoded
+// bytes.
 fn function(
     name: &str,
     insns: &[Insn],
@@ -279,7 +282,7 @@ impl Slot {
     }
 }
 
-/// Where control goes after an instruction.
+/// Where execution continues after an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
     /// On to the next instruction.
@@ -292,9 +295,8 @@ enum Flow {
     Exit,
 }
 
-/// Checks one function's encoded bytes, and says how much it needs. On
-/// failure, gives the slot of the first bad instruction and what is wrong
-/// with it.
+/// Checks the encoded bytes of one function and returns its size. The error
+/// has the slot of the first bad instruction and what is wrong with it.
 pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(INSN_SIZE) {
         let message = format!("{} bytes isn't a whole number of instructions", bytes.len());
@@ -309,11 +311,12 @@ pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
         return Err((0, message));
     }
 
-    // Decode every instruction, noting where each starts, where control
-    // goes from it, and the deepest stack offset any of them names.
+    // Decode every instruction. Note where each one starts, where execution
+    // can continue after it, and the deepest stack offset named by any of
+    // them.
     let mut flows = vec![None; slots.len()];
-    // Where each instruction starts once the kernel may have grown the
-    // ones before it.
+    // Where each instruction starts if the kernel grows all the ones before
+    // it.
     let mut patched_starts = vec![0; slots.len()];
     let mut patched = 0;
     let mut stack_depth = 0;
@@ -347,8 +350,8 @@ pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
         slot += decoded.width;
     }
 
-    // The slots control can go to from `slot`, each checked to be the start
-    // of an instruction.
+    // The slots that execution can reach directly from `slot`. Each is checked
+    // to be the start of an instruction.
     let successors = |slot: usize| -> Result<Vec<usize>, (usize, String)> {
         let flow = flows[slot].expect("only starts are followed");
         let width = if slot + 1 < flows.len() && flows[slot + 1].is_none() {
@@ -372,7 +375,7 @@ pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
                 let message = format!("jumps to slot {target}, not the start of an instruction");
                 return Err((slot, message));
             };
-            // A jump is never grown itself.
+            // The jump itself never grows.
             let patched_off = patched_starts[target] as i64 - (patched_starts[slot] as i64 + 1);
             if i16::try_from(patched_off).is_err() {
                 let message = format!(
@@ -386,8 +389,8 @@ pub fn bytecode(bytes: &[u8]) -> Result<Summary, (usize, String)> {
         Ok(next)
     };
 
-    // Follow control from the entry. The kernel refuses instructions that
-    // can't be reached.
+    // Follow every path from the entry point. The kernel refuses programs with
+    // unreachable instructions.
     let mut reached = vec![false; slots.len()];
     let mut stack = vec![0];
     reached[0] = true;
@@ -414,14 +417,15 @@ struct Decoded {
     width: usize,
     /// Where control goes after it.
     flow: Flow,
-    /// The offset from r10 it loads or stores at, if it does.
+    /// The offset from r10 that it loads or stores at, if it accesses the
+    /// stack.
     stack: Option<i64>,
-    /// The most slots the kernel may rewrite it into.
+    /// The most slots that the kernel may rewrite it into.
     most_patched: usize,
 }
 
-// Decodes the instruction in `insn`, with `next` the slot after it, and
-// gives how many slots it takes and where control goes after it.
+// Decodes the instruction in `insn`. `next` is the slot after it, which holds
+// the second half of a two-slot instruction.
 fn decode(insn: Slot, next: Option<Slot>) -> Result<Decoded, String> {
     let done = |width, flow| {
         Ok(Decoded {
@@ -652,15 +656,15 @@ fn stack(off: i16, width: i64) -> Result<i64, String> {
 mod proofs {
     use super::*;
 
-    // Formatting error messages from symbolic bytes is far too slow for
-    // Kani, so the proofs make every message empty. The unit tests cover the
-    // messages; these cover the checking.
+    // Formatting error messages from symbolic bytes is far too slow for Kani,
+    // so the proofs make every message empty. The proofs cover the checks, and
+    // the unit tests cover the messages.
     fn no_message(_: fmt::Arguments<'_>) -> String {
         String::new()
     }
 
-    // Whatever an instruction's bytes, and the slot after it, decoding
-    // gives an answer rather than panicking.
+    // Decoding never panics, whatever the bytes of the instruction and the
+    // slot after it.
     #[kani::proof]
     #[kani::stub(std::fmt::format, no_message)]
     #[kani::unwind(20)]
@@ -671,18 +675,20 @@ mod proofs {
         let _ = decode(Slot::new(&insn), next);
     }
 
-    // Any answer the allowlist could give, so the proofs of whole functions
-    // don't search it on every path. `decode_never_panics` uses the real one.
+    // Allows or refuses a helper arbitrarily, so that the proofs of whole
+    // functions don't search the allowlist on every path.
+    // `decode_never_panics` uses the real allowlist.
     fn any_answer(_: i32) -> bool {
         kani::any()
     }
 
-    // A function of `N` slots, each with an opcode the check accepts and
-    // every other field arbitrary, so it gets past decoding to the jumps,
-    // reachability and the stack. Checking it gives an answer rather than
-    // panicking, and what it accepts ends in `exit` or a jump. One slot
-    // takes about a minute; two take more memory than a workstation has, so
-    // longer functions are left to the property tests.
+    // Checks a function of `N` slots, each with an opcode that the check
+    // accepts and arbitrary values in every other field. That gets it past
+    // decoding, to the checks on jumps, reachability and the stack. The check
+    // must not panic, and a function it accepts must end in `exit` or a jump.
+    //
+    // One slot takes about a minute. Two take more memory than a workstation
+    // has, so longer functions are left to the property tests.
     fn known_opcodes_never_panic<const N: usize>() {
         const CODES: [u8; 12] = [
             0x07, 0x3f, 0xbf, 0x87, 0x18, 0x00, 0x61, 0x7b, 0x05, 0x15, 0x85, 0x95,
@@ -733,19 +739,19 @@ mod tests {
         }
     }
 
-    // The error for `insns`, which must be refused.
+    // Returns the error for `insns`, which must be refused.
     fn refused(insns: &[Insn]) -> (usize, String) {
         bytecode(&bytes(insns)).expect_err("should be refused")
     }
 
-    // The error for one raw slot followed by `exit`.
+    // Returns the error for one raw slot followed by `exit`.
     fn refused_raw(slot: [u8; 8]) -> String {
         let mut code = slot.to_vec();
         code.extend(bytes(&[Insn::Exit]));
         bytecode(&code).expect_err("should be refused").1
     }
 
-    // Every helper `BpfHelperFunction` has.
+    // Every helper in `BpfHelperFunction`.
     fn every_helper() -> Vec<BpfHelperFunction> {
         use BpfHelperFunction::*;
         let all = vec![
@@ -775,7 +781,7 @@ mod tests {
             SeqWrite,
             GetSocketCookie,
         ];
-        // Stops compiling when a helper is added without being listed above.
+        // This stops compiling when a helper is added but not listed above.
         for helper in &all {
             match helper {
                 MapLookupElem | MapUpdateElem | MapDeleteElem | KtimeGetNs | GetSmpProcessorId
@@ -821,8 +827,8 @@ mod tests {
                 ALLOWED_HELPERS.iter().all(|&(n, _)| n != number),
                 "{name} is allowed"
             );
-            // A call to it is refused, as raw bytes, since `Insn` can't
-            // say it.
+            // A call to it is refused too. This is built from raw bytes
+            // because `Insn` can't express it.
             let imm = number.to_le_bytes();
             let message = refused_raw([0x85, 0, 0, 0, imm[0], imm[1], imm[2], imm[3]]);
             assert_eq!(
@@ -974,7 +980,7 @@ mod tests {
             refused(&[store(Size::U32, -6), Insn::Exit]).1,
             "a 4-byte access at r10-6 isn't aligned to its size"
         );
-        // Other registers' accesses are the verifier's to check.
+        // Accesses through other registers are left to the verifier.
         let elsewhere = Insn::Store {
             size: Size::U64,
             dst: Reg::R7,
@@ -1136,7 +1142,7 @@ mod tests {
                 stack: 16
             }
         );
-        // A pointer for a helper counts as deep as it points.
+        // A pointer passed to a helper counts towards the stack depth.
         let mut insns = vec![store(-16)];
         insns.extend(pointer(-40));
         insns.push(Insn::Exit);
@@ -1150,7 +1156,8 @@ mod tests {
         );
     }
 
-    // A program at `program` below r10 with a callback at `callback`.
+    // Makes a program that uses the stack down to `program` below r10, with a
+    // callback that uses it down to `callback`.
     fn with_callback(program: i16, callback: i16) -> Object {
         let store = |off| Insn::StoreImm {
             size: Size::U64,
@@ -1191,7 +1198,7 @@ mod tests {
             "its 488 bytes of stack and count_events_loop0's 32 come to 544 once rounded, \
              over the limit of 512"
         );
-        // A callback that names no stack still counts as 32.
+        // A callback that doesn't use the stack still counts as 32 bytes.
         let mut object = with_callback(-512, -8);
         object.programs[0].callbacks[0].insns.remove(0);
         object.programs[0].callbacks[0].spans.remove(0);
@@ -1218,8 +1225,8 @@ mod tests {
         );
     }
 
-    // 2,000 helper calls take 2,000 slots, but the kernel may grow each to
-    // 16, which is too far for a jump across them.
+    // 2,000 helper calls take 2,000 slots, but the kernel may grow each to 16,
+    // which is too far for a jump across them.
     #[test]
     fn counts_jumps_at_the_size_the_kernel_may_grow_them_to() {
         let skip = |off: usize| Insn::Jmp {
@@ -1274,14 +1281,13 @@ mod tests {
         use super::*;
 
         proptest! {
-            // Whatever the bytes, the check gives an answer rather than
-            // panicking.
+            // The check never panics, whatever the bytes.
             #[test]
             fn never_panics(code in prop::collection::vec(any::<u8>(), 0..256)) {
                 let _ = bytecode(&code);
             }
 
-            // Random slots of valid opcodes reach the deeper checks more
+            // Random slots with valid opcodes reach the later checks more
             // often than random bytes do.
             #[test]
             fn never_panics_on_known_opcodes(

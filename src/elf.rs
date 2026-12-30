@@ -1,8 +1,9 @@
-//! Builds an in-memory ELF object from a codegen [`Object`], laid out the way
-//! `aya::Ebpf::load` expects: a `license` section, a `maps` section of legacy
-//! map definitions, and each program in its own `tracepoint/NAME` section.
-//! Callbacks for `bpf_loop` go in `.text`, and then BTF describes every
-//! function, as the kernel requires of a program that passes a callback.
+//! Builds an in-memory ELF object from a codegen [`Object`], in the layout
+//! expected by `aya::Ebpf::load`: a `license` section, a `maps` section of
+//! legacy map definitions, and a `tracepoint/NAME` section for each program.
+//! If there are callbacks for `bpf_loop`, they go in `.text`, and the object
+//! also has BTF that describes every function, which the kernel requires of a
+//! program that passes a callback.
 
 use std::ffi::CStr;
 
@@ -23,9 +24,9 @@ use crate::codegen::{CallbackKind, MapDef, Object, Program};
 /// list, but `"Dual MPL/GPL"` is, and it matches the tool's own license.
 pub const LICENSE: &CStr = c"Dual MPL/GPL";
 
-/// The section that holds `program`. aya picks the program type from the part
-/// before the `/`. We attach programs ourselves, so the rest only needs to be
-/// unique.
+/// The name of the section that holds `program`. aya picks the program type
+/// from the part before the `/`. We attach programs ourselves, so the rest
+/// only needs to be unique.
 fn section_name(program: &Program) -> String {
     let kind = match program.attach.first().map_or("tracepoint", |a| a.kind()) {
         "profile" | "software" | "hardware" => "perf_event",
@@ -71,8 +72,9 @@ pub fn build_object(object: &Object) -> Result<Vec<u8>, object::write::Error> {
         }
     }
 
-    // Every program's callbacks, one after another in `.text`, each with a
-    // symbol: (offset in `.text`, symbol), by program.
+    // The callbacks of every program go in `.text`, one after another, and
+    // each gets a symbol. This holds the offset in `.text` and the symbol of
+    // each callback, grouped by program.
     let has_callbacks = object.programs.iter().any(|p| !p.callbacks.is_empty());
     let mut callback_symbols: Vec<Vec<(u64, SymbolId)>> = Vec::new();
     let text =
@@ -161,12 +163,15 @@ pub fn build_object(object: &Object) -> Result<Vec<u8>, object::write::Error> {
     elf.write()
 }
 
-// Adds a relocation for each `LoadMap`, pointing at its map's symbol, and
-// each `LoadFunc`, pointing at its callback's, to `insns`, which start at
-// `start` in `section`. aya puts the map's fd in, or links the callback in.
-// Relocation offsets count 8-byte slots, and both take up two of them, so
-// track the slot rather than the instruction index. The addend must stay
-// 0, because object stores REL addends in the instruction bytes.
+// Adds relocations to `insns`, which start at `start` in `section`. Each
+// `LoadMap` refers to the symbol of its map, which aya replaces with the map's
+// fd. Each `LoadFunc` refers to the symbol of its callback, which aya links
+// in.
+//
+// Relocation offsets count 8-byte slots, and both of these instructions take
+// two, so this tracks the slot rather than the instruction index. The addend
+// must stay 0, because the `object` crate stores REL addends in the
+// instruction bytes.
 fn relocate(
     elf: &mut ElfObject,
     section: SectionId,
@@ -212,12 +217,12 @@ const BTF_KIND_FUNC: u32 = 12;
 const BTF_KIND_FUNC_PROTO: u32 = 13;
 const BTF_INT_SIGNED: u32 = 1 << 24;
 const BTF_FUNC_STATIC: u32 = 0;
-// The type IDs `function_btf` gives the programs and the callbacks.
+// The type ID given to programs by `function_btf`.
 pub(crate) const BTF_PROGRAM: u32 = 6;
 pub(crate) const BTF_LOOP: u32 = 4;
 pub(crate) const BTF_MAP_ELEMENT: u32 = 8;
 
-/// The type ID `function_btf` gives callbacks of `kind`.
+/// The type ID given to callbacks of `kind` by `function_btf`.
 pub(crate) fn callback_btf(kind: CallbackKind) -> u32 {
     match kind {
         CallbackKind::Loop => BTF_LOOP,
@@ -225,13 +230,15 @@ pub(crate) fn callback_btf(kind: CallbackKind) -> u32 {
     }
 }
 
-// The BTF the kernel needs to accept a callback: a type for every function,
-// in `.BTF`, and in `.BTF.ext` which function starts where. All programs
-// share one type, `long scry_program(void *ctx)`, and the callbacks have
-// one for each helper that calls them: `long scry_loop(long index, void
-// *ctx)` and `long scry_map_element(void *map, void *key, void *value, void
-// *ctx)`. All are static, as
-// the kernel requires of a callback.
+// Builds the BTF that the kernel requires to accept a callback: `.BTF`, with a
+// type for every function, and `.BTF.ext`, which says where each function
+// starts.
+//
+// All programs share one type, `long scry_program(void *ctx)`. The callbacks
+// have one for each helper that calls them:
+// `long scry_loop(long index, void *ctx)` and
+// `long scry_map_element(void *map, void *key, void *value, void *ctx)`. The
+// functions are all static, as the kernel requires of a callback.
 pub(crate) fn function_btf(
     section_names: &[String],
     callbacks: &[(u64, CallbackKind)],
@@ -254,18 +261,18 @@ pub(crate) fn function_btf(
         BTF_INT_SIGNED | 64,
     ]);
     words(&[0, info(BTF_KIND_PTR, 0), 0]);
-    // 3, 4: `bpf_loop` callbacks' prototype and function.
+    // 3, 4: the prototype and function of `bpf_loop` callbacks.
     let (index, ctx) = (string("index"), string("ctx"));
     words(&[0, info(BTF_KIND_FUNC_PROTO, 2), 1, index, 1, ctx, 2]);
     words(&[string("scry_loop"), info(BTF_KIND_FUNC, BTF_FUNC_STATIC), 3]);
-    // 5, 6: the programs'.
+    // 5, 6: the prototype and function of programs.
     words(&[0, info(BTF_KIND_FUNC_PROTO, 1), 1, ctx, 2]);
     words(&[
         string("scry_program"),
         info(BTF_KIND_FUNC, BTF_FUNC_STATIC),
         5,
     ]);
-    // 7, 8: `bpf_for_each_map_elem` callbacks'.
+    // 7, 8: the prototype and function of `bpf_for_each_map_elem` callbacks.
     let (map, key, value) = (string("map"), string("key"), string("value"));
     words(&[0, info(BTF_KIND_FUNC_PROTO, 4), 1]);
     words(&[map, 2, key, 2, value, 2, ctx, 2]);
@@ -275,8 +282,8 @@ pub(crate) fn function_btf(
         7,
     ]);
 
-    // func_info: a record size, then for each section its name, how many
-    // records, and each record's byte offset and type.
+    // func_info has the size of a record, then for each section its name, the
+    // number of records, and the byte offset and type of each one.
     let mut func_info = Vec::new();
     let mut put = |value: u32| func_info.extend(value.to_le_bytes());
     put(8);
