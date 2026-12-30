@@ -1,10 +1,11 @@
-//! Source text and byte spans into it, for pointing errors at the script.
+//! The text of a script, and byte spans in it, which errors use to point at
+//! the script.
 
 use std::fmt;
 use std::ops::Range;
 
-/// The largest script we accept. Real scripts are a few lines, and the cap
-/// keeps every offset small enough to store in a `u32`.
+/// The largest script that we accept. Real scripts are a few lines. With this
+/// limit, every offset fits in a `u32`.
 pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 
 /// A half-open byte range `start..end` into one of a [`Source`]'s files.
@@ -15,11 +16,11 @@ pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 pub struct Span {
     pub start: u32,
     pub end: u32,
-    /// Which of the source's files this is in: 0 for the script itself.
+    /// Which of the source's files this is in. 0 is the script itself.
     pub file: u16,
-    /// Which use of a macro this is a copy for, counting from 1, or 0 for
-    /// the script as written. Only for the process that parsed the script:
-    /// see [`explain`](super::macros::explain).
+    /// Which use of a macro this span was copied for, counting from 1, or 0
+    /// for the script as written. This only means something in the process
+    /// that parsed the script: see [`explain`](super::macros::explain).
     #[serde(skip)]
     pub expansion: u32,
 }
@@ -41,10 +42,10 @@ impl Span {
         }
     }
 
-    /// Returns the smallest span covering both `self` and `other`, for building a
-    /// node's span from its first and last parts. If they are in different
-    /// files, as when a filter from one is used in another, no span covers
-    /// both, so this is `self`.
+    /// Returns the smallest span that covers both `self` and `other`, for
+    /// building a node's span from its first and last parts. If they are in
+    /// different files, for example because a filter from one file is used in
+    /// another, no span can cover both, so this returns `self`.
     pub fn to(self, other: Span) -> Span {
         if self.file != other.file {
             return self;
@@ -62,11 +63,11 @@ impl Span {
     }
 }
 
-/// A script and the name to show for it in errors: `-e`, `stdin` or a path.
-/// It can have more files, which [`Span::file`] counts from 1.
+/// A script, and the name to show for it in errors: `-e`, `stdin` or a path.
+/// It can have more files, which are numbered from 1 in [`Span::file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
-    // Never empty: the first is the script itself.
+    // This is never empty, because the first file is the script itself.
     files: Vec<SourceFile>,
 }
 
@@ -93,15 +94,16 @@ impl SourceFile {
 }
 
 impl Source {
-    /// Wraps `text`, refusing it if it is over [`MAX_SOURCE_BYTES`].
+    /// Creates a source from `text`. Returns an error if it is larger than
+    /// [`MAX_SOURCE_BYTES`].
     pub fn new(name: impl Into<String>, text: impl Into<String>) -> Result<Source, SourceTooLarge> {
         let mut source = Source { files: Vec::new() };
         source.add_file(name, text)?;
         Ok(source)
     }
 
-    /// Adds a file, refusing it if all of them together are then over
-    /// [`MAX_SOURCE_BYTES`].
+    /// Adds a file. Returns an error if all files together are then larger
+    /// than [`MAX_SOURCE_BYTES`].
     pub fn add_file(
         &mut self,
         name: impl Into<String>,
@@ -116,25 +118,25 @@ impl Source {
         Ok(())
     }
 
-    /// The script's own name.
+    /// The name of the script itself.
     pub fn name(&self) -> &str {
         &self.files[0].name
     }
 
-    /// The script's own text.
+    /// The text of the script itself.
     pub fn text(&self) -> &str {
         &self.files[0].text
     }
 
-    /// Each file's name and text, the script itself first.
+    /// The name and text of each file, starting with the script itself.
     pub fn files(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
         self.files
             .iter()
             .map(|f| (f.name.as_str(), f.text.as_str()))
     }
 
-    // A span from another process can name a file there isn't. This runs
-    // while reporting an error and must not cause another one.
+    // A span from another process can refer to a file that doesn't exist. This
+    // runs while reporting an error and must not cause another one.
     fn file(&self, span: Span) -> &SourceFile {
         self.files
             .get(usize::from(span.file))
@@ -175,8 +177,8 @@ impl Source {
         (line + 1, col + 1)
     }
 
-    /// Where `span` starts, for a message about `from`: `line 3`, or
-    /// `line 3 of NAME` if that is another file.
+    /// Describes where `span` starts, for a message about `from`. This is
+    /// `line 3`, or `line 3 of NAME` if the two are in different files.
     pub fn place(&self, span: Span, from: Span) -> String {
         let line = self.line_col(span).0;
         if span.file == from.file {
@@ -264,10 +266,10 @@ mod tests {
         assert_eq!(source.place(lib, main), "line 2 of lib.scry");
         assert_eq!(source.place(main, lib), "line 2 of -e");
         assert_eq!(main.to(lib), main);
-        // From another process, a span can name any file.
+        // A span from another process can refer to any file.
         assert_eq!(source.text_at(Span::in_file(9, 0, 1)), Some("a"));
 
-        // The limit is on all of them together.
+        // The limit applies to all files together.
         let rest = MAX_SOURCE_BYTES - 3 - 7;
         assert!(source.clone().add_file("ok", "x".repeat(rest)).is_ok());
         assert!(source.add_file("big", "x".repeat(rest + 1)).is_err());
@@ -293,7 +295,8 @@ mod props {
     use super::tests::point;
     use super::*;
 
-    // Lines of text with multibyte characters and CRLF endings in the mix.
+    // Generates lines of text, including multibyte characters and CRLF line
+    // endings.
     fn script() -> impl Strategy<Value = String> {
         prop::collection::vec(
             prop_oneof!["[a-z{} ]{0,6}", "\n", "\r\n", "é", "\u{1f600}"],
@@ -303,8 +306,9 @@ mod props {
     }
 
     proptest! {
-        // The line is one more than the newlines before the offset, and the
-        // column one more than the characters since the last of them.
+        // The line is the number of newlines before the offset plus one, and
+        // the column is the number of characters since the last newline plus
+        // one.
         #[test]
         fn finds_lines_and_columns(text in script(), at in any::<prop::sample::Index>()) {
             let source = Source::new("-e", text.clone()).unwrap();
@@ -316,7 +320,7 @@ mod props {
             prop_assert_eq!(source.line_col(point(offset as u32)), expected);
         }
 
-        // Reporting an error never causes another, whatever the span says.
+        // Reporting an error never causes another error, whatever the span is.
         #[test]
         fn takes_any_offset(text in script(), offset in any::<u32>()) {
             let source = Source::new("-e", text).unwrap();

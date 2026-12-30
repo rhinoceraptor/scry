@@ -1,8 +1,9 @@
-//! The syntax tree the parser builds. Every node keeps the span it came from.
+//! The syntax tree built by the parser. Every node has the span of the script
+//! that it came from.
 //!
-//! The tree records what the script says, not whether it makes sense: the type
-//! checker decides whether a probe exists, a builtin is known, or a function
-//! got the right arguments.
+//! The tree represents what the script says, even if that doesn't make sense.
+//! The type checker decides whether a probe exists, whether a builtin is
+//! known, and whether a function has the right arguments.
 
 use super::macros::MacroUse;
 use super::span::Span;
@@ -12,14 +13,15 @@ use super::span::Span;
 pub struct Script {
     pub probes: Vec<ProbeBlock>,
     pub pairs: Vec<Pair>,
-    /// `let @name = hash(N);` and the like.
+    /// Declarations such as `let @name = hash(N);`.
     pub maps: Vec<MapDecl>,
     /// Every use of a macro, which [`Span::expansion`] refers to.
     pub uses: Vec<MacroUse>,
 }
 
-/// `let @name = KIND(N);`: how the kernel keeps a map, and how many entries
-/// it holds, instead of `--map-entries`.
+/// `let @name = KIND(N);`, which declares the kind of map to use in the
+/// kernel, and how many entries it can hold. The number is used instead of
+/// `--map-entries`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapDecl {
     /// `None` for the anonymous map `@`.
@@ -29,18 +31,18 @@ pub struct MapDecl {
     pub span: Span,
 }
 
-/// The kinds of map a script can declare.
+/// The kinds of map that a script can declare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashKind {
-    /// One value per key, shared by all CPUs, for assigned values.
+    /// One value per key, shared by all CPUs. Used for assigned values.
     Hash,
-    /// Like [`HashKind::Hash`], but a full map evicts the keys used least
-    /// recently rather than refusing new ones.
+    /// Like [`HashKind::Hash`], but when the map is full, it evicts the least
+    /// recently used keys instead of refusing new ones.
     LruHash,
-    /// A value per key on each CPU, for aggregates.
+    /// One value per key on each CPU. Used for aggregates.
     PerCpuHash,
-    /// Like [`HashKind::PerCpuHash`], evicting as [`HashKind::LruHash`]
-    /// does.
+    /// Like [`HashKind::PerCpuHash`], but evicts keys in the same way as
+    /// [`HashKind::LruHash`].
     PerCpuLruHash,
 }
 
@@ -52,7 +54,7 @@ impl HashKind {
         HashKind::PerCpuLruHash,
     ];
 
-    /// The kind's name in a script.
+    /// The name of the kind in a script.
     pub fn name(self) -> &'static str {
         match self {
             HashKind::Hash => "hash",
@@ -66,12 +68,13 @@ impl HashKind {
         matches!(self, HashKind::PerCpuHash | HashKind::PerCpuLruHash)
     }
 
-    /// Whether a full map evicts entries to make room for new ones.
+    /// Whether a map of this kind evicts entries to make room when it is full.
     pub fn is_lru(self) -> bool {
         matches!(self, HashKind::LruHash | HashKind::PerCpuLruHash)
     }
 
-    /// The kind that evicts as this one does, per CPU or not.
+    /// The per-CPU or shared version of this kind, which evicts entries if
+    /// this kind does.
     pub fn with_per_cpu(self, per_cpu: bool) -> HashKind {
         match (self.is_lru(), per_cpu) {
             (false, false) => HashKind::Hash,
@@ -82,46 +85,48 @@ impl HashKind {
     }
 }
 
-/// `pair NAME[KEYS] = START with { CAPTURES } -> END`: two probes matched by
-/// a key, timed between them. The key is either the pair's, evaluated at
-/// each probe, or each probe's own: `pair NAME = START[K] -> END[K]`.
+/// `pair NAME[KEYS] = START with { CAPTURES } -> END`: two probes that are
+/// matched by a key, to measure the time between them. The key belongs either
+/// to the pair, and is evaluated at both probes, or to each probe, as in
+/// `pair NAME = START[K] -> END[K]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pair {
     pub name: String,
-    /// `pair nested NAME ...`: starts for one key stack up, and each end
-    /// matches the latest.
+    /// Whether this is `pair nested NAME ...`. A key can then have several
+    /// open starts, and each end matches the latest one.
     pub nested: bool,
     pub keys: Option<Vec<Expr>>,
     pub start: PairSide,
     pub end: PairSide,
-    /// Values kept at the start, as `NAME = expr`, read as `PAIR.NAME`.
+    /// Values that are saved at the start, written as `NAME = expr` and read
+    /// as `PAIR.NAME`.
     pub captures: Vec<(String, Expr)>,
-    /// Where it comes among the script's blocks and pairs, imported files'
-    /// included.
+    /// The position of the pair among all blocks and pairs, including those in
+    /// imported files.
     pub order: u32,
     pub span: Span,
 }
 
-/// One probe of a pair, and its own key if it has one.
+/// One side of a pair, with its own key if it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairSide {
-    /// One probe, or a probe group's probes.
+    /// A single probe, or all the probes of a probe group.
     pub probes: Vec<Probe>,
     pub keys: Option<Vec<Expr>>,
-    /// `/expr/`: only the start can have one, and a start that fails it
+    /// `/expr/`. Only the start can have one. A start for which it is false
     /// isn't recorded.
     pub predicate: Option<Expr>,
 }
 
-/// One or more probes sharing an optional predicate and a body, as in
+/// One or more probes that share a body and an optional predicate, as in
 /// `kprobe:a, kprobe:b /pid == 1/ { ... }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeBlock {
     pub probes: Vec<Probe>,
     pub predicate: Option<Expr>,
     pub body: Block,
-    /// Where it comes among the script's blocks and pairs, imported files'
-    /// included.
+    /// The position of the block among all blocks and pairs, including those
+    /// in imported files.
     pub order: u32,
     pub span: Span,
 }
@@ -134,9 +139,9 @@ pub struct Probe {
     pub span: Span,
 }
 
-/// Short names for probe kinds, as `k:vfs_read` for `kprobe:vfs_read`, and
-/// the kind each stands for. The parser replaces them, so the checker and
-/// `check`'s plan see only full names.
+/// The short names of probe kinds and the kinds they stand for. For example,
+/// `k:vfs_read` means `kprobe:vfs_read`. The parser replaces them, so the
+/// checker and the plan shown by `check` only have full names.
 pub const PROBE_SHORT_NAMES: [(&str, &str); 14] = [
     ("k", "kprobe"),
     ("kr", "kretprobe"),
@@ -154,7 +159,8 @@ pub const PROBE_SHORT_NAMES: [(&str, &str); 14] = [
     ("it", "iter"),
 ];
 
-/// The full name of a probe kind: `kind` itself, unless it is a short name.
+/// The full name of a probe kind. If `kind` isn't a short name, it is returned
+/// unchanged.
 pub fn probe_kind(kind: &str) -> &str {
     PROBE_SHORT_NAMES
         .iter()
@@ -177,32 +183,32 @@ pub struct Stmt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StmtKind {
-    /// An expression run for its effect, such as `printf(...)`.
+    /// An expression that is run for its effect, such as `printf(...)`.
     Expr(Expr),
-    /// `target = value`, or a compound form such as `target += value`.
+    /// `target = value`, or a compound assignment such as `target += value`.
     Assign {
         target: Place,
         op: AssignOp,
         value: Expr,
     },
-    /// `if (cond) { ... } else { ... }`. An `else if` is an `otherwise`
-    /// holding one `If`.
+    /// `if (cond) { ... } else { ... }`. For `else if`, `otherwise` contains a
+    /// single `If`.
     If {
         cond: Expr,
         then: Block,
         otherwise: Option<Block>,
     },
-    /// `for $var in start..end { ... }`: the body once for each value from
-    /// `start` up to but not including `end`.
+    /// `for $var in start..end { ... }`, which runs the body once for each
+    /// value from `start` up to but not including `end`.
     For {
         var: String,
         start: Expr,
         end: Expr,
         body: Block,
     },
-    /// `for ($key, ..., $value) in @map { ... }`: the body once for each
-    /// entry, with a variable for each part of its key and one for its
-    /// value.
+    /// `for ($key, ..., $value) in @map { ... }`, which runs the body once for
+    /// each entry. There is a variable for each part of the key, and one for
+    /// the value.
     ForMap {
         vars: Vec<(String, Span)>,
         map: Option<String>,
@@ -211,22 +217,22 @@ pub enum StmtKind {
     },
     /// `break`: leaves the innermost `for` loop.
     Break,
-    /// `continue`: goes on to the next pass of the innermost `for` loop.
+    /// `continue`: skips to the next pass of the innermost `for` loop.
     Continue,
     /// `return`: leaves the probe block, or a pair's `NAME:end` block.
     Return,
-    /// Records the start of pair number `pair`. Made by the type checker for
-    /// the pair's start probe; scripts can't write it.
+    /// Records the start of pair number `pair`. The type checker creates this
+    /// for the pair's start probe. Scripts can't write it.
     PairStart { pair: usize },
-    /// Ends pair number `pair`, then runs its `NAME:end` handlers. Made by
-    /// the type checker for the pair's end probe.
+    /// Ends pair number `pair`, then runs its `NAME:end` handlers. The type
+    /// checker creates this for the pair's end probe.
     PairEnd {
         pair: usize,
         handlers: Vec<ProbeBlock>,
     },
 }
 
-/// What a cast converts to.
+/// The type that a cast converts to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CastType {
     /// A sized integer, such as `u8` or `int32`.
@@ -236,8 +242,7 @@ pub enum CastType {
 }
 
 impl CastType {
-    /// The integer type a name such as `u32`, `s8`, `int16` or `uint64`
-    /// stands for.
+    /// The integer type with a name such as `u32`, `s8`, `int16` or `uint64`.
     pub fn int(name: &str) -> Option<CastType> {
         let (signed, bits) = if let Some(bits) = name.strip_prefix("uint") {
             (false, bits)
@@ -289,8 +294,8 @@ pub enum AssignOp {
 }
 
 impl AssignOp {
-    /// The operator a compound assignment applies, such as `+` for `+=`.
-    /// `None` for plain `=`.
+    /// The operator of a compound assignment, such as `+` for `+=`, or `None`
+    /// for a plain `=`.
     pub fn binary(self) -> Option<BinaryOp> {
         Some(match self {
             AssignOp::Assign => return None,
@@ -314,12 +319,12 @@ pub struct Expr {
     pub span: Span,
 }
 
-/// How the names of maps that hold `self->name` variables start. See
+/// The start of the names of maps that hold `self->name` variables. See
 /// [`is_thread_map`].
 pub const THREAD_PREFIX: &str = "self->";
 
-/// Whether a map holds a `self->name` variable, one value per thread, rather
-/// than being a map the script names.
+/// Whether a map holds a `self->name` variable, which has one value per
+/// thread, rather than being a map named in the script.
 pub fn is_thread_map(name: &Option<String>) -> bool {
     name.as_deref()
         .is_some_and(|n| n.starts_with(THREAD_PREFIX))
@@ -349,8 +354,9 @@ pub enum ExprKind {
         field: String,
         arrow: bool,
     },
-    /// `base[index]`: an element of an array, or through a pointer. A pair's
-    /// open start, `name[key, ...]`, can have more than one index.
+    /// `base[index]`: an element of an array, or an access through a pointer.
+    /// There can be more than one index in `name[key, ...]`, which is an open
+    /// start of a pair.
     Index {
         base: Box<Expr>,
         index: Vec<Expr>,

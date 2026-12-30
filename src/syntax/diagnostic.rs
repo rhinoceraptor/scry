@@ -1,5 +1,5 @@
-//! Errors about a script, kept as data so the same error can be rendered for
-//! a terminal or sent as JSON.
+//! Errors about a script. They are kept as data, so that the same error can be
+//! shown in a terminal or sent as JSON.
 
 use std::fmt::{self, Write as _};
 
@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::span::{Source, Span};
 
-/// What kind of error a [`Diagnostic`] is. Each code has a stable name, so
-/// scripts and agents reading `--json` output can match on it.
+/// The kind of error in a [`Diagnostic`]. Each code has a stable name, so
+/// programs that read the `--json` output can match on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Code {
     UnexpectedCharacter,
@@ -20,25 +20,25 @@ pub enum Code {
     ExpectedProbe,
     UnexpectedToken,
     EmptyScript,
-    /// An imported file that can't be read, or that scry won't use.
+    /// An imported file that can't be read, or that scry refuses to use.
     ImportFailed,
     NestingTooDeep,
     InvalidAssignTarget,
     InvalidProbe,
     InvalidPair,
-    /// A probe group, filter or pair named like one declared above it.
+    /// A probe group, filter or pair has the same name as an earlier one.
     DuplicateName,
-    /// A pair whose start and end both have several probes, matched by a
-    /// key that doesn't say which: one function's start can end at
-    /// another's return.
+    /// A pair has several probes at both its start and its end, and its key
+    /// doesn't tell them apart. The start of one function could then be
+    /// matched with the return of another.
     AmbiguousPair,
-    /// A block with no predicate on a probe that fires very often.
+    /// A block without a predicate on a probe that fires very often.
     BusyProbe,
-    /// A USDT probe guarded by a semaphore, which the kernel raises in the
-    /// traced processes while it is attached.
+    /// A USDT probe guarded by a semaphore. The kernel raises the semaphore in
+    /// the traced processes while the probe is attached.
     UsdtSemaphore,
-    /// `socket_cookie()`, with which the kernel gives a socket a cookie if it
-    /// has none.
+    /// `socket_cookie()` is used, which makes the kernel assign a cookie to a
+    /// socket that has none.
     SocketCookie,
     UnsupportedProbe,
     ProbeNotFound,
@@ -65,7 +65,7 @@ pub enum Code {
 }
 
 impl Code {
-    /// The stable name of this code. Never change one once it has shipped.
+    /// The stable name of this code. Never change a name once it has shipped.
     pub fn as_str(self) -> &'static str {
         match self {
             Code::UnexpectedCharacter => "unexpected-character",
@@ -116,7 +116,8 @@ impl Code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
     Error,
-    /// Something the user should know about, which doesn't stop the run.
+    /// Something that the user should know about, but that doesn't stop the
+    /// run.
     Warning,
 }
 
@@ -129,8 +130,8 @@ impl Severity {
     }
 }
 
-/// One error or warning about a script: what went wrong, where, and optional notes
-/// on how to fix it.
+/// An error or warning about a script: what went wrong, where, and optional
+/// notes on how to fix it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
@@ -164,9 +165,9 @@ impl Diagnostic {
         self
     }
 
-    /// Makes a diagnostic from another process safe to render against our
-    /// copy of the script: its span is moved inside the text and onto
-    /// character boundaries.
+    /// Makes a diagnostic from another process safe to show with our copy of
+    /// the script. Its span is moved inside the text and onto character
+    /// boundaries.
     pub fn fit_to(mut self, source: &Source) -> Diagnostic {
         if usize::from(self.span.file) >= source.files().len() {
             self.span = Span::new(0, 0);
@@ -198,8 +199,8 @@ impl Diagnostic {
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
 
-        // Only underline the first line of a multi-line span, and always draw at
-        // least one caret, even for an empty span at the end of input.
+        // Only underline the first line of a multi-line span. Always draw at
+        // least one caret, even for an empty span at the end of the input.
         let line_len = text.chars().count();
         let span_len = source
             .text_at(self.span)
@@ -241,9 +242,9 @@ impl Diagnostic {
     }
 }
 
-/// A [`Diagnostic`] together with the script it is about, so it can travel
-/// as an ordinary error (through `anyhow`, for example) and still render
-/// with its source line.
+/// A [`Diagnostic`] together with the script it is about. This lets it be
+/// passed on as an ordinary error (through `anyhow`, for example) and still be
+/// shown with its source line.
 #[derive(Debug)]
 pub struct ScriptError {
     pub source: Source,

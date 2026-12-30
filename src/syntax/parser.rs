@@ -15,34 +15,38 @@ use super::macros::{
 };
 use super::span::{Source, Span};
 
-/// How deeply parentheses, unary operators, casts, `?:` and blocks may
-/// nest: each is a call deeper in the parser. Real scripts stay far below
-/// this. The cap stops input like `((((...` from overflowing the stack.
+/// How deeply parentheses, unary operators, casts, `?:` and blocks may be
+/// nested. The parser recurses for each of them, so the limit prevents input
+/// like `((((...` from overflowing the stack. Real scripts stay far below it.
 const MAX_NESTING: usize = 64;
 
-/// How deep an expression's tree may go, counting its values as a level.
-/// The parser reads a chain such as `a + b + c` in a loop, but builds a tree
-/// as deep as the chain is long, and filters add theirs where they are
-/// used. The cap keeps the tree shallow enough for every pass over it to
+/// The maximum depth of an expression's tree, where its values count as a
+/// level. The parser reads a chain such as `a + b + c` in a loop, but the
+/// resulting tree is as deep as the chain is long. Filters also add their own
+/// depth where they are used. With this limit, every pass over the tree can
 /// recurse without overflowing the stack.
 const MAX_DEPTH: usize = 128;
 
-/// How many tokens filters and macros may add to a script where they are
-/// used. One can use another twice, which doubles its size each time, so
-/// without a cap a few lines could expand past any amount of memory.
+/// How many tokens filters and macros may add in total to a script where they
+/// are used. A filter can use another one twice, and a chain of these doubles
+/// in size each time. Without a limit, a few lines could expand to more than
+/// fits in memory.
 const MAX_EXPANSION: usize = 100_000;
 
-/// The most entries a declared map can hold, as for `--map-entries`.
+/// The most entries that a declared map can hold, which is the same as for
+/// `--map-entries`.
 pub const MAX_MAP_ENTRIES: u32 = 1 << 24;
 
-/// Parses a whole script, with the files it imports: `source` has them in
-/// the order the parser comes to them, as [`next_import`] asks for them.
+/// Parses a whole script, including the files it imports. `source` must have
+/// those files in the order in which the parser reaches them, which is the
+/// order in which [`next_import`] returns them.
 pub fn parse(source: &Source) -> Result<Script, Diagnostic> {
     Parser::new(source).script()
 }
 
-/// The path and place of the first import whose file `source` doesn't have
-/// yet. `None` if it has them all, or has an error before the next.
+/// Returns the path and position of the first import whose file isn't in
+/// `source` yet. Returns `None` if `source` has all of the files, or if there
+/// is a syntax error before the next import.
 pub fn next_import(source: &Source) -> Option<(String, Span)> {
     let mut parser = Parser::new(source);
     let _ = parser.script();
@@ -79,8 +83,8 @@ impl<'a> Parser<'a> {
     }
 }
 
-// A named filter's expression, and how many tokens it stands for,
-// counting the filters it uses.
+// The expression of a named filter, and how many tokens it expands to,
+// including the filters that it uses.
 struct Filter {
     expr: Expr,
     size: usize,
@@ -89,51 +93,56 @@ struct Filter {
 struct Parser<'a> {
     source: &'a Source,
     lexer: Lexer<'a>,
-    // Tokens read ahead but not yet consumed. Never more than two.
+    // Tokens that were read ahead but not used yet. There are never more than
+    // two.
     peeked: VecDeque<Token>,
     nesting: usize,
-    // How far the expression being read goes down the current path. It
-    // stops a chain from building a deep tree before it is measured.
+    // The depth of the tree on the path from the top of the current expression
+    // to the part being read. This stops a chain from building a deep tree
+    // before the whole expression is measured.
     depth: usize,
-    // How many calls to `expr` are under way.
+    // How many calls to `expr` are in progress.
     exprs: usize,
-    // Tokens read so far, and tokens filters and macros have added where
-    // they are used.
+    // How many tokens have been read, plus how many were added by filters and
+    // macros where they are used.
     tokens: usize,
     expanded: usize,
-    // `probeset NAME = ...`, as the probes each stands for.
+    // The probes of each group declared as `probeset NAME = ...`.
     groups: HashMap<String, Vec<Probe>>,
-    // `filter NAME = expr`, as the expression each stands for.
+    // The expression of each filter declared as `filter NAME = expr`.
     filters: HashMap<String, Filter>,
-    // Where each probe group, filter, macro and pair is declared. They share one
-    // set of names.
+    // Where each probe group, filter, macro and pair is declared. They all
+    // share one namespace.
     names: HashMap<String, Span>,
-    // Whether a predicate is being read, where filters can be used.
+    // Whether the parser is inside a predicate, where filters can be used.
     in_predicate: bool,
-    // How many `for` loops the statement being read is in.
+    // How many `for` loops the current statement is in.
     loops: usize,
     macros: HashMap<String, Macro>,
-    // Every use of a macro so far, and how many variables they have named.
+    // Every use of a macro so far, and how many variables have been given
+    // names for them.
     uses: Vec<MacroUse>,
     named: usize,
-    // What macros used in the statement being read do before it. `None`
-    // where nothing can run first, or it would run when it shouldn't.
+    // The statements from macros used in the current statement, which must run
+    // before it. This is `None` where statements can't be put first, or where
+    // they would run at the wrong time.
     before: Option<Vec<Stmt>>,
-    // The macro use read last.
+    // The last use of a macro that was read.
     last_use: Option<Span>,
-    // The macro being declared, and how many blocks deep its body is.
+    // The name of the macro being declared, and how deeply nested the block of
+    // its body is.
     declaring: Option<(String, usize)>,
-    // Whether the last block read ends with a statement and no `;`.
+    // Whether the last statement of the last block has no `;` after it.
     ends_open: bool,
-    // How many of the source's files have been started.
+    // How many of the source's files the parser has started to read.
     files: usize,
-    // An import that the source has no file for.
+    // An import whose file isn't in the source.
     missing: Option<(String, Span)>,
     // How many blocks and pairs there are so far.
     order: u32,
 }
 
-// What a script holds, as it is read.
+// The items of a script, collected while it is read.
 #[derive(Default)]
 struct Items {
     probes: Vec<ProbeBlock>,
@@ -167,7 +176,7 @@ impl Parser<'_> {
         })
     }
 
-    // Reads the rest of a file, and those it imports.
+    // Reads the rest of a file, including the files that it imports.
     fn items(&mut self, items: &mut Items) -> Result<(), Diagnostic> {
         loop {
             let token = self.probe_token()?;
@@ -215,9 +224,9 @@ impl Parser<'_> {
         }
     }
 
-    // `import "FILE";`, after `import`: reads that file's items here. The
-    // source has the files in the order the parser comes to them, since no
-    // file is imported twice.
+    // Parses `import "FILE";` after the `import`, by reading the items of that
+    // file here. No file is imported twice, so the files in the source are in
+    // the order in which the parser reaches them.
     fn import(&mut self, items: &mut Items) -> Result<(), Diagnostic> {
         let token = self.bump()?;
         let TokenKind::Str(path) = token.kind else {
@@ -242,8 +251,8 @@ impl Parser<'_> {
         Ok(())
     }
 
-    // `let @NAME = KIND(ENTRIES);`, after `let`. Ends without reading ahead,
-    // since a probe comes next.
+    // Parses `let @NAME = KIND(ENTRIES);` after the `let`. This doesn't read
+    // ahead at the end, because a probe comes next.
     fn map_decl(&mut self, start: Span) -> Result<MapDecl, Diagnostic> {
         let token = self.bump()?;
         let name = match &token.kind {
@@ -294,15 +303,18 @@ impl Parser<'_> {
         })
     }
 
-    // `pair NAME[KEYS] = START[KEYS] /PRED/ with { NAME = expr, ... } ->
-    // END[KEYS]`, after `pair`. Ends without reading ahead, since a probe
+    // Parses
+    // `pair NAME[KEYS] = START[KEYS] /PREDICATE/ with { NAME = expr, ... } ->
+    // END[KEYS]`
+    // after the `pair`. This doesn't read ahead at the end, because a probe
     // comes next.
     fn pair(&mut self, start_span: Span) -> Result<Pair, Diagnostic> {
         let token = self.bump()?;
         let TokenKind::Ident(mut name) = token.kind else {
             return Err(self.unexpected(&token, "the pair's name after `pair`"));
         };
-        // `pair nested NAME`, but `pair nested[tid]` is a pair called nested.
+        // `pair nested NAME` is a nested pair, but `pair nested[tid]` is a
+        // pair called nested.
         let mut nested = false;
         if name == "nested" && matches!(self.peek()?.kind, TokenKind::Ident(_)) {
             let TokenKind::Ident(real) = self.bump()?.kind else {
@@ -379,13 +391,14 @@ impl Parser<'_> {
         })
     }
 
-    // A pair's probe, and its own key if `[` follows. Reads nothing past
-    // the probe otherwise.
+    // Parses one side of a pair: a probe, and its own key if there is a `[`.
+    // If there isn't, this reads nothing after the probe.
     fn pair_side(&mut self) -> Result<PairSide, Diagnostic> {
         Ok(self.pair_side_spanned()?.0)
     }
 
-    // A pair's side, and the span of its probe or group's name as written.
+    // Like `pair_side`, but also returns the span of the probe or group name
+    // as written.
     fn pair_side_spanned(&mut self) -> Result<(PairSide, Span), Diagnostic> {
         let token = self.probe_token()?;
         if token.kind == TokenKind::Eof {
@@ -412,9 +425,9 @@ impl Parser<'_> {
         ))
     }
 
-    // `probeset NAME = PROBE, ...`, after `probeset`, where each probe may be
-    // a group declared above. Ends without reading ahead, since a probe
-    // comes next.
+    // Parses `probeset NAME = PROBE, ...` after the `probeset`. Each probe can
+    // also be a group that was declared earlier. This doesn't read ahead at
+    // the end, because a probe comes next.
     fn group(&mut self) -> Result<(), Diagnostic> {
         let token = self.bump()?;
         let TokenKind::Ident(name) = token.kind else {
@@ -451,8 +464,8 @@ impl Parser<'_> {
         Ok(())
     }
 
-    // `filter NAME = expr`, after `filter`, with an optional `;`. Ends
-    // without reading ahead, since a probe comes next.
+    // Parses `filter NAME = expr` after the `filter`, with an optional `;`.
+    // This doesn't read ahead at the end, because a probe comes next.
     fn filter(&mut self) -> Result<(), Diagnostic> {
         let token = self.bump()?;
         let TokenKind::Ident(name) = token.kind else {
@@ -469,8 +482,8 @@ impl Parser<'_> {
         if self.peek()?.kind == TokenKind::Semi {
             self.bump()?;
         }
-        // Reading the expression looked at the next token to see that the
-        // expression had ended. Read it again as a probe.
+        // To find the end of the expression, the parser had to read the next
+        // token. Read it again as a probe.
         if let Some(next) = self.peeked.pop_front() {
             debug_assert!(self.peeked.is_empty());
             self.peeked.clear();
@@ -480,8 +493,8 @@ impl Parser<'_> {
         Ok(())
     }
 
-    // `macro NAME($x, e, @m) { ... }`, after `macro`. Ends without reading
-    // ahead, since a probe comes next.
+    // Parses `macro NAME($x, e, @m) { ... }` after the `macro`. This doesn't
+    // read ahead at the end, because a probe comes next.
     fn macro_decl(&mut self) -> Result<(), Diagnostic> {
         let token = self.bump()?;
         let TokenKind::Ident(name) = token.kind else {
@@ -566,8 +579,9 @@ impl Parser<'_> {
         Ok((param, token.span))
     }
 
-    // `NAME(ARGS)`, a use of a macro, from its name on. What the macro does
-    // goes in `before`, and its value is what it stands for.
+    // Parses `NAME(ARGS)`, which is a use of a macro, starting at its name.
+    // The macro's statements are added to `before`. Returns the macro's value,
+    // if it has one, and the span of the use.
     fn use_macro(&mut self) -> Result<(Option<Expr>, Span), Diagnostic> {
         let token = self.bump()?;
         let TokenKind::Ident(name) = token.kind else {
@@ -617,7 +631,8 @@ impl Parser<'_> {
             .map_err(|TooLarge| expands_too_much(span))?;
         self.expanded = MAX_EXPANSION - expansion.room;
         if let Some(value) = &mut value {
-            // What is around it takes its own span from this one's.
+            // The expressions around it calculate their own spans from this
+            // one.
             value.span = span;
         }
         if all_exprs(&body)
@@ -632,7 +647,7 @@ impl Parser<'_> {
         Ok((value, span))
     }
 
-    // Matches the arguments of a use of macro `name` to its parameters.
+    // Matches the arguments of a use of macro `name` with its parameters.
     fn macro_args(&self, name: &str, args: Vec<Expr>, span: Span) -> Result<Args, Diagnostic> {
         let params = &self.macros[name].params;
         if args.len() != params.len() {
@@ -678,7 +693,8 @@ impl Parser<'_> {
         Ok(matched)
     }
 
-    // The macro whose use comes next, if one does.
+    // Returns the macro that is used next, if the next tokens are the use of a
+    // macro.
     fn next_macro(&mut self) -> Result<Option<&Macro>, Diagnostic> {
         self.fill(1)?;
         let is_name = matches!(self.peeked[0].kind, TokenKind::Ident(_));
@@ -691,8 +707,9 @@ impl Parser<'_> {
         })
     }
 
-    // Reads something that may not run, or runs more than once, so macros in
-    // it can only give values.
+    // Runs `read` on something that may not run at all, or may run more than
+    // once. Macros in it may only have a value, because their statements can't
+    // be put before the current statement.
     fn values_only<T>(
         &mut self,
         read: impl FnOnce(&mut Self) -> Result<T, Diagnostic>,
@@ -703,8 +720,9 @@ impl Parser<'_> {
         result
     }
 
-    // Reads a statement into `stmts`, after what macros in it do first.
-    // Gives whether there is one: a macro may leave nothing more.
+    // Reads a statement and adds it to `stmts`, after the statements of any
+    // macros in it. Returns whether there was a statement besides those: if a
+    // macro is used on its own, there may be nothing else.
     fn stmt_into(
         &mut self,
         stmts: &mut Vec<Stmt>,
@@ -720,8 +738,8 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    // Records a probe group, filter, macro or pair's name, which must be new and
-    // not a builtin's.
+    // Records the name of a probe group, filter, macro or pair. The name must
+    // be new, and can't be the name of a builtin.
     fn declare(&mut self, name: &str, span: Span, what: &str) -> Result<(), Diagnostic> {
         if let Some(earlier) = self.names.get(name) {
             return Err(Diagnostic::new(
@@ -745,7 +763,8 @@ impl Parser<'_> {
         Ok(())
     }
 
-    // The probes a probe token stands for: a group's, or itself.
+    // Returns the probes for a probe token, which is either the name of a
+    // group or a single probe.
     fn probes_of(&self, token: Token) -> Result<Vec<Probe>, Diagnostic> {
         let probe = probe(token, &self.names);
         if let [name] = probe.parts.as_slice() {
@@ -766,7 +785,7 @@ impl Parser<'_> {
         Ok(vec![probe])
     }
 
-    // A predicate's expression, where filters can be used.
+    // Parses the expression of a predicate, where filters can be used.
     fn predicate(&mut self) -> Result<Expr, Diagnostic> {
         let outer = std::mem::replace(&mut self.in_predicate, true);
         let expr = self.values_only(Self::expr);
@@ -774,7 +793,7 @@ impl Parser<'_> {
         expr
     }
 
-    // `[expr, ...]`, which must not be empty.
+    // Parses `[expr, ...]`, which must not be empty.
     fn bracketed_keys(&mut self) -> Result<Vec<Expr>, Diagnostic> {
         self.expect(TokenKind::LBracket, "`[`")?;
         if self.peek()?.kind == TokenKind::RBracket {
@@ -831,7 +850,8 @@ impl Parser<'_> {
         self.block_after("`{` to start the probe's actions")
     }
 
-    // A `{ ... }` block, where `expected` says what the `{` starts.
+    // Parses a `{ ... }` block. `expected` describes what the `{` starts, for
+    // the error if it is missing.
     fn block_after(&mut self, expected: &str) -> Result<Block, Diagnostic> {
         let open = self.expect(TokenKind::LBrace, expected)?;
         self.nest(open.span, false)?;
@@ -870,7 +890,8 @@ impl Parser<'_> {
                                     | StmtKind::ForMap { .. }
                             )
                         );
-                    // An `if` or `for` ends with its `}`, so it needs no `;`.
+                    // An `if` or `for` ends with its `}` and doesn't need a
+                    // `;`.
                     if braced {
                         continue;
                     }
@@ -884,8 +905,8 @@ impl Parser<'_> {
         }
     }
 
-    // A statement, or nothing if it only uses a macro, which has put what it
-    // does in `before`.
+    // Parses a statement. Returns `None` if it is only the use of a macro,
+    // whose statements are already in `before`.
     fn stmt(&mut self) -> Result<Option<Stmt>, Diagnostic> {
         if let Some(used) = self.next_macro()? {
             let no_value = used.value.is_none();
@@ -895,8 +916,8 @@ impl Parser<'_> {
                 return Ok(None);
             }
             let stmt = self.simple_stmt()?;
-            // The value of a macro used for what it does goes unused, unless
-            // it is the value of the macro being declared.
+            // If a macro is used as a statement, its value isn't used, unless
+            // this is the value of the macro being declared.
             let whole = self
                 .last_use
                 .is_some_and(|used| used.start == start.start && used == stmt.span);
@@ -969,7 +990,7 @@ impl Parser<'_> {
         self.simple_stmt()
     }
 
-    // An expression or an assignment.
+    // Parses an expression or an assignment.
     fn simple_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let expr = self.expr()?;
         let Some(op) = assign_op(&self.peek()?.kind) else {
@@ -989,7 +1010,7 @@ impl Parser<'_> {
         })
     }
 
-    // `for $i in 0..4 { ... }`.
+    // Parses `for $i in 0..4 { ... }`.
     fn for_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let start_span = self.bump()?.span;
         let token = self.bump()?;
@@ -1022,7 +1043,7 @@ impl Parser<'_> {
         })
     }
 
-    // `for ($key, ..., $value) in @map { ... }`.
+    // Parses `for ($key, ..., $value) in @map { ... }`.
     fn for_map(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.bump()?.span;
         self.expect(TokenKind::LParen, "`(`")?;
@@ -1066,7 +1087,8 @@ impl Parser<'_> {
         })
     }
 
-    // `if (cond) { ... }`, then `else { ... }` or `else if ...`.
+    // Parses `if (cond) { ... }`, followed by `else { ... }` or `else if ...`
+    // if there is one.
     fn if_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let start = self.bump()?.span;
         self.expect(TokenKind::LParen, "`(` before the condition")?;
@@ -1099,9 +1121,9 @@ impl Parser<'_> {
         })
     }
 
-    // An expression, measured once it is whole: what went into it, such as
-    // a filter or a deep left side, can make it deeper than the path
-    // `depth` follows.
+    // Parses an expression, and checks the depth of the whole tree at the end.
+    // `depth` only follows the current path, so it doesn't include, for
+    // example, the depth of a filter or of a deep left side.
     fn expr(&mut self) -> Result<Expr, Diagnostic> {
         self.exprs += 1;
         let expr = self.expr_here();
@@ -1125,7 +1147,8 @@ impl Parser<'_> {
             TokenKind::Colon,
             "`:` and the value if the condition is false",
         )?;
-        // Right to left, so `a ? b : c ? d : e` is `a ? b : (c ? d : e)`.
+        // These group from right to left, so `a ? b : c ? d : e` is
+        // `a ? b : (c ? d : e)`.
         let otherwise = self.values_only(Self::expr)?;
         self.unnest(true);
         let span = cond.span.to(otherwise.span);
@@ -1139,20 +1162,21 @@ impl Parser<'_> {
         })
     }
 
-    // Pratt parsing: keep folding operators into `lhs` while they bind at
-    // least as tightly as `min_power`. The right side is parsed one level
-    // tighter, which makes every operator left-associative.
+    // Pratt parsing: keep adding operators to `lhs` while they bind at least
+    // as tightly as `min_power`. The right side is parsed one level tighter,
+    // which makes every operator left-associative.
     fn binary(&mut self, min_power: u8) -> Result<Expr, Diagnostic> {
         let mut lhs = self.unary()?;
-        // Each operator in a chain puts the tree a level deeper.
+        // Each operator in a chain makes the tree one level deeper.
         let depth = self.depth;
         while let Some((op, power)) = binary_op(&self.peek()?.kind) {
             if power < min_power {
                 break;
             }
-            // A `/` followed by `{` ends a predicate. It can't be division,
-            // because no expression starts with `{`. Nor can a `/` followed
-            // by `->` or `with`, which end the predicate of a pair's start.
+            // A `/` followed by `{` ends a predicate. It can't be a division,
+            // because no expression starts with `{`. The same goes for a `/`
+            // followed by `->` or `with`, which ends the predicate of a pair's
+            // start.
             if op == BinaryOp::Div {
                 let ends_predicate = match &self.peek2()?.kind {
                     TokenKind::LBrace | TokenKind::Arrow => true,
@@ -1186,8 +1210,8 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Result<Expr, Diagnostic> {
         let start = self.peek()?.span;
-        // Parentheses come through here too, as a call deeper, but they
-        // build no node of their own.
+        // Parentheses also get here. They recurse in the parser, but don't
+        // create a node in the tree.
         self.nest(start, false)?;
 
         if let Some(to) = self.cast_type()? {
@@ -1233,8 +1257,8 @@ impl Parser<'_> {
         Ok(expr)
     }
 
-    // Reads `(u32)` or `(struct NAME *)` if that is what comes next. A name
-    // in parentheses that isn't a type, such as `(pid)`, is left alone.
+    // Reads `(u32)` or `(struct NAME *)`, if that comes next. A name in
+    // parentheses that isn't a type, such as `(pid)`, isn't read.
     fn cast_type(&mut self) -> Result<Option<CastType>, Diagnostic> {
         if self.peek()?.kind != TokenKind::LParen {
             return Ok(None);
@@ -1268,7 +1292,7 @@ impl Parser<'_> {
 
     fn postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.primary()?;
-        // Each member or index puts the tree a level deeper.
+        // Each member or index makes the tree one level deeper.
         let depth = self.depth;
         loop {
             if matches!(
@@ -1282,7 +1306,7 @@ impl Parser<'_> {
                 TokenKind::Dot | TokenKind::Arrow => {
                     let arrow = self.bump()?.kind == TokenKind::Arrow;
                     let token = self.bump()?;
-                    // `t.0`: an element of a tuple.
+                    // `t.0`, an element of a tuple.
                     if let (TokenKind::Int(index), false) = (&token.kind, arrow) {
                         let span = expr.span.to(token.span);
                         expr = Expr {
@@ -1370,8 +1394,9 @@ impl Parser<'_> {
                 };
                 (call(name, args, token.span.to(close)), token.span.to(close))
             }
-            // `self->name`, a variable per thread, is the map
-            // `@self->name[tid]`. No map named in a script can hold `->`.
+            // `self->name` is a variable for each thread. It becomes the map
+            // `@self->name[tid]`, whose name can't clash because a map named
+            // in a script can't contain `->`.
             TokenKind::Ident(name) if name == "self" && self.peek()?.kind == TokenKind::Arrow => {
                 self.bump()?;
                 let field = self.bump()?;
@@ -1405,7 +1430,8 @@ impl Parser<'_> {
                 if self.expanded > MAX_EXPANSION {
                     return Err(expands_too_much(token.span));
                 }
-                // The filter's own spans, so errors point at its text.
+                // Keep the spans of the filter's own expression, so that
+                // errors point at its text.
                 let filter = filter.expr.clone();
                 (filter.kind, filter.span)
             }
@@ -1452,7 +1478,7 @@ impl Parser<'_> {
                         span: token.span.to(close.span),
                     });
                 }
-                // `(a, b, ...)`: a tuple.
+                // `(a, b, ...)`, a tuple.
                 self.bump()?;
                 let (mut rest, close) = self.list(TokenKind::RParen, "`)` to end the tuple")?;
                 rest.insert(0, inner);
@@ -1463,9 +1489,9 @@ impl Parser<'_> {
         Ok(Expr { kind, span })
     }
 
-    // Parses comma-separated expressions up to and including `close`, after
-    // the opening bracket has been consumed. Returns them and the closing
-    // token's span.
+    // Parses comma-separated expressions up to and including `close`. The
+    // opening bracket has already been read. Returns the expressions and the
+    // span of the closing token.
     fn list(&mut self, close: TokenKind, expected: &str) -> Result<(Vec<Expr>, Span), Diagnostic> {
         let mut items = Vec::new();
         if self.peek()?.kind == close {
@@ -1483,8 +1509,8 @@ impl Parser<'_> {
         }
     }
 
-    // The arguments of a function in `TYPE_FUNCTIONS`, after its `(`, where
-    // `struct NAME` can stand for a type.
+    // Parses the arguments of a function in `TYPE_FUNCTIONS`, after its `(`.
+    // Here `struct NAME` can be used as a type.
     fn type_args(&mut self) -> Result<(Vec<Expr>, Span), Diagnostic> {
         let mut args = Vec::new();
         if self.peek()?.kind == TokenKind::RParen {
@@ -1515,8 +1541,8 @@ impl Parser<'_> {
         }
     }
 
-    // Reads a probe. Must only be called with nothing read ahead, because the
-    // lexer reads probes differently from ordinary tokens.
+    // Reads a probe. This must only be called when nothing has been read
+    // ahead, because the lexer reads probes differently from ordinary tokens.
     fn probe_token(&mut self) -> Result<Token, Diagnostic> {
         assert!(
             self.peeked.is_empty(),
@@ -1550,8 +1576,8 @@ impl Parser<'_> {
         Ok(self.peeked.pop_front().expect("fill(1) read a token"))
     }
 
-    // Goes a level deeper in the parser, and in the tree if `node`, which
-    // the caller undoes when it is done.
+    // Checks that the parser may go one level deeper, and also the tree if
+    // `node` is set. The caller must undo this when it is done.
     fn nest(&mut self, span: Span, node: bool) -> Result<(), Diagnostic> {
         self.nesting += 1;
         if self.nesting > MAX_NESTING {
@@ -1579,8 +1605,8 @@ impl Parser<'_> {
         }
     }
 
-    // Goes a level deeper in the tree, which the caller undoes when it is
-    // done.
+    // Checks that the tree may go one level deeper. The caller must undo this
+    // when it is done.
     fn deeper(&mut self, span: Span) -> Result<(), Diagnostic> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -1631,7 +1657,7 @@ impl Place {
     }
 }
 
-// Words that start a statement, or that the parser reads itself.
+// Words that start a statement, or that the parser handles itself.
 const KEYWORDS: [&str; 9] = [
     "if", "else", "for", "in", "break", "continue", "return", "self", "struct",
 ];
@@ -1647,16 +1673,16 @@ fn expands_too_much(span: Span) -> Diagnostic {
     .with_note("each use copies the whole filter or macro, including those it uses")
 }
 
-// The probe a probe token names. `names` holds the declared names, so a
-// pair called `s` keeps its name in `s:end` rather than reading as a short
+// Splits a probe token into a probe. `names` has the declared names. A pair
+// called `s` must keep its name in `s:end`, instead of being read as a short
 // kind.
 fn probe(token: Token, names: &HashMap<String, Span>) -> Probe {
     let TokenKind::Probe(spec) = token.kind else {
         unreachable!("probe_spec returned {:?}", token.kind);
     };
     let mut parts: Vec<String> = spec.split(':').map(str::to_string).collect();
-    // A short kind such as `k` only counts before a `:`, so a probe group
-    // called `k` keeps its name.
+    // A short kind such as `k` is only replaced before a `:`, so that a probe
+    // group called `k` keeps its name.
     if parts.len() > 1 && !names.contains_key(&parts[0]) {
         parts[0] = probe_kind(&parts[0]).to_string();
     }
@@ -1666,12 +1692,12 @@ fn probe(token: Token, names: &HashMap<String, Span>) -> Probe {
     }
 }
 
-// Functions whose arguments can name a type, as `struct NAME`.
+// Functions with arguments that can be a type, written as `struct NAME`.
 const TYPE_FUNCTIONS: [&str; 3] = ["sizeof", "offsetof", "container_of"];
 
-// A call, with the ones that stand for other expressions replaced:
-// `is_err(p)`, `container_of(p, struct X, member)`, and the map entries
-// of `has_key(@m, k...)` and `delete(@m, k...)`.
+// Creates a call. Some calls are replaced by other expressions: `is_err(p)`,
+// `container_of(p, struct X, member)`, and the map entries in
+// `has_key(@m, k...)` and `delete(@m, k...)`.
 fn call(name: String, args: Vec<Expr>, span: Span) -> ExprKind {
     let node = |kind| Box::new(Expr { kind, span });
     let to_u64 = |operand| ExprKind::Cast {
@@ -1682,8 +1708,8 @@ fn call(name: String, args: Vec<Expr>, span: Span) -> ExprKind {
         operand,
     };
     match (name.as_str(), args.as_slice()) {
-        // The kernel's IS_ERR(): an address in the last 4095 bytes, where
-        // it keeps error numbers.
+        // This is the kernel's IS_ERR(). Error numbers are stored as addresses
+        // in the last 4095 bytes.
         ("is_err", [_]) => {
             let pointer = Box::new(args.into_iter().next().expect("one argument"));
             ExprKind::Binary {
@@ -1692,7 +1718,7 @@ fn call(name: String, args: Vec<Expr>, span: Span) -> ExprKind {
                 rhs: node(ExprKind::Int((-4095i64) as u64)),
             }
         }
-        // `(struct X *)((u64)p - offsetof(struct X, member))`.
+        // This is `(struct X *)((u64)p - offsetof(struct X, member))`.
         ("container_of", [_, struct_type, _]) => {
             let ExprKind::StructType(type_name) = &struct_type.kind else {
                 return ExprKind::Call { name, args };
@@ -1717,7 +1743,7 @@ fn call(name: String, args: Vec<Expr>, span: Span) -> ExprKind {
     }
 }
 
-// A call, with `has_key(@m, k...)` and `delete(@m, k...)` spelled as
+// Creates a call, where `has_key(@m, k...)` and `delete(@m, k...)` become
 // `has_key(@m[k...])` and `delete(@m[k...])`.
 fn map_call(name: String, mut args: Vec<Expr>) -> ExprKind {
     let map_entry = matches!(name.as_str(), "has_key" | "delete")
@@ -1771,9 +1797,7 @@ fn assign_op(kind: &TokenKind) -> Option<AssignOp> {
     })
 }
 
-// Binary operators and their binding power. Higher binds tighter. The order
-// follows C.
-// How many levels deep `expr`'s tree goes, without recursing.
+// Returns the depth of the tree of `expr`. This doesn't recurse.
 fn tree_depth(expr: &Expr) -> usize {
     let mut deepest = 0;
     let mut stack = vec![(expr, 1)];
@@ -1784,10 +1808,10 @@ fn tree_depth(expr: &Expr) -> usize {
     deepest
 }
 
-// Adds probes to a list, leaving out any already in it, which would attach
-// once anyway. Groups that include another twice would otherwise double in
-// size each time.
-// `seen` holds the parts of every probe in the list.
+// Adds probes to a list, except those that are already in it, because
+// attaching them twice would do nothing extra. Otherwise, groups that include
+// another group twice would double in size each time. `seen` has the parts of
+// every probe in the list.
 fn add_probes(probes: &mut Vec<Probe>, seen: &mut HashSet<Vec<String>>, more: Vec<Probe>) {
     for probe in more {
         if seen.insert(probe.parts.clone()) {
@@ -1796,6 +1820,8 @@ fn add_probes(probes: &mut Vec<Probe>, seen: &mut HashSet<Vec<String>>, more: Ve
     }
 }
 
+// Returns the binary operator for a token, and its binding power. A higher
+// power binds tighter. The order is the same as in C.
 fn binary_op(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
     Some(match kind {
         TokenKind::OrOr => (BinaryOp::Or, 1),
@@ -1826,8 +1852,8 @@ mod tests {
 
     use super::*;
 
-    // Prints a script as compact S-expressions, so tests can state the tree's
-    // shape in one line.
+    // Formats a script as compact S-expressions, so that tests can describe
+    // the shape of the tree in one line.
     fn sexpr(script: &Script) -> String {
         let mut out = String::new();
         let keys = |keys: &Option<Vec<Expr>>| match keys {
@@ -1999,7 +2025,7 @@ mod tests {
         parse(&source).expect_err("parsing should have failed")
     }
 
-    // Parses a lone expression by wrapping it in a probe body.
+    // Parses a single expression by wrapping it in a probe body.
     fn parse_expr(text: &str) -> String {
         let out = parse_ok(&format!("BEGIN {{ {text} }}"));
         out.strip_prefix("(probe [BEGIN] ")
@@ -2050,7 +2076,7 @@ mod tests {
             parse_ok("f:a, fr:a, ur:libc:malloc, p:hz:99 {} i:s:1 {}"),
             "(probe [fentry:a fexit:a uretprobe:libc:malloc profile:hz:99])(probe [interval:s:1])"
         );
-        // Only a kind is short: a probe group or pair called `k` keeps its
+        // Only a kind can be short. A probe group or pair called `k` keeps its
         // name.
         assert_eq!(
             parse_ok("probeset k = t:a:b\nk {}"),
@@ -2069,8 +2095,8 @@ mod tests {
             parse_expr("delete(@m, pid, comm)"),
             parse_expr("delete(@m[pid, comm])")
         );
-        // A map that already has a key, or another call, is left as written
-        // for the checker to explain.
+        // A map that already has a key, or a different call, is unchanged, so
+        // that the checker can explain the error.
         assert_eq!(parse_expr("delete(@m[1], 2)"), "(delete @m[1] 2)");
         assert_eq!(parse_expr("count(@m, 2)"), "(count @m 2)");
     }
@@ -2089,7 +2115,7 @@ mod tests {
             parse_expr("container_of(args.p, struct page, lru)"),
             "(cast Struct(\"page\") (- (cast Int { size: 8, signed: false } (. args p)) (offsetof struct-page lru)))"
         );
-        // `struct` only names a type in those calls.
+        // `struct` is only a type in those calls.
         assert!(
             parse_err("BEGIN { count(struct x) }")
                 .message
@@ -2172,14 +2198,16 @@ mod tests {
 
     #[test]
     fn expands_probe_groups_and_filters() {
-        // Groups expand where they're used, in blocks, groups and pairs.
+        // Groups are expanded where they are used, in blocks, other groups and
+        // pairs.
         assert_eq!(
             parse_ok(
                 "probeset reads = kprobe:a, tracepoint:x:y\nprobeset all = reads, kprobe:b\nall, kprobe:c { @ = count(); }"
             ),
             "(probe [kprobe:a tracepoint:x:y kprobe:b kprobe:c] (Assign @ (count)))"
         );
-        // Filters expand in predicates, and in other filters.
+        // Filters are expanded where they are used, in predicates and in other
+        // filters.
         assert_eq!(
             parse_ok(
                 "filter pg = comm == \"pg\"\nfilter big = pg && arg1 > 10;\nkprobe:a /!big || pid == 1/ { }"
@@ -2192,7 +2220,7 @@ mod tests {
             ),
             "(pair x[tid] kprobe:a,kprobe:b /(== pid 1)/ -> kretprobe:a,kretprobe:b)(probe [x:end] /(== pid 1)/)"
         );
-        // A filter's expression keeps its own spans.
+        // The expression of a filter keeps its own spans.
         let script =
             parse(&Source::new("-e", "filter one = pid == 1\nkprobe:a /one/ { }").unwrap())
                 .unwrap();
@@ -2270,7 +2298,8 @@ mod tests {
     #[test]
     fn parses_thread_variables() {
         assert_eq!(parse_expr("self->start + 1"), "(+ @self->start[tid] 1)");
-        // `self` alone is an ordinary name, and `.` an ordinary field.
+        // `self` by itself is an ordinary name, and with `.` it has an
+        // ordinary field.
         assert_eq!(parse_expr("self.x"), "(. self x)");
         assert_eq!(
             parse_err("BEGIN { self->(1); }").message,
@@ -2308,7 +2337,7 @@ mod tests {
             parse_expr("((struct file *)args.arg0)->f_flags"),
             "(-> (cast Struct(\"file\") (. args arg0)) f_flags)"
         );
-        // A name in parentheses that isn't a type is just a value.
+        // A name in parentheses that isn't a type is only a value.
         assert_eq!(parse_expr("(pid) + 1"), "(+ pid 1)");
         assert_eq!(parse_expr("(u7)"), "u7");
         assert_eq!(
@@ -2457,7 +2486,7 @@ mod tests {
 
     #[test]
     fn caps_nesting_depth() {
-        // The block counts a level, and so does reading the `1`.
+        // The block counts as a level, and so does reading the `1`.
         let ok = format!(
             "{}1{}",
             "(".repeat(MAX_NESTING - 2),
@@ -2476,8 +2505,8 @@ mod tests {
         );
     }
 
-    // Each shape a script can nest in is refused past its limit, quickly,
-    // however long it goes on.
+    // Every kind of nesting is refused beyond its limit, and quickly, however
+    // long the script is.
     #[test]
     fn refuses_deep_scripts_of_every_shape() {
         let n = 20_000;
@@ -2495,7 +2524,8 @@ mod tests {
             format!("kprobe:f {{ $x = args.a{}; }}", "[0]".repeat(n)),
             format!("BEGIN {{ $x = {}1; }}", "(u8)".repeat(n)),
             format!("kprobe:f /{}1/ {{ }}", "pid == 1 || ".repeat(n)),
-            // Chains in parentheses: each is short, but they add up.
+            // These are chains in parentheses. Each is short, but their depths
+            // add up.
             format!(
                 "BEGIN {{ $x = {}1{}; }}",
                 "(".repeat(40),
@@ -2514,8 +2544,8 @@ mod tests {
         }
     }
 
-    // A filter that uses another twice doubles in size: a few lines could
-    // stand for more than any memory holds, so expansion is capped.
+    // A filter that uses another one twice doubles in size. A few lines could
+    // expand to more than any memory can hold, so the expansion is limited.
     #[test]
     fn caps_how_much_filters_expand() {
         let mut text = "filter f0 = pid == 1\n".to_string();
@@ -2524,7 +2554,8 @@ mod tests {
         }
         text.push_str("kprobe:f /f39/ { }");
         assert_eq!(parse_err(&text).code, Code::ExpressionTooComplex);
-        // A chain of filters, each using the last once, adds its depth.
+        // In a chain of filters that each use the previous one once, the
+        // depths add up.
         let mut text = "filter f0 = pid == 1\n".to_string();
         for i in 1..200 {
             text.push_str(&format!("filter f{i} = f{} && 1\n", i - 1));
@@ -2533,7 +2564,8 @@ mod tests {
         assert_eq!(parse_err(&text).code, Code::NestingTooDeep);
     }
 
-    // Groups that include another twice stay one copy of each probe.
+    // If a group includes another one twice, the list still has only one copy
+    // of each probe.
     #[test]
     fn merges_probes_that_groups_repeat() {
         let mut text = "probeset g0 = kprobe:a, kprobe:b\n".to_string();
@@ -2544,8 +2576,9 @@ mod tests {
         assert_eq!(parse_ok(&text), "(probe [kprobe:a kprobe:b])");
     }
 
-    // The deepest script the parser allows, in each shape, checks and
-    // compiles on the stack scry gives scripts, in a debug build too.
+    // For each kind of nesting, the deepest script allowed by the parser can
+    // be checked and compiled on the stack that scry uses for scripts, even in
+    // a debug build.
     #[test]
     fn checks_and_compiles_the_deepest_scripts_allowed() {
         use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, compile};
@@ -2566,7 +2599,7 @@ mod tests {
                 "if (args.a > 1) { @m = 2; ",
                 "",
             ),
-            // The deepest blocks, around the deepest expression.
+            // The deepest blocks, with the deepest expression inside them.
             (
                 "tracepoint:a:b { @m = 1; ",
                 "if (args.a > 1) { ",
@@ -2583,7 +2616,7 @@ mod tests {
                 };
                 format!("{head}{}{tail}{close}", repeat.repeat(n))
             };
-            // The most repeats that parse.
+            // Find the most repeats that parse.
             let mut n = 1;
             while parse(&Source::new("-e", text(n + 1)).unwrap()).is_ok() {
                 n += 1;
@@ -2696,26 +2729,27 @@ mod tests {
     #[test]
     fn expands_macros() {
         for (macros, body, expanded) in [
-            // Parameters by reference, by expression and by map.
+            // Parameters can be variables, expressions and maps.
             (
                 "macro m($x, e, @m) { $x += e; @m[e] = $x; }",
                 "$a = 1; m($a, pid + 1, @n);",
                 "(Assign $a 1) (Add $a (+ pid 1)) (Assign @n[(+ pid 1)] $a)",
             ),
-            // Each use has variables of its own.
+            // Each use has its own variables.
             (
                 "macro m(e) { $t = e; $t * $t }",
                 "$t = 1; $u = m($t) + m(2);",
                 "(Assign $t 1) (Assign $t#1 $t) (Assign $t#2 2) (Assign $u (+ (* $t#1 $t#1) (* $t#2 $t#2)))",
             ),
-            // Macros can use those above them, and give what they give.
+            // Macros can use the ones declared before them, and use their
+            // values.
             (
                 "macro a(e) { $v = e; $v }\nmacro b(e) { $v = a(e); a($v) }",
                 "@ = b(5);",
                 "(Assign $v#3 5) (Assign $v#4 $v#3) (Assign $v#5 $v#4) (Assign @ $v#5)",
             ),
-            // The value of one used as a statement is dropped, unless it is
-            // a call.
+            // The value of a macro that is used as a statement is dropped,
+            // unless it is a call.
             (
                 "macro m($x) { $x += 1; $x }",
                 "$a = 1; m($a);",
@@ -2726,14 +2760,14 @@ mod tests {
                 "m(3); m(4)",
                 "(printf \"%d\" 3) (printf \"%d\" 4)",
             ),
-            // What a macro does goes before the statement that uses it,
-            // inside the block that statement is in.
+            // The statements of a macro go before the statement that uses it,
+            // inside the same block.
             (
                 "macro m() { $v = pid; $v }",
                 "if (pid) { @ = 1; } else if (m()) { @ = m(); }",
                 "(if pid [(Assign @ 1)] [(Assign $v#1 pid) (if $v#1 [(Assign $v#2 pid) (Assign @ $v#2)])])",
             ),
-            // One that only gives a value can go anywhere.
+            // A macro that only has a value can be used anywhere.
             (
                 "macro half(e) { e / 2 }",
                 "@ = pid && half(uid);",
@@ -2825,7 +2859,7 @@ mod tests {
         }
     }
 
-    // As with filters, a few macros can stand for any amount of code, and
+    // As with filters, a few macros could expand to any amount of code. Their
     // arguments multiply too.
     #[test]
     fn caps_how_much_macros_expand() {
@@ -2900,7 +2934,8 @@ mod tests {
         assert_eq!(files, [0, 1, 0]);
         assert!(script.probes.is_sorted_by_key(|b| b.order));
 
-        // An error names the file it is in, and where else it means.
+        // An error includes the name of the file it is in, and any other place
+        // that it refers to.
         let mut source = Source::new("main.scry", "import \"a.scry\";\nfilter f = 1").unwrap();
         source.add_file("a.scry", "\nfilter f = 2").unwrap();
         let err = parse(&source).unwrap_err();
@@ -2930,13 +2965,13 @@ mod tests {
 
         use super::*;
 
-        // Scripts made of the language's own tokens in any order, which
-        // reach further into the parser than random text does.
+        // Generates scripts made of the language's own tokens in any order.
+        // These get further into the parser than random text does.
         fn token_soup() -> impl Strategy<Value = String> {
             prop::collection::vec(token(), 0..40).prop_map(|tokens| tokens.join(" "))
         }
 
-        // One of the language's tokens, or something near one.
+        // Generates one of the language's tokens, or something similar to one.
         fn token() -> impl Strategy<Value = &'static str> {
             prop::sample::select(vec![
                 "BEGIN",
@@ -3029,7 +3064,8 @@ mod tests {
             ])
         }
 
-        // The examples, and scripts from the codegen tests' generator.
+        // Generates one of the examples, or a script from the generator used
+        // by the codegen tests.
         fn valid_script() -> impl Strategy<Value = String> {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
             let examples: Vec<String> = ["", "tools"]
@@ -3049,9 +3085,9 @@ mod tests {
             prop_oneof![prop::sample::select(examples), generated].boxed()
         }
 
-        // A change to a script: deleting part of it, putting a token in
-        // place of part, or repeating part many times, which builds deep or
-        // long structures from real ones.
+        // A change to a script: deleting part of it, replacing part of it with
+        // a token, or repeating part of it many times, which makes deep or
+        // long structures out of real ones.
         #[derive(Debug, Clone)]
         enum Mutation {
             Delete(prop::sample::Index, usize),
@@ -3060,8 +3096,8 @@ mod tests {
             Swap(prop::sample::Index, prop::sample::Index),
         }
 
-        // Words that can stand in for one another without breaking the
-        // syntax, so a swap changes what a script means.
+        // Words that can replace each other without breaking the syntax.
+        // Swapping them changes the meaning of a script.
         const SWAPS: &[&[&str]] = &[
             &[
                 "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", "<=", ">",
@@ -3091,7 +3127,7 @@ mod tests {
             ],
         ];
 
-        // Swaps the first word in `piece` for another of its kind.
+        // Replaces the first word in `piece` with another one of its kind.
         fn swap(piece: &str, choice: prop::sample::Index) -> String {
             let word_char = |c: char| c.is_ascii_alphanumeric() || "_$@".contains(c);
             let op_char = |c: char| "+-*/%&|^<>=!".contains(c);
@@ -3127,8 +3163,8 @@ mod tests {
             ]
         }
 
-        // Mutations work on pieces of the text that end in whitespace, so
-        // they mostly keep tokens whole.
+        // Applies mutations to a script. They work on pieces of the text that
+        // end in whitespace, so most tokens stay whole.
         fn mutate(text: &str, mutations: &[Mutation]) -> String {
             let mut pieces: Vec<String> = text
                 .split_inclusive(char::is_whitespace)
@@ -3161,9 +3197,9 @@ mod tests {
             pieces.concat()
         }
 
-        // Parsing, checking and compiling either works or gives an error
-        // whose span lies in the script, and showing it works. It runs on
-        // the stack scry gives scripts.
+        // Checks that parsing, checking and compiling either works, or gives
+        // an error that can be shown and whose span is in the script. This
+        // runs on the stack that scry uses for scripts.
         fn assert_sound(text: &str) -> Result<(), TestCaseError> {
             crate::syntax::on_script_stack(|| assert_sound_here(text)).unwrap()
         }
@@ -3199,9 +3235,9 @@ mod tests {
                 assert_sound(&text)?;
             }
 
-            // Valid scripts, damaged: what gets furthest into the checker
-            // and codegen. Each must also be quick, so a script can't make
-            // scry hang.
+            // Damaged versions of valid scripts, which get the furthest into
+            // the checker and codegen. Each one must also be quick, so that no
+            // script can make scry hang.
             #[test]
             fn checks_damaged_scripts_or_says_why(
                 text in valid_script(),
