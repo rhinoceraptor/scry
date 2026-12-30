@@ -1,11 +1,16 @@
-//! USDT probes: static tracepoints that programs and libraries declare in
-//! an ELF note, `.note.stapsdt`, as systemtap's `sys/sdt.h` writes them.
+//! USDT probes. These are static tracepoints that programs and libraries
+//! declare in an ELF note, `.note.stapsdt`, in the format of systemtap's
+//! `sys/sdt.h`.
 //!
-//! Each note gives the probe's address, a semaphore if the probe is only
-//! active while one is set, and its arguments as assembler operands, such
-//! as `-4@%edi` (a signed 4-byte value in a register), `8@-16(%rbp)` (8
-//! bytes in memory below the frame pointer), `8@8(%rax,%rdx,4)` (indexed)
-//! or `-4@72+mp_(%rip)` (in a variable, found through the file's symbols).
+//! Each note has the address of the probe, the address of a semaphore if the
+//! probe is only active while one is set, and the arguments as assembler
+//! operands. For example:
+//!
+//! - `-4@%edi` is a signed 4-byte value in a register.
+//! - `8@-16(%rbp)` is 8 bytes in memory below the frame pointer.
+//! - `8@8(%rax,%rdx,4)` is at an indexed address.
+//! - `-4@72+mp_(%rip)` is in a variable, which is found through the file's
+//!   symbols.
 
 use object::{Object, ObjectSection};
 
@@ -14,9 +19,9 @@ use object::{Object, ObjectSection};
 pub struct Probe {
     pub provider: String,
     pub name: String,
-    /// Its virtual address in the file.
+    /// The virtual address of the probe in the file.
     pub address: u64,
-    /// The address of its semaphore, or 0 without one.
+    /// The address of the probe's semaphore, or 0 if it has none.
     pub semaphore: u64,
     pub args: Vec<Arg>,
 }
@@ -24,28 +29,28 @@ pub struct Probe {
 /// One argument of a probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arg {
-    /// 1, 2, 4 or 8 bytes.
+    /// The size in bytes: 1, 2, 4 or 8.
     pub size: u32,
     pub signed: bool,
-    /// Where the value is, or why we can't read it.
+    /// The location of the value, or the reason why we can't read it.
     pub location: Result<Location, String>,
-    /// As the note writes it, such as `-4@%edi`.
+    /// The argument as written in the note, such as `-4@%edi`.
     pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Location {
-    /// In a register, at this offset in `struct pt_regs`.
+    /// In the register at this offset in `struct pt_regs`.
     Register(u32),
-    /// In user memory, `offset` bytes from the address in a register.
-    /// A variable relative to `%rip` is this, from the instruction pointer,
-    /// which is the probe's address when it fires.
+    /// In user memory, `offset` bytes from the address in a register. This is
+    /// also used for a variable relative to `%rip`. The register is then the
+    /// instruction pointer, which is the address of the probe when it fires.
     Memory {
         base: u32,
         offset: i32,
     },
-    /// In user memory at `base + index * scale + offset`, with registers
-    /// `base`, if there is one, and `index`.
+    /// In user memory at `base + index * scale + offset`, where `base` and
+    /// `index` are registers. `base` is optional.
     Indexed {
         base: Option<u32>,
         index: u32,
@@ -55,20 +60,20 @@ pub enum Location {
     Constant(i64),
 }
 
-/// An operand as the note writes it, before any symbol in it is looked up.
+/// An operand as written in the note, before looking up any symbol in it.
 enum Operand {
     Location(Location),
-    /// `offset+name(%rip)`: `offset` bytes past the symbol `name`.
+    /// `offset+name(%rip)`, which is `offset` bytes after the symbol `name`.
     Symbol {
         name: String,
         offset: i64,
     },
 }
 
-/// The note type systemtap uses.
+/// The type of systemtap's notes.
 const NT_STAPSDT: u32 = 3;
 
-/// Reads the USDT probes of an ELF file. `symbol` gives the address of a
+/// Reads the USDT probes of an ELF file. `symbol` returns the address of a
 /// symbol, for operands relative to `%rip`.
 pub fn read(file: &object::File, symbol: &dyn Fn(&str) -> Option<u64>) -> Vec<Probe> {
     let Some(notes) = file
@@ -77,8 +82,8 @@ pub fn read(file: &object::File, symbol: &dyn Fn(&str) -> Option<u64>) -> Vec<Pr
     else {
         return Vec::new();
     };
-    // Prelinking moves the code; the probe's own `base` and the address of
-    // `.stapsdt.base` tell by how much.
+    // Prelinking moves the code. The difference between the `base` recorded in
+    // the probe and the address of `.stapsdt.base` is how far.
     let base_section = file.section_by_name(".stapsdt.base").map(|s| s.address());
     parse_notes(notes, base_section, symbol)
 }
@@ -148,12 +153,12 @@ fn parse_desc(
     })
 }
 
-/// Parses one argument, such as `-4@%edi`, with no symbols to look up.
+/// Parses one argument, such as `-4@%edi`, without any symbols to look up.
 pub fn parse_arg(text: &str) -> Arg {
     parse_arg_at(text, 0, &|_| None)
 }
 
-/// Parses one argument of the probe at `address`, looking up symbols with
+/// Parses one argument of the probe at `address`. Symbols are looked up with
 /// `symbol`.
 fn parse_arg_at(text: &str, address: u64, symbol: &dyn Fn(&str) -> Option<u64>) -> Arg {
     let (size, operand) = text.split_once('@').unwrap_or(("8", text));
@@ -177,8 +182,8 @@ fn parse_arg_at(text: &str, address: u64, symbol: &dyn Fn(&str) -> Option<u64>) 
     }
 }
 
-// A variable `offset` bytes past symbol `name`, relative to the instruction
-// pointer of the probe at `address`.
+// Finds the variable `offset` bytes after symbol `name`, relative to the
+// instruction pointer of the probe at `address`.
 fn resolve(
     name: &str,
     offset: i64,
@@ -218,8 +223,9 @@ fn parse_operand(operand: &str) -> Option<Operand> {
     if let Some(register) = operand.strip_prefix('%') {
         return register_offset(register).map(|r| Operand::Location(Location::Register(r)));
     }
-    // `disp(%base)`, `disp(%base,%index,scale)` or `disp(,%index,scale)`,
-    // where disp is a number or, from `%rip`, a symbol plus or minus one.
+    // This is `disp(%base)`, `disp(%base,%index,scale)` or
+    // `disp(,%index,scale)`. `disp` is a number or, relative to `%rip`, a
+    // symbol plus or minus a number.
     let (disp, rest) = operand.split_once('(')?;
     let inside = rest.strip_suffix(')')?;
     if inside == "%rip" {
@@ -257,8 +263,8 @@ fn parse_operand(operand: &str) -> Option<Operand> {
     }))
 }
 
-// `name`, `N+name`, `name+N` or `name-N`, as an assembler writes a symbol
-// relative to `%rip`.
+// Parses `name`, `N+name`, `name+N` or `name-N`, which are the forms that an
+// assembler uses for a symbol relative to `%rip`.
 #[cfg(target_arch = "x86_64")]
 fn parse_symbol(text: &str) -> Option<Operand> {
     let is_name = |s: &str| {
@@ -309,7 +315,7 @@ fn parse_operand(operand: &str) -> Option<Operand> {
 mod tests {
     use super::*;
 
-    // A note as `sys/sdt.h` lays it out.
+    // Builds a note in the format of `sys/sdt.h`.
     fn note(pc: u64, base: u64, semaphore: u64, strings: &str) -> Vec<u8> {
         let mut desc = Vec::new();
         for word in [pc, base, semaphore] {
@@ -336,7 +342,8 @@ mod tests {
             (probes[0].provider.as_str(), probes[0].name.as_str()),
             ("libc", "setjmp")
         );
-        // Moved by .stapsdt.base's distance from the recorded base.
+        // This is moved by the distance between .stapsdt.base and the recorded
+        // base.
         assert_eq!(probes[0].address, 0x1108);
         assert_eq!(probes[0].semaphore, 0);
         assert_eq!(probes[1].semaphore, 0x4018);
@@ -408,7 +415,8 @@ mod tests {
             "global_max_fast" => Some(0x6000),
             _ => None,
         };
-        // From the probe at 0x1000: the instruction pointer then.
+        // These are relative to the probe at 0x1000, which is the value of the
+        // instruction pointer when it fires.
         let location = |text: &str| parse_arg_at(text, 0x1000, &symbols).location;
         let ip = |offset| Ok(Location::Memory { base: 128, offset });
         assert_eq!(location("8@mp_(%rip)"), ip(0x4000));
@@ -438,7 +446,8 @@ mod tests {
         }
 
         proptest! {
-            // Notes written as sys/sdt.h writes them read back as written.
+            // Notes written in the format of sys/sdt.h are read back
+            // unchanged.
             #[test]
             fn reads_back_written_notes(probes in prop::collection::vec(probe(), 0..4)) {
                 let mut data = Vec::new();
@@ -473,8 +482,8 @@ mod tests {
                 let _ = parse_notes(&data, Some(0x1000), &|_| Some(0x2000));
             }
 
-            // Any argument text gives a readable size, or an error saying why
-            // it can't be read.
+            // Any text for an argument gives either a valid size and location,
+            // or an error that says why it can't be read.
             #[test]
             fn parses_any_argument(text in "(-?[0-9]{1,3}@)?[-$%()+,a-z0-9_\\[\\]# ]{0,16}", address in any::<u64>()) {
                 let arg = parse_arg_at(&text, address, &|name| (name.len() % 2 == 0).then_some(0x5000));

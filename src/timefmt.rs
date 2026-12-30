@@ -1,10 +1,11 @@
-//! `strftime()` formats: a subset of C's, checked by the type checker and
-//! applied by the runtime on the traced host, in its local time zone.
+//! `strftime()` formats. The type checker checks them, and the runtime applies
+//! them on the traced host, in its local time zone.
 //!
-//! The conversions are `%Y %y %m %d %e %H %M %S %j %a %A %b %B %p %z %Z %F
-//! %T %D %R %s %%`, plus `%f` for microseconds, which C's lacks. The format
-//! is formatted here rather than by libc's `strftime`, so an unknown
-//! conversion is an error in `check` rather than text passed through.
+//! The conversions are a subset of C's,
+//! `%Y %y %m %d %e %H %M %S %j %a %A %b %B %p %z %Z %F %T %D %R %s %%`, plus
+//! `%f` for microseconds, which C doesn't have. We format times here instead
+//! of using libc's `strftime`, so that an unknown conversion is an error in
+//! `check` rather than being printed unchanged.
 
 const DAYS: [&str; 7] = [
     "Sunday",
@@ -30,10 +31,10 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
-/// The conversions [`format`] knows, after the `%`.
+/// The conversions supported by [`format()`], without the `%`.
 const CONVERSIONS: &str = "YymdeHMSjaAbBpzZFTDRsf%";
 
-/// Checks that a format uses only the conversions [`format()`] knows.
+/// Checks that a format only uses conversions supported by [`format()`].
 pub fn check(text: &str) -> Result<(), String> {
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -54,7 +55,7 @@ pub fn check(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A moment, broken down as the local time zone sees it.
+/// A moment in local time, split into its parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moment {
     pub year: i64,
@@ -77,8 +78,8 @@ pub struct Moment {
 }
 
 impl Moment {
-    /// The local time `ns` nanoseconds after the Unix epoch, or `None` if
-    /// libc can't break it down.
+    /// The local time `ns` nanoseconds after the Unix epoch, or `None` if libc
+    /// can't convert it.
     pub fn local(ns: i128) -> Option<Moment> {
         let epoch = i64::try_from(ns.div_euclid(1_000_000_000)).ok()?;
         let nanos = ns.rem_euclid(1_000_000_000) as u32;
@@ -115,7 +116,7 @@ impl Moment {
     }
 }
 
-/// Formats `moment` with a format [`check`] accepted.
+/// Formats `moment` with a format that [`check`] accepted.
 pub fn format(text: &str, moment: &Moment) -> String {
     let mut out = String::new();
     let mut chars = text.chars();
@@ -156,7 +157,7 @@ pub fn format(text: &str, moment: &Moment) -> String {
             'R' => format!("{:02}:{:02}", m.hour, m.minute),
             's' => m.epoch.to_string(),
             '%' => "%".to_string(),
-            // check() refuses anything else.
+            // check() refuses any other conversion.
             other => format!("%{other}"),
         };
         out.push_str(&piece);
@@ -215,7 +216,7 @@ mod tests {
 
     #[test]
     fn breaks_down_the_epoch() {
-        // Whatever the zone, the epoch and the nanoseconds come through.
+        // The epoch and the nanoseconds are the same in every time zone.
         let m = Moment::local(1_500_000_000_250_000_000).unwrap();
         assert_eq!((m.epoch, m.nanos), (1_500_000_000, 250_000_000));
         assert!((1..=12).contains(&m.month) && m.weekday < 7);
@@ -269,8 +270,9 @@ mod props {
     }
 
     proptest! {
-        // A format `check` accepts formats any moment without panicking, and
-        // one it refuses has a `%` that isn't followed by a conversion.
+        // A format accepted by `check` can format any moment without
+        // panicking. One that it refuses has a `%` without a conversion after
+        // it.
         #[test]
         fn formats_what_check_accepts(text in "([a-z :]|%.?){0,10}", moment in moment()) {
             match check(&text) {
@@ -288,7 +290,8 @@ mod props {
             prop_assert_eq!(format(&format_text, &moment), text);
         }
 
-        // Fixed-width conversions are always as wide, so columns line up.
+        // Fixed-width conversions always have the same width, so that columns
+        // line up.
         #[test]
         fn fixed_widths(moment in moment()) {
             for (conversion, width) in [("%m", 2), ("%d", 2), ("%e", 2), ("%H", 2), ("%M", 2), ("%S", 2),

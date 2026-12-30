@@ -1,14 +1,15 @@
-//! Function symbols of user programs and libraries, read from their ELF
-//! files: for attaching uprobes, and later for naming addresses in stacks.
+//! Reads the function symbols of user programs and libraries from their ELF
+//! files. They are used to attach uprobes and to name addresses in stacks.
 
 use std::path::{Path, PathBuf};
 
 use object::{Object, ObjectSegment, ObjectSymbol, SymbolKind};
 
-/// The largest ELF file we read. Big programs are a few hundred MiB.
+/// The largest ELF file that we read. Large programs are a few hundred MiB.
 const MAX_ELF_SIZE: u64 = 1 << 30;
 
-/// Where libraries usually live, searched for a name such as `libc`.
+/// The usual directories of libraries, which are searched for a name such as
+/// `libc`.
 const LIBRARY_DIRS: [&str; 8] = [
     "/lib",
     "/usr/lib",
@@ -24,21 +25,22 @@ const LIBRARY_DIRS: [&str; 8] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
-    /// Its virtual address in the file.
+    /// The virtual address of the function in the file.
     pub address: u64,
     pub size: u64,
 }
 
-/// The functions of one ELF file, and how its addresses map to file offsets.
+/// The functions of an ELF file, and how its addresses correspond to offsets
+/// in the file.
 #[derive(Debug, Default)]
 pub struct SymbolTable {
-    /// Sorted by address, one entry per name.
+    /// Sorted by address, with one entry for each name.
     functions: Vec<Function>,
-    /// Loadable segments: (address, file offset, size in the file).
+    /// The loadable segments: (address, file offset, size in the file).
     segments: Vec<(u64, u64, u64)>,
-    /// Its USDT probes.
+    /// The USDT probes in the file.
     usdt: Vec<crate::usdt::Probe>,
-    /// Its GNU build ID, if it has one.
+    /// The GNU build ID of the file, if it has one.
     pub build_id: Option<Vec<u8>>,
 }
 
@@ -50,8 +52,8 @@ impl SymbolTable {
         SymbolTable::read_open(file, path)
     }
 
-    /// Reads the functions of an ELF file already opened, so the caller can
-    /// check it is the file it meant before reading it. `path` is only for
+    /// Reads the functions of an ELF file that is already open. This lets the
+    /// caller check first that it is the right file. `path` is only used in
     /// messages.
     pub fn read_open(file: std::fs::File, path: &Path) -> Result<SymbolTable, String> {
         SymbolTable::parse(&read_data(file, path)?)
@@ -73,7 +75,7 @@ impl SymbolTable {
             })
             .filter(|f| !f.name.is_empty())
             .collect();
-        // A name can be in both tables; keep one.
+        // A function can be in both tables, so only keep one of them.
         functions.sort_by(|a, b| (&a.name, a.address).cmp(&(&b.name, b.address)));
         functions.dedup_by(|a, b| a.name == b.name);
         functions.sort_by_key(|f| f.address);
@@ -84,9 +86,9 @@ impl SymbolTable {
                 (s.address(), offset, size)
             })
             .collect();
-        // Symbols of any kind, for USDT operands that name variables: the
-        // file's own, or else those of its debug symbols, read only if
-        // needed.
+        // These are symbols of any kind, for USDT operands that refer to
+        // variables. Symbols that aren't in the file itself are looked up in
+        // its debug symbols, which are only read if they are needed.
         let debug = std::cell::OnceCell::new();
         let symbol = |name: &str| {
             symbol_address(&file, name).or_else(|| {
@@ -105,8 +107,8 @@ impl SymbolTable {
         })
     }
 
-    /// A table with `functions` at the given addresses, loaded from file
-    /// offset 0 at address 0x400000.
+    /// Returns a table with `functions` at the given addresses. File offset 0
+    /// is loaded at address 0x400000.
     #[cfg(test)]
     pub fn fake(functions: &[(&str, u64)]) -> SymbolTable {
         let mut functions: Vec<Function> = functions
@@ -118,8 +120,9 @@ impl SymbolTable {
             })
             .collect();
         functions.sort_by_key(|f| f.address);
-        // Two sites of app:start, with their arguments in different places,
-        // one probe with a pointer in memory, and one behind a semaphore.
+        // These are two sites of app:start with their arguments in different
+        // places, a probe with a pointer in memory, and a probe guarded by a
+        // semaphore.
         let probe = |name: &str, address, semaphore, args: &str| crate::usdt::Probe {
             provider: "app".to_string(),
             name: name.to_string(),
@@ -143,7 +146,7 @@ impl SymbolTable {
         }
     }
 
-    /// The USDT probes, in the file's order.
+    /// The USDT probes, in the order they have in the file.
     pub fn usdt(&self) -> &[crate::usdt::Probe] {
         &self.usdt
     }
@@ -158,8 +161,8 @@ impl SymbolTable {
         self.functions.iter().find(|f| f.name == name)
     }
 
-    /// The function that contains `address`. A function of unknown size
-    /// covers everything up to the next one.
+    /// The function that contains `address`. A function of unknown size is
+    /// assumed to continue up to the next one.
     pub fn function_at(&self, address: u64) -> Option<&Function> {
         let at = self.functions.partition_point(|f| f.address <= address);
         let function = &self.functions[at.checked_sub(1)?];
@@ -167,15 +170,15 @@ impl SymbolTable {
         (function.size == 0 || address < end).then_some(function)
     }
 
-    /// Where the last function at or before `address` starts, whether or not
-    /// it reaches that far.
+    /// The start of the last function at or before `address`, even if that
+    /// function ends before `address`.
     pub fn start_before(&self, address: u64) -> Option<u64> {
         let after = self.functions.partition_point(|f| f.address <= address);
         Some(self.functions[after.checked_sub(1)?].address)
     }
 
-    /// How many bytes `function` takes: its size, or when the file doesn't
-    /// give one, up to the next function.
+    /// The size of `function` in bytes. If the file doesn't give a size, the
+    /// function is assumed to continue up to the next one.
     pub fn extent(&self, function: &Function) -> Option<u64> {
         if function.size != 0 {
             return Some(function.size);
@@ -186,7 +189,7 @@ impl SymbolTable {
         Some(self.functions.get(next)?.address - function.address)
     }
 
-    /// The address of the code at `offset` in the file: the reverse of
+    /// The address of the code at `offset` in the file. This is the reverse of
     /// [`SymbolTable::file_offset`].
     pub fn address_of_offset(&self, offset: u64) -> Option<u64> {
         self.segments
@@ -195,8 +198,8 @@ impl SymbolTable {
             .and_then(|(address, start, _)| address.checked_add(offset - start))
     }
 
-    /// The offset in the file of the code at `address`, which is what the
-    /// kernel attaches a uprobe to.
+    /// The offset in the file of the code at `address`. The kernel needs this
+    /// offset to attach a uprobe.
     pub fn file_offset(&self, address: u64) -> Option<u64> {
         self.segments
             .iter()
@@ -205,14 +208,14 @@ impl SymbolTable {
     }
 }
 
-/// The contents of the ELF file at `path`.
+/// Reads the ELF file at `path`.
 pub(crate) fn read_elf(path: &Path) -> Result<Vec<u8>, String> {
     let file =
         std::fs::File::open(path).map_err(|err| format!("can't read {}: {err}", path.display()))?;
     read_data(file, path)
 }
 
-// What an open file holds, if it isn't too large. `path` is for messages.
+// Reads an open file, unless it is too large. `path` is only used in messages.
 fn read_data(file: std::fs::File, path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let describe = |err: std::io::Error| format!("can't read {}: {err}", path.display());
@@ -231,8 +234,9 @@ fn read_data(file: std::fs::File, path: &Path) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-/// A symbol as a person would write it: Rust and C++ names are demangled,
-/// without Rust's hash suffix. Other names are returned as they are.
+/// Returns a symbol in the form that a person would write. Rust and C++ names
+/// are demangled, without the hash at the end of Rust's. Other names are
+/// unchanged.
 pub fn demangle(name: &str) -> String {
     if let Ok(rust) = rustc_demangle::try_demangle(name) {
         return format!("{rust:#}");
@@ -247,18 +251,20 @@ pub fn demangle(name: &str) -> String {
     name.to_string()
 }
 
-/// The most files a path with wildcards may match.
+/// The most files that a path with wildcards may match.
 pub const MAX_BINARIES: usize = 256;
 
-/// The most directory entries one path with wildcards may read, so a
-/// pattern such as `/*/*/*/*` can't walk the whole file system.
+/// The most directory entries to read for one path with wildcards, so that a
+/// pattern such as `/*/*/*/*` can't go through the whole file system.
 const MAX_ENTRIES_READ: usize = 100_000;
 
-/// Finds the files an absolute path with `*` and `?` wildcards matches, in
-/// name order. A wildcard matches within one part of the path, and doesn't
-/// match a leading `.`, as in a shell. Only ELF files are kept, and two
-/// names for one file, such as `libfoo.so` and the `libfoo.so.1` it links
-/// to, count once, as the first in name order.
+/// Finds the files that match an absolute path with `*` and `?` wildcards, in
+/// name order.
+///
+/// As in a shell, a wildcard only matches within one part of the path, and
+/// doesn't match a leading `.`. Only ELF files are included. If two names lead
+/// to the same file, such as `libfoo.so` that links to `libfoo.so.1`, only the
+/// first in name order is included.
 pub fn find_binaries(pattern: &str) -> Result<Vec<PathBuf>, String> {
     use std::os::unix::fs::MetadataExt;
 
@@ -300,7 +306,8 @@ pub fn find_binaries(pattern: &str) -> Result<Vec<PathBuf>, String> {
                 }
             }
         }
-        // Directories to look in next, or the files themselves.
+        // Keep the directories to look in next or, for the last part, the
+        // files themselves.
         next.retain(|p| {
             std::fs::metadata(p).is_ok_and(|m| if last { m.is_file() } else { m.is_dir() })
         });
@@ -323,8 +330,8 @@ pub fn find_binaries(pattern: &str) -> Result<Vec<PathBuf>, String> {
     Ok(found)
 }
 
-// Whether a file starts with the ELF magic number. Libraries such as
-// `libc.so` can be linker scripts, which a wildcard shouldn't pick up.
+// Whether a file starts with the ELF magic number. Files such as `libc.so` can
+// be linker scripts, which a wildcard shouldn't match.
 fn is_elf(path: &Path) -> bool {
     use std::io::Read;
     let mut magic = [0u8; 4];
@@ -334,11 +341,11 @@ fn is_elf(path: &Path) -> bool {
         && magic == *b"\x7fELF"
 }
 
-/// Where distributions put files' debug symbols, by build ID.
+/// The directory where distributions put debug symbols, by build ID.
 const DEBUG_BUILD_ID_DIR: &str = "/usr/lib/debug/.build-id";
 
-/// The file of debug symbols for `build_id`, where distributions install
-/// it, if it is there.
+/// Returns the path where distributions install the debug symbols for
+/// `build_id`, if the file exists.
 pub fn debug_path(build_id: &[u8]) -> Option<PathBuf> {
     let (first, rest) = build_id.split_first()?;
     let path = Path::new(DEBUG_BUILD_ID_DIR)
@@ -347,17 +354,18 @@ pub fn debug_path(build_id: &[u8]) -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-/// Bytes in lowercase hexadecimal, as build IDs are written.
+/// Formats bytes as lowercase hexadecimal, which is how build IDs are written.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The most program headers, and bytes of notes, read to find a build ID.
+/// The most program headers to read when looking for a build ID, followed by
+/// the most bytes of notes.
 const MAX_PROGRAM_HEADERS: u64 = 64;
 const MAX_NOTES_SIZE: u64 = 64 << 10;
 
-/// The GNU build ID of the 64-bit little-endian ELF file at `path`, read
-/// from its notes alone, without the rest of the file.
+/// Reads the GNU build ID of the 64-bit little-endian ELF file at `path`. This
+/// only reads the notes, not the rest of the file.
 pub fn read_build_id(path: &Path) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
     let file = std::fs::File::open(path).ok()?;
@@ -367,7 +375,7 @@ pub fn read_build_id(path: &Path) -> Option<Vec<u8>> {
         Some(buf)
     };
     let header = read(0, 64)?;
-    // ELFCLASS64 and ELFDATA2LSB, which both our architectures are.
+    // ELFCLASS64 and ELFDATA2LSB, which apply to both of our architectures.
     if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 {
         return None;
     }
@@ -384,7 +392,7 @@ pub fn read_build_id(path: &Path) -> Option<Vec<u8>> {
     }
     let headers = read(phoff, phentsize * phnum)?;
     for ph in headers.chunks(phentsize as usize) {
-        // PT_NOTE, with p_offset at 8 and p_filesz at 32.
+        // PT_NOTE. p_offset is at 8 and p_filesz at 32.
         let (offset, size) = (u64_at(ph, 8), u64_at(ph, 32));
         if u32_at(ph, 0) != 4 || size > MAX_NOTES_SIZE {
             continue;
@@ -413,9 +421,9 @@ pub fn read_build_id(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// Programs and libraries in the usual places: the directories of `PATH`
-/// and the library directories, one level deep. For finding a file by its
-/// build ID when no process still has it mapped.
+/// Lists the programs and libraries in the usual places, which are the
+/// directories in `PATH` and the library directories, one level deep. This is
+/// for finding a file by its build ID when no process has it mapped any more.
 pub fn usual_binaries() -> impl Iterator<Item = PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
@@ -427,7 +435,8 @@ pub fn usual_binaries() -> impl Iterator<Item = PathBuf> {
         .filter_map(|entry| Some(entry.ok()?.path()))
 }
 
-// The address of the symbol called `name` in `file`'s symbol tables.
+// Finds the address of the symbol called `name` in the symbol tables of
+// `file`.
 fn symbol_address(file: &object::File, name: &str) -> Option<u64> {
     file.symbols()
         .chain(file.dynamic_symbols())
@@ -435,8 +444,9 @@ fn symbol_address(file: &object::File, name: &str) -> Option<u64> {
         .map(|s| s.address())
 }
 
-// The separate file with `file`'s debug symbols, found by its build ID, if
-// it is installed. Its symbols have the same addresses.
+// Reads the separate file with the debug symbols of `file`, if it is
+// installed. The file is found by its build ID, and its symbols have the same
+// addresses.
 pub(crate) fn debug_file(file: &object::File) -> Option<Vec<u8>> {
     use std::io::Read;
     let id = file.build_id().ok()??;
@@ -456,19 +466,19 @@ pub(crate) fn debug_file(file: &object::File) -> Option<Vec<u8>> {
 
 /// The dynamic linker's cache of libraries.
 const LD_CACHE: &str = "/etc/ld.so.cache";
-/// The largest cache we read. Real ones are tens of KiB.
+/// The largest cache that we read. Real ones are tens of KiB.
 const MAX_LD_CACHE_SIZE: u64 = 16 << 20;
-/// The start of glibc's cache format, version 1.1.
+/// The first bytes of a cache in version 1.1 of glibc's format.
 const LD_CACHE_MAGIC: &[u8] = b"glibc-ld.so.cache1.1";
-/// The older format that may come first, before glibc 2.32.
+/// The first bytes of the older format, which caches from before glibc 2.32
+/// can start with.
 const LD_CACHE_OLD_MAGIC: &[u8] = b"ld.so-1.7.0";
-/// The size of the header, and of each entry, in the 1.1 format.
+/// The size of the header in the 1.1 format, followed by the size of an entry.
 const LD_CACHE_HEADER: usize = 48;
 const LD_CACHE_ENTRY: usize = 24;
 
-/// The flags of a cache entry for a library of this machine's
-/// architecture: `FLAG_ELF_LIBC6` and `FLAG_X8664_LIB64` or
-/// `FLAG_AARCH64_LIB64`.
+/// The flags of a cache entry for a library of this machine's architecture.
+/// These are `FLAG_ELF_LIBC6`, and `FLAG_X8664_LIB64` or `FLAG_AARCH64_LIB64`.
 #[cfg(target_arch = "x86_64")]
 const LD_CACHE_FLAGS: i32 = 0x0303;
 #[cfg(target_arch = "aarch64")]
@@ -485,7 +495,8 @@ fn read_ld_cache() -> Option<Vec<u8>> {
     Some(data)
 }
 
-// A SONAME selects exactly one ABI. Only a stem gets version expansion.
+// A full SONAME only matches itself. A name without a version matches any
+// version.
 fn library_matches(library: &str, name: &[u8]) -> bool {
     if library.ends_with(".so") || library.contains(".so.") {
         return name == library.as_bytes();
@@ -494,13 +505,15 @@ fn library_matches(library: &str, name: &[u8]) -> bool {
         .is_some_and(|rest| rest == b".so" || rest.starts_with(b".so."))
 }
 
-/// The path of the library called `library`, such as `libc`, in the
-/// dynamic linker's cache: the entry for this architecture whose name is
-/// `library.so` or `library.so.N...`, the longest name if there are
-/// several. A cache in a format we don't know gives nothing.
+/// Finds the path of the library called `library`, such as `libc`, in the
+/// dynamic linker's cache. This looks for entries for this architecture whose
+/// name is `library.so` or `library.so.N...`, and uses the one with the
+/// longest name. Returns `None` if there isn't one or the cache has an unknown
+/// format.
 fn ld_cache_lookup(cache: &[u8], library: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    // An old-format cache is followed by a new one, 8-byte aligned.
+    // After a cache in the old format comes one in the new format, aligned to
+    // 8 bytes.
     let start = if cache.starts_with(LD_CACHE_OLD_MAGIC) {
         let count = u32::from_le_bytes(cache.get(12..16)?.try_into().ok()?) as usize;
         (16usize.checked_add(count.checked_mul(12)?)?).next_multiple_of(8)
@@ -514,12 +527,12 @@ fn ld_cache_lookup(cache: &[u8], library: &str) -> Option<PathBuf> {
     let word = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(cache.get(at..at + 4)?.try_into().ok()?))
     };
-    // A big-endian cache, which our architectures don't have.
+    // This is a big-endian cache, which our architectures don't use.
     if cache.get(28) == Some(&3) {
         return None;
     }
     let count = word(20)? as usize;
-    // Strings are offsets from the start of the header.
+    // The position of a string is an offset from the start of the header.
     let string = |at: u32| -> Option<&[u8]> {
         let rest = cache.get(at as usize..)?;
         Some(&rest[..rest.iter().position(|&b| b == 0)?])
@@ -543,9 +556,9 @@ fn ld_cache_lookup(cache: &[u8], library: &str) -> Option<PathBuf> {
     best.map(|(_, path)| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
 }
 
-/// Finds the file a uprobe names: an absolute path, a program in `PATH`,
-/// or a library such as `libc` in the dynamic linker's cache or the usual
-/// library directories.
+/// Finds the file for a uprobe. `name` is an absolute path, a program in
+/// `PATH`, or a library such as `libc`, which is looked up in the dynamic
+/// linker's cache and then in the usual library directories.
 pub fn find_binary(name: &str) -> Result<PathBuf, String> {
     if name.starts_with('/') {
         let path = PathBuf::from(name);
@@ -572,15 +585,15 @@ pub fn find_binary(name: &str) -> Result<PathBuf, String> {
     } else {
         format!("lib{name}")
     };
-    // The dynamic linker's cache knows libraries in directories of its
-    // own configuration, which the list below may not have.
+    // The dynamic linker can be configured to use more directories than the
+    // ones we search below, so try its cache first.
     if let Some(path) = read_ld_cache().and_then(|cache| ld_cache_lookup(&cache, &library))
         && path.is_file()
     {
         return Ok(path);
     }
     for dir in LIBRARY_DIRS {
-        // libc.so.6 rather than libc.so, which may be a linker script.
+        // Prefer libc.so.6 to libc.so, which may be a linker script.
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -608,8 +621,8 @@ pub fn find_binary(name: &str) -> Result<PathBuf, String> {
 mod tests {
     #[test]
     fn reads_build_ids_from_notes() {
-        // An ELF header, one PT_NOTE program header, and two notes: an ABI
-        // tag, then the build ID.
+        // This has an ELF header, one PT_NOTE program header, and two notes:
+        // an ABI tag and then the build ID.
         let mut elf = vec![0u8; 64];
         elf[..8].copy_from_slice(b"\x7fELF\x02\x01\x01\x00");
         elf[32..40].copy_from_slice(&64u64.to_le_bytes());
@@ -637,7 +650,7 @@ mod tests {
         let path = dir.join("elf");
         std::fs::write(&path, &elf).unwrap();
         assert_eq!(read_build_id(&path), Some(build_id));
-        // Cut short, or not ELF, gives none.
+        // A file that is cut short or isn't ELF has no build ID.
         std::fs::write(&path, &elf[..130]).unwrap();
         assert_eq!(read_build_id(&path), None);
         std::fs::write(&path, b"#!/bin/sh\n").unwrap();
@@ -666,7 +679,7 @@ mod tests {
         elf(&lib.join(".libhidden.so"));
         elf(&dir.join("other/libfoo.so"));
         std::os::unix::fs::symlink("libfoo.so.1", lib.join("libfoo.so")).unwrap();
-        // A linker script, as libc.so often is.
+        // This is a linker script, as libc.so often is.
         std::fs::write(lib.join("libscript.so"), "GROUP ( libc.so.6 )").unwrap();
         let root = dir.to_str().unwrap();
         let found = |pattern: &str| {
@@ -677,7 +690,8 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
-        // The symlink and its target are one file, named by the first.
+        // The symlink and its target are one file, so only the first name is
+        // returned.
         assert_eq!(
             found("/lib/lib*.so*").unwrap(),
             ["lib/libbar.so", "lib/libfoo.so"]
@@ -748,7 +762,8 @@ mod tests {
         assert!(SymbolTable::parse(b"#!/bin/sh\n").is_err());
     }
 
-    // A cache in glibc's 1.1 format, after an old-format one if `old`.
+    // Builds a cache in glibc's 1.1 format. If `old` is set, one in the old
+    // format comes before it.
     fn ld_cache(entries: &[(i32, &str, &str)], old: bool) -> Vec<u8> {
         let mut strings = Vec::new();
         let table = LD_CACHE_HEADER + entries.len() * LD_CACHE_ENTRY;
@@ -818,7 +833,8 @@ mod tests {
             assert_eq!(lookup("libcry"), None);
             assert_eq!(lookup("libz"), None);
         }
-        // Anything cut short or unknown gives nothing.
+        // Nothing is found in a cache that is cut short or has an unknown
+        // format.
         let cache = ld_cache(&entries, false);
         for len in 0..cache.len() {
             let _ = ld_cache_lookup(&cache[..len], "libc");
@@ -842,8 +858,8 @@ mod tests {
             (flags, name, "/[a-z]{1,6}/[a-z.0-9]{1,8}")
         }
 
-        // Whether the linker would give `name` for `library`, worked out
-        // apart from `library_matches`.
+        // Whether the linker would use `name` for `library`. This is
+        // calculated in a different way than in `library_matches`.
         fn wanted(library: &str, name: &str) -> bool {
             if library.contains(".so") {
                 name == library
@@ -853,7 +869,8 @@ mod tests {
             }
         }
 
-        // A small ELF file with a few functions, to damage.
+        // Builds a small ELF file with a few functions, which tests then
+        // damage.
         fn small_elf() -> Vec<u8> {
             use object::write::{Object, Symbol, SymbolSection};
             use object::{
@@ -878,8 +895,8 @@ mod tests {
         }
 
         proptest! {
-            // The cache gives the longest wanted name for this machine, the
-            // first of those if several are as long.
+            // The longest matching name for this machine is found in the
+            // cache, or the first of them if several have the same length.
             #[test]
             fn finds_the_longest_match(
                 entries in prop::collection::vec(entry(), 0..8),
@@ -916,8 +933,8 @@ mod tests {
                 let _ = ld_cache_lookup(&cache, "libc");
             }
 
-            // A traced program's file, damaged, is read or refused, and what
-            // is read can be looked up.
+            // A damaged ELF file is either read or refused. If it is read,
+            // looking things up in it doesn't panic.
             #[test]
             fn reads_damaged_elf_files(
                 damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..8),
@@ -941,16 +958,16 @@ mod tests {
             #[test]
             fn demangles_anything(name in prop_oneof!["_(Z|R)[A-Za-z0-9_$.]{0,24}", any::<String>()]) {
                 let shown = demangle(&name);
-                // A name that isn't mangled comes back as it is.
+                // A name that isn't mangled is unchanged.
                 if !name.starts_with("_Z") && !name.starts_with("_R") && !name.starts_with("__Z") {
                     prop_assert_eq!(shown, name);
                 }
             }
         }
 
-        // A file whose last function and segment run past the end of the
-        // address space, which once overflowed. Ends are clamped to
-        // `u64::MAX`, so that last address is in neither.
+        // The last function and segment of this file continue past the end of
+        // the address space, which once caused an overflow. Their ends are
+        // clamped to `u64::MAX`, so that last address isn't in either of them.
         #[test]
         fn looks_up_addresses_near_the_top() {
             let mut table = SymbolTable::fake(&[("last", u64::MAX - 4)]);
