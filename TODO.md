@@ -39,9 +39,48 @@ Left out on purpose: `system`, `signal`, `override` and `write_user` (observe on
 - [ ] Integration tests of remote mode on arm64, which need an arm64 machine to run from.
 - [ ] Mutation testing with `cargo-mutants` on `codegen::validate`, `output` and protocol decoding, to find changes no test notices.
 - [ ] Measure probe overhead (per event, per map update, per ring buffer record) to ground the busy-probe warnings and docs.
-- [ ] Split the largest files: root tests out of `runtime.rs`, and `codegen/lower.rs` and `types/mod.rs` by feature.
 - [ ] Make `just vm-run` and `just vm-example` select the guest architecture as `just vm-test` does. Both currently copy the native binary even for an emulated arm64 guest.
 - [ ] Publish checksummed static binaries for both architectures. Keep the package version in `Cargo.toml`, which `--version` shows and [Hello](src/protocol/mod.rs) checks, in sync with the release. From then on, bump it for every protocol change.
+
+## Rewrite
+
+Cleanups that keep behavior the same unless they are listed as fixes or message changes. Do them in this order, in separate commits, and move code between files last.
+
+### Fixes
+
+- [ ] Unroll every pass of a loop that has both a `continue` and a `break`, `return` or `exit()`. Now `always_exits`, `always_ends` and `always_stops` ignore the `continue`, so only the first pass is generated.
+- [ ] Refuse replies from an agent whose histogram buckets can't exist. An index that is too large panics in `output`, or draws an endless histogram.
+
+### Messages
+
+- [ ] Say that `printa()`, `zero()`, `trunc()` and `normalize()` give no value, rather than that they are unknown functions.
+- [ ] Generate the list of builtins in the "unknown name" note from the tables. It lacks `username` and `cpid`.
+
+### Types
+
+- [ ] Walk statements directly in `visit_exprs`, `map_exprs` and `for_each_expr`, without cloning them or making up a `TypedBlock`.
+- [ ] Add constructors to `TypedExpr` in place of the `int` and `binary` closures in `types/places.rs`.
+- [ ] Tell kinds of probes apart with an enum in `path()` and `socket_cookie()`, not by the start of a label.
+- [ ] Save, restore and merge the state of variables around loops and `if`s with one type.
+- [ ] Move function calls out of `Checker::expr` into a method of their own, which isn't inlined.
+- [ ] Remove `LATER_BUILTINS`, which is empty.
+
+### Codegen
+
+- [ ] Put the layout of the errors map in one type. The index of a pair's counter is calculated in two places.
+- [ ] Split `compile_in`: plan the maps and the scratch space in functions of their own, and take the options as a struct.
+
+### Runtime, output and remote
+
+- [ ] Match on one enum for how a map is stored in `runtime/maps.rs`, and return a named result from `lookup`.
+- [ ] Split `load` into loading one program and attaching one probe, and `run_command` into its phases.
+- [ ] Move `format_bytes` out of `runtime`, so that `output` doesn't depend on it.
+- [ ] Share the thread that stops on drop between `StopWatcher` and `LinkKeeper`, and the discarding of pending signals between `serve` and `call`.
+
+### Files
+
+- [ ] Move the root tests out of `runtime.rs`, and loading and attaching into a submodule.
+- [ ] Split `codegen/lower.rs` and `types/mod.rs` by feature.
 
 ## Longer-term ideas
 
