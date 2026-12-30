@@ -12,7 +12,10 @@
 //! - Failed map updates are counted per map in the `errors` map, so a full map
 //!   never loses data silently.
 
+mod layout;
 mod strings;
+
+pub use layout::{ErrorsLayout, PairCounter};
 
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size, SwapWidth};
 use super::{Callback, CallbackKind, MapDef, MapType, Object, Program, validate};
@@ -120,8 +123,8 @@ pub struct Compiled {
     pub object: Object,
     /// The script's maps, in the same order as [`TypedScript::maps`].
     pub maps: Vec<CompiledMap>,
-    /// A per-CPU array of error counts: one `u64` per script map for failed
-    /// updates, then one for events lost because the ring buffer was full.
+    /// A per-CPU array of `u64` counters, mostly of errors. See
+    /// [`Compiled::errors_layout`].
     pub errors: MapId,
     /// Every `printf` format, in the order of [`TypedScript::formats`].
     pub formats: Vec<CompiledFormat>,
@@ -200,29 +203,6 @@ impl CompiledPair {
     }
 }
 
-/// The problems counted for each pair in [`Compiled::errors`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PairCounter {
-    /// A start for a key that was already open. It replaced the earlier one.
-    Restarted = 0,
-    /// An end with no open start for its key.
-    Unmatched = 1,
-    /// A start that couldn't be recorded, because the map was full.
-    Dropped = 2,
-    /// A start for a nested pair that already had [`MAX_NESTING`] open.
-    TooDeep = 3,
-}
-
-/// How many counters each pair has in [`Compiled::errors`].
-pub const PAIR_COUNTERS: u32 = 4;
-
-impl Compiled {
-    /// The index in [`Compiled::errors`] of one of a pair's counters.
-    pub fn pair_counter_index(&self, pair: usize, counter: PairCounter) -> u32 {
-        self.maps.len() as u32 + 1 + PAIR_COUNTERS * pair as u32 + counter as u32
-    }
-}
-
 // Why a `bpf_loop` callback stopped early. The callback writes this to a flag
 // in the program's stack.
 const STOP_BREAK: i32 = 1;
@@ -242,15 +222,9 @@ impl Compiled {
         &self.object.maps[map.map.0]
     }
 
-    /// The index in [`Compiled::errors`] of the counter for lost events.
-    pub fn lost_events_index(&self) -> u32 {
-        self.maps.len() as u32
-    }
-
-    /// The index in [`Compiled::errors`] of the counter for loops that reached
-    /// their limit on passes.
-    pub fn cut_loops_index(&self) -> u32 {
-        cut_loops_index(self.maps.len(), self.pairs.len())
+    /// Where each counter is in [`Compiled::errors`].
+    pub fn errors_layout(&self) -> ErrorsLayout {
+        ErrorsLayout::new(self.maps.len(), self.pairs.len())
     }
 }
 
@@ -439,9 +413,7 @@ pub fn compile_in(
     let excluded_pids: Vec<u32> = exclude.iter().map(|p| p.pid).collect();
     let mut maps: Vec<CompiledMap> = Vec::new();
     let mut defs = Vec::new();
-    // In the errors map, the counts of keys in maps that evict entries come
-    // last.
-    let first_stored = cut_loops_index(script.maps.len(), script.pairs.len()) + 1;
+    let errors_layout = ErrorsLayout::new(script.maps.len(), script.pairs.len());
     for (index, info) in script.maps.iter().enumerate() {
         let mut key = KeyLayout::new(&info.key);
         let raw = matches!(info.value, MapValue::Str { .. } | MapValue::Tuple(_));
@@ -459,7 +431,7 @@ pub fn compile_in(
             stored: info
                 .declared
                 .is_some_and(|(kind, _)| kind.is_lru())
-                .then_some(first_stored + index as u32),
+                .then_some(errors_layout.stored(index)),
         };
         let key_size = map.kernel_key_size();
         if key_size > MAX_KEY_SIZE {
@@ -513,11 +485,7 @@ pub fn compile_in(
         kind: MapType::PerCpuArray,
         key_size: 4,
         value_size: 8,
-        max_entries: maps
-            .iter()
-            .filter_map(|m| m.stored)
-            .max()
-            .map_or(first_stored, |last| last + 1),
+        max_entries: errors_layout.size(&maps),
     });
 
     let mut pairs = Vec::new();
@@ -811,7 +779,7 @@ pub fn compile_in(
                 compare_level: 0,
                 maps: &maps,
                 errors,
-                lost_events_index: maps.len() as i32,
+                errors_layout,
                 formats: &formats,
                 ring,
                 stacks,
@@ -837,7 +805,6 @@ pub fn compile_in(
                 continues: Vec::new(),
                 returns: Vec::new(),
                 callbacks: Vec::new(),
-                cut_loops_index: cut_loops_index(maps.len(), pairs.len()),
             }
             .block(index, block)
         })
@@ -926,13 +893,6 @@ fn check_map_loops(
             .with_note("or loop in an `interval` or `END` block, which has no such limit"));
     }
     Ok(())
-}
-
-// The index in the errors map of the counter for loops that reached their
-// limit on passes. Before it come a counter for each map, the one for lost
-// events, and those of each pair.
-fn cut_loops_index(maps: usize, pairs: usize) -> u32 {
-    maps as u32 + 1 + PAIR_COUNTERS * pairs as u32
 }
 
 /// The most frames that a stack keeps, which is the kernel's default for
@@ -1086,7 +1046,7 @@ struct Lower<'a> {
     string_area: i16,
     maps: &'a [CompiledMap],
     errors: MapId,
-    lost_events_index: i32,
+    errors_layout: ErrorsLayout,
     formats: &'a [CompiledFormat],
     ring: Option<MapId>,
     stacks: Option<MapId>,
@@ -1133,9 +1093,6 @@ struct Lower<'a> {
     // Where `return` jumps to, which is the end of the block or pair handler
     // being lowered, and whether any `return` does.
     returns: Vec<(Label, bool)>,
-    // The index in the errors map of the counter for loops that reached their
-    // limit on passes.
-    cut_loops_index: u32,
     // The functions `bpf_loop` calls, lowered so far.
     callbacks: Vec<Callback>,
 }
@@ -1613,7 +1570,7 @@ impl Lower<'_> {
             self.b.jump(top);
         }
         self.b.bind(cut);
-        self.count_error(self.cut_loops_index);
+        self.count_error(self.errors_layout.cut_loops());
         self.b.bind(end);
         self.temps -= 1;
         self.b.set_span(previous);
@@ -1693,7 +1650,7 @@ impl Lower<'_> {
             Operand::Imm(counter.max_passes as i32),
             done,
         );
-        self.count_error(self.cut_loops_index);
+        self.count_error(self.errors_layout.cut_loops());
         self.b.bind(done);
         self.temps -= 3;
         self.b.set_span(previous);
@@ -1930,11 +1887,6 @@ impl Lower<'_> {
         self.b.bind(done);
     }
 
-    // The index in the errors map of one of a pair's counters.
-    fn pair_counter(&self, pair: usize, counter: PairCounter) -> u32 {
-        self.maps.len() as u32 + 1 + PAIR_COUNTERS * pair as u32 + counter as u32
-    }
-
     // Records that pair `pair` started for `keys`. The time and each kept
     // value are built in scratch at `pair_base` and stored under the key. If
     // the key already has an open start, the new one replaces it, and this is
@@ -1971,7 +1923,7 @@ impl Lower<'_> {
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), new);
-        self.count_error(self.pair_counter(pair, PairCounter::Restarted));
+        self.count_error(self.errors_layout.pair(pair, PairCounter::Restarted));
         self.b.bind(new);
         self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
         self.store_u64(Reg::R7, base, Reg::R0);
@@ -1983,7 +1935,7 @@ impl Lower<'_> {
         self.mov(Reg::R4, Operand::Imm(BPF_ANY));
         self.b.emit(Insn::Call(BpfHelperFunction::MapUpdateElem));
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
-        self.count_error(self.pair_counter(pair, PairCounter::Dropped));
+        self.count_error(self.errors_layout.pair(pair, PairCounter::Dropped));
         self.b.bind(done);
         self.b.set_span(previous);
         Ok(())
@@ -2017,7 +1969,7 @@ impl Lower<'_> {
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
         self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), found);
-        self.count_error(self.pair_counter(pair, PairCounter::Dropped));
+        self.count_error(self.errors_layout.pair(pair, PairCounter::Dropped));
         self.b.jump(done);
 
         self.b.bind(found);
@@ -2045,7 +1997,7 @@ impl Lower<'_> {
         self.b.jump(done);
 
         self.b.bind(too_deep);
-        self.count_error(self.pair_counter(pair, PairCounter::TooDeep));
+        self.count_error(self.errors_layout.pair(pair, PairCounter::TooDeep));
         self.b.bind(done);
     }
 
@@ -2073,7 +2025,7 @@ impl Lower<'_> {
         self.alu(AluOp::Add, Reg::R9, Operand::Reg(Reg::R1));
         self.b.jump(popped);
         self.b.bind(empty);
-        self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
+        self.count_error(self.errors_layout.pair(pair, PairCounter::Unmatched));
         self.b.jump(exit);
         self.b.bind(popped);
     }
@@ -2114,7 +2066,7 @@ impl Lower<'_> {
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
         self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), found);
-        self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
+        self.count_error(self.errors_layout.pair(pair, PairCounter::Unmatched));
         self.b.jump(exit);
         self.b.bind(found);
         let nested = self.pairs[pair].info.nested;
@@ -2163,7 +2115,7 @@ impl Lower<'_> {
         // forward.
         let owned = self.b.label();
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), owned);
-        self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
+        self.count_error(self.errors_layout.pair(pair, PairCounter::Unmatched));
         self.b.jump(exit);
         self.b.bind(owned);
         self.b.set_span(previous);
@@ -2430,7 +2382,7 @@ impl Lower<'_> {
             }
             None => self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done),
         }
-        self.add_to_error(map.map.0 as u32, 1, done);
+        self.add_to_error(self.errors_layout.failed_updates(map.map.0), 1, done);
     }
 
     // Adds `n` to a counter in the errors map. The lookup can't fail, but the
@@ -2832,7 +2784,7 @@ impl Lower<'_> {
         self.mov(Reg::R4, Operand::Imm(BPF_RB_NO_WAKEUP));
         self.b.emit(Insn::Call(BpfHelperFunction::RingbufOutput));
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
-        self.lookup_array(self.errors, self.lost_events_index);
+        self.lookup_array(self.errors, self.errors_layout.lost_events() as i32);
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
         self.increment_r0();
         self.b.bind(done);

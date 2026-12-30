@@ -67,7 +67,7 @@ Cleanups that keep behavior the same unless they are listed as fixes or message 
 
 ### Codegen
 
-- [ ] Put the layout of the errors map in one type. The index of a pair's counter is calculated in two places.
+- [x] Put the layout of the errors map in one type. The index of a pair's counter was calculated in two places.
 - [ ] Split `compile_in`: plan the maps and the scratch space in functions of their own, and take the options as a struct.
 
 ### Runtime, output and remote

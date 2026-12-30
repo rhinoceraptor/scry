@@ -348,8 +348,9 @@ pub fn run_command(
         }
     }
 
-    let lost_events = session.read_errors(compiled.lost_events_index())? + session.malformed;
-    let cut_loops = session.read_errors(compiled.cut_loops_index())? + session.cut_loops;
+    let errors = compiled.errors_layout();
+    let lost_events = session.read_errors(errors.lost_events())? + session.malformed;
+    let cut_loops = session.read_errors(errors.cut_loops())? + session.cut_loops;
     detach(&mut attached, probes, emit);
     emit(Message::Finished {
         reason,
@@ -960,7 +961,8 @@ impl Session<'_> {
         };
         Ok(MapSnapshot {
             entries,
-            failed_updates: self.read_errors(index as u32)?,
+            failed_updates: self
+                .read_errors(self.compiled.errors_layout().failed_updates(index))?,
             evicted,
             name,
             divided_by: (by > 1).then_some(by),
@@ -1040,7 +1042,8 @@ impl Session<'_> {
                 if let Some(stored) = compiled.stored {
                     maps::zero_counter(&mut self.errors, stored, self.cpus)?;
                 }
-                maps::zero_counter(&mut self.errors, index as u32, self.cpus)
+                let failed = self.compiled.errors_layout().failed_updates(index);
+                maps::zero_counter(&mut self.errors, failed, self.cpus)
             }
             Keep::Keys => maps::zero_map(compiled, map, self.cpus),
             Keep::Largest(n) => {
@@ -1081,7 +1084,7 @@ impl Session<'_> {
     // Returns a pair's counts: the starts that are still open, and what
     // couldn't be matched.
     fn pair_stats(&self, pair: usize, stopped: bool) -> Result<PairStats> {
-        let counter = |c| self.read_errors(self.compiled.pair_counter_index(pair, c));
+        let counter = |c| self.read_errors(self.compiled.errors_layout().pair(pair, c));
         Ok(PairStats {
             name: self.compiled.pairs[pair].info.name.clone(),
             stopped,
