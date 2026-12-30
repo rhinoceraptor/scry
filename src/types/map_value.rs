@@ -279,3 +279,44 @@ impl MapValue {
         })
     }
 }
+
+/// The numbers that a `stats()` map keeps for each key. In a loop through such
+/// a map, the value is a tuple with these in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stat {
+    Count,
+    Avg,
+    Total,
+}
+
+impl Stat {
+    pub(super) const ALL: [Stat; 3] = [Stat::Count, Stat::Avg, Stat::Total];
+
+    /// The name of the field in a script.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Stat::Count => "count",
+            Stat::Avg => "avg",
+            Stat::Total => "total",
+        }
+    }
+
+    // The type of the number, given whether the map's values are signed.
+    pub(super) fn ty(self, signed: bool) -> Type {
+        match self {
+            Stat::Count => Type::U64,
+            Stat::Avg | Stat::Total => Type::Int { signed },
+        }
+    }
+
+    pub(super) fn named(field: &str, span: Span) -> Result<Stat, Diagnostic> {
+        let found = Stat::ALL.into_iter().find(|s| s.name() == field);
+        found.ok_or_else(|| {
+            Diagnostic::new(
+                Code::UnknownName,
+                span,
+                format!("`stats()` values have no `.{field}`, only `.count`, `.avg` and `.total`"),
+            )
+        })
+    }
+}

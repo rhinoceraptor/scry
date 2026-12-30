@@ -21,6 +21,7 @@ mod value;
 
 use attach::with_offset;
 pub use attach::{AttachPoint, FunctionProbe, MAX_PROFILE_HZ, ProfileRate};
+pub use map_value::Stat;
 pub use map_value::{MapId, MapInfo, MapValue, SeriesValue};
 use std::time::Duration;
 pub use value::{
@@ -353,47 +354,6 @@ pub enum StartPart {
     Kept(usize),
     /// 1 if the key has an open start, and 0 if not.
     Open,
-}
-
-/// The numbers that a `stats()` map keeps for each key. In a loop through such
-/// a map, the value is a tuple with these in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stat {
-    Count,
-    Avg,
-    Total,
-}
-
-impl Stat {
-    const ALL: [Stat; 3] = [Stat::Count, Stat::Avg, Stat::Total];
-
-    /// The name of the field in a script.
-    fn name(self) -> &'static str {
-        match self {
-            Stat::Count => "count",
-            Stat::Avg => "avg",
-            Stat::Total => "total",
-        }
-    }
-
-    // The type of the number, given whether the map's values are signed.
-    fn ty(self, signed: bool) -> Type {
-        match self {
-            Stat::Count => Type::U64,
-            Stat::Avg | Stat::Total => Type::Int { signed },
-        }
-    }
-
-    fn named(field: &str, span: Span) -> Result<Stat, Diagnostic> {
-        let found = Stat::ALL.into_iter().find(|s| s.name() == field);
-        found.ok_or_else(|| {
-            Diagnostic::new(
-                Code::UnknownName,
-                span,
-                format!("`stats()` values have no `.{field}`, only `.count`, `.avg` and `.total`"),
-            )
-        })
-    }
 }
 
 /// What [`TypedStmt::Clear`] keeps of a map.
