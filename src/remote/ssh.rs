@@ -85,6 +85,17 @@ impl Ssh {
         Ok(ssh)
     }
 
+    /// The same, but failing where ssh would ask something on the terminal.
+    /// `None` for a wrapper, whose options we don't know.
+    pub fn without_questions(&self) -> Option<Ssh> {
+        self.is_plain_ssh().then(|| {
+            let mut ssh = self.clone();
+            ssh.options
+                .extend(["-o".to_string(), "BatchMode=yes".to_string()]);
+            ssh
+        })
+    }
+
     /// What to call the target in messages.
     pub fn target(&self) -> &str {
         self.host.as_deref().unwrap_or(&self.command)
@@ -204,6 +215,13 @@ mod tests {
         assert!(ssh("ssh", None, &[]).is_plain_ssh());
         assert!(ssh("/usr/bin/ssh -F x", None, &[]).is_plain_ssh());
         assert!(!ssh("gcloud compute ssh vm --", None, &[]).is_plain_ssh());
+    }
+
+    #[test]
+    fn asks_nothing_of_plain_ssh_only() {
+        let quiet = ssh("ssh", Some("web1"), &["-T"]).without_questions();
+        assert_eq!(quiet.unwrap().options, ["-T", "-o", "BatchMode=yes"]);
+        assert!(ssh("wrapper", None, &[]).without_questions().is_none());
     }
 
     #[test]

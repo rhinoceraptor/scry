@@ -8,11 +8,13 @@
 
 pub mod agent;
 pub mod bootstrap;
+pub mod many;
 pub mod preflight;
 pub mod ssh;
 pub mod sudo;
 
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
@@ -40,7 +42,8 @@ pub struct Connection {
 
 /// What starting an agent from this binary needs, besides the command.
 pub struct Bootstrap {
-    pub binary: Vec<u8>,
+    /// Shared, since every host is sent the same one.
+    pub binary: Arc<Vec<u8>>,
     /// Whether to answer sudo's password prompt, asking on the terminal.
     pub sudo_password: bool,
     /// What to call the host in the prompt.
@@ -52,14 +55,27 @@ pub struct Bootstrap {
 /// host key on the terminal. With our own ControlMaster, it also opens the
 /// connection the agent then reuses.
 pub fn connect(options: &Options) -> Result<Connection> {
-    let binary = bootstrap::this_binary()?;
+    let binary = Arc::new(bootstrap::this_binary()?);
     let ssh = ssh::Ssh::new(options.host.as_deref(), options.ssh_command.as_deref())?;
-    let output = ssh
-        .command(&bootstrap::preflight_command())
+    let output = run_preflight(&ssh)?;
+    preflight_result(&ssh, &output, options.force_temp_file, &binary)
+}
+
+fn run_preflight(ssh: &ssh::Ssh) -> Result<Output> {
+    ssh.command(&bootstrap::preflight_command())
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .context("running ssh failed")?;
+        .context("running ssh failed")
+}
+
+// Decides from what the preflight printed how to start an agent.
+fn preflight_result(
+    ssh: &ssh::Ssh,
+    output: &Output,
+    force_temp_file: bool,
+    binary: &Arc<Vec<u8>>,
+) -> Result<Connection> {
     if !output.status.success() {
         bail!(
             "checking {} failed ({}): {}",
@@ -69,7 +85,7 @@ pub fn connect(options: &Options) -> Result<Connection> {
         );
     }
     let report = preflight::Report::parse(&String::from_utf8_lossy(&output.stdout));
-    let plan = preflight::plan(&report, std::env::consts::ARCH, options.force_temp_file)
+    let plan = preflight::plan(&report, std::env::consts::ARCH, force_temp_file)
         .with_context(|| format!("can't trace {}", ssh.target()))?;
     let sudo_password = plan.become_root == preflight::Become::SudoPassword;
     if sudo_password && !sudo::can_ask() {
@@ -85,7 +101,7 @@ pub fn connect(options: &Options) -> Result<Connection> {
     Ok(Connection {
         command,
         bootstrap: Bootstrap {
-            binary,
+            binary: Arc::clone(binary),
             sudo_password,
             target: ssh.target().to_string(),
         },
