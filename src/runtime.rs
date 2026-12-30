@@ -23,6 +23,8 @@ use crate::protocol::PairStats;
 
 use crate::types::{Builtin, TypedExprKind};
 use std::fmt;
+use std::fs::File;
+use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -89,7 +91,7 @@ pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) 
 pub fn run_command(
     compiled: &Compiled,
     limits: &Limits,
-    mut command: Option<&mut command::HeldCommand>,
+    command: Option<&mut command::HeldCommand>,
     emit: &mut dyn FnMut(Message),
 ) -> Result<()> {
     ensure!(
@@ -124,25 +126,20 @@ pub fn run_command(
         links,
         iterators,
     } = load(compiled, start_ns)?;
-    let mut maps = Vec::new();
-    for map in &compiled.maps {
-        maps.push(take_map(&mut ebpf, compiled, map.map.0)?);
-    }
-    let errors = take_map(&mut ebpf, compiled, compiled.errors.0)?;
-    let mut pair_maps = Vec::new();
-    for pair in &compiled.pairs {
-        pair_maps.push(take_map(&mut ebpf, compiled, pair.map.0)?);
-    }
-    let stacks = match compiled.stacks {
-        Some(map) => Some(stacks::Stacks::new(
-            take_map(&mut ebpf, compiled, map.0)?,
-            compiled.build_ids,
-        )),
-        None => None,
-    };
-    let mut ring = match compiled.ring {
+    let session = Session::new(compiled, limits, cpus.get() as usize, &mut ebpf, start_ns)?;
+    let ring = match compiled.ring {
         Some(ring) => Some(RingBuf::try_from(take_map(&mut ebpf, compiled, ring.0)?)?),
         None => None,
+    };
+    let mut attached = Attached {
+        ebpf,
+        links,
+        probes: compiled
+            .object
+            .programs
+            .iter()
+            .map(|p| p.attach.len())
+            .sum(),
     };
 
     emit(Message::Started {
@@ -164,133 +161,35 @@ pub fn run_command(
     #[cfg(test)]
     let _attached = tests::Attached::new();
 
-    let mut session = Session {
-        compiled,
-        limits,
-        cpus: cpus.get() as usize,
-        maps,
-        errors,
-        stacks,
-        printed: 0,
-        malformed: 0,
-        cut_loops: 0,
-        start_ns,
-        pair_maps,
-        shown: shown::Shown::new(compiled.time_formats.clone(), compiled.enums.clone()),
-        divisors: vec![1; compiled.maps.len()],
-        truncated: vec![0; compiled.maps.len()],
-    };
     let started = Instant::now();
-    let deadline = limits.duration.map(|d| started + d);
-    // If nothing is attached and there are no intervals and no time limit,
-    // nothing can happen after BEGIN and the iterators.
-    let idle = compiled.object.programs.len() == iterators.len()
-        && compiled.intervals.is_empty()
-        && deadline.is_none();
-    // When each `interval` block is next due.
-    let mut next_runs: Vec<Instant> = compiled
-        .intervals
-        .iter()
-        .map(|interval| started + interval.period)
-        .collect();
-    // When to look again for processes with user stacks, to read their memory
-    // maps before they exit.
-    let mut next_process_scan = started + PROCESS_SCAN_INTERVAL;
-    let mut begin = session.run_userspace(&compiled.begin, emit)?;
-    if begin.is_none() {
-        begin = session.run_iterators(iterators, &mut ring, &signals, deadline, emit)?;
-    }
-    if begin.is_none()
-        && let Some(command) = &mut command
-    {
-        command.release()?;
-    }
-    let reason = match begin {
-        Some(reason) => reason,
-        None if idle && command.is_none() => StopReason::NothingToTrace,
-        None => 'run: loop {
-            let now = Instant::now();
-            let mut wait = IDLE_WAIT;
-            if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(now);
-                if remaining.is_zero() {
-                    break StopReason::TimeLimit;
-                }
-                wait = remaining;
-            }
-            if ring.is_some() || command.is_some() {
-                wait = wait.min(POLL_INTERVAL);
-            }
-            if session.watches_processes() {
-                wait = wait.min(next_process_scan.saturating_duration_since(now));
-            }
-            if let Some(next) = next_runs.iter().min() {
-                wait = wait.min(next.saturating_duration_since(now));
-            }
-            if let Some(signal) = signals.wait(wait).context("waiting for signals failed")? {
-                signals::end_echoed_line(signal);
-                break StopReason::Signal {
-                    name: signals::name(signal),
-                };
-            }
-            if let Some(ring) = &mut ring
-                && let Some(reason) = {
-                    // Return in time for the next signal check or the
-                    // deadline.
-                    let until = Instant::now() + POLL_INTERVAL;
-                    let until = deadline.map_or(until, |deadline| deadline.min(until));
-                    session.drain(ring, Some(until), emit)?
-                }
-            {
-                break reason;
-            }
-            if let Some(status) = command.as_mut().and_then(|c| c.exited()) {
-                let (code, signal) = command::describe(status);
-                break StopReason::CommandExited { code, signal };
-            }
-            if session.watches_processes() && Instant::now() >= next_process_scan {
-                session.remember_processes();
-                next_process_scan = Instant::now() + PROCESS_SCAN_INTERVAL;
-            }
-            // Run the intervals that are due, in script order. If we were busy
-            // and missed some runs, skip them rather than running them back to
-            // back.
-            let now = Instant::now();
-            for (interval, next) in compiled.intervals.iter().zip(&mut next_runs) {
-                if *next > now {
-                    continue;
-                }
-                while *next <= now {
-                    *next += interval.period;
-                }
-                if let Some(reason) = session.run_userspace(&interval.stmts, emit)? {
-                    break 'run reason;
-                }
-            }
-        },
+    let mut run = Run {
+        session,
+        ring,
+        signals: &signals,
+        started,
+        deadline: limits.duration.map(|d| started + d),
     };
+    let reason = run.trace(iterators, command, emit)?;
     let elapsed = started.elapsed();
+    let Run {
+        mut session, ring, ..
+    } = run;
 
-    // Detach and unload the programs. `session` keeps the maps. The kernel
-    // detaches tracepoints one at a time and takes about 50ms for each. With
-    // many probes, we therefore tell the programs to stop, and only detach
-    // them once the results have been printed.
-    let probes = compiled
-        .object
-        .programs
-        .iter()
-        .map(|p| p.attach.len())
-        .sum::<usize>();
-    let mut attached = Some((links, ebpf));
-    match compiled.stopped {
+    // The kernel detaches tracepoints one at a time and takes about 50ms for
+    // each. With many probes, we therefore tell the programs to stop, and only
+    // detach them once the results have been printed.
+    let still_attached = match compiled.stopped {
         Some(stopped) => {
-            let (_, ebpf) = attached.as_mut().expect("attached above");
-            write_u64(ebpf, compiled, stopped, 1)
+            write_u64(&mut attached.ebpf, compiled, stopped, 1)
                 .context("telling the programs the run stopped failed")?;
             std::thread::sleep(STOP_GRACE);
+            Some(attached)
         }
-        None => detach(&mut attached, probes, emit),
-    }
+        None => {
+            attached.detach(emit);
+            None
+        }
+    };
 
     // Print what was sent before the probes were detached, unless the script
     // had already asked to stop.
@@ -299,54 +198,24 @@ pub fn run_command(
         | StopReason::Signal { .. }
         | StopReason::CommandExited { .. }
         | StopReason::NothingToTrace,
-        Some(ring),
-    ) = (&reason, &mut ring)
+        Some(mut ring),
+    ) = (&reason, ring)
     {
-        session.drain(ring, None, emit)?;
+        session.drain(&mut ring, None, emit)?;
     }
 
     // `END` runs to its end or to an `exit()`. There is nothing left for that
     // `exit()` to stop.
     session.run_userspace(&compiled.end, emit)?;
-
-    // Print every map that has something in it. This skips maps that `END`
-    // cleared or that no probe ever updated.
-    for index in 0..compiled.maps.len() {
-        let mut snapshot = session.snapshot(index)?;
-        // `self->x` variables hold the state of threads rather than results.
-        // If one was full, its failed updates are still reported.
-        if crate::syntax::ast::is_thread_map(&compiled.maps[index].info.name) {
-            snapshot.entries.clear();
-        }
-        // A map with no key always has its one entry, so a count or sum of
-        // zero there means that nothing was recorded. In a map with keys,
-        // zeros are results, for example after `zero()`.
-        let keyless = compiled.maps[index].info.key.is_empty();
-        let empty = snapshot.entries.iter().all(|e| {
-            keyless
-                && matches!(
-                    e.value,
-                    Aggregate::Count(0)
-                        | Aggregate::Sum(Value::Int(0) | Value::Uint(0))
-                        | Aggregate::Value(Value::Int(0) | Value::Uint(0))
-                )
-        });
-        if !empty || snapshot.failed_updates > 0 || snapshot.evicted {
-            emit(Message::Map(snapshot));
-        }
-    }
-
-    for pair in 0..compiled.pairs.len() {
-        let stats = session.pair_stats(pair, true)?;
-        if stats.open + stats.restarted + stats.unmatched + stats.dropped + stats.too_deep > 0 {
-            emit(Message::Pair(stats));
-        }
-    }
+    session.report_maps(emit)?;
+    session.report_pairs(emit)?;
 
     let errors = compiled.errors_layout();
     let lost_events = session.read_errors(errors.lost_events())? + session.malformed;
     let cut_loops = session.read_errors(errors.cut_loops())? + session.cut_loops;
-    detach(&mut attached, probes, emit);
+    if let Some(attached) = still_attached {
+        attached.detach(emit);
+    }
     emit(Message::Finished {
         reason,
         elapsed,
@@ -357,21 +226,212 @@ pub fn run_command(
     Ok(())
 }
 
-// Detaches and unloads the programs, unless that has already been done. If
-// there are many probes, this tells the user why there is a wait.
-fn detach(
-    attached: &mut Option<(Vec<std::os::fd::OwnedFd>, Ebpf)>,
+// The programs of a run, which stay attached until this is dropped. The maps
+// are kept by `Session`.
+struct Attached {
+    ebpf: Ebpf,
+    links: Vec<OwnedFd>,
+    // How many probes the programs are attached to.
     probes: usize,
-    emit: &mut dyn FnMut(Message),
-) {
-    if let Some((links, ebpf)) = attached.take() {
-        if probes >= DETACH_NOTICE_PROBES {
+}
+
+impl Attached {
+    // Detaches and unloads the programs. If there are many probes, this tells
+    // the user why there is a wait.
+    fn detach(self, emit: &mut dyn FnMut(Message)) {
+        if self.probes >= DETACH_NOTICE_PROBES {
             emit(Message::Detaching {
-                probes: probes as u32,
+                probes: self.probes as u32,
             });
         }
-        drop(links);
-        drop(ebpf);
+        drop(self.links);
+        drop(self.ebpf);
+    }
+}
+
+// A run while its probes are attached.
+struct Run<'a> {
+    session: Session<'a>,
+    ring: Option<RingBuf<MapData>>,
+    signals: &'a StopSignals,
+    started: Instant,
+    deadline: Option<Instant>,
+}
+
+impl Run<'_> {
+    // Runs `BEGIN` and the iterators, releases the command, and then waits
+    // until something stops the run. Returns the reason.
+    fn trace(
+        &mut self,
+        iterators: Vec<File>,
+        mut command: Option<&mut command::HeldCommand>,
+        emit: &mut dyn FnMut(Message),
+    ) -> Result<StopReason> {
+        let compiled = self.session.compiled;
+        // If nothing is attached and there are no intervals and no time limit,
+        // nothing can happen after BEGIN and the iterators.
+        let idle = compiled.object.programs.len() == iterators.len()
+            && compiled.intervals.is_empty()
+            && self.deadline.is_none();
+        if let Some(reason) = self.session.run_userspace(&compiled.begin, emit)? {
+            return Ok(reason);
+        }
+        if let Some(reason) = self.run_iterators(iterators, emit)? {
+            return Ok(reason);
+        }
+        if let Some(command) = &mut command {
+            command.release()?;
+        } else if idle {
+            return Ok(StopReason::NothingToTrace);
+        }
+        self.wait(command, emit)
+    }
+
+    // Runs each iterator's program for all of its objects. If something stops
+    // the run, returns the reason.
+    fn run_iterators(
+        &mut self,
+        iterators: Vec<File>,
+        emit: &mut dyn FnMut(Message),
+    ) -> Result<Option<StopReason>> {
+        use std::io::Read;
+        // The programs write one byte per object, so the size of a read limits
+        // how many objects the kernel goes through before we read the ring
+        // buffer. If there is a ring buffer, read one byte at a time, because
+        // even one object may send thousands of records.
+        let mut objects = [0; 64];
+        let at_once = if self.ring.is_some() {
+            1
+        } else {
+            objects.len()
+        };
+        for mut iterator in iterators {
+            loop {
+                let done = match iterator.read(&mut objects[..at_once]) {
+                    Ok(read) => read == 0,
+                    // The kernel paused the iteration, or a signal arrived.
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        false
+                    }
+                    Err(err) => return Err(err).context("reading an iterator failed"),
+                };
+                // Other probes may be filling the ring buffer too.
+                if let Some(reason) = self.drain_briefly(emit)? {
+                    return Ok(Some(reason));
+                }
+                if self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Ok(Some(StopReason::TimeLimit));
+                }
+                if let Some(reason) = self.wait_for_signal(Duration::ZERO)? {
+                    return Ok(Some(reason));
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    // Prints events and runs the `interval` blocks until something stops the
+    // run. Returns the reason.
+    fn wait(
+        &mut self,
+        mut command: Option<&mut command::HeldCommand>,
+        emit: &mut dyn FnMut(Message),
+    ) -> Result<StopReason> {
+        let intervals = &self.session.compiled.intervals;
+        // When each `interval` block is next due.
+        let mut next_runs: Vec<Instant> = intervals
+            .iter()
+            .map(|interval| self.started + interval.period)
+            .collect();
+        // When to look again for processes with user stacks, to read their
+        // memory maps before they exit.
+        let mut next_process_scan = self.started + PROCESS_SCAN_INTERVAL;
+        loop {
+            let now = Instant::now();
+            let mut wait = IDLE_WAIT;
+            if let Some(deadline) = self.deadline {
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    return Ok(StopReason::TimeLimit);
+                }
+                wait = remaining;
+            }
+            if self.ring.is_some() || command.is_some() {
+                wait = wait.min(POLL_INTERVAL);
+            }
+            if self.session.watches_processes() {
+                wait = wait.min(next_process_scan.saturating_duration_since(now));
+            }
+            if let Some(next) = next_runs.iter().min() {
+                wait = wait.min(next.saturating_duration_since(now));
+            }
+            if let Some(reason) = self.wait_for_signal(wait)? {
+                return Ok(reason);
+            }
+            if let Some(reason) = self.drain_briefly(emit)? {
+                return Ok(reason);
+            }
+            if let Some(status) = command.as_mut().and_then(|c| c.exited()) {
+                let (code, signal) = command::describe(status);
+                return Ok(StopReason::CommandExited { code, signal });
+            }
+            if self.session.watches_processes() && Instant::now() >= next_process_scan {
+                self.session.remember_processes();
+                next_process_scan = Instant::now() + PROCESS_SCAN_INTERVAL;
+            }
+            // Run the intervals that are due, in script order. If we were busy
+            // and missed some runs, skip them rather than running them back to
+            // back.
+            let now = Instant::now();
+            for (interval, next) in intervals.iter().zip(&mut next_runs) {
+                if *next > now {
+                    continue;
+                }
+                while *next <= now {
+                    *next += interval.period;
+                }
+                if let Some(reason) = self.session.run_userspace(&interval.stmts, emit)? {
+                    return Ok(reason);
+                }
+            }
+        }
+    }
+
+    // Waits up to `timeout` for a signal that stops the run.
+    fn wait_for_signal(&self, timeout: Duration) -> Result<Option<StopReason>> {
+        let signal = self
+            .signals
+            .wait(timeout)
+            .context("waiting for signals failed")?;
+        Ok(signal.map(|signal| {
+            signals::end_echoed_line(signal);
+            StopReason::Signal {
+                name: signals::name(signal),
+            }
+        }))
+    }
+
+    // Reads the records in the ring buffer, if there is one, but returns in
+    // time for the next signal check or the deadline. If a record stops the
+    // run, returns the reason.
+    fn drain_briefly(&mut self, emit: &mut dyn FnMut(Message)) -> Result<Option<StopReason>> {
+        let Some(ring) = &mut self.ring else {
+            return Ok(None);
+        };
+        let until = Instant::now() + POLL_INTERVAL;
+        let until = self.deadline.map_or(until, |deadline| deadline.min(until));
+        self.session.drain(ring, Some(until), emit)
     }
 }
 
@@ -431,7 +491,90 @@ fn avenrun() -> Result<[u64; 3]> {
     Ok(info.loads.map(|value| value >> 5))
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
+    // Takes the maps of the loaded programs out of `ebpf`.
+    fn new(
+        compiled: &'a Compiled,
+        limits: &'a Limits,
+        cpus: usize,
+        ebpf: &mut Ebpf,
+        start_ns: u64,
+    ) -> Result<Session<'a>> {
+        let mut maps = Vec::new();
+        for map in &compiled.maps {
+            maps.push(take_map(ebpf, compiled, map.map.0)?);
+        }
+        let mut pair_maps = Vec::new();
+        for pair in &compiled.pairs {
+            pair_maps.push(take_map(ebpf, compiled, pair.map.0)?);
+        }
+        let stacks = match compiled.stacks {
+            Some(map) => Some(stacks::Stacks::new(
+                take_map(ebpf, compiled, map.0)?,
+                compiled.build_ids,
+            )),
+            None => None,
+        };
+        Ok(Session {
+            compiled,
+            limits,
+            cpus,
+            maps,
+            errors: take_map(ebpf, compiled, compiled.errors.0)?,
+            stacks,
+            printed: 0,
+            malformed: 0,
+            cut_loops: 0,
+            start_ns,
+            pair_maps,
+            shown: shown::Shown::new(compiled.time_formats.clone(), compiled.enums.clone()),
+            divisors: vec![1; compiled.maps.len()],
+            truncated: vec![0; compiled.maps.len()],
+        })
+    }
+
+    // Prints every map that has something in it. This skips maps that `END`
+    // cleared or that no probe ever updated.
+    fn report_maps(&self, emit: &mut dyn FnMut(Message)) -> Result<()> {
+        let compiled = self.compiled;
+        for index in 0..compiled.maps.len() {
+            let mut snapshot = self.snapshot(index)?;
+            // `self->x` variables hold the state of threads rather than results.
+            // If one was full, its failed updates are still reported.
+            if crate::syntax::ast::is_thread_map(&compiled.maps[index].info.name) {
+                snapshot.entries.clear();
+            }
+            // A map with no key always has its one entry, so a count or sum of
+            // zero there means that nothing was recorded. In a map with keys,
+            // zeros are results, for example after `zero()`.
+            let keyless = compiled.maps[index].info.key.is_empty();
+            let empty = snapshot.entries.iter().all(|e| {
+                keyless
+                    && matches!(
+                        e.value,
+                        Aggregate::Count(0)
+                            | Aggregate::Sum(Value::Int(0) | Value::Uint(0))
+                            | Aggregate::Value(Value::Int(0) | Value::Uint(0))
+                    )
+            });
+            if !empty || snapshot.failed_updates > 0 || snapshot.evicted {
+                emit(Message::Map(snapshot));
+            }
+        }
+        Ok(())
+    }
+
+    // Prints the counts of each pair that has any.
+    fn report_pairs(&self, emit: &mut dyn FnMut(Message)) -> Result<()> {
+        for pair in 0..self.compiled.pairs.len() {
+            let stats = self.pair_stats(pair, true)?;
+            if stats.open + stats.restarted + stats.unmatched + stats.dropped + stats.too_deep > 0 {
+                emit(Message::Pair(stats));
+            }
+        }
+        Ok(())
+    }
+
     // Runs the statements of a `BEGIN`, `END` or `interval` block. If one of
     // them stops the run, returns the reason.
     fn run_userspace(
@@ -484,66 +627,6 @@ impl Session<'_> {
             Flow::Stop(reason) => Some(reason),
             Flow::Next | Flow::Break | Flow::Continue | Flow::Return => None,
         })
-    }
-
-    // Runs each iterator's program for all of its objects. If something stops
-    // the run, returns the reason.
-    fn run_iterators(
-        &mut self,
-        iterators: Vec<std::fs::File>,
-        ring: &mut Option<RingBuf<MapData>>,
-        signals: &StopSignals,
-        deadline: Option<Instant>,
-        emit: &mut dyn FnMut(Message),
-    ) -> Result<Option<StopReason>> {
-        use std::io::Read;
-        // The programs write one byte per object, so the size of a read limits
-        // how many objects the kernel goes through before we read the ring
-        // buffer. If there is a ring buffer, read one byte at a time, because
-        // even one object may send thousands of records.
-        let mut objects = [0; 64];
-        let at_once = if ring.is_some() { 1 } else { objects.len() };
-        for mut iterator in iterators {
-            loop {
-                let done = match iterator.read(&mut objects[..at_once]) {
-                    Ok(read) => read == 0,
-                    // The kernel paused the iteration, or a signal arrived.
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        false
-                    }
-                    Err(err) => return Err(err).context("reading an iterator failed"),
-                };
-                if let Some(ring) = ring {
-                    // Other probes may be filling the ring buffer too.
-                    let until = Instant::now() + POLL_INTERVAL;
-                    let until = deadline.map_or(until, |deadline| deadline.min(until));
-                    if let Some(reason) = self.drain(ring, Some(until), emit)? {
-                        return Ok(Some(reason));
-                    }
-                }
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    return Ok(Some(StopReason::TimeLimit));
-                }
-                let signal = signals
-                    .wait(Duration::ZERO)
-                    .context("waiting for signals failed")?;
-                if let Some(signal) = signal {
-                    signals::end_echoed_line(signal);
-                    return Ok(Some(StopReason::Signal {
-                        name: signals::name(signal),
-                    }));
-                }
-                if done {
-                    break;
-                }
-            }
-        }
-        Ok(None)
     }
 
     // Runs the statements of a userspace block, until an `exit()`, a `break`

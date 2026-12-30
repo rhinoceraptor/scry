@@ -73,7 +73,7 @@ Cleanups that keep behavior the same unless they are listed as fixes or message 
 ### Runtime, output and remote
 
 - [x] Read and write all of a script's maps with `runtime/raw.rs`, so that `runtime/maps.rs` rarely depends on how a map is stored, and return a named result from `lookup`.
-- [ ] Split `load` into loading one program and attaching one probe, and `run_command` into its phases.
+- [x] Split `load` into loading one program and attaching one probe, and `run_command` into its phases.
 - [x] Move `format_bytes` out of `runtime`, so that `output` doesn't depend on it.
 - [x] Share the thread that stops on drop between `StopWatcher` and `LinkKeeper`, and the discarding of pending signals between `serve` and `call`.
 
