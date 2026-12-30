@@ -5,6 +5,7 @@
 //! a remote agent.
 
 pub mod command;
+mod load;
 mod maps;
 mod memlock;
 pub mod programs;
@@ -16,32 +17,27 @@ pub(crate) mod stacks;
 pub mod syscall_entry;
 mod trampoline;
 mod verifier;
+use crate::codegen::insn::MapId;
 use crate::codegen::lower::PairCounter;
 use crate::protocol::PairStats;
 
-use crate::types::events::EventKind;
-use crate::types::{Builtin, FunctionProbe, TypedExprKind};
+use crate::types::{Builtin, TypedExprKind};
 use std::fmt;
-use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
-use trampoline::AttachType;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use aya::Ebpf;
 use aya::maps::{Map, MapData, RingBuf};
-use aya::programs::perf_event::{PerfEventConfig, PerfEventScope, SamplePolicy, SoftwareEvent};
-use aya::programs::{Program as AyaProgram, ProgramError};
 use aya::util::nr_cpus;
 
-use crate::codegen::Program;
 use crate::codegen::lower::{
     CLEAR_ZERO, Compiled, CompiledFormat, RECORD_CLEAR, RECORD_EXIT, RECORD_HEADER_SIZE,
     RECORD_NORMALIZE, RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTA, RECORD_PRINTF,
 };
-use crate::elf::build_object;
 use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::syntax::span::Span;
 use crate::types::{AttachPoint, Keep, Stat, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
+pub use load::{Loaded, load};
 use signals::StopSignals;
 pub use verifier::VerifierRejected;
 
@@ -123,7 +119,7 @@ pub fn run_command(
     memlock::make_room(estimated_map_memory);
     let Loaded {
         mut ebpf,
-        uprobes,
+        links,
         iterators,
     } = load(compiled, start_ns)?;
     let mut maps = Vec::new();
@@ -154,7 +150,7 @@ pub fn run_command(
             .programs
             .iter()
             .flat_map(|p| &p.attach)
-            .map(describe_probe)
+            .map(AttachPoint::name)
             .collect(),
         maps: map_metas(compiled),
         formats: compiled.formats.iter().map(|f| f.text.clone()).collect(),
@@ -283,16 +279,11 @@ pub fn run_command(
         .iter()
         .map(|p| p.attach.len())
         .sum::<usize>();
-    let mut attached = Some((uprobes, ebpf));
+    let mut attached = Some((links, ebpf));
     match compiled.stopped {
         Some(stopped) => {
             let (_, ebpf) = attached.as_mut().expect("attached above");
-            let name = &compiled.object.maps[stopped.0].name;
-            let map = ebpf
-                .map_mut(name)
-                .with_context(|| format!("map {name:?} is missing from the object"))?;
-            aya::maps::Array::<_, u64>::try_from(map)?
-                .set(0, &1, 0)
+            write_u64(ebpf, compiled, stopped, 1)
                 .context("telling the programs the run stopped failed")?;
             std::thread::sleep(STOP_GRACE);
         }
@@ -371,13 +362,13 @@ fn detach(
     probes: usize,
     emit: &mut dyn FnMut(Message),
 ) {
-    if let Some((uprobes, ebpf)) = attached.take() {
+    if let Some((links, ebpf)) = attached.take() {
         if probes >= DETACH_NOTICE_PROBES {
             emit(Message::Detaching {
                 probes: probes as u32,
             });
         }
-        drop(uprobes);
+        drop(links);
         drop(ebpf);
     }
 }
@@ -1213,384 +1204,6 @@ pub fn map_metas(compiled: &Compiled) -> Vec<MapMeta> {
         .collect()
 }
 
-/// Loaded programs. They stay attached until this is dropped or the process
-/// exits.
-pub struct Loaded {
-    pub ebpf: Ebpf,
-    /// Descriptors for what we attached without aya. For a USDT probe with a
-    /// semaphore, closing the descriptor removes the uprobe and lowers the
-    /// semaphore. The others are the links of trampolines on module functions.
-    pub uprobes: Vec<std::os::fd::OwnedFd>,
-    /// The iterators, in script order. Reading one to its end runs its program
-    /// for each object.
-    pub iterators: Vec<std::fs::File>,
-}
-
-/// Loads every program in `compiled` and attaches it to its probes.
-///
-/// If the verifier rejects a program, the error is a [`VerifierRejected`].
-pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
-    // Refuse anything that codegen should never emit, such as a helper that
-    // isn't on the allowlist, before the kernel sees it.
-    crate::codegen::validate::object(&compiled.object)?;
-    let elf = build_object(&compiled.object).context("building the ELF object failed")?;
-    let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
-    // Write this before attaching anything, so that `elapsed` always finds it
-    // set.
-    if let Some(start) = compiled.start {
-        let name = &compiled.object.maps[start.0].name;
-        let map = ebpf
-            .map_mut(name)
-            .with_context(|| format!("map {name:?} is missing from the object"))?;
-        aya::maps::Array::<_, u64>::try_from(map)?
-            .set(0, &start_ns, 0)
-            .context("setting the run's start time failed")?;
-    }
-    // aya needs the kernel's BTF to load trampolines. Read it once.
-    let mut kernel_btf = None;
-    let mut uprobes = Vec::new();
-    let mut iterators = Vec::new();
-    for program in &compiled.object.programs {
-        // aya can't load a trampoline on a module function or a BPF program,
-        // or a raw tracepoint in a module. These need the module's BTF or a
-        // descriptor of the program.
-        let on = if let Some((attach_type, module, name)) = in_module(program) {
-            use crate::types::target::{LocalTarget, Target};
-            let btf = LocalTarget.module_btf(module).map_err(anyhow::Error::msg)?;
-            let btf_id = match attach_type {
-                AttachType::RawTracepoint => btf.raw_tracepoint_id(name),
-                AttachType::Fentry | AttachType::Fexit => btf.function_id(name),
-            }
-            .with_context(|| format!("module `{module}`'s BTF doesn't describe `{name}`"))?;
-            Some((attach_type, trampoline::module_btf(module)?, btf_id))
-        } else if let [
-            AttachPoint::BpfProgram {
-                program: id,
-                type_id,
-                ret,
-                ..
-            },
-        ] = program.attach.as_slice()
-        {
-            let attach_type = if *ret {
-                AttachType::Fexit
-            } else {
-                AttachType::Fentry
-            };
-            let target = programs::open(*id)
-                .with_context(|| format!("BPF program {id} can't be opened; it may be gone"))?;
-            Some((attach_type, target, *type_id))
-        } else {
-            None
-        };
-        if let Some((attach_type, target, btf_id)) = on {
-            let map_fd = |index: usize| {
-                let name = &compiled.object.maps[index].name;
-                trampoline::map_fd(
-                    ebpf.map(name)
-                        .with_context(|| format!("map {name:?} is missing from the object"))?,
-                )
-            };
-            match trampoline::attach(program, attach_type, target.as_fd(), btf_id, &map_fd)
-                .with_context(|| format!("attaching to {} failed", program.attach[0].name()))?
-            {
-                Ok(link) => uprobes.push(link),
-                Err(refused) => {
-                    return Err(VerifierRejected::new(
-                        program,
-                        refused.error.to_string(),
-                        refused.log,
-                    )
-                    .into());
-                }
-            }
-            continue;
-        }
-        // A trampoline is loaded for the one function that it attaches to, and
-        // the program of a raw tracepoint for its tracepoint.
-        let function = match program.attach.as_slice() {
-            [
-                AttachPoint::Function {
-                    function, probe, ..
-                },
-            ] if probe.one_function_per_program() => {
-                if kernel_btf.is_none() {
-                    kernel_btf =
-                        Some(aya::Btf::from_sys_fs().context("reading the kernel's BTF failed")?);
-                }
-                Some(function.as_str())
-            }
-            [AttachPoint::RawTracepoint { name, .. }] => {
-                if kernel_btf.is_none() {
-                    kernel_btf =
-                        Some(aya::Btf::from_sys_fs().context("reading the kernel's BTF failed")?);
-                }
-                Some(name.as_str())
-            }
-            [AttachPoint::Iter { iterator, .. }] => {
-                if kernel_btf.is_none() {
-                    kernel_btf =
-                        Some(aya::Btf::from_sys_fs().context("reading the kernel's BTF failed")?);
-                }
-                Some(iterator.name())
-            }
-            _ => None,
-        };
-        let loaded = ebpf
-            .program_mut(&program.name)
-            .with_context(|| format!("program {:?} is missing from the object", program.name))?;
-        let result = match loaded {
-            AyaProgram::TracePoint(p) => p.load(),
-            AyaProgram::KProbe(p) => p.load(),
-            AyaProgram::UProbe(p) => p.load(),
-            AyaProgram::PerfEvent(p) => p.load(),
-            AyaProgram::FEntry(p) => p.load(
-                function.expect("one function"),
-                kernel_btf.as_ref().expect("read above"),
-            ),
-            AyaProgram::FExit(p) => p.load(
-                function.expect("one function"),
-                kernel_btf.as_ref().expect("read above"),
-            ),
-            AyaProgram::BtfTracePoint(p) => p.load(
-                function.expect("one tracepoint"),
-                kernel_btf.as_ref().expect("read above"),
-            ),
-            AyaProgram::Iter(p) => p.load(
-                function.expect("one iterator"),
-                kernel_btf.as_ref().expect("read above"),
-            ),
-            other => bail!(
-                "program {:?} has an unexpected type {:?}",
-                program.name,
-                other.prog_type()
-            ),
-        };
-        match result {
-            Ok(()) => {}
-            Err(ProgramError::LoadError {
-                io_error,
-                verifier_log,
-            }) => {
-                return Err(VerifierRejected::new(
-                    program,
-                    io_error.to_string(),
-                    verifier_log.to_string(),
-                )
-                .into());
-            }
-            // ENOTSUPP (524): this kernel or architecture has no trampolines.
-            Err(ProgramError::SyscallError(err))
-                if function.is_some() && err.io_error.raw_os_error() == Some(524) =>
-            {
-                bail!(
-                    "this kernel can't attach fentry and fexit probes to {} (arm64 needs Linux 6.0 or later); use kprobe and kretprobe instead",
-                    program.attach[0].name()
-                );
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("loading program {:?} failed", program.name));
-            }
-        }
-        for attach in &program.attach {
-            let failed = || format!("attaching to {} failed", attach.name());
-            match (&mut *loaded, attach) {
-                (
-                    AyaProgram::UProbe(p),
-                    AttachPoint::Usdt {
-                        binary,
-                        offset,
-                        semaphore: Some(semaphore),
-                        ..
-                    },
-                ) => {
-                    use std::os::fd::AsFd;
-                    let fd = p.fd().with_context(failed)?;
-                    let uprobe = refcount::attach(fd.as_fd(), binary, *offset, *semaphore)
-                        .map_err(|err| match err.raw_os_error() {
-                            // The kernel also returns this if the probe is
-                            // already attached with a different semaphore.
-                            Some(libc::EINVAL) => anyhow::anyhow!(
-                                "the kernel refused to raise the probe's semaphore: {err}"
-                            ),
-                            _ => err.into(),
-                        })
-                        .with_context(failed)?;
-                    uprobes.push(uprobe);
-                }
-                (AyaProgram::TracePoint(p), AttachPoint::Tracepoint { category, name, .. }) => {
-                    p.attach(category, name).with_context(failed)?;
-                }
-                (
-                    AyaProgram::KProbe(p),
-                    AttachPoint::Function {
-                        function,
-                        into,
-                        named_module,
-                        ..
-                    },
-                ) => {
-                    let qualified = named_module
-                        .as_ref()
-                        .filter(|module| *module != crate::types::target::KERNEL)
-                        .map(|module| format!("{module}:{function}"));
-                    // The kernel accepts `MODULE:FUNCTION`, except that some
-                    // versions since 6.6 look for a function with that whole
-                    // string as its name. For those, use the plain name. They
-                    // refuse a plain name that several functions share, so
-                    // this can't attach to the wrong one.
-                    let attached = match qualified {
-                        Some(name) => match p.attach(name, *into) {
-                            Err(err) if os_error(&err) == Some(libc::ENOENT) => {
-                                p.attach(function, *into)
-                            }
-                            result => result,
-                        },
-                        None => p.attach(function, *into),
-                    };
-                    match attached {
-                        // The kernel decodes the function to check the offset.
-                        Err(err) if *into != 0 && os_error(&err) == Some(libc::EILSEQ) => {
-                            bail!("{}: no instruction starts there", failed())
-                        }
-                        attached => attached.with_context(failed)?,
-                    };
-                }
-                (
-                    AyaProgram::UProbe(p),
-                    AttachPoint::User { binary, offset, .. }
-                    | AttachPoint::Usdt { binary, offset, .. },
-                ) => {
-                    // Use the offset found by the checker, so that we attach
-                    // to exactly what `check` showed.
-                    let at = aya::programs::uprobe::UProbeAttachLocation::AbsoluteOffset(*offset);
-                    p.attach(
-                        [at],
-                        binary,
-                        aya::programs::uprobe::UProbeScope::AllProcesses,
-                    )
-                    .with_context(failed)?;
-                }
-                (AyaProgram::PerfEvent(p), AttachPoint::Profile { rate, .. }) => {
-                    let policy = match *rate {
-                        crate::types::ProfileRate::Hz(hz) => SamplePolicy::Frequency(hz),
-                        crate::types::ProfileRate::Period(nanos) => SamplePolicy::Period(nanos),
-                    };
-                    let clock = PerfEventConfig::Software(SoftwareEvent::CpuClock);
-                    attach_on_every_cpu(p, clock, policy, attach)?;
-                }
-                (
-                    AyaProgram::PerfEvent(p),
-                    AttachPoint::Event {
-                        kind,
-                        event,
-                        period,
-                        ..
-                    },
-                ) => {
-                    let config = PerfEventConfig::Pmu {
-                        pmu_type: kind.perf_type(),
-                        config: event.id,
-                    };
-                    let policy = SamplePolicy::Period(*period);
-                    attach_on_every_cpu(p, config, policy, attach)?;
-                }
-                (AyaProgram::FEntry(p), AttachPoint::Function { .. }) => {
-                    p.attach().with_context(failed)?;
-                }
-                (AyaProgram::BtfTracePoint(p), AttachPoint::RawTracepoint { .. }) => {
-                    p.attach().with_context(failed)?;
-                }
-                (AyaProgram::Iter(p), AttachPoint::Iter { .. }) => {
-                    let link = p.attach().with_context(failed)?;
-                    let link = p.take_link(link).with_context(failed)?;
-                    iterators.push(link.into_file().with_context(failed)?);
-                }
-                (AyaProgram::FExit(p), AttachPoint::Function { .. }) => {
-                    p.attach().with_context(failed)?;
-                }
-                _ => bail!(
-                    "program {:?} can't attach to {}",
-                    program.name,
-                    attach.name()
-                ),
-            }
-        }
-    }
-    Ok(Loaded {
-        ebpf,
-        uprobes,
-        iterators,
-    })
-}
-
-// If `program` has to be loaded with the BTF of a module or with another BPF
-// program, returns how it attaches, the module, and the name of what it traces
-// there.
-fn in_module(program: &Program) -> Option<(AttachType, &str, &str)> {
-    match program.attach.as_slice() {
-        [
-            AttachPoint::Function {
-                function,
-                probe,
-                module: Some(module),
-                ..
-            },
-        ] => {
-            let attach_type = match probe {
-                FunctionProbe::Fentry => AttachType::Fentry,
-                FunctionProbe::Fexit => AttachType::Fexit,
-                FunctionProbe::Kprobe | FunctionProbe::Kretprobe => return None,
-            };
-            Some((attach_type, module, function))
-        }
-        [
-            AttachPoint::RawTracepoint {
-                name,
-                module: Some(module),
-                ..
-            },
-        ] => Some((AttachType::RawTracepoint, module, name)),
-        _ => None,
-    }
-}
-
-// Opens a perf event for every process on each online CPU, and attaches
-// `program` to it.
-fn attach_on_every_cpu(
-    program: &mut aya::programs::PerfEvent,
-    config: PerfEventConfig,
-    policy: SamplePolicy,
-    attach: &AttachPoint,
-) -> Result<()> {
-    let cpus = aya::util::online_cpus()
-        .map_err(|(path, err)| anyhow::anyhow!("can't read {path}: {err}"))?;
-    for cpu in cpus {
-        let scope = PerfEventScope::AllProcessesOneCpu { cpu };
-        let Err(err) = program.attach(config, scope, policy, false) else {
-            continue;
-        };
-        let failed = format!("attaching to {} on CPU {cpu} failed", attach.name());
-        // The kernel returns these for an event that nothing on this machine
-        // can count.
-        let missing = [libc::ENOENT, libc::ENODEV, libc::EOPNOTSUPP];
-        if let AttachPoint::Event { kind, event, .. } = attach
-            && os_error(&err).is_some_and(|errno| missing.contains(&errno))
-        {
-            let why = match kind {
-                EventKind::Hardware => {
-                    "this machine can't count it; most virtual machines have no hardware counters"
-                }
-                EventKind::Software => "this kernel doesn't count it",
-            };
-            bail!("{failed}: no `{}` event ({err}): {why}", event.name);
-        }
-        return Err(err).context(failed);
-    }
-    Ok(())
-}
-
 /// The maps would need more kernel memory than the limit allows.
 #[derive(Debug)]
 pub struct MapMemoryLimit {
@@ -1650,6 +1263,16 @@ fn reads_user_memory(format: &str) -> bool {
                 .next()
                 .is_some_and(|field| field.trim_end().ends_with("_val"))
     })
+}
+
+// Writes `value` to a map with one `u64`.
+fn write_u64(ebpf: &mut Ebpf, compiled: &Compiled, map: MapId, value: u64) -> Result<()> {
+    let name = &compiled.object.maps[map.0].name;
+    let map = ebpf
+        .map_mut(name)
+        .with_context(|| format!("map {name:?} is missing from the object"))?;
+    aya::maps::Array::<_, u64>::try_from(map)?.set(0, &value, 0)?;
+    Ok(())
 }
 
 fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
@@ -1719,17 +1342,6 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Val
             other => unreachable!("{other:?} isn't a tuple the runtime can evaluate"),
         },
     }
-}
-
-// Returns the errno of an error, if it came from a system call.
-fn os_error(err: &(dyn std::error::Error + 'static)) -> Option<i32> {
-    std::iter::successors(Some(err), |err| err.source())
-        .find_map(|err| err.downcast_ref::<std::io::Error>())?
-        .raw_os_error()
-}
-
-fn describe_probe(attach: &AttachPoint) -> String {
-    attach.name()
 }
 
 /// Formats a byte count for people, such as `64 MiB` or `1.5 KiB`.
