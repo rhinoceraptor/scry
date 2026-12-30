@@ -1,5 +1,5 @@
-//! A `scry run --json`, sorted out: what it printed, the maps and pairs it
-//! reported, how it finished, and its errors.
+//! The parsed output of `scry run --json`: what the run printed, the maps and
+//! pairs that it reported, how it finished, and its errors.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -7,7 +7,8 @@ use std::process::Output;
 
 use serde_json::Value;
 
-/// A run's JSON messages, sorted out. Maps and pairs are as last reported.
+/// The JSON messages of a run, sorted by type. Maps and pairs that were
+/// reported several times have their last state.
 #[derive(Debug)]
 pub struct Trace {
     pub output: Output,
@@ -74,7 +75,7 @@ impl Trace {
         );
     }
 
-    /// Checks that the run failed with exactly one error, and gives it.
+    /// Checks that the run failed with exactly one error, and returns it.
     #[track_caller]
     pub fn refused(&self) -> &Value {
         assert!(
@@ -92,7 +93,7 @@ impl Trace {
         &self.errors[0]
     }
 
-    /// The messages of one type, such as `map` or `warning`.
+    /// Returns the messages of one type, such as `map` or `warning`.
     pub fn messages_of<'a>(&'a self, kind: &str) -> impl Iterator<Item = &'a Value> {
         self.messages.iter().filter(move |m| m["type"] == kind)
     }
@@ -120,8 +121,8 @@ impl Trace {
         })
     }
 
-    /// The last `map` message about `name`, with any fields besides its
-    /// entries, such as `divided_by`.
+    /// Returns the last `map` message about `name`, which can have fields
+    /// besides its entries, such as `divided_by`.
     #[track_caller]
     pub fn last_map(&self, name: &str) -> &Value {
         self.messages_of("map")
@@ -130,12 +131,12 @@ impl Trace {
             .unwrap_or_else(|| panic!("the run reported no map {name}"))
     }
 
-    /// A map's entries, or `None` if the run didn't report it.
+    /// Returns the entries of a map, or `None` if the run didn't report it.
     pub fn map(&self, name: &str) -> Option<&[Value]> {
         self.maps.get(name).map(Vec::as_slice)
     }
 
-    /// A map's entries, failing if the run didn't report it.
+    /// Returns the entries of a map. Panics if the run didn't report it.
     #[track_caller]
     pub fn entries(&self, name: &str) -> &[Value] {
         self.map(name).unwrap_or_else(|| {
@@ -149,7 +150,7 @@ impl Trace {
         })
     }
 
-    /// A map's entries, sorted by key.
+    /// Returns the entries of a map, sorted by key.
     #[track_caller]
     pub fn sorted_entries(&self, name: &str) -> Vec<Value> {
         let mut entries = self.entries(name).to_vec();
@@ -157,7 +158,8 @@ impl Trace {
         entries
     }
 
-    /// The only entry of a map, such as one without keys.
+    /// Returns the entry of a map that has exactly one, such as a map without
+    /// keys.
     #[track_caller]
     pub fn value(&self, name: &str) -> &Value {
         let entries = self.entries(name);
@@ -169,7 +171,7 @@ impl Trace {
         &entries[0]
     }
 
-    /// Each entry's key, as an array.
+    /// Returns the key of each entry, as an array.
     #[track_caller]
     pub fn keys(&self, name: &str) -> Vec<Value> {
         self.entries(name)
@@ -178,7 +180,7 @@ impl Trace {
             .collect()
     }
 
-    /// The first part of each entry's key, which must be a string.
+    /// Returns the first part of each entry's key, which must be a string.
     #[track_caller]
     pub fn string_keys(&self, name: &str) -> Vec<&str> {
         self.entries(name)
@@ -191,7 +193,7 @@ impl Trace {
             .collect()
     }
 
-    /// The sum of a map's counts.
+    /// Returns the sum of the counts in a map.
     #[track_caller]
     pub fn count(&self, name: &str) -> u64 {
         self.entries(name)
@@ -204,7 +206,8 @@ impl Trace {
             .sum()
     }
 
-    /// A pair's final counts, or `None` if the run didn't report any.
+    /// Returns the final counts of a pair, or `None` if the run didn't report
+    /// any.
     pub fn pair(&self, name: &str) -> Option<&Value> {
         self.pairs.get(name)
     }

@@ -1,5 +1,5 @@
-//! The Lima test VMs: finding them, running commands on them, copying files
-//! in, and changing them for a test in a way that is always undone.
+//! The Lima test VMs. This finds them, runs commands on them, copies files to
+//! them, and changes them for a test in a way that is always undone.
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -9,22 +9,22 @@ use std::time::{Duration, Instant};
 use assert_cmd::Command;
 use serde_json::Value;
 
-/// Where the undo log lives on the VM: shell lines, run as root, that put
-/// back what tests changed. It is on the VM, so a run that is killed halfway
-/// is still undone by the next one.
+/// The path of the undo log on the VM. It has shell lines, run as root, that
+/// restore what the tests changed. The log is on the VM so that if a run is
+/// killed halfway, the next one can still undo its changes.
 const UNDO_LOG: &str = "/var/tmp/scry-test-undo";
 
 /// A running Lima VM named `scry-NAME`.
 #[derive(Debug)]
 pub struct Vm {
-    /// The Lima instance, `scry-NAME`.
+    /// The name of the Lima instance, `scry-NAME`.
     pub lima: String,
-    /// The VM's architecture as `uname -m` gives it, such as `x86_64`.
+    /// The architecture of the VM as printed by `uname -m`, such as `x86_64`.
     pub arch: String,
-    /// The SSH host name Lima's config gives the VM, `lima-scry-NAME`.
+    /// The SSH host name of the VM in Lima's config, `lima-scry-NAME`.
     pub host: String,
     pub ssh_config: PathBuf,
-    /// The kernel's major and minor version.
+    /// The major and minor version of the kernel.
     pub kernel: (u32, u32),
 }
 
@@ -62,18 +62,19 @@ impl Vm {
         vm
     }
 
-    /// Whether the kernel has `bpf_loop` (5.17), which lets loops run longer.
+    /// Whether the kernel has `bpf_loop` (5.17), with which loops can run
+    /// longer.
     pub fn has_bpf_loop(&self) -> bool {
         self.kernel >= (5, 17)
     }
 
-    /// The number of the `read` system call; `write` is the next one.
+    /// Returns the number of the `read` system call. `write` is the next one.
     pub fn read_syscall(&self) -> u32 {
         if self.arch == "aarch64" { 63 } else { 0 }
     }
 
-    /// A command that runs shell code on the VM as the Lima user, over SSH.
-    /// Lima's config keeps a master connection open, so this is quick.
+    /// Returns a command that runs shell code on the VM as the Lima user, over
+    /// SSH. Lima's config keeps a master connection open, so this is fast.
     pub fn ssh(&self, code: &str) -> Command {
         let mut command = Command::new("ssh");
         command
@@ -88,13 +89,14 @@ impl Vm {
         self.ssh(code).output().expect("ssh runs")
     }
 
-    /// Runs shell code on the VM and gives its output, failing if it fails.
+    /// Runs shell code on the VM and returns its output. Panics if the code
+    /// fails.
     pub fn out(&self, code: &str) -> String {
         String::from_utf8(self.ssh(code).unwrap().stdout).expect("UTF-8 output")
     }
 
-    /// A command that runs a program on the VM, quoting each argument:
-    /// `vm.command(["sudo", "ls", "/"])`.
+    /// Returns a command that runs a program on the VM, with each argument
+    /// quoted, as in `vm.command(["sudo", "ls", "/"])`.
     pub fn command<I, S>(&self, args: I) -> Command
     where
         I: IntoIterator<Item = S>,
@@ -104,8 +106,9 @@ impl Vm {
         self.ssh(&code.join(" "))
     }
 
-    /// Copies a local file to `to` on the VM, replacing what is there. Files
-    /// from the nix store are read-only, so the old copy is removed first.
+    /// Copies a local file to `to` on the VM, and replaces any file that is
+    /// already there. Files from the nix store are read-only, so the old copy
+    /// is removed first.
     pub fn copy(&self, from: &Path, to: &str) {
         self.out(&format!("rm -f {}", quote(to)));
         Command::new("limactl")
@@ -116,7 +119,8 @@ impl Vm {
             .success();
     }
 
-    /// Records how to undo a change, before making it.
+    /// Records how to undo a change. This must be called before making the
+    /// change.
     pub fn will_undo(&self, code: &str) {
         self.out(&format!(
             "echo {} | sudo tee -a {UNDO_LOG} > /dev/null",
@@ -124,7 +128,7 @@ impl Vm {
         ));
     }
 
-    /// Undoes every recorded change, newest first.
+    /// Undoes every recorded change, starting with the newest.
     pub fn undo(&self) {
         let undo = self.try_undo();
         assert!(
@@ -135,17 +139,17 @@ impl Vm {
         );
     }
 
-    /// Like `undo`, but leaves it to the caller to check that it worked, for
-    /// use while a test is already failing.
+    /// Like `undo`, but the caller has to check whether it worked. This is for
+    /// use when a test is already failing.
     pub fn try_undo(&self) -> Output {
         self.sh(&format!(
             "if [ -e {UNDO_LOG} ]; then tac {UNDO_LOG} | sudo sh -x; sudo rm -f {UNDO_LOG}; fi 2>&1"
         ))
     }
 
-    /// What scry has left on the VM, one line each: a process, a temp copy,
-    /// a loaded program or map of ours, a kprobe or uprobe made through
-    /// tracefs, or anything pinned.
+    /// Returns what scry has left on the VM, with one line for each thing: a
+    /// process, a temp copy, one of our programs or maps that is still loaded,
+    /// a kprobe or uprobe created through tracefs, or anything pinned.
     pub fn leftovers(&self) -> Vec<String> {
         let code = r#"
             pgrep -a -x scry
@@ -167,8 +171,8 @@ impl Vm {
             .collect()
     }
 
-    /// Waits up to `wait` for scry to be gone from the VM, then gives what
-    /// is still there.
+    /// Waits up to `wait` until nothing of scry is left on the VM, and returns
+    /// what is still there.
     pub fn settle(&self, wait: Duration) -> Vec<String> {
         let deadline = Instant::now() + wait;
         loop {

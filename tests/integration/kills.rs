@@ -1,13 +1,14 @@
-//! scry killed with SIGKILL at a random moment, while it loads, attaches,
-//! runs or detaches, leaves nothing behind. The fixed points the other
-//! tests kill at miss most of those moments.
+//! Checks that scry leaves nothing behind if it is killed with SIGKILL at a
+//! random moment, while it is loading, attaching, running or detaching. The
+//! other tests only kill it at a few fixed points.
 
 use std::time::Duration;
 
 use crate::support::{VM_BIN, quote, setup};
 
-/// Runs scry on the VM as root with `args`, kills it after `delay` (or lets
-/// it finish if there is none), and gives how long it ran, in milliseconds.
+/// Runs scry on the VM as root with `args`, and kills it after `delay`, or
+/// lets it finish if there is no delay. Returns how long it ran, in
+/// milliseconds.
 fn run_and_kill(ctx: &crate::support::Ctx, args: &[&str], delay: Option<Duration>) -> u64 {
     let run: Vec<String> = std::iter::once(VM_BIN)
         .chain(["run"])
@@ -29,7 +30,8 @@ fn run_and_kill(ctx: &crate::support::Ctx, args: &[&str], delay: Option<Duration
         .unwrap_or_else(|_| panic!("not a time: {out:?}"))
 }
 
-// Delays from a seed, so a failure can be tried again: xorshift64.
+// Generates delays from a seed with xorshift64, so that a failure can be
+// reproduced.
 struct Delays(u64);
 
 impl Delays {
@@ -54,8 +56,8 @@ fn killed_at_any_moment_leaves_nothing_behind() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(0x5c7_2026);
     let mut delays = Delays(seed);
-    // Each loads and attaches differently, and some take long enough to
-    // attach and detach that a kill often lands there.
+    // Each of these loads and attaches in a different way. Some take long
+    // enough to attach and detach that a kill often happens during that time.
     let scenarios: Vec<(&str, Vec<&str>)> = vec![
         (
             "many kprobes",
