@@ -21,88 +21,190 @@ covers real verifier tests and how to handle a rejection.
 
 See [lower.rs](../src/codegen/lower.rs) for offsets, record kinds and limits.
 
-- One program per block (`p0`, `p1`, ...), with its `bpf_loop` and `bpf_for_each_map_elem` callbacks (`pN_loopM`) in `.text`, sharing maps `m0..`, `errors`, `scratch`, `start` (run start time for `elapsed`), `stacks`, `pairN` and the ring buffer.
-- `r6` holds ctx, `r7` points to scratch, and `r8`/`r9` are used by nested pairs. The update slot is 16 bytes at `r10-24`; expression temps start at `r10-32` (`expression-too-complex` past that). A `bpf_loop` callback's temps start at `r10-32` again, so a probe with callbacks is also refused with `expression-too-complex` when its stack and its deepest callback's, each rounded up to 32 bytes, come to more than 512 (see [Kernel differences](#kernel-differences)).
-- Scratch holds the key/record area, the lookup area, pair state, then variables (at most `MAX_VAR_BYTES` = 4 KiB per block).
-- `errors` holds one failed-update counter per map, then lost ring buffer events, then pair counters (`PAIR_COUNTERS` per pair), then loops stopped at their most passes.
-- After verifying a program, the kernel grows some instructions: it inlines map lookups and some helpers, all of `bpf_loop` on newer kernels, guards division by a register, and turns some `perf_event` context loads into two. A jump that no longer fits 16 bits makes it refuse the program ("cannot be patched due to 16-bit range"). `ir::Builder::finish` counts each instruction a jump spans at `Insn::most_patched_slots`, a generous bound (16 for a call, 32 for `bpf_loop`, 8 for division by a register, 2 for a load), and refuses with `program-too-large` past 32767. The root test `the_longest_jumps_codegen_allows_still_load` loads the longest jumps that allows.
-- Jumps only go forward, except a loop's jump back to its top. The kernel rejects unreachable code, so the checker leaves out statements after an unconditional `exit()` or `break` (with an `unreachable-code` warning, after checking them), and a loop whose body always leaves gets no jump back.
-- Ring buffer records are a `u32` kind, a `u32` format index (or map or pair index for `RECORD_PRINT`, `RECORD_CLEAR`, `RECORD_PRINT_OPEN`: userspace does those as a userspace block would, checking the index), then arguments laid out like keys, sent with `BPF_RB_NO_WAKEUP` to a 256 KiB ring polled every 100ms. Each read stops after 100ms, or at the time limit, even if the ring isn't empty: probes that fire fast enough refill it as fast as it is read, and the run must still get back to its time limit and signals. After the probes detach, the ring is read to the end, so every record is printed or, if the ring was full, counted as lost.
+- Each block is one program (`p0`, `p1`, ...). Its `bpf_loop` and `bpf_for_each_map_elem` callbacks (`pN_loopM`) are in `.text`. The programs share the maps `m0..`, `errors`, `scratch`, `start` (when the run started, for `elapsed`), `stacks`, `pairN` and the ring buffer.
+- `r6` holds the context, `r7` points to scratch, and `r8` and `r9` are used by nested pairs.
+- On the stack, the update slot is 16 bytes at `r10-24`, and the temporaries of expressions start at `r10-32`. An expression that needs more than fits is refused with `expression-too-complex`.
+- The temporaries of a `bpf_loop` callback also start at `r10-32`, in its own stack. A probe with callbacks is refused with the same error if its stack and that of its deepest callback, each rounded up to 32 bytes, come to more than 512 bytes (see [Kernel differences](#kernel-differences)).
+- Scratch holds, in this order, the area for keys and records, the lookup area, the state of pairs, and variables (at most `MAX_VAR_BYTES` = 4 KiB per block).
+- `errors` holds, in this order, a counter of failed updates for each map, the lost ring buffer events, the counters of pairs (`PAIR_COUNTERS` for each pair), and the loops that were stopped at their limit of passes.
+- After it verifies a program, the kernel replaces some instructions with longer sequences. It inlines map lookups and some helpers, including all of `bpf_loop` on newer kernels. It adds a check to division by a register, and turns some loads from a `perf_event` context into two.
+  - If a jump then no longer fits in 16 bits, the kernel refuses the program ("cannot be patched due to 16-bit range").
+  - `ir::Builder::finish` therefore counts each instruction that a jump spans as `Insn::most_patched_slots`, which is a generous limit: 16 for a call, 32 for `bpf_loop`, 8 for division by a register, and 2 for a load. It refuses jumps over more than 32767 with `program-too-large`.
+  - The root test `the_longest_jumps_codegen_allows_still_load` loads the longest jumps that this allows.
+- Jumps only go forward, except for the jump of a loop back to its top.
+- The kernel rejects code that can't be reached. The checker therefore leaves out statements after an unconditional `exit()` or `break`, after checking them, and gives the warning `unreachable-code`. A loop whose body always leaves it gets no jump back.
+- A ring buffer record is a `u32` kind, a `u32` index, and then arguments that are laid out like keys. The index is that of a format, or of a map or pair for `RECORD_PRINT`, `RECORD_CLEAR` and `RECORD_PRINT_OPEN`. Userspace checks this index, and then does the same as it would for a userspace block.
+- Records are sent with `BPF_RB_NO_WAKEUP` to a 256 KiB ring, which is polled every 100ms.
+  - Each read stops after 100ms or at the time limit, even if the ring isn't empty. Probes that fire fast enough can refill the ring as fast as it is read, and the run must still get back to checking its time limit and signals.
+  - After the probes are detached, the ring is read to the end. Every record is then either printed or, if the ring was full, counted as lost.
 - Ring buffer sizes must be a power-of-two multiple of the target page size. Allow for 16 KiB pages on arm64.
-- `BpfHelperFunction` is the observe-only allowlist, and `validate::ALLOWED_HELPERS` is a second copy that a test keeps in step. Add a helper to both only in the same change as the code that emits it. Don't add helpers the kernel refuses in tracing programs (spin locks), or helpers newer than 5.8 without a fallback.
+- `BpfHelperFunction` is the allowlist of helpers that only observe. `validate::ALLOWED_HELPERS` is a second copy, and a test checks that they are the same. Only add a helper to both in the same change as the code that emits it. Don't add helpers that the kernel refuses in tracing programs (spin locks), or helpers newer than 5.8 without a fallback.
 
 ## Bytecode validation
 
-`codegen/validate.rs` checks every object before `runtime::load` loads it, and after every compile in debug builds, so all tests run it. It decodes the encoded bytes with its own opcode table, and refuses: instructions outside the forms codegen emits or with unused fields set, helpers off its allowlist, writes to r10, r10 accesses outside the stack or unaligned, jumps that don't land on an instruction in the same function, code that runs off the end or can't be reached, and missing maps or callbacks. Every jump must also fit 16 bits with what it spans counted at its most patched size, by its own copy of those counts. Across a program and its callbacks it holds the total to 1,000,000 instructions and applies the combined stack limit, with each function's depth taken as the deepest r10 offset it names, including helper pointers built as `rX = r10; rX += off`. A refusal is a codegen bug, reported with the function, slot and instruction. The verifier remains the judge of everything else: registers read before they're set, null checks, pointers derived from r10, and loop bounds, since counted loops jump backward. The check sees bytes before aya or `runtime/trampoline.rs` fill in map fds and callback offsets, which only change an `ld_imm64`'s `src` and immediate.
+`codegen/validate.rs` checks every object before `runtime::load` loads it. Debug builds also run it after every compile, so all tests run it. It decodes the encoded bytes with its own opcode table, and refuses:
+
+- instructions in a form that codegen doesn't emit, or with unused fields set
+- helpers that aren't on its allowlist
+- writes to `r10`, and accesses through `r10` that are unaligned or outside the stack
+- jumps that don't land on an instruction in the same function
+- code that can't be reached, or that runs off the end
+- missing maps or callbacks
+- jumps that wouldn't fit in 16 bits after the kernel's patches, according to its own copy of the largest patched sizes
+- a program that has more than 1,000,000 instructions including its callbacks
+- a program that is over the combined stack limit with its callbacks. The depth of each function is the deepest `r10` offset that it uses, including pointers for helpers that are built as `rX = r10; rX += off`.
+
+If it refuses an object, that is a bug in codegen. The error names the function, slot and instruction.
+
+The verifier checks everything else: registers that are read before they are set, null checks, pointers derived from `r10`, and the bounds of loops, because counted loops jump backward.
+
+The validator sees the bytes before aya or `runtime/trampoline.rs` fill in map descriptors and callback offsets. Those only change the `src` and immediate of an `ld_imm64`.
 
 ## Loop budgets
 
-- Loops share one budget of passes: in probes on kernels without `bpf_loop`, loops, nested ones multiplied, run a body at most `MAX_LOOP_PASSES` = 100 times. The verifier follows each pass of a real loop, and keeps every branch it hasn't taken yet on a stack it caps at 8192 entries (`The sequence of 8193 jumps is too complex`), so a cap of 1000 passes left room for only about 8 branches per pass. Unrolled passes count against the same stack, hence one budget for both.
-  - With constant bounds, `for $i in A..B` is unrolled in the checker: the body is checked once per value with `$i` a constant and flattened into the statement list, or more than 100 passes are refused.
-  - Otherwise it is `TypedStmt::Loop` with a `Counter`: `$i` and the end are hidden scratch variables, the bounds are evaluated once, and the loop stops after `max_passes`, which is 100 divided by the unrolled passes around and inside it (`Checker::deepest`). A loop stopped there is counted in `errors` (kernel) or `Session::cut_loops` (userspace) and reported as `Finished.cut_loops`. A loop like that can't contain another one. Codegen keeps the pass count in a stack slot, where the verifier knows its value, since scratch values are unknown to it; the slot is dead after the loop, so states after it still prune.
-  - Long loops (`MAX_LONG_LOOP_PASSES` = 10,000 passes, not divided by unrolled loops): in userspace blocks, and in probes when `Target::has_bpf_loop()` (kernel release 5.17 or later, by `uname`; a backport goes unnoticed, which only means shorter loops). There a `Counter` loop has `callback` set, and so does a constant loop of more than 100 passes, which isn't unrolled. Codegen lowers the body into a `Callback` (its own `Builder`, temps from `r10-32` again) and calls `bpf_loop(n, callback, &slots, 0)`, `n` clamped to the cap. The slots on the program's stack hold ctx, then a stop flag: the callback reloads ctx into `r6` and scratch into `r7`, and on `break` or `exit()` sets the flag to 1 or 2 and returns 1, so the program jumps to its own exit for 2. The counter is incremented in the callback. An inner loop must still be unrolled, within 100 passes. Older kernels keep the verifier-followed loop.
-  - Loops through maps (`TypedStmt::MapLoop`): userspace blocks read the merged map once and go through all of it. In probes, `bpf_for_each_map_elem(map, callback, &slots, 0)` calls a `Callback` of kind `MapElement`, whose BTF prototype has four arguments; it copies the key's parts and the value into scratch variables before the body, which can then delete the entry. It needs `Target::has_for_each_map_elem()` (5.13 or later, by `uname`). `check_map_loops` refuses a map whose `max_entries` is over `MAX_LONG_LOOP_PASSES`, since the helper has no pass limit of its own.
-  - The variables of a loop in a probe are sized by the map's types, which assignments further down can widen, so `check_with_params` repeats the whole pass with the maps the last one found until they stay the same, at most `MAX_PASSES` = 8 times.
-  - `break` jumps to the end of the innermost loop. An unrolled loop whose passes contain a `break` stays a `TypedStmt::Loop` with no counter, for the jump to have an end. A variable set in a loop with a `break`, or with bounds that aren't constants, isn't set after it.
+- In probes on kernels without `bpf_loop`, all loops share one budget: a body runs at most `MAX_LOOP_PASSES` = 100 times, where the passes of nested loops are multiplied.
+  - The verifier follows each pass of a real loop. It keeps every branch that it hasn't followed yet on a stack with at most 8192 entries (`The sequence of 8193 jumps is too complex`). With a limit of 1000 passes, there was only room for about 8 branches per pass.
+  - The passes of unrolled loops use the same stack, which is why there is one budget for both.
+- With constant bounds, the checker unrolls `for $i in A..B`. It checks the body once for each value, with `$i` as a constant, and adds the results to the list of statements. More than 100 passes are refused.
+- With other bounds, the loop becomes a `TypedStmt::Loop` with a `Counter`.
+  - `$i` and the end are hidden scratch variables, and the bounds are evaluated once.
+  - The loop stops after `max_passes`, which is 100 divided by the unrolled passes around and inside it (`Checker::deepest`). Loops that are stopped there are counted in `errors` (kernel) or `Session::cut_loops` (userspace), and reported as `Finished.cut_loops`.
+  - Such a loop can't contain another one.
+  - Codegen keeps the number of passes in a stack slot, because the verifier knows the values of those but not of scratch. The slot isn't used after the loop, so the verifier can still prune the states that follow.
+- Long loops can have `MAX_LONG_LOOP_PASSES` = 10,000 passes, which isn't divided by unrolled loops. They are allowed in userspace blocks, and in probes if `Target::has_bpf_loop()` is true. That checks for kernel release 5.17 or later with `uname`. It misses backports, which only means shorter loops.
+  - In such a probe, a `Counter` loop has `callback` set. So does a loop with constant bounds and more than 100 passes, which isn't unrolled.
+  - Codegen lowers the body into a `Callback`, which has its own `Builder`, and temporaries from `r10-32` again. It calls `bpf_loop(n, callback, &slots, 0)`, with `n` limited to the maximum.
+  - The slots are on the program's stack, and hold the context and a stop flag. The callback loads the context into `r6` and scratch into `r7`. It also increments the counter.
+  - On `break` or `exit()`, the callback sets the flag to 1 or 2 and returns 1. If the flag is 2, the program jumps to its own exit.
+  - An inner loop must still be unrolled, within 100 passes. On older kernels, the verifier follows the loop as described above.
+- Loops through maps are `TypedStmt::MapLoop`. Userspace blocks read the merged map once and go through all of it.
+  - Probes call `bpf_for_each_map_elem(map, callback, &slots, 0)` with a `Callback` of kind `MapElement`, whose BTF prototype has four arguments. It copies the parts of the key and the value into scratch variables before the body runs, so the body can delete the entry.
+  - This needs `Target::has_for_each_map_elem()`, which is Linux 5.13 or later according to `uname`.
+  - The helper has no limit on passes, so `check_map_loops` refuses a map whose `max_entries` is over `MAX_LONG_LOOP_PASSES`.
+  - The variables of such a loop are sized by the types of the map, which later assignments in the script can widen. `check_with_params` therefore repeats the whole check with the maps from the previous one until they stay the same, at most `MAX_PASSES` = 8 times.
+- `break` jumps to the end of the innermost loop. If the passes of an unrolled loop contain a `break`, the loop stays a `TypedStmt::Loop` without a counter, so that the jump has an end to go to. A variable that is set in a loop isn't set after it if the loop has a `break` or its bounds aren't constants.
 
 ## Maps and values
 
-- Keyed aggregates use a preallocated `PERCPU_HASH`, keyless ones a one-entry `PERCPU_ARRAY`, unless something deletes from them (`MapInfo.deleted`): then a one-entry hash under 8 zero bytes, since only a hash delete reaches every CPU. Deleting a histogram entry deletes each bucket key, unrolled. Keys are built in scratch, zeroed first. A failed insert increments `errors[map]`, shown next to the map.
-- `let @m = KIND(N);` sets `MapInfo.declared` after every block is checked (`Checker::apply_map_decls`), since the kind must match what the map holds: `hash` and `lruhash` for assigned values, `percpuhash` and `percpulruhash` for aggregates. An aggregate in a shared map would need atomics.
-- LRU maps evict silently, and in batches of up to 128 entries per CPU, so one can lose entries well before it holds N. For them `errors[CompiledMap.stored]` counts keys added less keys deleted: an insert that follows a failed lookup adds 1 (assignments look the key up first, only for these maps), and a delete that found its key takes 1 away. `Session::evicted` compares that, less what `trunc()` removed, with the keys left. Two CPUs adding a key at once count it twice, so the message says "may". The runtime reads these maps with `BPF_MAP_LOOKUP_BATCH` (5.6), since `BPF_MAP_GET_NEXT_KEY` starts over when its key is gone and might never finish. Stacks' frames are never removed from their own map, so a map with stacks in its key can't be LRU.
-- A map's value kind is fixed by its first use. Key types unify across uses: integer parts become signed if any use is, and string parts take the longest use's length.
-- `tseries` is keyed like a histogram, by `(ktime / interval) % n`, and each CPU's bucket keeps a value and the `bpf_ktime_get_ns` time of its last update. A probe starts a bucket again when its time is in another interval; `maps::merge_tseries` groups by interval across CPUs and drops those more than `n` before the key's latest, which some CPU hasn't used again.
-- `min`/`max` keep a value and a set flag per CPU; `avg` and `stats` keep sum and count. `hist`, `lhist` and `llhist` add a `u64` bucket to the key. `llhist`'s bucket bounds come from `protocol::LogLinear::bounds`, shared by codegen (a forward-only binary tree of comparisons) and output.
-- Plain values (`@m[k] = expr`) are `MapValue::Value` in a shared `HASH`. Reads are `MapRead` (0 if missing), built in their own scratch area (`lookup_base`), one area per level for reads in a read's key (`MAX_READ_DEPTH` = 4). `@n[k] = @n[k] + 1` isn't atomic across CPUs (documented).
-- Strings as values (`MapValue::Str { len }`, the longest assigned) are shared like plain values, with the string after the key in scratch for the update. A keyless one is a hash under 8 zero bytes. A read copies whole words from the map's value into the string's space, which the caller zeroed.
-- In userspace blocks, `Session::read_maps` replaces each `MapRead` and `HasKey`, innermost first, just before its statement runs: the key is laid out by `maps::encode_key` (integers and strings only) and looked up, and aggregates merge across CPUs as `print()` does. Probes can't read aggregates, since they see only their CPU's part (`bpf_map_lookup_percpu_elem` needs 5.19).
-- `self->x` is the map `self->x[tid]`, made by the parser.
-- `has_key` runs in probes; `len` and `print(@m, N)` in userspace. `clear`, `zero` and `trunc` are one `TypedStmt::Clear` with a `Keep`; `zero` replaces values with `BPF_EXIST`, so nothing a probe deleted comes back. `normalize` divides in `Session::snapshot`, and the snapshot says so (`divided_by`). `printa` registers a format whose arguments are the key's types with the value's inserted at `value_at` (`%@`, else last), and sends each entry as a printf message.
-- Hash keys are read through `[u8; N]` dispatch, so keys are capped at `MAX_KEY_SIZE` = 128.
-- A `delete` may come above the map's first assignment. The checker goes in order, so the first pass passes over such a delete (`Checker::deferred`), and if there was one, a second pass checks the script again with the first pass's maps (`Checker::later`), which only `delete` looks at.
+- Aggregates with keys use a preallocated `PERCPU_HASH`. Those without keys use a `PERCPU_ARRAY` with one entry. If something deletes from a map without keys (`MapInfo.deleted`), it is instead a hash with one entry whose key is 8 zero bytes, because only deleting from a hash reaches every CPU.
+- Keys are built in scratch, which is zeroed first. A failed insert increments `errors[map]`, which is shown next to the map. Deleting an entry of a histogram deletes the key of each bucket, in unrolled code.
+- `let @m = KIND(N);` sets `MapInfo.declared` after every block is checked (`Checker::apply_map_decls`), because the kind must match what the map holds. `hash` and `lruhash` are for assigned values, and `percpuhash` and `percpulruhash` for aggregates. An aggregate in a shared map would need atomic operations.
+- LRU maps evict entries without reporting it, in batches of up to 128 per CPU, so a map can lose entries well before it holds N.
+  - For these maps, `errors[CompiledMap.stored]` counts the keys added, less the keys deleted. An insert after a failed lookup adds 1, and a delete that found its key subtracts 1. Assignments look up the key first, but only for these maps.
+  - `Session::evicted` compares that number, less what `trunc()` removed, with the number of keys left. If two CPUs add a key at the same time, it is counted twice, so the message says "may".
+  - The runtime reads these maps with `BPF_MAP_LOOKUP_BATCH` (Linux 5.6). `BPF_MAP_GET_NEXT_KEY` starts over if its key is gone, so it might never finish.
+  - The frames of stacks are never removed from their own map, so a map with stacks in its key can't be LRU.
+- The first use of a map decides the kind of its values. The types of its keys are combined from every use: an integer part is signed if any use is, and a string part is as long as the longest use.
+- `tseries` has keys like those of a histogram, with `(ktime / interval) % n` as the bucket. On each CPU, a bucket holds a value and the `bpf_ktime_get_ns` time of its last update. If that time is in another interval, the probe starts the bucket again. `maps::merge_tseries` groups the buckets of all CPUs by interval. It drops those that are more than `n` intervals before the latest one of the key, which are left over on CPUs that haven't used the bucket again.
+- `min` and `max` keep a value and a flag that says whether it is set on each CPU. `avg` and `stats` keep a sum and a count. `hist`, `lhist` and `llhist` add a `u64` bucket to the key. `protocol::LogLinear::bounds` gives the bounds of `llhist` buckets to both codegen, which compares with them in a binary tree that only jumps forward, and the output.
+- Plain values (`@m[k] = expr`) are `MapValue::Value` in a shared `HASH`. Reading one is a `MapRead`, which gives 0 if the entry is missing. The key is built in a separate area of scratch (`lookup_base`). A read inside the key of another read needs an area of its own, up to `MAX_READ_DEPTH` = 4 levels. `@n[k] = @n[k] + 1` isn't atomic across CPUs, as the language reference says.
+- Strings as values (`MapValue::Str { len }`, with the length of the longest one assigned) are shared like plain values. For an update, the string is after the key in scratch. A map without keys is a hash whose key is 8 zero bytes. A read copies whole words from the value in the map to the space for the string, which the caller has zeroed.
+- In userspace blocks, `Session::read_maps` replaces each `MapRead` and `HasKey` with its value just before the statement runs, starting with the innermost. `maps::encode_key` lays out the key, which can only have integers and strings. Aggregates are merged across CPUs, as for `print()`. Probes can't read aggregates, because they only see the part of their own CPU (`bpf_map_lookup_percpu_elem` needs Linux 5.19).
+- The parser turns `self->x` into the map `self->x[tid]`.
+- `has_key` runs in probes, while `len` and `print(@m, N)` run in userspace.
+- `clear`, `zero` and `trunc` are all `TypedStmt::Clear`, with a different `Keep`. `zero` replaces values with `BPF_EXIST`, so it doesn't bring back entries that a probe deleted.
+- `normalize` divides in `Session::snapshot`, and the snapshot says so (`divided_by`).
+- `printa` registers a format whose arguments have the types of the key, with that of the value inserted at `value_at`. This is the position of `%@`, or the last if there is none. Each entry is sent as a printf message.
+- Hash keys are read through a dispatch on `[u8; N]`, so they are limited to `MAX_KEY_SIZE` = 128 bytes.
+- A `delete` can come before the first assignment to its map. The checker goes through the script in order, and skips such a delete the first time (`Checker::deferred`). If there was one, it checks the script again with the maps from the first time (`Checker::later`), which are only used by `delete`.
 
 ### Tuples
 
-Tuples are `Type::Tuple(&'static [Type])`, interned by `Type::tuple` (leaked, one per distinct element list) so `Type` stays `Copy`. Elements are integers and strings, at most `MAX_TUPLE_LEN` = 8, laid out like key parts (`Type::size`). A variable or map assigned tuples in several places takes the widest of them (`Type::widen`), and codegen lays it out by that type (`TypedBlock.var_types`, `MapValue::Tuple`), not by the expression's, so tuples are copied element by element between layouts (`copy_tuple`). A tuple written out for a variable is built at the start of scratch and then copied, since its elements can read the variable. `t.N` of a tuple written out is that element (folded by the checker); otherwise it is `TypedExprKind::Element` of a variable or map read. Maps of tuples are shared hashes with the value built after the key and read through raw `bpf(2)`, like strings (`CompiledMap::is_raw`). In userspace, `Session::read_maps` writes a read tuple out as a `TypedExprKind::Tuple`. Tuples can't be compared, be keys, be kept by pairs or hold tuples; `printf` shows them with `%s`, JSON as arrays.
+A tuple has the type `Type::Tuple(&'static [Type])`. `Type::tuple` interns these, so that `Type` stays `Copy`. It leaks one list for each distinct list of elements. The elements are integers and strings, at most `MAX_TUPLE_LEN` = 8 of them, and are laid out like the parts of a key (`Type::size`).
+
+- If a variable or map is assigned tuples in several places, it has the widest of their types (`Type::widen`). Codegen uses the layout of that type (`TypedBlock.var_types`, `MapValue::Tuple`) rather than that of the expression, so tuples are copied from one layout to the other an element at a time (`copy_tuple`).
+- A tuple that is written out for a variable is built at the start of scratch and then copied, because its elements can read the variable.
+- For a tuple that is written out, the checker replaces `t.N` with that element. Otherwise, `t.N` is a `TypedExprKind::Element` of a variable or map read.
+- Maps of tuples are shared hashes. The value is built after the key and read through raw `bpf(2)`, as for strings (`CompiledMap::is_raw`). In userspace, `Session::read_maps` writes out a tuple that it reads as a `TypedExprKind::Tuple`.
+- Tuples can't be compared, used as keys, kept by pairs or put in other tuples. `printf` shows them with `%s`, and JSON has them as arrays.
 
 ## Strings and formatted values
 
-- Every string in scratch is zero from its first NUL to the end of its space. String comparison (`compare_strings`, also `strncmp`) relies on this; keep it true for any new string source.
-- A string variable's slot fits its longest string, and every assignment zeroes the whole slot. Where paths meet (`if`, loops), the checker gives the variable the longest type any of them left (`Checker::widen_vars`). A string worked out from the variable it is assigned to is built at the start of scratch and then copied.
-- `strlen()`, `str_concat()`, `strcontains()` and `strstr()` (`codegen/lower/strings.rs`) are unrolled over words, with no loops, so they work the same on every kernel. `strlen()` counts the bytes that aren't zero with arithmetic alone, and `strstr()` passes its result through scratch: a length or place the verifier knew would make it follow the rest of the program once for each. A search does an unaligned 8-byte load at every offset, which the verifier allows in map values on x86_64 and arm64. `types::strings::MAX_SEARCH` caps the two lengths multiplied, so one search fits in a jump. A string to find that isn't a literal gets a mask per word, and `string_area` doubles to hold them. `memcmp()` is a `StrNcmp` of `Type::Bytes`.
-- `path()` is `bpf_d_path`. It needs a pointer the verifier knows the type of, so it is loaded straight from the trampoline's or iterator's context (`TypedExprKind::Path`), never through `bpf_probe_read_kernel`. In an iterator it can follow one pointer from there with a direct load, and each pointer is null-checked. The helper leaves bytes past the NUL, which are zeroed. The kernel's list of functions it is allowed in (`btf_allowlist_d_path`) can't be read, so `VerifierRejected::path_not_allowed` recognizes the refusal and explains it.
-- `socket_cookie()` is `bpf_get_socket_cookie`, the one helper on the allowlist that can change something outside our maps and output: `__sock_gen_cookie` sets `sk->sk_cookie` if it is 0. Like `path()`, its pointer is loaded straight from the trampoline's context (`TypedExprKind::SocketCookie`). The verifier checks the pointer's type, but for `fentry` and `fexit` not that it is valid, and the helper follows it with no fault handling, so a bad one could crash the host or write to freed memory. So the checker takes only arguments in `fentry`, `retval` in `fexit`, and one step from a `struct socket` to its `sk`, and refuses `fexit` arguments, which may be freed, and other members such as `skb->sk`. Codegen skips the call for null and for error pointers (`IS_ERR`).
-- `Type::Formatted(User | Ipv4 | Time | Syscall)` is an integer in the kernel, shown as text by `runtime/shown.rs` on the traced host. Allowed as map keys and `printf %s` only, and `strftime()` not as a key.
-- `usym()` keeps an address and tgid together for symbolization on the traced host. `syscall()` uses the native number table in `arch.rs`. Both send text using the existing string value.
-- `join()` is 16 fixed 64-byte slots joined in userspace; `printf` only.
-- `Type::Bytes { len, address }` is bytes copied whole, with nothing masked after a NUL (`TypedExprKind::ReadBytes`, from the tracepoint context or through a pointer). `buf()` makes raw ones (`Value::Bytes`, `%r`, `{"hex": ...}` in JSON); `ntop()` of a 4- or 16-byte array or struct makes addresses, shown as text on the traced host. Map keys and `printf` only.
-- `buf(ptr, length, max)` reserves a length word and a zeroed, aligned slot for `max` bytes. The helper reads the clamped length only. The decoder bounds the length again before slicing.
-- `user_field()` resolves a scalar offset and width from BTF and emits a user load, with the field's signedness.
+- Every string in scratch is zero from its first NUL to the end of its space. Comparing strings (`compare_strings`, also used by `strncmp`) relies on this, so any new source of strings must do the same.
+- The slot of a string variable fits its longest string, and every assignment zeroes the whole slot. After an `if` or a loop, the checker gives the variable the longest type that any of the paths gave it (`Checker::widen_vars`). If a string is calculated from the variable that it is assigned to, it is built at the start of scratch and then copied.
+- `strlen()`, `str_concat()`, `strcontains()` and `strstr()` (`codegen/lower/strings.rs`) are unrolled over words. They have no loops, so they work the same on every kernel.
+  - `strlen()` counts the bytes that aren't zero using only arithmetic, and `strstr()` stores its result in scratch and loads it again. If the verifier knew the possible lengths or positions, it would follow the rest of the program once for each of them.
+  - A search does an unaligned 8-byte load at every offset, which the verifier allows in map values on x86_64 and arm64.
+  - `types::strings::MAX_SEARCH` limits the product of the two lengths, so that the code for one search fits in a jump.
+  - If the string to find isn't a literal, it needs a mask for each word, and `string_area` is twice as large to hold them.
+  - `memcmp()` is a `StrNcmp` of `Type::Bytes`.
+- `path()` is `bpf_d_path`.
+  - The verifier must know the type of the pointer. It is therefore loaded directly from the context of the trampoline or iterator (`TypedExprKind::Path`), and never through `bpf_probe_read_kernel`. In an iterator, it can follow one pointer from there with a direct load. Each pointer is checked for null.
+  - The helper leaves old bytes after the NUL, which are then zeroed.
+  - There is no way to read the kernel's list of functions in which the helper is allowed (`btf_allowlist_d_path`). `VerifierRejected::path_not_allowed` recognizes the refusal and explains it.
+- `socket_cookie()` is `bpf_get_socket_cookie`. It is the only helper on the allowlist that can change something other than our maps and output: `__sock_gen_cookie` sets `sk->sk_cookie` if it is 0.
+  - As for `path()`, the pointer is loaded directly from the trampoline's context (`TypedExprKind::SocketCookie`).
+  - In `fentry` and `fexit`, the verifier checks the type of the pointer, but not that it is valid. The helper reads through it without handling faults, so a bad pointer could crash the host or write to freed memory.
+  - The checker therefore only accepts arguments in `fentry`, `retval` in `fexit`, and the `sk` of a `struct socket` reached from one of these. It refuses arguments in `fexit`, which may have been freed, and other members such as `skb->sk`.
+  - Codegen skips the call for null and for error pointers (`IS_ERR`).
+- `Type::Formatted(User | Ipv4 | Time | Syscall)` is an integer in the kernel, which `runtime/shown.rs` shows as text on the traced host. It is only allowed in map keys and for `%s` in `printf`. The result of `strftime()` can't be a key.
+- `usym()` keeps an address together with a tgid, so that the traced host can find the symbol. `syscall()` uses the table of native system call numbers in `arch.rs`. Both are sent as text, in the existing string value.
+- `join()` has 16 slots of 64 bytes, which userspace joins. It only works in `printf`.
+- `Type::Bytes { len, address }` is for bytes that are copied whole, without masking anything after a NUL (`TypedExprKind::ReadBytes`, from the context of a tracepoint or through a pointer). It is only allowed in map keys and `printf`. `buf()` gives raw bytes (`Value::Bytes`, `%r`, and `{"hex": ...}` in JSON). `ntop()` of an array or struct of 4 or 16 bytes gives an address, which the traced host shows as text.
+- `buf(ptr, length, max)` reserves a word for the length and a zeroed, aligned slot of `max` bytes. The helper only reads the limited length. The decoder checks the length again before it uses it.
+- `user_field()` gets the offset, width and signedness of an integer field from BTF, and emits a load from user memory.
 
 ## Stacks
 
-Stacks don't use the kernel's `STACK_TRACE` map, which refuses a stack whose bucket holds a different one (`EEXIST`), so it loses stacks long before it is full.
+Stacks don't use the kernel's `STACK_TRACE` map. It refuses a stack if a different one is already in its bucket (`EEXIST`), so it loses stacks long before it is full.
 
-`bpf_get_stack` into scratch, a 64-bit hash over all 127 words unrolled in the program, top bit set, and the frames saved in a `HASH` map `stacks` under the hash. `kstack(N)` passes `bpf_get_stack` the size of N frames and hashes only those; the rest of the saved value is whatever was in scratch, so the map key's type carries N and userspace reads no further. A key word without the top bit is the errno. A missing hash means the map was full. A `ustack` key, like a `usym()` one, is hash (or address) then a word with the tgid in its low half and an image identity in its high half: `(start_boottime / (NSEC_PER_SEC / USER_HZ)) ^ start_code ^ (start_code >> 32)`, truncated to 32 bits, read through `bpf_probe_read_kernel` from `current->group_leader` and `current->mm` at offsets the checker takes from BTF (`TypedScript.image`; 0 when a field is missing). `/proc/PID/stat` gives the same two values as fields 22 and 26, so userspace can tell whether a PID still runs the program a stack came from. Pair captures store these same words at issue time and copy them into keys on completion. With `--build-ids` (`compile_in(.., build_ids)`, `Request.build_ids`), user stacks call `bpf_get_stack` with `BPF_F_USER_STACK | BPF_F_USER_BUILD_ID`, so each frame is a 32-byte `struct bpf_stack_build_id` (status, 20-byte build ID, file offset or, with status 2, the address); the stack map's values and the scratch area grow to 32 × 127 bytes, kernel stacks use the start of them, and the hash covers all 508 words. `Compiled.build_ids` tells the runtime how to read them (through `raw::get`, since the value size varies). It is opt-in because of the memory and the per-frame lookup in the kernel. `runtime/stacks.rs` finds a build ID among the symbol tables already read (each records its own), then the process's files, then `/usr/lib/debug/.build-id`, then a scan of up to 20,000 files in `PATH` and the library directories that reads only their notes (`symbols::read_build_id`). `runtime/stacks.rs` names frames from `/proc/kallsyms`, and for user stacks from `/proc/PID/maps` and the file's symbols, scanning new processes once a second. Maps are kept per (pid, identity) and read twice around the identity, so an exec in between isn't mixed in. Symbol tables are kept per (device, inode) and read through `/proc/PID/map_files/` while the process runs; afterwards a path is used only if it leads to the same device and inode. Rust and C++ names are demangled.
+### Recording
+
+- A probe calls `bpf_get_stack` to write the frames to scratch, and calculates a 64-bit hash of all 127 words in unrolled code. The top bit of the hash is always set. The frames are saved under the hash in `stacks`, a `HASH` map.
+- `kstack(N)` passes the size of N frames to `bpf_get_stack`, and only hashes those. The rest of the saved value is whatever was in scratch. The type of the map key therefore has N, and userspace reads no further.
+- If the top bit of a key word isn't set, the word is the errno. If a hash isn't in `stacks`, the map was full.
+
+### User stacks
+
+- The key of a `ustack` is the hash and then a second word. The low half of that word is the tgid, and the high half identifies the program that the process was running. `usym()` keys are the same, with the address in place of the hash.
+- The identity is `(start_boottime / (NSEC_PER_SEC / USER_HZ)) ^ start_code ^ (start_code >> 32)`, truncated to 32 bits. The probe reads both values with `bpf_probe_read_kernel`, from `current->group_leader` and `current->mm`, at offsets that the checker gets from BTF (`TypedScript.image`). The identity is 0 if a field is missing.
+- `/proc/PID/stat` has the same two values in fields 22 and 26, so userspace can tell whether a PID is still running the program that a stack came from.
+- Pairs store these words when they start, and copy them into keys when they end.
+
+### Build IDs
+
+- With `--build-ids` (`compile_in(.., build_ids)`, `Request.build_ids`), user stacks call `bpf_get_stack` with `BPF_F_USER_STACK | BPF_F_USER_BUILD_ID`. Each frame is then a `struct bpf_stack_build_id` of 32 bytes. It has a status, a 20-byte build ID, and the offset in the file, or the address if the status is 2.
+- The values of the stack map and the scratch area grow to 32 × 127 bytes, of which kernel stacks only use the start. The hash covers all 508 words.
+- `Compiled.build_ids` tells the runtime how to read them. It uses `raw::get`, because the size of the value varies.
+- This is optional because it needs more memory, and the kernel has to look up the build ID of each frame.
+- To find the file with a build ID, `runtime/stacks.rs` looks in these places in order:
+  1. the symbol tables that it has already read, which each have their build ID
+  2. the files of the process
+  3. `/usr/lib/debug/.build-id`
+  4. up to 20,000 files in `PATH` and the library directories, of which it only reads the notes (`symbols::read_build_id`)
+
+### Naming frames
+
+- `runtime/stacks.rs` names kernel frames from `/proc/kallsyms`. It names user frames from `/proc/PID/maps` and the symbols of the file, and looks for new processes once a second.
+- The memory maps of processes are kept by PID and identity. The identity is read both before and after a map, so that a map isn't kept under the wrong program if the process calls exec in between.
+- Symbol tables are kept by device and inode. While a process runs, its files are read through `/proc/PID/map_files/`. After that, a path is only used if it leads to the same device and inode.
+- Rust and C++ names are demangled.
 
 ## ELF and loading
 
 These details apply to the Aya and object versions in [Cargo.toml](../Cargo.toml).
 Check them again when updating those dependencies.
 
-- aya-obj finds programs in executable sections named like `tracepoint/...`, one per `SymbolKind::Text` symbol with a non-zero size. Legacy maps go in a `maps` section, one `SymbolKind::Data` symbol per map, holding a `bpf_map_def` of at least 20 bytes. The license goes in a `license` section. Programs without callbacks need no `.BTF` section.
-- Map relocations: aya only checks the target symbol. Use `R_BPF_64_64` on the `ld_imm64`. object writes BPF relocations as REL with the addend in the section data, so the addend must always be 0.
-- aya raises `RLIMIT_MEMLOCK` to unlimited on EPERM before 5.11. We raise it first by what the run needs (`runtime/memlock.rs`), so it stays bounded unless that isn't enough.
-- aya's typed maps need key sizes known at compile time, so the runtime dispatches on key size. Pair maps and maps of strings, with varying value sizes, use raw `bpf(2)` (`runtime/raw.rs`).
-- aya-obj's BTF internals are crate-private, hence our own `btf`.
-- Callbacks: an `ld_imm64` with an `R_BPF_64_64` relocation to a `Text` symbol in `.text` makes aya-obj link that function after the program's instructions and set `BPF_PSEUDO_FUNC` with the relative offset (`Insn::LoadFunc`). The kernel requires BTF func_info for a program passing a callback ("missing btf func_info"), and a static FUNC for the callback, so with callbacks `elf.rs` writes a minimal `.BTF` (`long`, `void *`, one FUNC for programs and one for callbacks) and a `.BTF.ext` with func_info for every program section and `.text`; aya-obj refuses to link a function whose func_info presence differs from the program's (`FunctionInfoMismatch`). Without callbacks no BTF is written.
+- aya-obj finds programs in executable sections with names like `tracepoint/...`. Each program is a `SymbolKind::Text` symbol whose size isn't zero. Legacy maps are in a `maps` section, where each map is a `SymbolKind::Data` symbol for a `bpf_map_def` of at least 20 bytes. The license is in a `license` section. Programs without callbacks need no `.BTF` section.
+- For map relocations, aya only checks the target symbol. Use `R_BPF_64_64` on the `ld_imm64`. The object crate writes BPF relocations as REL, with the addend in the data of the section, so the addend must always be 0.
+- Before Linux 5.11, aya raises `RLIMIT_MEMLOCK` to unlimited if it gets EPERM. We first raise it by what the run needs (`runtime/memlock.rs`), so it stays limited unless that isn't enough.
+- aya's typed maps need the size of the key at compile time, so the runtime dispatches on it. Pair maps and maps of strings have values of varying sizes, and use raw `bpf(2)` (`runtime/raw.rs`).
+- The BTF code in aya-obj is private to that crate, so we have our own `btf`.
+- A callback is an `ld_imm64` with an `R_BPF_64_64` relocation to a `Text` symbol in `.text`. aya-obj then links that function after the program's instructions, and sets `BPF_PSEUDO_FUNC` with the relative offset (`Insn::LoadFunc`).
+  - The kernel requires BTF func_info for a program that passes a callback ("missing btf func_info"), and a static FUNC for the callback itself.
+  - If there are callbacks, `elf.rs` therefore writes a minimal `.BTF`, with `long`, `void *`, one FUNC for programs and one for callbacks. It also writes a `.BTF.ext` with func_info for `.text` and the section of every program. All of them need it, because aya-obj refuses to link a function if only one of the function and the program has func_info (`FunctionInfoMismatch`).
+  - Without callbacks, no BTF is written.
 
 ## Kernel differences
 
-- Some stable kernels (Ubuntu's 7.0 from 7.0.0-38, 7.1.6 on) carry a bad backport of "tracing: perf: Fix stale head for perf syscall tracing": BPF programs on `syscalls:sys_enter_*` events that read user memory (those with a `__data_loc ... __NAME_val` field, such as openat, write, execve, but not read or close) run on CPU 0 only. `runtime/syscall_entry.rs` tests for it, attaching a probe on `sys_enter_openat` filtered to its own thread and calling `openat` on each allowed CPU; `run` does this before attaching a script with such a tracepoint and sends `Message::Warning` (`syscall-entry-cpus`), which output repeats after the results, and `doctor` reports it. The test VMs pin 7.0.0-34.
-- Per-CPU hash elements are reused after `delete`. Kernels before "bpf: Zero-fill re-used per-cpu map element" (5.10, backported to some stable kernels) leave other CPUs' old values, so counts after a delete can be too high. `doctor` warns on 5.8 and 5.9.
-- Linux 6.8 adds a `bpf_loop` callback's stack to its program's, each rounded up to 32 bytes, and refuses a total over 512 ("combined stack size of 2 calls is 544. Too large"). Ubuntu's 7.0.0-34 accepts the same program. Codegen and `codegen::validate` both apply the 6.8 rule.
+- Some stable kernels have a bad backport of "tracing: perf: Fix stale head for perf syscall tracing" (Ubuntu's 7.0 since 7.0.0-38, and 7.1.6 and later). On these, some BPF programs on `syscalls:sys_enter_*` events only run on CPU 0.
+  - It affects events that read user memory, which have a `__data_loc ... __NAME_val` field. Examples are openat, write and execve, but not read or close.
+  - `runtime/syscall_entry.rs` tests for this. It attaches a probe to `sys_enter_openat` that only matches its own thread, and calls `openat` on each allowed CPU.
+  - `run` does this test before it attaches a script with such a tracepoint. It sends a `Message::Warning` (`syscall-entry-cpus`), which the output repeats after the results. `doctor` also reports it.
+  - The test VMs are pinned to 7.0.0-34, which doesn't have the problem.
+- The kernel reuses the elements of a per-CPU hash after a `delete`. Kernels without "bpf: Zero-fill re-used per-cpu map element" (5.10, backported to some stable kernels) leave the old values of other CPUs in place, so counts after a delete can be too high. `doctor` warns about this on 5.8 and 5.9.
+- Linux 6.8 adds the stack of a `bpf_loop` callback to that of its program, each rounded up to 32 bytes, and refuses a total of more than 512 bytes ("combined stack size of 2 calls is 544. Too large"). Ubuntu's 7.0.0-34 accepts the same program. Codegen and `codegen::validate` both apply the rule from 6.8.
 - Tracepoint links are tied to file descriptors, so they detach when the process exits.
-- fentry needs 5.5 on x86_64 and 6.0 on arm64. ENOTSUPP (524) at load becomes a clear error.
-- User strings read at syscall entry can come back empty if the page isn't faulted in yet.
-- Debian's and Ubuntu's dash forks even a lone command given to `sh -c`.
+- `fentry` needs Linux 5.5 on x86_64 and 6.0 on arm64. ENOTSUPP (524) when loading is reported as a clear error.
+- User strings that are read when a system call starts can be empty if their page isn't in memory yet.
+- dash, which is the `sh` of Debian and Ubuntu, forks even for a single command given to `sh -c`.
