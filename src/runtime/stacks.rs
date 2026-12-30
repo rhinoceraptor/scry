@@ -1,16 +1,16 @@
-//! Naming the frames of stack traces read from the kernel's stack map.
+//! Names the frames of stack traces read from the kernel's stack map.
 //!
-//! This runs on the traced host when a map is read: kernel addresses are
-//! named from `/proc/kallsyms`, and user addresses from the process's
-//! memory map and the ELF symbols of the files mapped there.
+//! This runs on the traced host when a map is read. Kernel addresses are named
+//! from `/proc/kallsyms`. User addresses are named from the memory map of the
+//! process and the ELF symbols of the files mapped there.
 //!
-//! A user stack carries the process ID and an identity of the program the
-//! process was running (see [`Image`]), so a PID reused by another process,
-//! or a process that has since run another program, isn't named from the
-//! wrong memory map. Files are known by device and inode rather than path,
-//! since two processes can see different files at one path. When the right
-//! map or file can't be found, frames show addresses rather than names that
-//! might be wrong.
+//! A user stack comes with the process ID and an identity of the program that
+//! the process was running (see [`Image`]). If the PID has since been reused,
+//! or the process has started another program, we therefore don't name the
+//! stack from the wrong memory map. Files are identified by device and inode
+//! rather than by path, because two processes can see different files at the
+//! same path. If we can't find the right map or file, frames show addresses
+//! rather than names that might be wrong.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,30 +28,31 @@ use crate::protocol::Value;
 use crate::symbols::SymbolTable;
 use crate::types::{FrameStyle, Frames};
 
-/// The most processes and files whose symbols are kept while naming, to
-/// bound memory.
+/// The most processes and files whose symbols are kept in memory while naming
+/// stacks.
 const MAX_CACHED: usize = 256;
 
-/// The most process images whose memory maps are read while the run goes
-/// on.
+/// The most process images whose memory maps are read during the run.
 const MAX_REMEMBERED: usize = 1024;
 
-/// The most of `/proc/PID/stat` read. Real ones are a few hundred bytes.
+/// How much of `/proc/PID/stat` is read at most. Real ones are a few hundred
+/// bytes.
 const MAX_STAT_SIZE: u64 = 4096;
 
-/// The most files whose build IDs are read, looking for one no process
-/// still maps.
+/// The most files whose build IDs are read when looking for a file that no
+/// process maps any more.
 const MAX_SCANNED: usize = 20_000;
 
-/// A frame's `status` in a `struct bpf_stack_build_id`: past the end, or a
-/// file offset under a build ID. Otherwise it is an address, where the
-/// kernel couldn't read the build ID.
+/// Values of a frame's `status` in a `struct bpf_stack_build_id`. The first
+/// marks the end of the stack, and the second a file offset with a build ID.
+/// With any other status, the kernel couldn't read the build ID and the frame
+/// has an address.
 const BUILD_ID_EMPTY: u32 = 0;
 const BUILD_ID_VALID: u32 = 1;
 
-/// Names stack frames, keeping what it reads for the next stack.
+/// Names stack frames, and keeps what it reads for the next stack.
 pub struct Stacks {
-    /// Each stack's frames, under the hash the program gave them.
+    /// The frames of each stack, by the hash calculated in the program.
     map: Map,
     /// Whether user stacks are `bpf_stack_build_id` frames.
     build_ids: bool,
@@ -59,19 +60,22 @@ pub struct Stacks {
     users: UserSymbols,
 }
 
-/// The process a user stack or address came from, as the probe saw it.
+/// The process that a user stack or address came from, at the time of the
+/// probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Image {
     pub pid: u32,
-    /// [`identity`] of the process's start time and the address its code
-    /// was loaded at, which changes when it runs another program. 0 means
-    /// unknown, when the kernel's types lack what the probe reads.
+    /// The [`identity`] of the process, from its start time and the address at
+    /// which its code was loaded, which changes when it runs another program.
+    /// This is 0 if it is unknown, because the kernel's types lack the fields
+    /// that the probe reads.
     pub identity: u32,
 }
 
 impl Image {
-    /// From the word the probe writes after a stack's hash or an address:
-    /// the PID in the low half and the identity in the high half.
+    /// Decodes the word that the probe writes after an address or the hash of
+    /// a stack. It has the PID in the low half and the identity in the high
+    /// half.
     pub fn from_word(word: u64) -> Image {
         Image {
             pid: word as u32,
@@ -79,33 +83,37 @@ impl Image {
         }
     }
 
-    // Whether a process seen now, with identity `now`, is this one.
+    // Whether a process that has the identity `now` is still this one.
     fn is(&self, now: u32) -> bool {
         self.identity == 0 || self.identity == now
     }
 }
 
-/// What the probe computes to tell process images apart, from the start
-/// time in clock ticks and the start of the code, as `/proc/PID/stat` gives
-/// them (fields 22 and 26). A PID reused by another process differs in the
-/// first, and a process that ran another program almost always in the
-/// second, since programs load at random addresses.
+/// Combines the start time in clock ticks and the start of the code, which are
+/// fields 22 and 26 of `/proc/PID/stat`, into a value that tells process
+/// images apart. The probe calculates the same value.
+///
+/// If a PID is reused by another process, the start time differs. If a process
+/// runs another program, the start of the code almost always differs, because
+/// programs load at random addresses.
 pub fn identity(start_ticks: u64, start_code: u64) -> u32 {
     (start_ticks ^ start_code ^ (start_code >> 32)) as u32
 }
 
-/// Shared symbolization logic for a single address and a user stack.
+/// Names user addresses, both single ones and those in stacks.
 #[derive(Debug, Default)]
 pub(super) struct UserSymbols {
-    // Memory maps read while naming, or `None` for images that are gone.
+    // Memory maps read while naming stacks, or `None` for images that are
+    // gone.
     recent: RefCell<HashMap<Image, Option<Rc<Vec<Mapping>>>>>,
-    // Memory maps read while processes were running, which outlive them.
+    // Memory maps read while their processes were running, which are kept
+    // after the processes exit.
     remembered: RefCell<HashMap<Image, Rc<Vec<Mapping>>>>,
     files: RefCell<HashMap<FileId, Option<SymbolTable>>>,
-    // The file with each build ID seen, or `None` if it wasn't found.
+    // The file with each build ID seen so far, or `None` if it wasn't found.
     build_ids: RefCell<HashMap<Vec<u8>, Option<Found>>>,
-    // Build IDs of the files in the usual places, read the first time one
-    // can't be found otherwise.
+    // The files in the usual places by build ID. They are read the first time
+    // that a build ID can't be found otherwise.
     scanned: RefCell<Option<HashMap<Vec<u8>, PathBuf>>>,
 }
 
@@ -119,10 +127,10 @@ impl Stacks {
         }
     }
 
-    /// The stack a map key holds: the hash of its frames, which has its
-    /// top bit set, or else the error that kept it from being read. `shown`
-    /// says how many frames it has, and `image` is the process of a user
-    /// stack.
+    /// Returns the stack for a word in a map's key. The word is either the
+    /// hash of the frames, which has its top bit set, or the error that kept
+    /// the stack from being read. `shown` says how many frames to show, and
+    /// `image` is the process of a user stack.
     pub fn name(&self, key: u64, shown: Frames, image: Option<Image>) -> Value {
         if key >> 63 == 0 {
             return lost(lost_reason(key));
@@ -141,7 +149,8 @@ impl Stacks {
             Err(err) => return lost(format!("couldn't read it from the stack map: {err:#}")),
         };
         let depth = usize::from(shown.depth);
-        // Kernel stacks, and user stacks without build IDs, are addresses.
+        // Kernel stacks are addresses, and so are user stacks without build
+        // IDs.
         let ips = || words.iter().copied().take(depth).take_while(|&ip| ip != 0);
         let frames = match image {
             Some(image) if self.build_ids => words
@@ -168,9 +177,9 @@ impl Stacks {
         Value::Stack { frames, lost: None }
     }
 
-    /// Reads the memory map of `image` now, if it is still running and
-    /// hasn't been read, and the symbols of the files mapped there, so its
-    /// stacks can be named after it exits.
+    /// Reads the memory map of `image`, and the symbols of the files mapped
+    /// there, so that its stacks can be named after it exits. This does
+    /// nothing if the process is gone or its map has already been read.
     pub fn remember(&self, image: Image) {
         self.users.remember(image);
     }
@@ -190,8 +199,8 @@ impl UserSymbols {
             remembered.insert(image, Rc::clone(&mappings));
             mappings
         };
-        // The process's own view of its files may be gone by the time the
-        // stack is named, as when a container exits.
+        // The process's own view of its files may be gone by the time that the
+        // stack is named, for example because its container has exited.
         for mapping in mappings.iter() {
             if let Some(file) = mapping.file {
                 self.with_table(image.pid, mapping, file, |_| ());
@@ -199,8 +208,8 @@ impl UserSymbols {
         }
     }
 
-    // The memory map of `image`: read now if the process is still running
-    // that program, else as it was remembered.
+    // Returns the memory map of `image`. It is read now if the process is
+    // still running that program, and otherwise the remembered one is used.
     fn mappings(&self, image: Image) -> Option<Rc<Vec<Mapping>>> {
         let mut recent = self.recent.borrow_mut();
         if let Some(found) = recent.get(&image) {
@@ -216,7 +225,7 @@ impl UserSymbols {
         found
     }
 
-    /// The function at `ip` and the file it is in, as in
+    /// Returns the function at `ip` and the file it is in, such as
     /// `main+0x10 (/usr/bin/bash)`.
     pub(super) fn frame(&self, image: Image, ip: u64) -> String {
         self.styled_frame(image, ip, FrameStyle::Named)
@@ -237,8 +246,8 @@ impl UserSymbols {
         }
     }
 
-    // The function at `ip` and how far in, and the file it is in, or why
-    // that isn't known.
+    // Finds the function at `ip` with the offset into it, and the file it is
+    // in or the reason why that isn't known.
     fn find(&self, image: Image, ip: u64) -> (Option<String>, Option<String>) {
         let Some(mappings) = self.mappings(image) else {
             let gone = format!("process {} has exited or run another program", image.pid);
@@ -247,7 +256,7 @@ impl UserSymbols {
         let Some(mapping) = mappings.iter().find(|m| (m.start..m.end).contains(&ip)) else {
             return (None, None);
         };
-        // [vdso], anonymous code and the like have no file.
+        // Mappings such as [vdso] and anonymous code have no file.
         let name = mapping.file.and_then(|file| {
             let offset = ip - mapping.start + mapping.offset;
             self.with_table(image.pid, mapping, file, |table| name_at(table, offset))
@@ -256,10 +265,14 @@ impl UserSymbols {
         (name, Some(mapping.path.clone()))
     }
 
-    // A frame recorded as a build ID and file offset, named from the file
-    // with that build ID, or as an address in the process's map when the
-    // kernel couldn't read the build ID. The kernel gives no address with a
-    // build ID, so there is none for perf's format to start with.
+    // Names a frame that was recorded as a build ID and file offset, using the
+    // file with that build ID. If the kernel couldn't read the build ID, the
+    // frame has an address instead, which is named from the process's memory
+    // map.
+    //
+    // The kernel doesn't give an address together with a build ID, so in the
+    // style of perf, which normally starts with the address, there is none to
+    // show.
     fn build_id_frame(&self, image: Image, frame: &BuildIdFrame, style: FrameStyle) -> String {
         if frame.status != BUILD_ID_VALID {
             return self.styled_frame(image, frame.offset, style);
@@ -284,8 +297,9 @@ impl UserSymbols {
         }
     }
 
-    // The file with `build_id`: one already read, else one the process
-    // maps, else its debug symbols, else one in the usual places.
+    // Finds the file with `build_id`. This looks in the files already read,
+    // then in those mapped by the process, then for separate debug symbols,
+    // and finally in the usual places.
     fn find_build_id(&self, image: Image, build_id: &[u8]) -> Option<Found> {
         if let Some(found) = self.build_ids.borrow().get(build_id) {
             return found.clone();
@@ -317,8 +331,8 @@ impl UserSymbols {
         found
     }
 
-    // Calls `f` with the symbols of the file `mapping` maps, reading them
-    // the first time. `None` if they can't be read.
+    // Calls `f` with the symbols of the file mapped by `mapping`, which are
+    // read the first time. Returns `None` if they can't be read.
     fn with_table<T>(
         &self,
         pid: u32,
@@ -329,7 +343,8 @@ impl UserSymbols {
         self.cached(file, &mapping.path, || read_symbols(pid, mapping, file), f)
     }
 
-    // The same for a file found by path, read only if it is still `file`.
+    // Like `with_table`, but for a file found by path. It is only read if the
+    // path still leads to `file`.
     fn with_file<T>(
         &self,
         file: FileId,
@@ -339,8 +354,9 @@ impl UserSymbols {
         self.cached(file, path, || read_verified(Path::new(path), file), f)
     }
 
-    // Calls `f` with the symbols of `file`, reading them with `read` the
-    // first time, and notes the file's build ID, with `path` to show.
+    // Calls `f` with the symbols of `file`. The first time, they are read with
+    // `read`, and the file's build ID is noted with `path` as the path to
+    // show.
     fn cached<T>(
         &self,
         file: FileId,
@@ -368,7 +384,7 @@ impl UserSymbols {
     }
 }
 
-/// A file found by build ID, and the path to show for it.
+/// A file found by its build ID, and the path to show for it.
 type Found = (FileId, String);
 
 /// A frame of a user stack recorded with `BPF_F_USER_BUILD_ID`.
@@ -376,13 +392,13 @@ type Found = (FileId, String);
 struct BuildIdFrame {
     status: u32,
     build_id: Vec<u8>,
-    /// The file offset, or for a frame without a build ID, the address.
+    /// The offset in the file, or the address if the frame has no build ID.
     offset: u64,
 }
 
 impl BuildIdFrame {
-    // From the four words of a `struct bpf_stack_build_id`, or `None` past
-    // the last frame.
+    // Parses the four words of a `struct bpf_stack_build_id`. Returns `None`
+    // after the last frame.
     fn parse(words: &[u64]) -> Option<BuildIdFrame> {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let status = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
@@ -398,7 +414,8 @@ fn raw_frame(ip: u64) -> String {
     format!("{ip:016x}")
 }
 
-// The function at `offset` in the file `table` describes, and how far in.
+// Returns the function at `offset` in the file described by `table`, with the
+// offset into the function.
 fn name_at(table: &SymbolTable, offset: u64) -> Option<String> {
     let address = table.address_of_offset(offset)?;
     let function = table.function_at(address)?;
@@ -409,8 +426,9 @@ fn name_at(table: &SymbolTable, offset: u64) -> Option<String> {
     ))
 }
 
-// The build IDs of up to MAX_SCANNED files in the usual places, and where
-// each is. The first file with an ID is kept.
+// Reads the build IDs of up to MAX_SCANNED files in the usual places, and
+// returns the path for each. If several files have the same ID, the first is
+// kept.
 fn scan_build_ids() -> HashMap<Vec<u8>, PathBuf> {
     let mut found = HashMap::new();
     for path in crate::symbols::usual_binaries().take(MAX_SCANNED) {
@@ -421,19 +439,21 @@ fn scan_build_ids() -> HashMap<Vec<u8>, PathBuf> {
     found
 }
 
-// The symbols of the file `mapping` maps into process `pid`. The mapping's
-// own entry in `map_files` is that file, even in a container or after it
-// was deleted, but only while the process runs. Otherwise the path is
-// tried, in the process's view of the filesystem and then ours, and used
-// only if it leads to the same device and inode.
+// Reads the symbols of the file that `mapping` maps into process `pid`.
+//
+// The mapping's own entry in `map_files` is that file, even in a container or
+// after the file was deleted, but it only exists while the process is running.
+// Without it, this tries the path, first in the process's view of the
+// filesystem and then in ours. The file at the path is only used if it has the
+// same device and inode.
 fn read_symbols(pid: u32, mapping: &Mapping, file: FileId) -> Option<SymbolTable> {
     let mapped = format!(
         "/proc/{pid}/map_files/{:x}-{:x}",
         mapping.start, mapping.end
     );
     if let Ok(open) = File::open(&mapped) {
-        // Not checked against the device and inode: on overlayfs the map
-        // can show the upper file while this opens the one beneath.
+        // Don't check the device and inode here. On overlayfs, the map can
+        // show the upper file while this opens the lower one.
         return SymbolTable::read_open(open, Path::new(&mapping.path)).ok();
     }
     if mapping.path.ends_with(" (deleted)") {
@@ -447,7 +467,7 @@ fn read_symbols(pid: u32, mapping: &Mapping, file: FileId) -> Option<SymbolTable
     .find_map(|path| read_verified(Path::new(path), file))
 }
 
-// The symbols of the file at `path`, if it is `file`.
+// Reads the symbols of the file at `path`, if it is `file`.
 fn read_verified(path: &Path, file: FileId) -> Option<SymbolTable> {
     let open = File::open(path).ok()?;
     (FileId::of(&open.metadata().ok()?) == file).then_some(())?;
@@ -461,7 +481,7 @@ fn lost(reason: String) -> Value {
     }
 }
 
-// Why `bpf_get_stack` gave the error `errno`.
+// Describes the error `errno` returned by `bpf_get_stack`.
 fn lost_reason(errno: u64) -> String {
     match errno {
         14 => "the kernel couldn't walk the stack".to_string(),
@@ -475,12 +495,12 @@ pub(crate) struct Mapping {
     pub start: u64,
     pub end: u64,
     pub offset: u64,
-    /// The file mapped, or `None` for `[vdso]` and anonymous memory.
+    /// The mapped file, or `None` for `[vdso]` and anonymous memory.
     pub file: Option<FileId>,
     pub path: String,
 }
 
-/// A file, by device and inode, as `/proc/PID/maps` shows it.
+/// A file identified by device and inode, as shown in `/proc/PID/maps`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FileId {
     major: u32,
@@ -490,7 +510,7 @@ pub(crate) struct FileId {
 
 impl FileId {
     pub fn of(metadata: &Metadata) -> FileId {
-        // glibc's encoding of `dev_t`, as `major()` and `minor()` read it.
+        // Split the number as glibc's `major()` and `minor()` do.
         let dev = metadata.dev();
         FileId {
             major: (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff)) as u32,
@@ -500,9 +520,9 @@ impl FileId {
     }
 }
 
-// The executable mappings of `image`, if its process is still running that
-// program. The identity is read before and after the map, so a program
-// started in between isn't taken for it.
+// Returns the executable mappings of `image`, if its process is still running
+// that program. The identity is read before and after the map, so that we
+// notice if the process starts another program in between.
 fn read_image(image: Image) -> Option<Vec<Mapping>> {
     let before = read_identity(image.pid)?;
     let text = std::fs::read_to_string(format!("/proc/{}/maps", image.pid)).ok()?;
@@ -510,7 +530,8 @@ fn read_image(image: Image) -> Option<Vec<Mapping>> {
     (before == after && image.is(after)).then(|| parse_mappings(&text))
 }
 
-// The identity of the program process `pid` is running, from its stat.
+// Returns the identity of the program that process `pid` is running, from its
+// stat file.
 fn read_identity(pid: u32) -> Option<u32> {
     use std::io::Read;
     let mut text = String::new();
@@ -523,8 +544,9 @@ fn read_identity(pid: u32) -> Option<u32> {
 }
 
 fn parse_identity(stat: &str) -> Option<u32> {
-    // The command name, in parentheses, can hold spaces and parentheses, so
-    // the fields are counted from the last `)`. The state is field 3.
+    // The command name is in parentheses and can contain spaces and
+    // parentheses itself, so count the fields from the last `)`. The state is
+    // field 3.
     let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
     let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
     Some(identity(field(22)?, field(26)?))
@@ -594,15 +616,15 @@ mod tests {
     #[test]
     fn identifies_process_images() {
         // Fields 22 (start time) and 26 (start code) of a real stat line,
-        // with a command name holding a space and a parenthesis.
+        // whose command name contains a space and a parenthesis.
         let stat = "4242 (a b) c) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 \
                     123456 1000000 200 18446744073709551615 94558866530304 94558866600000 \
                     140735000000000 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0";
         let start_code = 94558866530304;
         assert_eq!(parse_identity(stat), Some(identity(123456, start_code)));
         assert_eq!(parse_identity("4242 (a) S 1"), None);
-        // A PID reused later, or the same process after an exec that loaded
-        // the program elsewhere, isn't the same image.
+        // The image is different if the PID was reused later, or if the same
+        // process ran exec and the program was loaded elsewhere.
         assert_ne!(identity(123456, start_code), identity(123457, start_code));
         assert_ne!(
             identity(123456, start_code),
@@ -636,7 +658,7 @@ mod tests {
     #[test]
     fn refuses_a_different_file_at_the_same_path() {
         // A process in another mount namespace saw a different file at this
-        // path. Without its map_files entry, our file must not be used.
+        // path. Without its map_files entry, we must not use our own file.
         let exe = std::fs::read_link("/proc/self/exe").unwrap();
         let ours = FileId::of(&std::fs::metadata(&exe).unwrap());
         let theirs = FileId {
@@ -650,7 +672,7 @@ mod tests {
             file: Some(file),
             path: exe.to_str().unwrap().to_string(),
         };
-        // PID 0 has no /proc entry, so only the path can be tried.
+        // PID 0 has no /proc entry, so this can only try the path.
         assert!(read_symbols(0, &mapping(ours), ours).is_some());
         assert!(read_symbols(0, &mapping(theirs), theirs).is_none());
         let deleted = Mapping {
@@ -685,7 +707,7 @@ mod tests {
 
     #[test]
     fn names_frames_by_build_id() {
-        // A file read for a process that has since exited.
+        // A file that was read for a process that has since exited.
         let users = UserSymbols::default();
         let build_id: Vec<u8> = (1..=20).collect();
         let file = FileId {
@@ -709,7 +731,7 @@ mod tests {
             users.build_id_frame(gone, &frame(BUILD_ID_VALID, &build_id, 0x1008), NAMED),
             "handle+0x8 (/usr/bin/app)"
         );
-        // A build ID found nowhere is shown, with the offset.
+        // If a build ID isn't found, it is shown with the offset.
         let unknown = [0xab; 20];
         assert_eq!(
             users.build_id_frame(gone, &frame(BUILD_ID_VALID, &unknown, 0x10), NAMED),
@@ -719,8 +741,8 @@ mod tests {
             users.build_id_frame(gone, &frame(2, &[0; 20], 0x1000), FrameStyle::Raw),
             "0000000000001000"
         );
-        // Without a build ID, the address is looked up in the process's
-        // map, which is gone.
+        // Without a build ID, the address is looked up in the memory map of
+        // the process, which is gone.
         assert!(
             users
                 .build_id_frame(gone, &frame(2, &[0; 20], 0x1000), NAMED)

@@ -1,9 +1,9 @@
 //! Reading and clearing the script's maps from userspace.
 //!
-//! aya's typed maps need key and value types whose sizes are known at
-//! compile time, but a script's key and value sizes are only known when it
-//! is compiled. aya implements its `Pod` trait for arrays, so the code here
-//! picks the array type that matches each map's sizes.
+//! aya's typed maps need key and value types whose sizes are known at compile
+//! time, but the sizes in a script are only known when the script is compiled.
+//! aya implements its `Pod` trait for arrays, so this module picks the array
+//! type that matches each map's sizes.
 
 use anyhow::{Result, bail};
 use aya::Pod;
@@ -18,7 +18,7 @@ use super::stacks::Image;
 use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Point, Value};
 use crate::types::{Frames, JOIN_ARG_LEN, JOIN_ARGS, MapValue, SeriesValue, Type};
 
-/// One CPU's value: one `u64`, or two for `min`, `max` and `avg`.
+/// One CPU's value, which is one `u64`, or two for `min`, `max` and `avg`.
 trait Slot: Pod {
     fn words(&self) -> [u64; 2];
 }
@@ -35,10 +35,11 @@ impl Slot for [u64; 2] {
     }
 }
 
-// Each key and its per-CPU values.
+// Keys, each with its per-CPU values.
 type Raw = Vec<(Vec<u8>, Vec<[u64; 2]>)>;
 
-// Calls `$f::<N, V>($arg)`, with N the map's key size and V its value type.
+// Calls `$f::<N, V>($arg)`, where N is the map's key size and V its value
+// type.
 macro_rules! dispatch {
     ($compiled:expr, $f:ident, $arg:expr) => {
         dispatch!(@sizes $compiled, $f, $arg; 8 16 24 32 40 48 56 64 72 80 88 96 104 112 120 128)
@@ -52,13 +53,13 @@ macro_rules! dispatch {
     };
 }
 
-/// Names a stack from its key: the hash of its frames, or the error that
-/// kept it from being recorded, the frames to show, and for a user stack
-/// the process ID.
+/// Names a stack from its key. The arguments are the hash of its frames (or
+/// the error that kept it from being recorded), the frames to show, and the
+/// process for a user stack.
 pub type StackNamer<'a> = &'a dyn Fn(u64, Frames, Option<Image>) -> Value;
 
-/// Reads every entry of a map and merges each across CPUs. `stacks` names
-/// the stacks in keys, if the map's keys have any.
+/// Reads every entry of a map, merged across CPUs. `stacks` names the stacks
+/// in the map's keys, if there are any.
 pub fn read_map(
     compiled: &CompiledMap,
     map: &Map,
@@ -101,8 +102,8 @@ pub fn read_map(
         .collect())
 }
 
-/// Every key of a map of strings or tuples, with its value. aya's typed
-/// maps can't hold values of any length, so these go through [`raw`].
+/// Reads every key and value of a map of strings or tuples. aya's typed maps
+/// can't hold values of arbitrary length, so this uses [`raw`].
 fn read_raw_values(
     compiled: &CompiledMap,
     map: &Map,
@@ -121,7 +122,8 @@ fn read_raw_values(
         .collect())
 }
 
-// A string from a map's value, up to its first NUL, or a tuple.
+// Decodes a value from a map of strings or tuples. A string ends at its first
+// NUL.
 fn raw_value(compiled: &CompiledMap, words: &[u64], shown: &Shown) -> Value {
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     if let Some(layout) = compiled.tuple_layout() {
@@ -131,9 +133,9 @@ fn raw_value(compiled: &CompiledMap, words: &[u64], shown: &Shown) -> Value {
     Value::Str(bytes[..end].to_vec())
 }
 
-/// Lays out a key for a lookup: `values` are the script's key, integers
-/// and strings only. A string is cut at its first NUL and zero after it,
-/// as in the kernel.
+/// Lays out a key for a lookup. `values` is the key in the script, which can
+/// only have integers and strings. As in the kernel, a string is cut at its
+/// first NUL and followed by zeros.
 pub fn encode_key(compiled: &CompiledMap, values: &[Value]) -> Vec<u8> {
     let mut key = vec![0; compiled.kernel_key_size() as usize];
     for (&(ty, offset), value) in compiled.key.fields.iter().zip(values) {
@@ -152,9 +154,10 @@ pub fn encode_key(compiled: &CompiledMap, values: &[Value]) -> Vec<u8> {
     key
 }
 
-/// The value under a key laid out by [`encode_key`], merged across CPUs.
-/// `Ok(None)` if the map doesn't have the key, `Ok(Some(None))` if it has
-/// it but nothing is in it: a `min`, `max` or `avg` after `zero()`.
+/// Returns the value for a key laid out by [`encode_key`], merged across CPUs.
+/// This is `Ok(None)` if the map doesn't have the key, and `Ok(Some(None))` if
+/// it has the key but there is nothing in the entry, such as a `min`, `max` or
+/// `avg` after `zero()`.
 pub fn lookup(
     compiled: &CompiledMap,
     map: &Map,
@@ -196,7 +199,8 @@ fn get_hash<const N: usize, V: Slot>((map, key): (&Map, &[u8])) -> Result<Option
     }
 }
 
-// Every key of a map and its values, one per CPU, or one for a shared map.
+// Reads every key of a map with its values: one per CPU, or a single one for a
+// shared map.
 fn read_raw(compiled: &CompiledMap, map: &Map) -> Result<Raw> {
     if compiled.is_lru() {
         let words = value_size(compiled.info.value) as usize / 8;
@@ -227,12 +231,12 @@ fn read_raw(compiled: &CompiledMap, map: &Map) -> Result<Raw> {
     })
 }
 
-// Every key of a map that evicts, and its value's words, for each CPU in
-// turn if it has one per CPU.
+// Reads every key and value of a map that evicts entries. A per-CPU value has
+// the words of each CPU in turn.
 //
-// The other maps are read by asking for the key after each key. The kernel
-// starts over if that key is gone, so with probes adding keys, and evicting
-// others, a read might never end.
+// Other maps are read by asking for the key after each key, but the kernel
+// starts over if that key is gone. If probes keep adding keys, which evicts
+// others, such a read might never end.
 fn read_lru(compiled: &CompiledMap, map: &Map) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
     let mut words = value_size(compiled.info.value) as usize / 8;
     if !compiled.is_shared() {
@@ -243,7 +247,7 @@ fn read_lru(compiled: &CompiledMap, map: &Map) -> Result<Vec<(Vec<u8>, Vec<u64>)
     raw::batch(map, compiled.kernel_key_size() as usize, words)
 }
 
-/// The keys of a hash map, without their values.
+/// Reads the keys of a hash map, without their values.
 pub fn read_keys(compiled: &CompiledMap, map: &Map) -> Result<Vec<Vec<u8>>> {
     if compiled.is_lru() {
         let entries = read_lru(compiled, map)?;
@@ -289,7 +293,7 @@ fn clear_shared_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
     let mut hash: HashMap<&mut MapData, [u8; N], V> = map.try_into()?;
     let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
     for key in keys {
-        // A probe may have deleted it since.
+        // A probe may have deleted the key in the meantime.
         let _ = hash.remove(&key);
     }
     Ok(())
@@ -303,8 +307,8 @@ fn hash_keys<const N: usize, V: Slot>(map: &Map) -> Result<Vec<Vec<u8>>> {
         .collect::<Result<_, _>>()?)
 }
 
-/// Removes every entry of a map. A map with no key is a one-entry array,
-/// which is zeroed instead.
+/// Removes every entry of a map. A map with no key is a one-entry array, so
+/// its entry is zeroed instead.
 pub fn clear_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
     if compiled.is_raw() || compiled.is_lru() {
         for key in read_keys(compiled, map)? {
@@ -338,13 +342,13 @@ fn zero_array<V: Slot + Default + Clone>(map: &mut Map, index: u32, cpus: usize)
     Ok(())
 }
 
-/// Zeroes one slot of the errors map.
+/// Zeroes one counter in the errors map.
 pub fn zero_counter(map: &mut Map, index: u32, cpus: usize) -> Result<()> {
     zero_array::<u64>(map, index, cpus)
 }
 
-/// Like [`read_counter`], for a slot that probes also count down in: one
-/// CPU's part can be below zero.
+/// Like [`read_counter`], but for a counter that probes also decrease. The
+/// value of a single CPU can be negative.
 pub fn read_balance(map: &Map, index: u32) -> Result<i64> {
     let array: PerCpuArray<&MapData, u64> = map.try_into()?;
     let cpus = array.get(&index, 0)?;
@@ -353,7 +357,7 @@ pub fn read_balance(map: &Map, index: u32) -> Result<i64> {
         .fold(0, |sum: i64, n| sum.wrapping_add(*n as i64)))
 }
 
-/// Sums one slot of the errors map across CPUs.
+/// Returns the sum of one counter in the errors map across CPUs.
 pub fn read_counter(map: &Map, index: u32) -> Result<u64> {
     let array: PerCpuArray<&MapData, u64> = map.try_into()?;
     Ok(sum(&array.get(&index, 0)?))
@@ -377,17 +381,18 @@ fn read_hash<const N: usize, V: Slot>(map: &Map) -> Result<Raw> {
 
 fn clear_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
     let mut hash: PerCpuHashMap<&mut MapData, [u8; N], V> = map.try_into()?;
-    // Collect the keys first: removing while iterating could skip some.
+    // Collect the keys first, because removing entries while iterating could
+    // skip some.
     let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
     for key in keys {
-        // A probe may have deleted it since.
+        // A probe may have deleted the key in the meantime.
         let _ = hash.remove(&key);
     }
     Ok(())
 }
 
-/// Zeroes every value of a map, keeping its keys: `zero()`. A key a probe
-/// deletes meanwhile stays deleted.
+/// Sets every value of a map to zero but keeps its keys, for `zero()`. If a
+/// probe deletes a key in the meantime, it stays deleted.
 pub fn zero_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
     if compiled.is_raw() {
         bail!("a map of strings can't be zeroed");
@@ -402,7 +407,8 @@ pub fn zero_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()
     dispatch!(compiled, zero_hash, (map, &keys, cpus))
 }
 
-// Only replace values that are still there, so nothing deleted comes back.
+// Only replace values that are still there, so that deleted keys don't come
+// back.
 const BPF_EXIST: u64 = 2;
 
 fn zero_shared_hash<const N: usize, V: Slot + Default>(
@@ -426,9 +432,10 @@ fn zero_hash<const N: usize, V: Slot + Default + Clone>(
     Ok(())
 }
 
-/// Keeps a map's `keep` largest entries, as `print(@m, keep)` would show
-/// them, and removes the rest: `trunc()`. A histogram's entry is all its
-/// buckets. Gives how many of the kernel's keys were removed.
+/// Keeps the `keep` largest entries of a map, in the order used by
+/// `print(@m, keep)`, and removes the rest, for `trunc()`. All buckets of a
+/// histogram count as one entry. Returns how many of the kernel's keys were
+/// removed.
 pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<usize> {
     if compiled.is_raw() {
         bail!("a map of strings can't be truncated");
@@ -437,10 +444,11 @@ pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<u
         return Ok(0);
     }
     let raw = read_raw(compiled, map)?;
-    // A series is as large as its latest value, as `print()` ranks it.
+    // As in `print()`, a series is as large as its latest value.
     let series = matches!(compiled.info.value, MapValue::Tseries { .. })
         .then(|| merge_tseries(compiled, &raw));
-    // Each entry's raw keys (several for a histogram), in key order.
+    // The raw keys of each entry, in key order. A histogram's entry has
+    // several.
     let key_size = compiled.key.size as usize;
     let mut entries: BTreeMap<Vec<u8>, (i128, Vec<Vec<u8>>)> = BTreeMap::new();
     for (key, cpus) in raw {
@@ -455,7 +463,7 @@ pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<u
         } else if compiled.has_buckets() {
             cpus.iter().fold(0i128, |t, v| t + i128::from(v[0]))
         } else {
-            // An entry with nothing in it isn't shown, so it ranks last.
+            // An entry with nothing in it isn't shown, so rank it last.
             merge(compiled.info.value, &cpus).map_or(i128::MIN, |a| a.magnitude())
         };
         let entry = entries.entry(prefix).or_insert((0, Vec::new()));
@@ -467,7 +475,7 @@ pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<u
         entry.1.push(key);
     }
     let mut ranked: Vec<(i128, Vec<Vec<u8>>)> = entries.into_values().collect();
-    // The largest first, ties in key order, as `print()` sorts them.
+    // Put the largest first, with ties in key order, like `print()`.
     ranked.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
     let mut removed = 0;
     for key in ranked.into_iter().skip(keep).flat_map(|(_, keys)| keys) {
@@ -476,14 +484,14 @@ pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<u
     Ok(removed)
 }
 
-/// A series' values by interval, each `[value, time last updated]`, under how
-/// many intervals after boot it is.
+/// The values of a series. The key is the number of the interval since boot,
+/// and the value is `[value, time last updated]`.
 type Series = BTreeMap<u64, [u64; 2]>;
 
-/// Gathers the buckets of each key's series, merging the CPUs' values for each
-/// interval. A bucket that was last used too long ago, by some CPU or by all,
-/// is left out: only as many intervals as the script asked for are kept, up to
-/// the key's latest.
+/// Gathers the buckets of each key's series, merging the values of all CPUs
+/// for each interval. Only as many intervals are kept as the script asked for,
+/// up to the latest one of the key. A bucket whose last update, on one CPU or
+/// on all, is older than that is left out.
 fn merge_tseries(compiled: &CompiledMap, raw: &Raw) -> BTreeMap<Vec<u8>, Series> {
     let MapValue::Tseries {
         signed,
@@ -545,8 +553,8 @@ fn int(n: u64, signed: bool) -> Value {
     }
 }
 
-/// Gathers a histogram's entries, one per key and bucket, into one entry per
-/// key with its buckets in order.
+/// Gathers the entries of a histogram, which has one per key and bucket, into
+/// one entry per key with its buckets in order.
 fn merge_hist(
     compiled: &CompiledMap,
     raw: Raw,
@@ -589,8 +597,9 @@ fn merge_hist(
         .collect()
 }
 
-/// Merges one entry's per-CPU values. Returns `None` for an entry with
-/// nothing in it: a `min` or `max` no CPU has set, or an `avg` of nothing.
+/// Merges the per-CPU values of one entry. Returns `None` if there is nothing
+/// in the entry, which is a `min` or `max` that no CPU has set, or an `avg` of
+/// no values.
 fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
     let total = |word: usize| cpus.iter().fold(0u64, |t, v| t.wrapping_add(v[word]));
     Some(match value {
@@ -602,7 +611,8 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
             unreachable!("strings and tuples are read by read_raw_values")
         }
         MapValue::Count => Aggregate::Count(cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]))),
-        // One shared value, read as if from one CPU.
+        // There is one shared value, which is read like the value of a single
+        // CPU.
         MapValue::Value { signed } => Aggregate::Value(int(cpus[0][0], signed)),
         MapValue::Sum { signed } => Aggregate::Sum(int(total(0), signed)),
         MapValue::Min { signed } | MapValue::Max { signed } => {
@@ -649,9 +659,9 @@ pub fn sum(values: &[u64]) -> u64 {
     values.iter().fold(0, |sum, n| sum.saturating_add(*n))
 }
 
-/// Splits key or record bytes into values, as laid out by `layout`.
-/// `stacks` names stacks, which only keys have, and `shown` shows formatted
-/// values as text.
+/// Decodes the bytes of a key or record into values, laid out as in `layout`.
+/// `stacks` names stacks, which only keys can have, and `shown` converts
+/// formatted values to text.
 pub fn decode_key(
     layout: &KeyLayout,
     bytes: &[u8],
@@ -693,7 +703,7 @@ pub fn decode_key(
                     address: false,
                 } => Value::Bytes(bytes[offset..offset + len].to_vec()),
                 Type::Joined => {
-                    // The strings up to the first empty slot, with spaces.
+                    // Join the strings up to the first empty slot with spaces.
                     let slots =
                         bytes[offset..offset + JOIN_ARGS * JOIN_ARG_LEN].chunks(JOIN_ARG_LEN);
                     let strings: Vec<&[u8]> = slots
@@ -752,7 +762,8 @@ mod tests {
         expected[8..10].copy_from_slice(b"sh");
         let key = |s: &[u8]| encode_key(&compiled, &[Value::Int(-2), Value::Str(s.to_vec())]);
         assert_eq!(key(b"sh"), expected);
-        // Cut at a NUL, as kernel strings are, and at the key's length.
+        // A string is cut at a NUL, as in the kernel, and at the length of the
+        // key.
         assert_eq!(key(b"sh\0junk"), expected);
         expected[8..].copy_from_slice(b"too long");
         assert_eq!(key(b"too long by far"), expected);
@@ -826,8 +837,8 @@ mod tests {
         );
     }
 
-    // The points `merge_tseries` finds under one key, as each interval's
-    // number and value.
+    // Returns the points found by `merge_tseries` for a single key, as the
+    // number and value of each interval.
     fn merged_series(keeps: SeriesValue, signed: bool, raw: Raw) -> Vec<(u64, u64)> {
         use crate::syntax::span::Span;
         use crate::types::MapInfo;
@@ -857,9 +868,9 @@ mod tests {
             .collect()
     }
 
-    // Three buckets of one key, on three CPUs, at intervals 10, 11 and 12.
-    // Bucket 1 is still at interval 7 on the second CPU, which hasn't updated
-    // it since, and no CPU has updated bucket 2 since interval 8.
+    // Three buckets of one key on three CPUs, at intervals 10, 11 and 12. On
+    // the second CPU, bucket 1 is still at interval 7, because that CPU hasn't
+    // updated it since. No CPU has updated bucket 2 since interval 8.
     fn series_buckets() -> Raw {
         let key = |bucket: u64| [7u64.to_le_bytes(), bucket.to_le_bytes()].concat();
         vec![
@@ -914,7 +925,8 @@ mod tests {
             merge(MapValue::Sum { signed: true }, &cpus),
             Some(Aggregate::Sum(Value::Int(2)))
         );
-        // The CPU that never set a value is left out, so 0 doesn't win.
+        // The CPU that never set a value is left out, so its 0 isn't the
+        // smallest.
         assert_eq!(
             merge(MapValue::Min { signed: true }, &cpus),
             Some(Aggregate::Min(Value::Int(-3)))

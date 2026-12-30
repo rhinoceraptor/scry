@@ -1,7 +1,8 @@
-//! Hash maps whose values vary in size more than aya's typed maps can
-//! follow, through `bpf(2)` directly: the maps of open pair starts, whose
-//! values are a start time and up to [`MAX_CAPTURES`] kept values, and maps
-//! of strings. Only our own maps are changed, by [`delete`].
+//! Reads hash maps through `bpf(2)` directly, for values whose sizes vary more
+//! than aya's typed maps can handle. These are the maps of open pair starts,
+//! whose values are a start time and up to [`MAX_CAPTURES`] kept values, and
+//! maps of strings and tuples. Only [`delete`] changes a map, and only one of
+//! our own.
 //!
 //! [`MAX_CAPTURES`]: crate::types::MAX_CAPTURES
 
@@ -16,11 +17,12 @@ const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
 const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 const BPF_MAP_LOOKUP_BATCH: libc::c_long = 24;
 
-/// The most entries read from one map, which holds at most
-/// `--map-entries` anyway.
+/// The most entries to read from one map. A map can't have more than
+/// `--map-entries` in any case.
 const MAX_ENTRIES: usize = 1 << 24;
 
-/// Every entry in a hash map: its key bytes and its value as `u64`s.
+/// Reads every entry in a hash map: the bytes of its key, and its value as
+/// `u64`s.
 pub fn entries(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
     let fd = hash_fd(map)?;
     let mut found = Vec::new();
@@ -31,7 +33,7 @@ pub fn entries(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Ve
             break;
         }
         let mut value = vec![0u64; value_words];
-        // An entry deleted since the last call is skipped.
+        // Skip an entry that was deleted after the last call.
         if lookup(fd, &next, &mut value)? {
             found.push((next.clone(), value));
         }
@@ -43,14 +45,14 @@ pub fn entries(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Ve
     Ok(found)
 }
 
-/// The value under one key, as `u64`s, or `None` if it isn't there.
+/// Returns the value for one key as `u64`s, or `None` if the key isn't there.
 pub fn get(map: &Map, key: &[u8], value_words: usize) -> Result<Option<Vec<u64>>> {
     let mut value = vec![0u64; value_words];
     Ok(lookup(hash_fd(map)?, key, &mut value)?.then_some(value))
 }
 
-/// Deletes a key. One that is gone already, perhaps deleted by a probe, is
-/// no error, but gives false.
+/// Deletes a key. Returns `false` if the key was already gone, for example
+/// because a probe deleted it.
 pub fn delete(map: &Map, key: &[u8]) -> Result<bool> {
     Ok(call(
         BPF_MAP_DELETE_ELEM,
@@ -74,21 +76,22 @@ fn hash_fd(map: &Map) -> Result<BorrowedFd<'_>> {
     }
 }
 
-/// How many entries [`batch`] asks for at a time. A bucket with more than
-/// this is asked for again with more room.
+/// How many entries [`batch`] asks for at a time. If a bucket has more than
+/// this, it asks for that bucket again with more room.
 const BATCH: usize = 256;
 
-/// Every entry in a hash map, as [`entries`] gives them, read a bucket at a
-/// time with `BPF_MAP_LOOKUP_BATCH` (Linux 5.6), which goes on from a
-/// bucket's number rather than from a key that may be gone. `value_words`
-/// counts every CPU's part of a per-CPU value.
+/// Reads every entry in a hash map, in the same form as [`entries`], one
+/// bucket at a time. It uses `BPF_MAP_LOOKUP_BATCH` (Linux 5.6), which
+/// continues from the number of a bucket instead of from a key that may be
+/// gone. For a per-CPU map, `value_words` is the size of all CPUs' values
+/// together.
 pub fn batch(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
     let fd = hash_fd(map)?.as_raw_fd() as u32;
     let mut found = Vec::new();
     let mut size = BATCH;
     let mut keys = vec![0u8; size * key_size];
     let mut values = vec![0u64; size * value_words];
-    // The bucket to start from, once there is one.
+    // The bucket to continue from, after the first call.
     let mut bucket: Option<u32> = None;
     loop {
         let mut next = 0u32;
@@ -113,13 +116,12 @@ pub fn batch(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Vec<
             )
         };
         let error = (result != 0).then(io::Error::last_os_error);
-        // ENOENT is the end, with the last entries.
+        // ENOENT means that these are the last entries.
         let done = match &error {
             None => false,
             Some(err) => match err.raw_os_error() {
                 Some(libc::ENOENT) => true,
-                // The next bucket alone has more entries than there's room
-                // for.
+                // The next bucket has more entries than there is room for.
                 Some(libc::ENOSPC) if size < MAX_ENTRIES => {
                     size *= 2;
                     keys.resize(size * key_size, 0);
@@ -143,7 +145,7 @@ pub fn batch(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Vec<
     }
 }
 
-// `union bpf_attr`'s `batch` struct.
+// The `batch` struct in `union bpf_attr`.
 #[repr(C)]
 struct BatchAttr {
     in_batch: u64,
@@ -161,7 +163,7 @@ struct KeyAttr {
     map_fd: u32,
     pad: u32,
     key: u64,
-    // The next key's buffer, or the value's.
+    // The buffer for the next key, or for the value.
     out: u64,
     flags: u64,
 }
@@ -187,7 +189,8 @@ fn call(cmd: libc::c_long, attr: &KeyAttr) -> io::Result<bool> {
     Err(err)
 }
 
-// The key after `key`, or the first with `None`. False at the end.
+// Finds the key after `key`, or the first key if `key` is `None`. Returns
+// false if there are no more.
 fn next_key(fd: BorrowedFd, key: Option<&[u8]>, next: &mut [u8]) -> io::Result<bool> {
     call(
         BPF_MAP_GET_NEXT_KEY,
@@ -201,7 +204,7 @@ fn next_key(fd: BorrowedFd, key: Option<&[u8]>, next: &mut [u8]) -> io::Result<b
     )
 }
 
-// The value for `key`. False if it isn't there.
+// Reads the value for `key`. Returns false if the key isn't there.
 fn lookup(fd: BorrowedFd, key: &[u8], value: &mut [u64]) -> io::Result<bool> {
     call(
         BPF_MAP_LOOKUP_ELEM,

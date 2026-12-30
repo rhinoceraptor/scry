@@ -1,10 +1,10 @@
-//! Waiting for a stop signal or a timeout, whichever comes first.
+//! Waits for a stop signal or a timeout, whichever comes first.
 //!
-//! Rather than install a handler, we block SIGINT, SIGTERM and SIGHUP and
-//! collect them with `sigtimedwait`. Nothing runs in signal context, so
-//! there's nothing to get wrong about async-signal safety. Signal masks are
-//! per thread, so this must be set up on the thread that waits, before it
-//! starts any threads that shouldn't receive these signals.
+//! We block SIGINT, SIGTERM and SIGHUP and collect them with `sigtimedwait`
+//! instead of installing a handler. None of our code runs in signal context,
+//! so we don't need to worry about async-signal safety. Signal masks are per
+//! thread, so this must be set up on the thread that waits, before it starts
+//! any threads that shouldn't receive these signals.
 
 use std::io::{self, IsTerminal};
 use std::mem::MaybeUninit;
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
 /// Keeps the stop signals blocked on this thread, and restores the previous
-/// mask when dropped. A signal still pending then gets its default action,
-/// so a second Ctrl-C while results are being read stops the process.
+/// mask when dropped. Any signal that is still pending then has its default
+/// action, so a second Ctrl-C while results are being read stops the process.
 pub struct StopSignals {
     set: libc::sigset_t,
     previous: libc::sigset_t,
@@ -66,7 +66,8 @@ impl StopSignals {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::EAGAIN) => return Ok(None),
-                // Interrupted by some other signal: wait out the rest.
+                // Another signal interrupted the call. Wait for the rest of
+                // the time.
                 Some(libc::EINTR) => continue,
                 _ => return Err(err),
             }
@@ -83,14 +84,15 @@ impl Drop for StopSignals {
     }
 }
 
-/// Starts a new line after the `^C` that a terminal echoes for Ctrl-C, so
-/// the results don't begin on the same line. Only SIGINT is echoed, and
-/// only by a terminal, so nothing is written to a pipe or a file.
+/// Starts a new line after the `^C` that a terminal echoes for Ctrl-C, so that
+/// the results don't begin on the same line. Only a terminal echoes it, and
+/// only for SIGINT, so nothing is written to a pipe or a file, or for other
+/// signals.
 ///
-/// It writes to the file descriptor directly, without taking the stream's
-/// lock: in a remote run it is called from another thread while the main
-/// thread holds that lock to print, and taking it there deadlocked, so
-/// Ctrl-C was lost and the pings stopped.
+/// This writes to the file descriptor directly, without taking the stream's
+/// lock. In a remote run it is called from another thread while the main
+/// thread holds that lock to print. Taking the lock here would deadlock, which
+/// would lose the Ctrl-C and stop the pings.
 pub fn end_echoed_line(signal: libc::c_int) {
     if signal != libc::SIGINT {
         return;
@@ -106,9 +108,9 @@ pub fn end_echoed_line(signal: libc::c_int) {
     unsafe { libc::write(fd, b"\n".as_ptr().cast(), 1) };
 }
 
-/// A thread that can be sent a signal from another thread, by its kernel
-/// thread ID. (musl's `pthread_t` is a pointer, which can't be moved to
-/// another thread.)
+/// A thread that other threads can send signals to, identified by its kernel
+/// thread ID. (We can't use `pthread_t`, because in musl it is a pointer,
+/// which can't be moved to another thread.)
 #[derive(Debug, Clone, Copy)]
 pub struct Thread {
     process: libc::pid_t,
@@ -126,8 +128,8 @@ impl Thread {
         }
     }
 
-    /// Sends `signal` to the thread. If the thread doesn't block it, its
-    /// default action applies to the whole process.
+    /// Sends `signal` to the thread. If the thread doesn't block it, the
+    /// signal has its default action for the whole process.
     pub fn signal(self, signal: libc::c_int) -> io::Result<()> {
         // SAFETY: no pointers. tgkill checks that the thread still belongs
         // to the process, so a reused thread ID can't be hit by mistake.
@@ -140,7 +142,7 @@ impl Thread {
     }
 }
 
-/// The signal's name, such as `SIGINT`.
+/// Returns the name of the signal, such as `SIGINT`.
 pub fn name(signal: libc::c_int) -> String {
     crate::names::signal(signal as u64).unwrap_or_else(|| "an unexpected signal".to_string())
 }

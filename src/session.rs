@@ -1,10 +1,9 @@
-//! Runs a [`Request`] on this machine and reports what happens as
-//! [`Reply`]s.
+//! Runs a [`Request`] on this machine and reports what happens as [`Reply`]s.
 //!
-//! A local run and an agent on a remote host both go through [`execute`], so
-//! they compile against the machine being traced and behave the same. Only
-//! what happens to the replies differs: printed here, or framed and sent
-//! back over SSH.
+//! A local run and an agent on a remote host both use [`execute`], so both
+//! compile the script for the machine being traced and behave the same. The
+//! only difference is what happens to the replies: they are either printed
+//! here, or sent back over SSH as frames.
 
 use crate::approval::{self, PlanIdentity};
 use crate::codegen::lower::{Compiled, MAX_EXCLUDED, PidNamespace, compile_in};
@@ -19,8 +18,8 @@ use crate::types::target::LocalTarget;
 use crate::types::{self, AttachPoint};
 use crate::{doctor, probes};
 
-/// Runs `request` and reports each step to `emit`. The last reply is always
-/// [`Reply::Done`] or [`Reply::Failed`].
+/// Runs `request` and passes the replies to `emit` as they come. The last
+/// reply is always [`Reply::Done`] or [`Reply::Failed`].
 pub fn execute(request: &Request, emit: &mut dyn FnMut(Reply)) {
     let last = match execute_inner(request, emit) {
         Ok(()) => Reply::Done,
@@ -62,7 +61,7 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
             .count();
         emit(Reply::Doctor(checks));
         if problems > 0 {
-            // The report already says what's wrong.
+            // The report already explains what is wrong.
             return Err(Failure {
                 diagnosed: true,
                 ..Failure::new("doctor-problems", format!("{problems} problems found"))
@@ -84,8 +83,8 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
             .add_file(import.name.clone(), import.text.clone())
             .map_err(too_large)?;
     }
-    // A run's command is started now, held before it runs, so its process
-    // ID can be compiled in as the one to trace.
+    // Start the command now, but hold it before it runs. Its process ID can
+    // then be compiled into the programs as the one to trace.
     let mut command = match (&request.action, &request.command) {
         (Action::Run, Some(text)) => Some(
             runtime::command::HeldCommand::spawn(text)
@@ -114,11 +113,12 @@ fn execute_inner(request: &Request, emit: &mut dyn FnMut(Reply)) -> Result<(), F
     }
 }
 
-// Parses, checks and compiles, reporting warnings. A script error is
-// reported as a diagnostic, then as the failure. `pid` is the one process
-// to trace, from `-p` or `-c`. The work happens on a thread with a stack
-// sized for the deepest script the parser allows; what it reports is
-// passed on once it is done.
+// Parses, checks and compiles the script, and reports any warnings. A script
+// error is reported as a diagnostic, followed by the failure. `pid` is the
+// only process to trace, from `-p` or `-c`.
+//
+// This runs on a thread whose stack is large enough for the deepest script
+// that the parser allows. Its replies are passed on once it is done.
 fn prepare(
     source: &Source,
     request: &Request,
@@ -128,7 +128,7 @@ fn prepare(
     let mut replies = Vec::new();
     let result = crate::syntax::on_script_stack(|| {
         let script = parse(source).map_err(|d| script_error(d, &mut |r| replies.push(r)))?;
-        // Errors in what a macro stands for say where it was used.
+        // Errors in the code of a macro also say where the macro was used.
         let mut emit = |reply| {
             replies.push(match reply {
                 Reply::Diagnostic(d) => Reply::Diagnostic(explain(&script.uses, source, d)),
@@ -159,11 +159,12 @@ fn prepare_here(
 ) -> Result<Compiled, Failure> {
     let (params, limits) = (&request.params, &request.limits);
     let filtered = request.command.is_some();
-    // Not the command's process, which hasn't run its program yet.
+    // This isn't the process of the command, because that hasn't started its
+    // program yet.
     let running = request.pid;
     let mut checked = types::check_with_params(source, script, &LocalTarget, params, running)
         .map_err(|d| script_error(d, emit))?;
-    // The command isn't started for `check`, so its ID isn't known there.
+    // `check` doesn't start the command, so there is no process ID yet.
     let command = filtered.then(|| pid.unwrap_or(0));
     types::fill_cpid(&mut checked.script, command).map_err(|d| script_error(d, emit))?;
     for warning in &checked.warnings {
@@ -196,9 +197,10 @@ fn prepare_here(
 /// The inode of the root PID namespace (`PROC_PID_INIT_INO`).
 const ROOT_PID_NAMESPACE: u64 = 0xEFFF_FFFC;
 
-/// This process's PID namespace, if it isn't the root one, as in a
-/// container. Its process IDs, which `-p`, `-c` and self-exclusion use, are
-/// then not the ones probes see, so the probes look them up there.
+/// Returns this process's PID namespace if it isn't the root one, such as in a
+/// container. The process IDs used for `-p`, `-c` and leaving out scry itself
+/// then differ from the ones that probes see, so the probes have to look them
+/// up in this namespace.
 fn pid_namespace() -> Option<PidNamespace> {
     use std::os::unix::fs::MetadataExt;
     let ns = std::fs::metadata("/proc/self/ns/pid").ok()?;
@@ -227,8 +229,8 @@ fn run(
         let probes = probe_names(compiled);
         let hash = plan_hash(request, &probes, &approval::this_target());
         if !approval::matches(approved, &hash) {
-            // The run's own hash isn't shown, so the way on is a new check
-            // rather than pasting it.
+            // Don't show the hash of this run, so that the user runs a new
+            // check instead of pasting it.
             return Err(Failure::new(
                 "plan-changed",
                 format!(
@@ -244,7 +246,8 @@ fn run(
     let Err(err) = result else {
         return Ok(());
     };
-    // Point a verifier rejection at the script, then give the full log.
+    // Point at the part of the script that the verifier rejected, then show
+    // the full log.
     if let Some(rejected) = err.downcast_ref::<VerifierRejected>() {
         if let Some(span) = rejected.span {
             let message = if rejected.too_complex() {
@@ -304,7 +307,8 @@ fn plan(compiled: &Compiled, request: &Request) -> Result<Plan, Failure> {
     })
 }
 
-// Each probe the run attaches to, as `tracepoint:CATEGORY:NAME`.
+// Returns the name of each probe that the run attaches to, such as
+// `tracepoint:CATEGORY:NAME`.
 fn probe_names(compiled: &Compiled) -> Vec<String> {
     compiled
         .object
@@ -330,17 +334,18 @@ fn plan_hash(request: &Request, probes: &[String], target: &crate::protocol::Tar
     .hash()
 }
 
-/// This process, and when it was started over SSH, the processes between it
-/// and the SSH session: `sudo`, a shell, and the `sshd` session processes,
-/// whose network traffic would otherwise show up in traces of the run's own
-/// output. Without an `sshd` among its ancestors, only this process.
+/// Returns this process and, if it was started over SSH, the processes between
+/// it and the SSH session: `sudo`, a shell, and the `sshd` processes of the
+/// session. Otherwise, the network traffic of the run's own output would show
+/// up in its traces. If no ancestor is an `sshd`, this is only this process.
 fn own_processes() -> Vec<Process> {
     ancestry(std::process::id(), &read_process)
 }
 
-// Walks up from `pid` with `lookup`, which gives a process's name and parent.
-// It stops before a process whose parent is init: that is a daemon, such as
-// the sshd listener that serves every login, which must not be left out.
+// Goes through the ancestors of `pid`, using `lookup` to get the name and
+// parent of a process. This stops before a process whose parent is init,
+// because that is a daemon, such as the sshd listener for all logins, which
+// shouldn't be left out of the trace.
 fn ancestry(pid: u32, lookup: &dyn Fn(u32) -> Option<(Vec<u8>, u32)>) -> Vec<Process> {
     let Some((name, mut parent)) = lookup(pid) else {
         return Vec::new();
@@ -363,10 +368,11 @@ fn ancestry(pid: u32, lookup: &dyn Fn(u32) -> Option<(Vec<u8>, u32)>) -> Vec<Pro
     chain
 }
 
-// A process's name and parent, from /proc/PID/stat.
+// Reads the name and parent of a process from /proc/PID/stat.
 fn read_process(pid: u32) -> Option<(Vec<u8>, u32)> {
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    // "PID (NAME) STATE PPID ...", where NAME can hold anything, even ")".
+    // The format is "PID (NAME) STATE PPID ...", and NAME can contain
+    // anything, even ")".
     let open = stat.iter().position(|&b| b == b'(')?;
     let close = stat.iter().rposition(|&b| b == b')')?;
     let name = stat.get(open + 1..close)?.to_vec();
@@ -410,7 +416,7 @@ mod tests {
 
     #[test]
     fn refuses_a_run_that_differs_from_the_approved_plan() {
-        // Refused before anything is loaded, so this needs no root.
+        // This is refused before anything is loaded, so it doesn't need root.
         let replies = replies(&request(Action::Run, Some("0123456789abcdef")));
         let [Reply::Failed { code, message, .. }] = &replies[..] else {
             panic!("{replies:?}")
@@ -421,7 +427,7 @@ mod tests {
 
     #[test]
     fn check_gives_the_plan_hash() {
-        // The nix build sandbox has no /sys to count CPUs from.
+        // The nix build sandbox has no /sys, so CPUs can't be counted there.
         if !std::path::Path::new("/sys/devices/system/cpu/possible").exists() {
             return;
         }

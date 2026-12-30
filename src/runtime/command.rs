@@ -1,5 +1,5 @@
-//! `-c CMD`: a command started for the run, held before it starts until the
-//! probes are attached, so the trace sees it from its first instruction.
+//! Runs the command given with `-c CMD`. The command is held until the probes
+//! are attached, so the trace includes it from its first instruction.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -8,22 +8,24 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-/// How long a command that outlives the run gets to exit after SIGTERM,
-/// before SIGKILL.
+/// How long to wait after SIGTERM, before SIGKILL, for a command that is still
+/// running when the run stops.
 const TERM_GRACE: Duration = Duration::from_secs(1);
 
-/// A command forked but waiting to `exec` until [`HeldCommand::release`].
+/// A command that has been forked, but waits to `exec` until
+/// [`HeldCommand::release`].
 ///
-/// A plain command, such as `dd if=/dev/zero count=5`, is run directly, so
-/// the traced process is the program itself. One that uses shell syntax,
-/// such as `make; make install`, is run by `sh -c`, and then the traced
-/// process is that shell: dash forks even a lone command, so the programs it
-/// starts are its children, which aren't traced.
+/// A plain command, such as `dd if=/dev/zero count=5`, is run directly, so the
+/// traced process is the program itself. A command that uses shell syntax,
+/// such as `make; make install`, is run by `sh -c`, and the traced process is
+/// then that shell. Even for a single command, dash forks, so the programs it
+/// starts are its children and aren't traced.
 pub struct HeldCommand {
     text: String,
     child: Child,
-    // Writing a byte here lets the child go on. If we drop it unwritten, the
-    // child reads end of file and exits without running the command.
+    // Writing a byte here lets the child continue. If this is dropped without
+    // a write, the child reads end of file and exits without running the
+    // command.
     go: Option<std::fs::File>,
     exited: Option<ExitStatus>,
 }
@@ -33,9 +35,10 @@ impl HeldCommand {
         let (read, write) = pipe().context("making a pipe for the command failed")?;
         let (read_fd, write_fd) = (read.as_raw_fd(), write.as_raw_fd());
         let parent = std::process::id() as libc::pid_t;
-        // The shell waits for a line on fd 3, then becomes the command with
-        // exec, so the process ID we trace stays the same. It can't wait in
-        // pre_exec: spawn() itself waits until the child has exec'd.
+        // The shell waits for a line on fd 3 and then becomes the command
+        // through exec, so the process ID that we trace stays the same. The
+        // wait can't be in pre_exec, because spawn() itself waits until the
+        // child has called exec.
         const WAIT: &str = "read go <&3 || exit 127; exec 3<&-;";
         let mut command = Command::new("/bin/sh");
         match plain_words(text) {
@@ -53,7 +56,7 @@ impl HeldCommand {
         // SAFETY: the closure only makes async-signal-safe system calls.
         unsafe {
             command.pre_exec(move || {
-                // dup2 onto itself would leave close-on-exec set.
+                // dup2 onto the same descriptor would leave close-on-exec set.
                 let moved = if read_fd == 3 {
                     libc::fcntl(3, libc::F_SETFD, 0)
                 } else {
@@ -64,15 +67,15 @@ impl HeldCommand {
                 }
                 // Our copy of the write end would keep the pipe open.
                 libc::close(write_fd);
-                // The run blocks its stop signals; the command shouldn't.
+                // The run blocks its stop signals, but the command shouldn't.
                 let mut none: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut none);
                 libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
-                // If scry dies without stopping the command, as when it is
-                // killed, the kernel kills the command too, rather than
-                // leave it running untraced. It is tied to the thread that
-                // forks, which holds the command for the whole run. If scry
-                // died before this, the command goes now.
+                // If scry dies without stopping the command, for example
+                // because it is killed, the kernel kills the command too,
+                // rather than leaving it running untraced. This is tied to the
+                // thread that forks, which holds the command for the whole
+                // run. If scry died before this call, the command exits below.
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -110,7 +113,7 @@ impl HeldCommand {
         Ok(())
     }
 
-    /// How the command ended, if it has.
+    /// Returns how the command ended, or `None` if it is still running.
     pub fn exited(&mut self) -> Option<ExitStatus> {
         if self.exited.is_none() {
             self.exited = self.child.try_wait().ok().flatten();
@@ -120,8 +123,8 @@ impl HeldCommand {
 }
 
 impl Drop for HeldCommand {
-    // A command never released is killed before it starts. One still
-    // running when the run stops gets SIGTERM, then SIGKILL.
+    // A command that was never released is killed before it starts. One that
+    // is still running gets SIGTERM and then SIGKILL.
     fn drop(&mut self) {
         let released = self.go.take().is_none();
         if self.exited().is_some() {
@@ -146,7 +149,8 @@ impl Drop for HeldCommand {
     }
 }
 
-/// An exit status as (exit code, signal name), one of them set.
+/// Splits an exit status into an exit code and a signal name. Exactly one of
+/// them is set.
 pub fn describe(status: ExitStatus) -> (Option<i32>, Option<String>) {
     match (status.code(), status.signal()) {
         (Some(code), _) => (Some(code), None),
@@ -155,9 +159,9 @@ pub fn describe(status: ExitStatus) -> (Option<i32>, Option<String>) {
     }
 }
 
-/// The words of a command with no shell syntax: no quotes, variables,
-/// globs, redirections or separators, and no assignment such as `X=1 cmd`.
-/// `None` if it has any, or no words.
+/// Splits a command into words if it has no shell syntax: no quotes,
+/// variables, globs, redirections or separators, and no assignment such as
+/// `X=1 cmd`. Returns `None` if it has any of those, or no words.
 fn plain_words(text: &str) -> Option<Vec<&str>> {
     let special = |c: char| "\\'\"`$&|;<>()*?[]{}~#!".contains(c) || c.is_control() && c != '\t';
     if text.chars().any(special) {

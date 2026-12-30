@@ -1,14 +1,17 @@
-//! fentry, fexit and raw tracepoint programs on kernel modules, and fentry
-//! and fexit programs on other BPF programs, loaded through `bpf(2)`
-//! ourselves. For a module, the kernel needs the module's BTF object as
-//! well as the function's or tracepoint's type ID in it (`attach_btf_obj_fd`), which aya 0.16 only
-//! passes for extension programs. For a BPF program, it needs the program and
-//! the function's type ID in the program's own BTF.
+//! Loads and attaches two kinds of programs through `bpf(2)` directly: fentry,
+//! fexit and raw tracepoint programs on kernel modules, and fentry and fexit
+//! programs on other BPF programs.
 //!
-//! aya still parses the object and makes the maps; here the program's map
-//! references get their fds, its callbacks are linked in after it, and the
-//! program is loaded and attached. Closing the returned descriptor detaches
-//! it.
+//! For a module, the kernel needs the type ID of the function or tracepoint,
+//! and also the module's BTF object that the ID belongs to
+//! (`attach_btf_obj_fd`). aya 0.16 only passes that object for extension
+//! programs. For a BPF program, the kernel needs the program, and the type ID
+//! of the function in the program's own BTF.
+//!
+//! aya still parses the object and creates the maps. This module then puts the
+//! fds of the maps into the program, links its callbacks in after it, and
+//! loads and attaches it. Closing the returned descriptor detaches the
+//! program.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -30,7 +33,7 @@ pub(super) const BPF_PROG_TYPE_TRACING: u32 = 26;
 const BPF_PSEUDO_MAP_FD: u8 = 1;
 const BPF_PSEUDO_FUNC: u8 = 4;
 
-/// What a program attaches to, by the kernel's number for it.
+/// What a program attaches to. The values are the kernel's.
 #[derive(Debug, Clone, Copy)]
 pub enum AttachType {
     RawTracepoint = 23,
@@ -38,18 +41,18 @@ pub enum AttachType {
     Fexit = 25,
 }
 
-/// How much of the verifier's log we keep when it refuses a program.
+/// How much of the verifier's log is kept when it refuses a program.
 const LOG_SIZE: usize = 1 << 20;
 
-/// A program the verifier refused, with its log.
+/// The verifier refused a program. This has its log.
 pub struct Refused {
     pub error: io::Error,
     pub log: String,
 }
 
-/// Loads `program` on the function or tracepoint with type `btf_id` in
-/// `target`, and attaches it. `target` is a module's BTF object, from
-/// [`module_btf`], or a BPF program. `map_fd` gives the fd of each of the
+/// Loads `program` for the function or tracepoint with type `btf_id` in
+/// `target`, and attaches it. `target` is a BPF program, or the BTF object of
+/// a module from [`module_btf`]. `map_fd` returns the fd of each of the
 /// object's maps.
 pub fn attach(
     program: &Program,
@@ -59,7 +62,8 @@ pub fn attach(
     map_fd: &dyn Fn(usize) -> Result<RawFd>,
 ) -> Result<std::result::Result<OwnedFd, Refused>> {
     let (insns, callbacks) = link(program, map_fd)?;
-    // A program that passes a callback needs BTF describing its functions.
+    // The kernel requires BTF that describes the functions of a program that
+    // passes a callback.
     let program_btf = if callbacks.is_empty() {
         None
     } else {
@@ -120,9 +124,10 @@ pub fn attach(
     Ok(Ok(link))
 }
 
-// The program's instructions with its callbacks after them, map references
-// holding map fds and callback references their offsets, as the kernel
-// wants them; and the slot where each callback starts.
+// Returns the instructions of the program followed by those of its callbacks,
+// and the slot where each callback starts. As the kernel expects, map
+// references contain the fds of the maps, and callback references the offsets
+// of the callbacks.
 fn link(program: &Program, map_fd: &dyn Fn(usize) -> Result<RawFd>) -> Result<(Vec<u8>, Vec<u32>)> {
     let slots = |insns: &[Insn]| insns.iter().map(|i| i.slots()).sum::<usize>();
     let mut starts = Vec::new();
@@ -159,8 +164,8 @@ fn link(program: &Program, map_fd: &dyn Fn(usize) -> Result<RawFd>) -> Result<(V
     Ok((bytes, starts))
 }
 
-/// The kernel's BTF object for `module`, found by name among the loaded
-/// BTF objects.
+/// Finds the kernel's BTF object for `module` by name, among all loaded BTF
+/// objects.
 pub fn module_btf(module: &str) -> Result<OwnedFd> {
     let mut id = 0u32;
     loop {
@@ -182,7 +187,7 @@ pub fn module_btf(module: &str) -> Result<OwnedFd> {
             next_id: 0,
             open_flags: 0,
         };
-        // An object freed since it was listed is skipped.
+        // Skip an object that was freed after it was listed.
         let Ok(fd) = bpf(BPF_BTF_GET_FD_BY_ID, &attr) else {
             continue;
         };
@@ -222,7 +227,7 @@ fn load_btf(btf: &[u8]) -> io::Result<OwnedFd> {
     bpf(BPF_BTF_LOAD, &attr)
 }
 
-// Runs a command that gives a new descriptor.
+// Runs a command that returns a new descriptor.
 pub(super) fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<OwnedFd> {
     // SAFETY: `attr` is a valid attribute for `cmd`, and the buffers it
     // points to outlive the call.
@@ -234,7 +239,7 @@ pub(super) fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-// Runs a command that writes back into its attribute.
+// Runs a command that writes its results into its attribute.
 pub(super) fn bpf_with<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<()> {
     // SAFETY: as for `bpf`.
     let result = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr as *mut T, size_of::<T>()) };
@@ -244,8 +249,9 @@ pub(super) fn bpf_with<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<()> {
     Ok(())
 }
 
-/// `union bpf_attr` for `BPF_PROG_LOAD`, up to `core_relo_cnt`. Every byte
-/// is a field, with no padding: the kernel reads the whole size we give.
+/// `union bpf_attr` for `BPF_PROG_LOAD`, up to `core_relo_cnt`. The fields
+/// cover every byte, with no padding, because the kernel reads all of the
+/// bytes we pass.
 #[repr(C)]
 struct ProgLoadAttr {
     prog_type: u32,
@@ -268,8 +274,9 @@ struct ProgLoadAttr {
     line_info: u64,
     line_info_cnt: u32,
     attach_btf_id: u32,
-    // In a union with `attach_prog_fd`, the only name Linux 5.10 and older
-    // have for it: a BPF program to attach to.
+    // The BPF program or BTF object to attach to. In the kernel this is in a
+    // union with `attach_prog_fd`, which is the only name for it in Linux 5.10
+    // and older.
     attach_btf_obj_fd: u32,
     core_relo_cnt: u32,
 }
@@ -317,7 +324,7 @@ pub(super) struct BtfInfo {
     pub(super) kernel_btf: u32,
 }
 
-/// The fd of one of aya's maps, of the kinds we make.
+/// Returns the fd of an aya map, for the kinds of map that we create.
 pub fn map_fd(map: &aya::maps::Map) -> Result<RawFd> {
     use aya::maps::Map;
     match map {

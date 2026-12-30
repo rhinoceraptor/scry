@@ -1,21 +1,23 @@
-//! Uprobes with a reference counter, for USDT probes guarded by a semaphore.
+//! Attaches uprobes with a reference counter, for USDT probes guarded by a
+//! semaphore.
 //!
-//! A guarded probe's arguments are only prepared while a `u16` semaphore in
-//! the traced file's data is above zero. Given the semaphore's offset in the
-//! file, the kernel raises it in every process that maps the file, including
-//! ones started later, for as long as the uprobe exists, and lowers it again
-//! when the uprobe is removed. We never write to a process ourselves.
+//! The program only prepares the arguments of a guarded probe while a `u16`
+//! semaphore in its data is above zero. We give the kernel the offset of the
+//! semaphore in the file. As long as the uprobe exists, the kernel then keeps
+//! the semaphore raised in every process that maps the file, including
+//! processes that start later. When the uprobe is removed, the kernel lowers
+//! it again. We never write to a process ourselves.
 //!
-//! aya passes the offset only on its multi-uprobe path, which needs Linux
-//! 6.6, so these uprobes are opened here with `perf_event_open`, and the
-//! program is attached with an ioctl. Closing the returned descriptor, or
-//! the process exiting, removes the uprobe.
+//! aya only passes the offset when it uses a multi-uprobe, which needs Linux
+//! 6.6. So we open these uprobes here with `perf_event_open`, and attach the
+//! program with an ioctl. The uprobe is removed when the returned descriptor
+//! is closed or the process exits.
 
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
-/// Where the kernel puts the reference counter's offset in `config`
+/// The position in `config` of the reference counter's offset
 /// (`PERF_UPROBE_REF_CTR_OFFSET_SHIFT`).
 const REF_CTR_OFFSET_SHIFT: u32 = 32;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 8;
@@ -23,8 +25,8 @@ const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 8;
 const PERF_EVENT_IOC_ENABLE: libc::c_ulong = 0x2400;
 const PERF_EVENT_IOC_SET_BPF: libc::c_ulong = 0x4004_2408;
 
-/// The start of `struct perf_event_attr`, zero-padded to 128 bytes. The
-/// kernel accepts a larger structure than it knows as long as the rest is
+/// The start of `struct perf_event_attr`, padded with zeros to 128 bytes. The
+/// kernel accepts a larger structure than the one it knows if the rest is
 /// zero.
 #[repr(C)]
 #[derive(Default)]
@@ -44,8 +46,8 @@ struct PerfEventAttr {
     rest: [u64; 7],
 }
 
-/// Attaches `program` (a loaded uprobe program) at `offset` in `binary`, for
-/// every process, with the semaphore at `semaphore` in the file raised while
+/// Attaches `program`, a loaded uprobe program, at `offset` in `binary` for
+/// every process. The semaphore at `semaphore` in the file stays raised while
 /// the returned descriptor is open.
 pub fn attach(
     program: BorrowedFd<'_>,
@@ -99,7 +101,7 @@ pub fn attach(
     Ok(event)
 }
 
-/// The perf event type of uprobes, which the kernel picks at boot.
+/// Returns the perf event type of uprobes, which the kernel picks at boot.
 fn uprobe_type() -> io::Result<u32> {
     let path = "/sys/bus/event_source/devices/uprobe/type";
     let text = std::fs::read_to_string(path)?;

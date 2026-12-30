@@ -1,7 +1,7 @@
-//! The BPF programs loaded on this machine, for `fentry:bpf:NAME` and
-//! `fexit:bpf:NAME`, read through `bpf(2)`. Programs are only looked at: a
-//! descriptor of one is held while its functions are read, and while a probe
-//! of ours is attached to it.
+//! Lists the BPF programs loaded on this machine, for `fentry:bpf:NAME` and
+//! `fexit:bpf:NAME`, using `bpf(2)`. This never changes a program. We only
+//! hold a descriptor of it while we read its functions, and while one of our
+//! probes is attached to it.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -16,19 +16,19 @@ use crate::types::target::BpfFunction;
 const BPF_PROG_GET_NEXT_ID: libc::c_long = 11;
 const BPF_PROG_GET_FD_BY_ID: libc::c_long = 13;
 
-/// The size of `struct bpf_func_info`: an instruction's offset and the type
-/// ID of the function that starts there.
+/// The size of `struct bpf_func_info`, which holds the offset of an
+/// instruction and the type ID of the function that starts there.
 const FUNC_INFO_SIZE: usize = 8;
 
-/// The most functions the kernel allows in one program
-/// (`BPF_MAX_SUBPROGS`), and more than any program's BTF takes. A larger size
-/// isn't believed.
+/// The most functions that the kernel allows in one program
+/// (`BPF_MAX_SUBPROGS`), and more than the BTF of any program needs. A larger
+/// size is treated as an error.
 const MAX_FUNCTIONS: u32 = 256;
 const MAX_BTF_SIZE: u32 = 16 << 20;
 
-/// The functions of every loaded BPF program that a probe can attach to, by
-/// program ID: those with BTF, other than tracing programs, which the kernel
-/// doesn't let another trace.
+/// Returns the functions of every loaded BPF program that a probe can attach
+/// to, by program ID. These are the programs that have BTF, except for tracing
+/// programs, which the kernel doesn't let other programs trace.
 pub fn functions() -> Result<Vec<BpfFunction>, String> {
     let mut found = Vec::new();
     let mut id = 0;
@@ -47,8 +47,8 @@ pub fn functions() -> Result<Vec<BpfFunction>, String> {
             Err(err) => return Err(err.to_string()),
         }
         id = attr.next_id;
-        // A program unloaded since it was listed is left out, and so is one
-        // whose BTF can't be read, so that it doesn't hide the others.
+        // Leave out a program that was unloaded after it was listed, or whose
+        // BTF can't be read, so that the others are still found.
         let Ok(program) = open(id) else {
             continue;
         };
@@ -56,7 +56,7 @@ pub fn functions() -> Result<Vec<BpfFunction>, String> {
     }
 }
 
-/// A descriptor of the program with this ID.
+/// Opens a descriptor of the program with this ID.
 pub fn open(id: u32) -> io::Result<OwnedFd> {
     bpf(
         BPF_PROG_GET_FD_BY_ID,
@@ -68,10 +68,11 @@ pub fn open(id: u32) -> io::Result<OwnedFd> {
     )
 }
 
-// The functions of one program, or `None` if it has no BTF or can't be traced.
+// Returns the functions of one program, or `None` if it has no BTF or can't be
+// traced.
 fn functions_of(id: u32, program: &OwnedFd) -> Option<Vec<BpfFunction>> {
-    // The first call says how many functions there are, and the second reads
-    // them.
+    // The first call returns how many functions there are, and the second
+    // reads them.
     let mut info = ProgInfo::default();
     info_of(program, &mut info).ok()?;
     if info.prog_type == BPF_PROG_TYPE_TRACING || info.btf_id == 0 {
@@ -97,7 +98,7 @@ fn functions_of(id: u32, program: &OwnedFd) -> Option<Vec<BpfFunction>> {
     Some(named.collect())
 }
 
-// The BTF object with this ID.
+// Reads the BTF object with this ID.
 fn program_btf(id: u32) -> Option<Btf> {
     let fd = bpf(
         BPF_BTF_GET_FD_BY_ID,
@@ -123,8 +124,8 @@ fn program_btf(id: u32) -> Option<Btf> {
     Btf::parse(&data).ok()
 }
 
-// Fills in what the kernel says about a program or BTF object. The buffers
-// `info` points to must have room for the lengths it gives.
+// Fills in `info` with the kernel's information about a program or BTF object.
+// The buffers that `info` points to must have room for the lengths it gives.
 fn info_of<T>(fd: &OwnedFd, info: &mut T) -> io::Result<()> {
     bpf_with(
         BPF_OBJ_GET_INFO_BY_FD,
@@ -136,9 +137,9 @@ fn info_of<T>(fd: &OwnedFd, info: &mut T) -> io::Result<()> {
     )
 }
 
-/// `struct bpf_prog_info`, up to `nr_line_info`. The kernel fills in as much
-/// as we ask for. Each length says how much room its buffer has, so those left
-/// at 0 ask for nothing.
+/// `struct bpf_prog_info`, up to `nr_line_info`. The kernel fills in as many
+/// bytes as we ask for. Each length gives the size of its buffer, so a length
+/// of 0 asks for nothing.
 #[repr(C)]
 #[derive(Default)]
 struct ProgInfo {

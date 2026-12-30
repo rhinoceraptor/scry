@@ -1,14 +1,16 @@
-//! Whether this kernel runs programs on syscall entry tracepoints on every
-//! CPU.
+//! Checks whether this kernel runs programs on syscall entry tracepoints on
+//! every CPU.
 //!
-//! Some stable kernels (Ubuntu's 7.0 from 7.0.0-38, and 7.1.6 on) carry a
-//! backport of "tracing: perf: Fix stale head for perf syscall tracing"
-//! that returns early before running BPF programs on the `sys_enter_*`
-//! tracepoints of system calls that take user pointers, on every CPU but
-//! the one the tracepoint's perf event was opened on. Events on the other
-//! CPUs are lost without a sign, so we test for it: a probe on
-//! `syscalls:sys_enter_openat` records the CPUs it runs on while a thread
-//! of ours calls `openat` on each CPU it may use.
+//! Some stable kernels have a backport of "tracing: perf: Fix stale head for
+//! perf syscall tracing": Ubuntu's 7.0 since 7.0.0-38, and 7.1.6 and later. It
+//! affects the `sys_enter_*` tracepoints of system calls that take user
+//! pointers. On every CPU except the one on which the tracepoint's perf event
+//! was opened, the kernel returns early without running BPF programs.
+//!
+//! Events on the other CPUs are then lost without any indication. To detect
+//! this, we attach a probe to `syscalls:sys_enter_openat` that records the
+//! CPUs it runs on, while one of our threads calls `openat` on each CPU that
+//! it may use.
 
 use std::sync::mpsc;
 
@@ -20,24 +22,24 @@ use crate::syntax::parser::parse;
 use crate::syntax::span::Source;
 use crate::types::target::LocalTarget;
 
-/// The stable code of the warning about it.
+/// The stable code of the warning about lost syscall entry events.
 pub const WARNING_CODE: &str = "syscall-entry-cpus";
 
-/// What the test found: the CPUs this process may run on, and those where
-/// the probe ran.
+/// The result of the test: the CPUs that this process may run on, and the ones
+/// where the probe ran.
 pub struct EntryCpus {
     pub tested: Vec<usize>,
     pub fired: Vec<usize>,
 }
 
 impl EntryCpus {
-    /// Whether the probe ran on every CPU tested.
+    /// Whether the probe ran on every CPU that was tested.
     pub fn complete(&self) -> bool {
         self.tested.iter().all(|cpu| self.fired.contains(cpu))
     }
 
-    /// The warning for a script that attaches to syscall entry
-    /// tracepoints, or for `doctor`.
+    /// Returns the warning, for `doctor` or for a script that attaches to
+    /// syscall entry tracepoints.
     pub fn describe(&self) -> String {
         format!(
             "this kernel ran a test probe on syscall entry tracepoints on CPU {} only, of CPUs {}: \
@@ -60,15 +62,15 @@ fn list(cpus: &[usize]) -> String {
         .join(", ")
 }
 
-/// Runs the test. `None` when there is nothing to compare: this process
-/// may only run on one CPU.
+/// Runs the test. Returns `None` if this process may only run on one CPU,
+/// because there is nothing to compare then.
 pub fn test() -> Result<Option<EntryCpus>> {
     let cpus = allowed_cpus()?;
     if cpus.len() < 2 {
         return Ok(None);
     }
-    // A thread of our own makes the calls, pinned to each CPU in turn, so
-    // this thread's CPUs are left as they were.
+    // A separate thread makes the calls and is pinned to each CPU in turn, so
+    // that the CPU affinity of this thread doesn't change.
     let (tid_tx, tid_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<bool>();
     let worker = {
@@ -118,7 +120,8 @@ pub fn test() -> Result<Option<EntryCpus>> {
     }))
 }
 
-// The probe: the CPUs our thread's `openat` calls are seen on.
+// Compiles the probe, which records the CPUs on which our thread calls
+// `openat`.
 fn compile_probe(tid: i32) -> Result<crate::codegen::lower::Compiled> {
     let text = format!("tracepoint:syscalls:sys_enter_openat /tid == {tid}/ {{ @[cpu] = 1; }}");
     let source = Source::new("-e", &text).map_err(|_| anyhow!("the test probe is too long"))?;
@@ -128,7 +131,7 @@ fn compile_probe(tid: i32) -> Result<crate::codegen::lower::Compiled> {
         .map_err(|d| anyhow!("{}", d.message))
 }
 
-// The CPUs this thread may run on.
+// Returns the CPUs that this thread may run on.
 fn allowed_cpus() -> Result<Vec<usize>> {
     // SAFETY: a zeroed cpu_set_t is an empty set, and sched_getaffinity
     // writes at most its size.
@@ -142,7 +145,8 @@ fn allowed_cpus() -> Result<Vec<usize>> {
         .collect())
 }
 
-// Moves this thread to `cpu`. The kernel moves it before returning.
+// Moves this thread to `cpu`. The kernel has moved it by the time this
+// returns.
 fn pin_to(cpu: usize) -> Result<()> {
     // SAFETY: as above; CPU_SET stays within the set for cpu < CPU_SETSIZE.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -154,8 +158,8 @@ fn pin_to(cpu: usize) -> Result<()> {
     Ok(())
 }
 
-// Calls openat on a path that doesn't exist, directly, since a libc's
-// open() may use another system call.
+// Calls openat on a path that doesn't exist. This makes the system call
+// directly, because open() in a libc may use another one.
 fn open_missing() {
     let path = c"/scry-syscall-entry-test/missing";
     // SAFETY: the path is a valid C string.

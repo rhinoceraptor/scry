@@ -1,19 +1,22 @@
-//! Room under `RLIMIT_MEMLOCK` for a run's maps and programs, on kernels
-//! that charge BPF memory to it.
+//! Raises `RLIMIT_MEMLOCK` to make room for a run's maps and programs, on
+//! kernels that charge BPF memory to it.
 //!
-//! Before 5.11 the kernel charges every BPF map and program to the user's
-//! locked memory, checked against the loading process's `RLIMIT_MEMLOCK`.
-//! Distributions often set that to 64 KiB or 8 MiB, too little for a run
-//! with keyed maps. aya 0.16 handles an EPERM there by raising the limit to
-//! unlimited and retrying, so loading works either way; raising it first by
-//! what this run needs keeps it bounded in the usual case. The user's
-//! existing locked memory can't be read, so if this isn't enough, aya's
-//! fallback still applies. The maps themselves stay bounded by
-//! `--max-map-memory`.
+//! Kernels before 5.11 count every BPF map and program as locked memory of the
+//! user, and check it against the `RLIMIT_MEMLOCK` of the process that loads
+//! them. Distributions often set that limit to 64 KiB or 8 MiB, which is too
+//! little for a run with keyed maps.
+//!
+//! When loading fails with EPERM because of this, aya 0.16 raises the limit to
+//! unlimited and tries again. Loading would therefore work without this
+//! module, but raising the limit first by the amount that this run needs
+//! usually keeps it bounded. We can't read how much memory the user has
+//! already locked, so this may not be enough, in which case aya's fallback
+//! still applies. The maps themselves are limited by `--max-map-memory` either
+//! way.
 
 use std::io;
 
-/// Room for programs and the kernel's own overhead, on top of the maps.
+/// Room for programs and the kernel's own overhead, in addition to the maps.
 const MARGIN: u64 = 16 << 20;
 
 /// Raises `RLIMIT_MEMLOCK` by `map_memory` and a margin, if this kernel
@@ -30,8 +33,8 @@ pub fn make_room(map_memory: u64) {
     }
 }
 
-/// Whether this kernel charges BPF memory to `RLIMIT_MEMLOCK`: before 5.11,
-/// when memory cgroup accounting replaced it.
+/// Whether this kernel charges BPF memory to `RLIMIT_MEMLOCK`. Kernels do so
+/// before 5.11, which replaced this with memory cgroup accounting.
 fn charges_memlock() -> bool {
     let release = crate::approval::this_target().kernel;
     crate::remote::preflight::kernel_version(&release).is_some_and(|v| v < (5, 11))
@@ -51,10 +54,10 @@ fn set(limit: libc::rlimit) -> bool {
     unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) == 0 }
 }
 
-// Raises the soft limit to `extra` above the original, and the hard limit
-// with it if needed, which takes CAP_SYS_RESOURCE. Without that, the soft
-// limit goes as high as the hard limit allows. A failure leaves the limit
-// as it was, for aya's fallback.
+// Raises the soft limit to `extra` above the original. If needed, this also
+// raises the hard limit, which takes CAP_SYS_RESOURCE. Without that
+// capability, the soft limit is raised as far as the hard limit allows. If
+// this fails, the limit is unchanged and aya's fallback applies.
 fn raise(original: libc::rlimit, extra: u64) {
     let wanted = original.rlim_cur.saturating_add(extra);
     let hard = if original.rlim_max == libc::RLIM_INFINITY {
