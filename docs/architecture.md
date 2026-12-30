@@ -34,7 +34,7 @@ Paths are relative to [src](../src/).
 | `main.rs` | CLI, request construction and local or remote dispatch |
 | `syntax/` | Lexer, parser (hand-written recursive descent plus Pratt), AST, spans, diagnostics |
 | `input` | Script from `-e`, a file, `-` or piped stdin (1 MiB cap) |
-| `types/` | Type checker: `mod` (expressions, maps, statements), `probes` (attach points, per-probe splitting), `pairs`, `places` (BTF struct access), `tracepoint` (format parsing), `target` (`Target` trait, `LocalTarget`; `FakeTarget` in tests), `host` (functions the traced host answers, such as `kaddr()` and `ksym()`), `pattern` (globs), `busy` (busy-probe warnings), `events` (software and hardware events), `evaluate` (constant and userspace evaluation), `tests` |
+| `types/` | Type checker: `mod` (blocks and statements), `script`, `value`, `map_value` and `attach` (the types of a checked script), `walk` (walks through one), `exprs`, `functions`, `strings`, `memory`, `vars`, `loops`, `maps`, `map_stmts` and `printing` (what each part of the language means), `names` (builtins and functions), `fields` (arguments of functions and USDT probes), `probes` (attach points, per-probe splitting), `pairs`, `places` (BTF struct access), `tracepoint` (format parsing), `target` (`Target` trait, `LocalTarget`; `FakeTarget` in tests), `host` (functions the traced host answers, such as `kaddr()` and `ksym()`), `pattern` (globs), `busy` (busy-probe warnings), `events` (software and hardware events), `evaluate` (constant and userspace evaluation), `tests` |
 | `btf` | Our own BTF reader for `/sys/kernel/btf/vmlinux` |
 | `symbols`, `usdt` | ELF function symbols for uprobes; `.note.stapsdt` parsing |
 | `instructions` | Whether an address in a program starts an instruction, for uprobes inside functions |
@@ -42,7 +42,7 @@ Paths are relative to [src](../src/).
 | `cgroups`, `names` | Cgroup IDs and paths; what error and signal numbers mean |
 | `arch` | `pt_regs` offsets and register names for x86_64 and aarch64 |
 | `ir` | Instructions with symbolic labels and a span each; `finish()` resolves jumps |
-| `codegen/` | `insn` (encoding, helper allowlist, disassembler), `lower` (typed script to programs), `validate` (independent check of the encoded bytecode before loading), `mod` (`Compiled`, map definitions) |
+| `codegen/` | `insn` (encoding, helper allowlist, disassembler), `lower` (typed script to programs; its submodules are `plan` and `layout` for the maps and scratch space, then one for each part of the language), `validate` (independent check of the encoded bytecode before loading), `mod` (`Compiled`, map definitions) |
 | `elf` | In-memory ELF object for aya |
 | `format`, `timefmt` | `printf` format parsing (checker and output share it) and byte counts; our own strftime subset |
 | `runtime.rs`, `runtime/` | The run loop and limits; `load` (loading programs and attaching them), `verifier` (the error for a refused program), `maps` (reading, clearing and decoding), `raw` (access to maps through `bpf(2)`), `stacks` (symbolization), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`, `syscall_entry` (per-CPU check), `trampoline` (module BTF), `refcount` (USDT), `tests` (including the root tests). Emits messages, never prints |

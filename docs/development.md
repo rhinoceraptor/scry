@@ -65,7 +65,7 @@ when a separate connection is needed. Scry uses `%C`.
 ## Testing
 
 - Unit tests cover the parser, the type checker (with `FakeTarget` and fake BTF), instruction encoding, the protocol and the output.
-- Snapshot tests compile a script and compare its disassembly, in the style of `llvm-objdump` (`codegen/lower.rs`).
+- Snapshot tests compile a script and compare its disassembly, in the style of `llvm-objdump` (`codegen/lower/tests.rs`).
 - Property tests use [proptest](https://docs.rs/proptest) and are run by `cargo test`. They are in a `props` module next to the unit tests of each file, and check what must be true for any input. Strategies for protocol values that several of them use are in `protocol::strategies`.
   - Output: escaping loses nothing and lets no control character through. Frames, the ranges of histograms, and `printf` and `strftime` formats are also covered.
   - Codegen: generated scripts either compile to bytecode that [`codegen::validate`](ebpf.md#bytecode-validation) accepts, or fail with a diagnostic inside the script. The scripts have branches, unrolled and counted loops, `break` and `bpf_loop` callbacks. They are compiled for targets with and without `bpf_loop`, on tracepoints, kprobes, kretprobes, `fentry` and `fexit`. They read kernel structs through pointers, with nested and anonymous members, bitfields, and arrays that are indexed by variables.

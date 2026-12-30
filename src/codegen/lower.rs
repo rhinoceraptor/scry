@@ -22,12 +22,7 @@ mod plan;
 mod strings;
 mod values;
 
-pub use layout::{ErrorsLayout, PairCounter};
-use layout::{ScratchLayout, block_compare_depth};
-use loops::Each;
-use plan::{
-    MapDefs, check_map_loops, kernel_blocks, kernel_stmts, largest_record, plan_maps, plan_pairs,
-};
+use std::time::Duration;
 
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size, SwapWidth};
 use super::{Callback, CallbackKind, MapDef, MapType, Object, Program, validate};
@@ -43,7 +38,13 @@ use crate::types::{
     TypedBlock, TypedExpr, TypedExprKind, TypedScript, TypedStmt, all_stmts, operation_is_signed,
     reads_var, visit_exprs,
 };
-use std::time::Duration;
+
+pub use layout::{ErrorsLayout, PairCounter};
+use layout::{ScratchLayout, block_compare_depth};
+use loops::Each;
+use plan::{
+    MapDefs, check_map_loops, kernel_blocks, kernel_stmts, largest_record, plan_maps, plan_pairs,
+};
 
 /// How many entries each keyed map holds unless the user says otherwise. Hash
 /// maps are preallocated, so this is memory spent up front. See

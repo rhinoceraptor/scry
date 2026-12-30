@@ -31,17 +31,29 @@ mod value;
 mod vars;
 mod walk;
 
+use std::time::Duration;
+
+use crate::format;
+use crate::protocol::{Linear, LogLinear, MAX_HIST_BUCKETS, Report, Value};
+use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, HashKind, Place, StmtKind, UnaryOp};
+use crate::syntax::diagnostic::{Code, Diagnostic, Severity};
+use crate::syntax::macros::{is_script_arg, shown_var};
+use crate::syntax::span::{Source, Span};
+
 use attach::with_offset;
 pub use attach::{AttachPoint, FunctionProbe, MAX_PROFILE_HZ, ProfileRate};
+pub use busy::busy_probe_warnings;
+pub use evaluate::{evaluate, evaluate_str};
+use events::{Event, EventKind};
 use exprs::is_constant;
 pub use exprs::operation_is_signed;
 pub use fields::{FunctionFields, function_fields, raw_tracepoint_fields, usdt_field, user_fields};
 use functions::misplaced_type;
+use iterators::IteratorKind;
 use loops::LoopCounter;
 pub use loops::{MAX_LONG_LOOP_PASSES, MAX_LOOP_PASSES};
 use map_stmts::{AGGREGATES, aggregate_name, aggregate_outside_assignment};
-pub use map_value::Stat;
-pub use map_value::{MapId, MapInfo, MapValue, SeriesValue};
+pub use map_value::{MapId, MapInfo, MapValue, SeriesValue, Stat};
 pub use maps::map_name;
 use maps::{describe_key, unify_key};
 use names::{BUILTINS, PROBE_KINDS, STATEMENTS, TASK_BUILTINS, builtin_names};
@@ -49,12 +61,18 @@ pub use names::{
     Builtin, COMM_LEN, DEFAULT_PATH_LEN, DEFAULT_STR_LEN, FUNCTIONS, MAX_STR_LEN, PAIR_FUNCTIONS,
     PROBE_LEN, is_builtin_name,
 };
+pub use pairs::{MAX_CAPTURES, MAX_NESTING, MAX_PAIRS};
+use pairs::{PairState, check_pair_probes, names_probe, open_start_of, pair_blocks};
+use pattern::Pattern;
+use places::{KernelPlace, Location, btf_field, field_value};
 pub use printing::MAX_PRINTF_ARGS;
+use probes::{block_kind, interval_period};
 pub use script::{
     BlockKind, Counter, FormatInfo, Handler, Keep, PairInfo, StartPart, TypedBlock, TypedExpr,
     TypedExprKind, TypedScript, TypedStmt,
 };
-use std::time::Duration;
+use target::{Lookup, Target, is_tracefs_name};
+use tracepoint::{Field, FieldKind, FieldSource, parse_format};
 pub use value::{
     EnumNames, Formatted, FrameStyle, Frames, JOIN_ARG_LEN, JOIN_ARGS, MAC_LEN, MAX_BUF_LEN,
     MAX_TUPLE_LEN, Type,
@@ -64,24 +82,6 @@ pub use walk::{
     all_stmts, always_ends, always_exits, always_leaves, always_stops, breaks_out, children,
     children_mut, continues, map_exprs, reads_var, visit_exprs,
 };
-
-use crate::format;
-use crate::protocol::{Linear, LogLinear, MAX_HIST_BUCKETS, Report, Value};
-use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, HashKind, Place, StmtKind, UnaryOp};
-use crate::syntax::diagnostic::{Code, Diagnostic, Severity};
-use crate::syntax::macros::{is_script_arg, shown_var};
-use crate::syntax::span::{Source, Span};
-pub use busy::busy_probe_warnings;
-pub use evaluate::{evaluate, evaluate_str};
-use events::{Event, EventKind};
-use iterators::IteratorKind;
-pub use pairs::{MAX_CAPTURES, MAX_NESTING, MAX_PAIRS};
-use pairs::{PairState, check_pair_probes, names_probe, open_start_of, pair_blocks};
-use pattern::Pattern;
-use places::{KernelPlace, Location, btf_field, field_value};
-use probes::{block_kind, interval_period};
-use target::{Lookup, Target, is_tracefs_name};
-use tracepoint::{Field, FieldKind, FieldSource, parse_format};
 
 /// The most bytes that all scratch variables of a block can take together.
 pub const MAX_VAR_BYTES: u32 = 4096;

@@ -17,11 +17,7 @@ pub(crate) mod stacks;
 pub mod syscall_entry;
 mod trampoline;
 mod verifier;
-use crate::codegen::insn::MapId;
-use crate::codegen::lower::PairCounter;
-use crate::protocol::PairStats;
 
-use crate::types::{Builtin, TypedExprKind};
 use std::fmt;
 use std::fs::File;
 use std::os::fd::OwnedFd;
@@ -32,14 +28,22 @@ use aya::Ebpf;
 use aya::maps::{Map, MapData, RingBuf};
 use aya::util::nr_cpus;
 
+use crate::codegen::insn::MapId;
 use crate::codegen::lower::{
-    CLEAR_ZERO, Compiled, CompiledFormat, RECORD_CLEAR, RECORD_EXIT, RECORD_HEADER_SIZE,
-    RECORD_NORMALIZE, RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTA, RECORD_PRINTF,
+    CLEAR_ZERO, Compiled, CompiledFormat, PairCounter, RECORD_CLEAR, RECORD_EXIT,
+    RECORD_HEADER_SIZE, RECORD_NORMALIZE, RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTA,
+    RECORD_PRINTF,
 };
 use crate::format::format_bytes;
-use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
+use crate::protocol::{
+    self, Aggregate, Limits, MapMeta, MapSnapshot, Message, PairStats, StopReason, Value,
+};
 use crate::syntax::span::Span;
-use crate::types::{AttachPoint, Keep, Stat, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
+use crate::types::{
+    AttachPoint, Builtin, Keep, Stat, Type, TypedExpr, TypedExprKind, TypedStmt, evaluate,
+    evaluate_str,
+};
+
 pub use load::{Loaded, load};
 use maps::Entry;
 use signals::StopSignals;
