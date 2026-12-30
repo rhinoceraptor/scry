@@ -1,33 +1,37 @@
-//! Keeping the output of several hosts apart: each line of text starts with
-//! the host it came from.
+//! Keeps the output of several hosts apart by starting each line of text with
+//! the name of its host.
 //!
 //! ```text
 //! web1  | @[nginx]: 412
 //! web10 | @[nginx]: 398
 //! ```
 //!
-//! A `printf` need not end its line, so an unfinished line is held until its
-//! host finishes it. Otherwise text from two hosts could share a line.
+//! A `printf` doesn't have to end its line, so an unfinished line is held back
+//! until its host finishes it. Otherwise, text from two hosts could end up on
+//! the same line.
 
 use std::cell::RefCell;
 use std::io::{self, Write};
 
 use super::escape;
 
-/// The longest line held for its end. A longer one is broken here.
+/// The longest unfinished line that is held back. Longer lines are broken
+/// here.
 const MAX_HELD: usize = 64 << 10;
 
-/// What to put before each host's lines, padded to line up.
+/// Returns the label to put before each host's lines, padded so that they line
+/// up.
 pub fn labels(hosts: &[String]) -> Vec<String> {
     let names: Vec<String> = hosts.iter().map(|h| escape(h.as_bytes())).collect();
     let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
     names.iter().map(|n| format!("{n:<width$} | ")).collect()
 }
 
-/// Writes one host's output to a writer shared with the others.
+/// Writes the output of one host to a writer shared with the others.
 pub struct HostWriter<'a, 'w> {
     to: &'a RefCell<&'w mut dyn Write>,
-    /// Put before each line. Without it, text is passed on as it is.
+    /// The label put before each line. If there is none, text is passed on
+    /// unchanged.
     label: Option<String>,
     held: Vec<u8>,
 }
@@ -63,12 +67,14 @@ impl Write for HostWriter<'_, '_> {
             lines.extend_from_slice(line);
         }
         self.held.drain(..whole);
-        // One write, so a notice from another thread can't split a line.
+        // Use a single write, so that a notice from another thread can't end
+        // up in the middle of a line.
         to.write_all(&lines)?;
         Ok(text.len())
     }
 
-    /// Also ends an unfinished line, so flush only when the host is done.
+    /// This also ends an unfinished line, so it should only be called when the
+    /// host is done.
     fn flush(&mut self) -> io::Result<()> {
         if !self.held.is_empty() {
             self.write_all(b"\n")?;

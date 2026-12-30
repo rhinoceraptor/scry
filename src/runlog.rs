@@ -1,12 +1,12 @@
-//! The local log of runs: when, who, where, what script with what limits,
-//! and how each ended.
+//! The local log of runs. It records when each run was started, by whom, on
+//! which host, with what script and limits, and how it ended.
 //!
-//! SSH tunnels may not keep such a record themselves, so the machine a run
-//! is started from keeps one. Scripts can be sensitive, so the log is
-//! readable by its owner only, and it never holds trace output.
+//! SSH tunnels may not keep such a record, so the machine where a run is
+//! started does. Scripts can be sensitive, so only the owner can read the log,
+//! and it never contains trace output.
 //!
-//! Each run adds two JSON lines that share an `id`: one when it starts, and
-//! one when it ends. A run that was killed leaves only the first.
+//! Each run adds two JSON lines with the same `id`: one when it starts and one
+//! when it ends. A run that was killed only has the first.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
@@ -19,11 +19,12 @@ use serde_json::{Value as Json, json};
 use crate::output::{json_limits, json_stop_reason};
 use crate::protocol::{Import, Limits, StopReason};
 
-/// The JSON schema of each line.
+/// The version of the JSON format, which is included in every line.
 const SCHEMA: u32 = 1;
 
-/// Where the log goes: `$XDG_STATE_HOME/scry/runs.jsonl`, or under
-/// `~/.local/state` without it. `None` if neither is set.
+/// Returns the path of the log: `$XDG_STATE_HOME/scry/runs.jsonl`, or the same
+/// under `~/.local/state` if that isn't set. Returns `None` if `HOME` isn't
+/// set either.
 pub fn default_path() -> Option<PathBuf> {
     let state = match std::env::var_os("XDG_STATE_HOME") {
         Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
@@ -37,7 +38,7 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// What a run was asked to do.
 pub struct RunStart<'a> {
-    /// The host as given to `--host`, or `local`.
+    /// The host as given with `--host`, or `local`.
     pub host: &'a str,
     /// The script's name: `-e`, `stdin` or a path.
     pub source_name: &'a str,
@@ -53,15 +54,15 @@ pub struct RunStart<'a> {
 
 /// How a run ended.
 pub enum Outcome {
-    /// It ran and stopped for this reason.
+    /// The run finished, and stopped for this reason.
     Finished(StopReason),
-    /// It was refused or failed, with a stable code.
+    /// The run was refused or failed, with a stable code.
     Failed { code: String, message: String },
-    /// Something went wrong outside the run itself, such as the connection.
+    /// Something failed outside the run itself, such as the connection.
     Error(String),
 }
 
-/// A run that has been logged as started.
+/// The log entry of a run that has started.
 pub struct RunLog {
     file: File,
     id: String,
@@ -69,8 +70,9 @@ pub struct RunLog {
 }
 
 impl RunLog {
-    /// Opens the log at `path`, creating it and its directory for this
-    /// user only, and records the start of a run.
+    /// Opens the log at `path` and records the start of a run. If the log or
+    /// its directory don't exist, they are created with access for this user
+    /// only.
     pub fn start(path: &Path, run: &RunStart) -> io::Result<RunLog> {
         let file = open(path)?;
         let now = SystemTime::now();
@@ -131,7 +133,7 @@ impl RunLog {
         self.write(record)
     }
 
-    // Writes one line, with the schema and the run's id first.
+    // Writes one line, starting with the schema and the id of the run.
     fn write(&mut self, record: Json) -> io::Result<()> {
         let mut line = json!({ "schema": SCHEMA, "id": self.id });
         if let (Json::Object(line), Json::Object(record)) = (&mut line, record) {
@@ -139,14 +141,14 @@ impl RunLog {
         }
         let mut text = line.to_string();
         text.push('\n');
-        // One write, so lines from runs at the same time don't interleave.
+        // Use a single write, so that lines from simultaneous runs don't get
+        // mixed up.
         self.file.write_all(text.as_bytes())
     }
 }
 
-// Opens the log for appending. The directory is created private, and the
-// file readable by its owner only. A log that isn't ours, or is a link, is
-// refused rather than written to.
+// Opens the log for appending. Only the owner can enter the directory and read
+// the file. If the log belongs to someone else or is a symlink, it is refused.
 fn open(path: &Path) -> io::Result<File> {
     if let Some(dir) = path.parent() {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -167,14 +169,15 @@ fn open(path: &Path) -> io::Result<File> {
             path.display()
         )));
     }
-    // An older file may have been created with looser permissions.
+    // An older log may have been created with looser permissions.
     if meta.mode() & 0o077 != 0 {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
 
-// The time in UTC as RFC 3339, to the millisecond: 2026-12-24T09:30:00.123Z.
+// Formats a time in UTC as RFC 3339 with milliseconds:
+// 2026-12-24T09:30:00.123Z.
 fn timestamp(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = since.as_secs();
@@ -189,9 +192,9 @@ fn timestamp(time: SystemTime) -> String {
     )
 }
 
-// The proleptic Gregorian date `days` after 1970-01-01. The calendar repeats
-// every 400 years (146,097 days); counting eras from 0000-03-01 puts the
-// leap day at the end of each year.
+// Returns the proleptic Gregorian date `days` after 1970-01-01. The calendar
+// repeats every 400 years (146,097 days). Counting these eras from 0000-03-01
+// puts the leap day at the end of each year.
 fn civil_date(days: u64) -> (u64, u64, u64) {
     let days = days + 719_468; // 0000-03-01 to 1970-01-01
     let era = days / 146_097;
@@ -296,7 +299,7 @@ mod tests {
         assert_eq!(lines[3]["code"], "plan-changed");
         assert_ne!(lines[2]["id"], first["id"]);
 
-        // Only its owner can read it, or list its directory.
+        // Only the owner can read the log or list its directory.
         let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
@@ -335,8 +338,8 @@ mod tests {
             }
         }
 
-        // Days since 1970-01-01, counted a different way: whole years, then
-        // whole months, then days.
+        // Counts the days since 1970-01-01 in a different way: whole years,
+        // then whole months, then days.
         fn days_since_epoch(year: u64, month: u64, day: u64) -> u64 {
             let leap_years_before = |y: u64| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
             let years = 365 * (year - 1970) + leap_years_before(year) - leap_years_before(1970);
@@ -351,7 +354,8 @@ mod tests {
                 prop_assert_eq!(days_since_epoch(year, month, day), days);
             }
 
-            // Every date is a real one, and the day after it comes next.
+            // Every date is valid, and consecutive days have consecutive
+            // dates.
             #[test]
             fn days_follow_each_other(days in 0u64..10_000_000) {
                 let (year, month, day) = civil_date(days);
