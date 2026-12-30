@@ -1,16 +1,16 @@
-//! Lowers a [`TypedScript`] to eBPF programs: one program per probe block,
+//! Lowers a [`TypedScript`] to eBPF programs: one program per probe block, all
 //! sharing one set of maps.
 //!
-//! The code is deliberately naive, so that it is easy to read and easy for
-//! the verifier to follow:
+//! The generated code is deliberately naive, so that it is easy to read and
+//! easy for the verifier to follow:
 //!
 //! - `r6` holds the context pointer, saved at entry. `r7` points to the
 //!   per-CPU scratch buffer, where map keys are built.
-//! - An expression leaves its value in `r0`. A binary operator spills its
-//!   left side to a stack slot while it evaluates the right side, because
-//!   helper calls clobber `r0`-`r5`.
-//! - Failed map updates are counted per map in the `errors` map, so a full
-//!   map never loses data silently.
+//! - An expression leaves its value in `r0`. A binary operator spills its left
+//!   side to a stack slot while it evaluates the right side, because helper
+//!   calls clobber `r0`-`r5`.
+//! - Failed map updates are counted per map in the `errors` map, so a full map
+//!   never loses data silently.
 
 mod strings;
 
@@ -35,33 +35,36 @@ use std::time::Duration;
 /// [`Object::estimated_memory`].
 pub const DEFAULT_MAP_ENTRIES: u32 = 4096;
 
-/// The largest map key, in bytes. It bounds the scratch buffer, and the
-/// runtime reads keys through fixed-size arrays up to this size.
+/// The largest map key, in bytes. This limits the size of the scratch buffer.
+/// The runtime also reads keys through fixed-size arrays of up to this size.
 pub const MAX_KEY_SIZE: u32 = 128;
 
-/// From how many probes a run's programs check whether it has stopped, so
-/// it can print results before detaching them.
+/// Runs with at least this many probes have their programs check whether the
+/// run has stopped, so that it can print results before detaching them.
 pub const STOP_FLAG_PROBES: usize = 20;
 
 /// The kernel's stack limit for one eBPF program.
 const STACK_SIZE: i16 = 512;
-/// A u32 key for array lookups.
+/// The stack slot for a u32 key, for array lookups.
 const ARRAY_KEY: i16 = -8;
-/// 16 bytes for a map update: the aggregate's argument, then the value a new
-/// entry starts with.
+/// The 16-byte stack slot for a map update. It holds the argument of the
+/// aggregate, then the value that a new entry starts with.
 const UPDATE: i16 = -24;
-/// Whether an assignment's key is a new one, in a map that evicts. An
-/// assignment only uses the first 8 bytes at [`UPDATE`].
+/// The stack slot that says whether an assignment's key is a new one, for maps
+/// that evict entries. An assignment only uses the first 8 bytes at
+/// [`UPDATE`], so this uses the rest.
 const IS_NEW: i16 = UPDATE + 8;
-/// Temporary values for expressions start here and grow down.
+/// The stack slot of the first temporary value. More of them grow downwards
+/// from here.
 const TEMPS: i16 = -32;
 const MAX_TEMPS: usize = ((STACK_SIZE + TEMPS) / 8 + 1) as usize;
-/// Linux 6.8 adds a `bpf_loop` callback's stack to its program's, each
-/// rounded up to a multiple of this, and holds the total to [`STACK_SIZE`].
+/// Linux 6.8 adds the stack of a `bpf_loop` callback to its program's, each
+/// rounded up to a multiple of this, and limits the total to [`STACK_SIZE`].
 const STACK_ROUNDING: i64 = 32;
 
-/// The stack a function takes with at most `temps` temporaries in use at
-/// once: the fixed slots above [`TEMPS`], then the temporaries.
+/// How many bytes of stack a function uses if it has at most `temps`
+/// temporaries in use at once: the fixed slots above [`TEMPS`], then the
+/// temporaries.
 fn stack_bytes(temps: usize) -> i64 {
     -i64::from(TEMPS) - 8 + 8 * temps as i64
 }
@@ -77,37 +80,41 @@ const BPF_ANY: i32 = 0;
 /// timer instead, which saves a wakeup per event on a busy host.
 const BPF_RB_NO_WAKEUP: i32 = 1;
 
-/// The ring buffer's size in bytes. Any power of two of at least 64 KiB is a
-/// power-of-two multiple of every page size Linux uses (4, 16 and 64 KiB).
+/// The size of the ring buffer in bytes. It must be a power-of-two multiple of
+/// the page size, which any power of two of at least 64 KiB is for every page
+/// size that Linux uses (4, 16 and 64 KiB).
 pub const RING_BUFFER_SIZE: u32 = 256 << 10;
 
-/// Every ring buffer record starts with a `u32` kind and a `u32` format
-/// index, and `printf` arguments follow, laid out as in [`KeyLayout`].
+/// The size of the header of a ring buffer record: a `u32` kind and a `u32`
+/// format index. The arguments of a `printf` follow it, laid out as in
+/// [`KeyLayout`].
 pub const RECORD_HEADER_SIZE: u32 = 8;
-/// A `printf`, whose format index is in the header.
+/// The kind of record sent by `printf`. The header holds its format index.
 pub const RECORD_PRINTF: u32 = 1;
-/// An `exit()`.
+/// The kind of record sent by `exit()`.
 pub const RECORD_EXIT: u32 = 2;
-/// A record asking userspace to print map number `format`, then a `u64`:
-/// how many entries to show, or 0 for all.
+/// Asks userspace to print a map, whose number is in the header instead of a
+/// format index. A `u64` follows: how many entries to show, or 0 for all.
 pub const RECORD_PRINT: u32 = 3;
-/// A record asking userspace to clear map number `format`, then a `u64`:
-/// 0 to remove everything, [`CLEAR_ZERO`] to zero every value, or N to
-/// keep the N largest entries.
+/// Asks userspace to clear a map, whose number is in the header instead of a
+/// format index. A `u64` follows: 0 to remove everything, [`CLEAR_ZERO`] to
+/// set every value to zero, or N to keep the N largest entries.
 pub const RECORD_CLEAR: u32 = 4;
-/// A record asking userspace to divide map number `format`'s values by
-/// the `u64` after it, from now on.
+/// Asks userspace to divide the values of a map by a `u64`, which follows the
+/// header, whenever it shows them from now on. The map's number is in the
+/// header instead of a format index.
 pub const RECORD_NORMALIZE: u32 = 6;
-/// A record asking userspace to `printa()` map number `format`, then a
-/// `u64`: the format's index in its low 32 bits and the value's position
-/// in its high 32.
+/// Asks userspace to `printa()` a map, whose number is in the header instead
+/// of a format index. A `u64` follows, with the format's index in its low 32
+/// bits and the position of the value among the arguments in its high 32 bits.
 pub const RECORD_PRINTA: u32 = 7;
-/// What a [`RECORD_CLEAR`] says for `zero()`.
+/// The value sent with [`RECORD_CLEAR`] for `zero()`.
 pub const CLEAR_ZERO: u64 = u64::MAX;
-/// A record asking userspace to print pair number `format`'s open starts.
+/// Asks userspace to print the open starts of a pair, whose number is in the
+/// header instead of a format index.
 pub const RECORD_PRINT_OPEN: u32 = 5;
 
-/// The compiled script, plus what userspace needs to read its maps.
+/// A compiled script, with what userspace needs to read its maps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiled {
     pub object: Object,
@@ -122,33 +129,36 @@ pub struct Compiled {
     pub time_formats: Vec<String>,
     /// Every enum's names, as [`TypedScript::enums`].
     pub enums: Vec<crate::types::EnumNames>,
-    /// The ring buffer that carries `printf` and `exit()` from the kernel,
-    /// if any kernel probe uses them.
+    /// The ring buffer that sends `printf`, `exit()` and other records to
+    /// userspace, if any probe in the kernel uses it.
     pub ring: Option<MapId>,
-    /// The map of stacks' frames, keyed by their hash, if a map's key holds
-    /// a stack.
+    /// The map that holds the frames of stacks by their hash, if any map has
+    /// stacks in its key.
     pub stacks: Option<MapId>,
-    /// Whether user stacks hold `bpf_stack_build_id` frames, of
+    /// Whether the frames of user stacks are `bpf_stack_build_id` structs, of
     /// [`BUILD_ID_FRAME_SIZE`] bytes, rather than addresses.
     pub build_ids: bool,
-    /// A one-entry array holding the run's start in `bpf_ktime_get_ns`
-    /// time, which the runtime writes before attaching, if a kernel probe
-    /// uses `elapsed`.
+    /// A one-entry array that holds the time when the run started, as returned
+    /// by `bpf_ktime_get_ns`. The runtime writes it before attaching anything.
+    /// It only exists if a kernel probe uses `elapsed`.
     pub start: Option<MapId>,
-    /// A one-entry array the runtime sets to 1 when the run stops, which
-    /// every program checks first, so the maps stop changing and results
-    /// can be printed before the probes are detached. Only for runs with
-    /// [`STOP_FLAG_PROBES`] probes or more, since detaching takes the
-    /// kernel about 50ms for each.
+    /// A one-entry array that the runtime sets to 1 when the run stops. Every
+    /// program checks it first and does nothing once it is set. The maps then
+    /// stop changing, so results can be printed before the probes are
+    /// detached.
+    ///
+    /// It only exists for runs with at least [`STOP_FLAG_PROBES`] probes,
+    /// because detaching takes the kernel about 50ms for each one.
     pub stopped: Option<MapId>,
-    /// The statements of every `BEGIN` block, in order, for userspace to
-    /// run once the probes are attached.
+    /// The statements of every `BEGIN` block, in order. Userspace runs them
+    /// once the probes are attached.
     pub begin: Vec<TypedStmt>,
-    /// The same for `END`, run once the probes have stopped.
+    /// The statements of every `END` block, in order. Userspace runs them once
+    /// the probes have stopped.
     pub end: Vec<TypedStmt>,
     /// The `interval` blocks, which userspace runs on a timer for now.
     pub intervals: Vec<Interval>,
-    /// The processes the probes leave out.
+    /// The processes that the probes ignore.
     pub excluded: Vec<Process>,
     /// The script's pairs, in the order of [`TypedScript::pairs`].
     pub pairs: Vec<CompiledPair>,
@@ -162,7 +172,7 @@ pub struct CompiledPair {
     pub info: PairInfo,
     pub map: MapId,
     pub key: KeyLayout,
-    /// One start: the time as a `u64`, then each kept value.
+    /// The layout of one start: the time as a `u64`, then each kept value.
     pub value: KeyLayout,
 }
 
@@ -178,9 +188,9 @@ impl CompiledPair {
         }
     }
 
-    /// The bytes of one entry in the pair's map: one start, or for a
-    /// nested pair, a `u64` count of open starts and room for
-    /// [`MAX_NESTING`] of them.
+    /// The size in bytes of an entry in the pair's map. Usually that is one
+    /// start. For a nested pair it is a `u64` count of open starts, with room
+    /// for [`MAX_NESTING`] of them.
     pub fn map_value_size(&self) -> u32 {
         if self.info.nested {
             8 + MAX_NESTING * self.value.size
@@ -190,10 +200,10 @@ impl CompiledPair {
     }
 }
 
-/// What a pair counts in [`Compiled::errors`].
+/// The problems counted for each pair in [`Compiled::errors`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairCounter {
-    /// A start for a key that was already open, which replaced it.
+    /// A start for a key that was already open. It replaced the earlier one.
     Restarted = 0,
     /// An end with no open start for its key.
     Unmatched = 1,
@@ -213,8 +223,8 @@ impl Compiled {
     }
 }
 
-// Why a `bpf_loop` callback stopped early, in the flag it sets for the
-// program.
+// Why a `bpf_loop` callback stopped early. The callback writes this to a flag
+// in the program's stack.
 const STOP_BREAK: i32 = 1;
 const STOP_EXIT: i32 = 2;
 const STOP_RETURN: i32 = 3;
@@ -232,20 +242,20 @@ impl Compiled {
         &self.object.maps[map.map.0]
     }
 
-    /// The index in [`Compiled::errors`] that counts lost events.
+    /// The index in [`Compiled::errors`] of the counter for lost events.
     pub fn lost_events_index(&self) -> u32 {
         self.maps.len() as u32
     }
 
-    /// The index in [`Compiled::errors`] that counts loops stopped after
-    /// their most passes.
+    /// The index in [`Compiled::errors`] of the counter for loops that reached
+    /// their limit on passes.
     pub fn cut_loops_index(&self) -> u32 {
         cut_loops_index(self.maps.len(), self.pairs.len())
     }
 }
 
-/// A `printf` format, and where its arguments sit in a record, after the
-/// header.
+/// A `printf` format, and the layout of its arguments, which follow the header
+/// of a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledFormat {
     pub text: String,
@@ -259,13 +269,14 @@ pub struct CompiledFormat {
 pub struct CompiledMap {
     pub info: MapInfo,
     pub map: MapId,
-    /// The key as the script writes it. A histogram's kernel key also has
-    /// the bucket after it: see [`CompiledMap::kernel_key_size`].
+    /// The layout of the key as written in the script. The kernel's key for a
+    /// histogram also has the bucket after it: see
+    /// [`CompiledMap::kernel_key_size`].
     pub key: KeyLayout,
-    /// For a map that evicts entries, the index in [`Compiled::errors`] that
-    /// counts the keys probes added, less those they deleted. The kernel
-    /// evicts without saying so, so when this is more than the keys in the
-    /// map, some were evicted.
+    /// For a map that evicts entries, the index in [`Compiled::errors`] of a
+    /// counter for the keys added by probes, less the ones they deleted. The
+    /// kernel doesn't report evictions, but if this is more than the number of
+    /// keys in the map, some were evicted.
     pub stored: Option<u32>,
 }
 
@@ -276,7 +287,7 @@ impl CompiledMap {
     }
 
     /// Whether the map holds assigned values, which all CPUs share, rather
-    /// than aggregates, which each CPU keeps apart.
+    /// than aggregates, which are kept separately for each CPU.
     pub fn is_shared(&self) -> bool {
         self.info.value.is_assigned()
     }
@@ -286,10 +297,10 @@ impl CompiledMap {
         self.info.declared.is_some_and(|(kind, _)| kind.is_lru())
     }
 
-    /// Whether the map's values vary in size from map to map: strings and
-    /// tuples. aya's typed maps can't read them, so the runtime reads them
-    /// through raw `bpf(2)`, and an update builds the value in scratch
-    /// after the key.
+    /// Whether the size of the values differs from map to map, which it does
+    /// for strings and tuples. aya's typed maps can't read these, so the
+    /// runtime uses `bpf(2)` directly. In the kernel, an update builds the
+    /// value in scratch after the key.
     pub fn is_raw(&self) -> bool {
         matches!(self.info.value, MapValue::Str { .. } | MapValue::Tuple(_))
     }
@@ -302,22 +313,23 @@ impl CompiledMap {
         }
     }
 
-    /// Whether the map is a one-entry array: a map with no key, other than a
-    /// histogram or series, which is keyed by bucket.
+    /// Whether the map is a one-entry array. Maps with no key are, except for
+    /// histograms and series, whose kernel keys have a bucket.
     pub fn is_array(&self) -> bool {
         self.key.size == 0 && !self.has_buckets()
     }
 
-    /// The size of the key in the kernel: the script's key, plus a `u64`
-    /// bucket index for a histogram or series.
+    /// The size of the kernel's key: the script's key, plus a `u64` bucket
+    /// index for a histogram or series.
     pub fn kernel_key_size(&self) -> u32 {
         self.key.size + if self.has_buckets() { 8 } else { 0 }
     }
 }
 
-/// A histogram's bucket for a value: 0 for negative values, 1 for zero, and
-/// `k` for values from `2^(k-2)` up to `2^(k-1)`, so 2 holds 1, 3 holds 2
-/// and 3, 4 holds 4 to 7, and 65 is the last.
+/// Returns the histogram bucket for a value: 0 for negative values, 1 for
+/// zero, and `k` for values from `2^(k-2)` up to but not including `2^(k-1)`.
+/// So bucket 2 holds 1, bucket 3 holds 2 and 3, bucket 4 holds 4 to 7, and 65
+/// is the last bucket.
 pub fn hist_bucket(value: u64, signed: bool) -> u32 {
     if signed && (value as i64) < 0 {
         0
@@ -328,8 +340,8 @@ pub fn hist_bucket(value: u64, signed: bool) -> u32 {
     }
 }
 
-/// Where each part of a map's key, or each `printf` argument, sits in its
-/// bytes.
+/// The position of each part of a map's key, or of each `printf` argument,
+/// within its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyLayout {
     /// Each key part's type and byte offset.
@@ -338,8 +350,9 @@ pub struct KeyLayout {
 }
 
 impl KeyLayout {
-    /// Lays out `key` in order. Every part takes a multiple of 8 bytes, so
-    /// integers stay aligned and there is no padding between parts.
+    /// Lays out the parts of `key` in order. The size of every part is a
+    /// multiple of 8 bytes, so integers stay aligned and there is no padding
+    /// between parts.
     pub fn new(key: &[Type]) -> KeyLayout {
         let mut fields = Vec::new();
         let mut size = 0;
@@ -351,11 +364,15 @@ impl KeyLayout {
     }
 }
 
-/// The bytes of one CPU's value for a map. `count()` and `sum()` keep a
-/// `u64`. `min()` and `max()` keep the value and a flag saying it is set,
-/// since a per-CPU entry created on one CPU reads as zero on the others.
-/// `avg()` keeps the sum and the count. `tseries()` keeps the value and when
-/// it was last updated, by `bpf_ktime_get_ns`, which is never 0.
+/// The size in bytes of one CPU's value in a map.
+///
+/// - `count()` and `sum()` keep a `u64`.
+/// - `min()` and `max()` keep the value and a flag that says whether it is
+///   set. The flag is needed because a per-CPU entry created on one CPU reads
+///   as zero on the others.
+/// - `avg()` keeps the sum and the count.
+/// - `tseries()` keeps the value and the time of its last update, from
+///   `bpf_ktime_get_ns`, which is never 0.
 pub fn value_size(value: MapValue) -> u32 {
     match value {
         MapValue::Count
@@ -374,20 +391,21 @@ pub fn value_size(value: MapValue) -> u32 {
     }
 }
 
-/// The most processes [`compile`] can leave out of a trace. Each costs one
-/// comparison at the start of every probe.
+/// The most processes that [`compile`] can leave out of a trace. Each costs
+/// one comparison at the start of every probe.
 pub const MAX_EXCLUDED: usize = 16;
 
-/// Compiles `script` into an [`Object`] ready for the ELF builder. Each keyed
-/// map holds up to `map_entries` entries. Probes do nothing in the processes
-/// listed in `exclude` (by kernel tgid, the userspace process ID).
-/// A PID namespace, as `stat` of `/proc/self/ns/pid` gives it.
+/// A PID namespace, identified by the device and inode of `/proc/self/ns/pid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PidNamespace {
     pub dev: u64,
     pub ino: u64,
 }
 
+/// Compiles `script` into an [`Object`] ready for the ELF builder. Each keyed
+/// map holds up to `map_entries` entries. Probes do nothing in the processes
+/// listed in `exclude`, whose IDs are kernel tgids, which userspace calls
+/// process IDs. With `only`, they do nothing in any other process.
 pub fn compile(
     script: &TypedScript,
     map_entries: u32,
@@ -397,11 +415,14 @@ pub fn compile(
     compile_in(script, map_entries, exclude, only, None, false)
 }
 
-/// Like [`compile`], with the process IDs in `exclude` and `only` from
-/// `namespace`, when that isn't the root PID namespace. With `build_ids`,
-/// user stacks record each frame's file by build ID and offset, so a
-/// process that has exited can still be named, at four times the memory
-/// and a build ID lookup for every frame.
+/// Like [`compile`], but with options for containers and for stacks.
+///
+/// If `namespace` is given, the process IDs in `exclude` and `only` are from
+/// that PID namespace rather than the root one.
+///
+/// With `build_ids`, user stacks record each frame as a build ID and an offset
+/// in the file. Stacks can then be named after their process has exited, at
+/// the cost of four times the memory and a build ID lookup for every frame.
 pub fn compile_in(
     script: &TypedScript,
     map_entries: u32,
@@ -418,15 +439,17 @@ pub fn compile_in(
     let excluded_pids: Vec<u32> = exclude.iter().map(|p| p.pid).collect();
     let mut maps: Vec<CompiledMap> = Vec::new();
     let mut defs = Vec::new();
-    // The counts of keys in maps that evict come last in the errors map.
+    // In the errors map, the counts of keys in maps that evict entries come
+    // last.
     let first_stored = cut_loops_index(script.maps.len(), script.pairs.len()) + 1;
     for (index, info) in script.maps.iter().enumerate() {
         let mut key = KeyLayout::new(&info.key);
         let raw = matches!(info.value, MapValue::Str { .. } | MapValue::Tuple(_));
         if info.key.is_empty() && (info.deleted || raw) && !info.value.has_buckets() {
-            // A one-entry hash under a key of 8 zero bytes, so a delete
-            // empties it on every CPU, and a string or a tuple, which an
-            // array can't be read as, is read like any other key's.
+            // Use a one-entry hash with a key of 8 zero bytes. A delete then
+            // empties it on every CPU. Strings and tuples also use this,
+            // because they are read through `bpf(2)`, like those in maps with
+            // keys, which doesn't work for an array.
             key.size = 8;
         }
         let map = CompiledMap {
@@ -606,7 +629,7 @@ pub fn compile_in(
             .flat_map(|m| &m.key)
             .chain(script.pairs.iter().flat_map(|p| &p.capture_types))
             .any(|t| matches!(t, Type::Stack { user: true, .. }));
-    // Kernel stacks use the start of a value sized for user stacks.
+    // Values are sized for user stacks. Kernel stacks use the start of one.
     let stack_size = MAX_STACK_DEPTH * if build_ids { BUILD_ID_FRAME_SIZE } else { 8 };
     let stacks = uses_stacks.then(|| {
         defs.push(MapDef {
@@ -614,7 +637,8 @@ pub fn compile_in(
             kind: MapType::Hash,
             key_size: 8,
             value_size: stack_size,
-            // As many as the largest map with stacks in its keys.
+            // Room for as many stacks as the largest map with stacks in its
+            // key can hold.
             max_entries: script
                 .maps
                 .iter()
@@ -633,11 +657,14 @@ pub fn compile_in(
         .max()
         .unwrap_or(RECORD_HEADER_SIZE)
         .max(if prints { RECORD_HEADER_SIZE + 8 } else { 0 });
-    // Keys and records are built at the start of scratch, and scratch
-    // variables go after them.
-    // A string's or a tuple's update has its value after the key. A tuple
-    // written out for a variable is built there too, before it is copied,
-    // and so is a string worked out from the variable it is assigned to.
+    // The start of scratch is used to build keys and records, and the scratch
+    // variables come after it. This part must be large enough for:
+    //
+    // - keys, each followed by its value when updating a map of strings or
+    //   tuples
+    // - tuples that are written out to assign to a variable, before they are
+    //   copied there
+    // - strings calculated from the variable that they are assigned to
     let vars_base = maps
         .iter()
         .map(|m| {
@@ -669,8 +696,8 @@ pub fn compile_in(
         .unwrap_or(0)
         .max(largest_record)
         .next_multiple_of(8);
-    // String comparisons copy their operands after the variables: two
-    // areas for each level of comparisons nested inside others.
+    // After the variables comes space for string comparisons to copy their
+    // operands to. Each level of nested comparisons has two areas.
     let strings_base = vars_base
         + kernel_blocks()
             .map(|b| b.vars.iter().sum::<u32>())
@@ -690,7 +717,7 @@ pub fn compile_in(
         }
         compare_depth = compare_depth.max(depth);
     }
-    // A stack's frames are read into scratch after everything else.
+    // Next is the space where the frames of a stack are read.
     let mut string_area = COMPARE_AREA;
     for block in kernel_blocks() {
         crate::types::visit_exprs(&block.stmts, block.predicate.as_ref(), &mut |e| {
@@ -700,12 +727,12 @@ pub fn compile_in(
         });
     }
     let stack_base = strings_base + compare_depth * string_area;
-    // The key of a map read goes last, since reads happen while keys and
-    // records are being built.
+    // The key of a map read comes after that. It needs its own space because
+    // maps can be read while keys and records are being built.
     let lookup_base = stack_base + if uses_stacks { stack_size } else { 0 };
-    // Room for the key of any map a probe reads (only shared maps can be)
-    // or looks in with has_key().
-    // Also the key of any pair whose open starts a probe reads.
+    // That space must fit the key of any map that a probe reads (which can
+    // only be a shared map) or checks with `has_key()`, and of any pair whose
+    // open starts are read by a probe.
     let mut looked_in = vec![false; maps.len()];
     let mut starts_read = vec![false; pairs.len()];
     for block in &script.blocks {
@@ -733,7 +760,8 @@ pub fn compile_in(
         )
         .max()
         .unwrap_or(0);
-    // A read inside a read's key builds its key in the next area.
+    // A read inside the key of another read builds its own key in the next
+    // area.
     let mut read_depth = 0;
     for block in kernel_blocks() {
         let depth = block_read_depth(block);
@@ -746,9 +774,10 @@ pub fn compile_in(
         }
         read_depth = read_depth.max(depth);
     }
-    // A pair's start time and kept values are built last.
+    // The start time and kept values of a pair are built at the end of
+    // scratch.
     let pair_base = lookup_base + lookup_size * read_depth.max(1);
-    // A nested pair's start also needs room to make an empty stack.
+    // The start of a nested pair also needs room to build an empty stack.
     let pair_size = pairs
         .iter()
         .map(|p| p.value.size + if p.info.nested { p.map_value_size() } else { 0 })
@@ -826,9 +855,9 @@ pub fn compile_in(
         programs,
         maps: defs,
     };
-    // `runtime::load` checks every object before loading it. Debug builds
-    // check here too, so that every test that compiles a script runs the
-    // check, root or not.
+    // `runtime::load` checks every object before loading it. Debug builds also
+    // check it here, so that every test that compiles a script runs the check,
+    // even without root.
     if cfg!(debug_assertions)
         && let Err(violation) = validate::object(&object)
     {
@@ -866,8 +895,8 @@ pub fn compile_in(
     })
 }
 
-// Refuses a loop in a probe through a map with room for more entries than
-// a loop there can go through.
+// Refuses a loop in a probe through a map that can hold more entries than such
+// a loop can go through.
 fn check_map_loops(
     script: &TypedScript,
     maps: &[CompiledMap],
@@ -899,28 +928,29 @@ fn check_map_loops(
     Ok(())
 }
 
-// The errors map holds a counter per map, lost events, each pair's
-// counters, then loops stopped after their most passes.
+// The index in the errors map of the counter for loops that reached their
+// limit on passes. Before it come a counter for each map, the one for lost
+// events, and those of each pair.
 fn cut_loops_index(maps: usize, pairs: usize) -> u32 {
     maps as u32 + 1 + PAIR_COUNTERS * pairs as u32
 }
 
-/// The most frames a stack keeps: the kernel's default for
+/// The most frames that a stack keeps, which is the kernel's default for
 /// `kernel.perf_event_max_stack`.
 pub const MAX_STACK_DEPTH: u32 = 127;
 
-/// `bpf_get_stack` flag: the user stack rather than the kernel's.
+/// `bpf_get_stack` flag: get the user stack rather than the kernel's.
 const BPF_F_USER_STACK: i32 = 1 << 8;
 
-/// `bpf_get_stack` flag, with [`BPF_F_USER_STACK`]: each frame as a
-/// `struct bpf_stack_build_id` rather than an address.
+/// `bpf_get_stack` flag, used with [`BPF_F_USER_STACK`]: return each frame as
+/// a `struct bpf_stack_build_id` rather than an address.
 const BPF_F_USER_BUILD_ID: i32 = 1 << 11;
 
-/// The size of a `struct bpf_stack_build_id`: a status, a 20-byte build ID,
-/// and a file offset or, failing that, an address.
+/// The size of a `struct bpf_stack_build_id`. It has a status, a 20-byte build
+/// ID, and a file offset, or an address if the build ID couldn't be read.
 pub const BUILD_ID_FRAME_SIZE: u32 = 32;
 
-/// `bpf_map_update_elem` flag: only add a new key.
+/// `bpf_map_update_elem` flag: fail if the key already exists.
 const BPF_NOEXIST: i32 = 1;
 
 /// The multiplier of the stack hash: 2^64 divided by the golden ratio.
@@ -929,10 +959,11 @@ const STACK_HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 /// How deeply string comparisons and functions can nest.
 const MAX_COMPARE_DEPTH: u32 = 4;
 
-/// How deep map reads can be nested, one in another's key, in a probe.
+/// How deeply map reads can be nested in a probe, with one inside the key of
+/// another.
 const MAX_READ_DEPTH: u32 = 4;
 
-// How deep map reads in a block are nested: 1 for `@a[tid]`, 2 for
+// Returns how deeply map reads are nested in a block: 1 for `@a[tid]`, 2 for
 // `@a[@b[tid]]`.
 fn block_read_depth(block: &TypedBlock) -> u32 {
     fn depth(expr: &TypedExpr) -> u32 {
@@ -954,19 +985,19 @@ fn block_read_depth(block: &TypedBlock) -> u32 {
     });
     deepest
 }
-/// The scratch space for one level of string comparisons: room for two
-/// operands of the longest string.
+/// The size of the scratch space for one level of string comparisons, which
+/// holds two operands of the longest string.
 const COMPARE_AREA: u32 = 2 * MAX_STR_LEN as u32;
 
-// One side of a string comparison.
+// Where one side of a string comparison is.
 enum StringOperand {
-    // A literal's bytes as words, NUL and padding included.
+    // The words of a literal, including its NUL and padding.
     Literal(Vec<u64>),
-    // A string of space `len` at `off` in scratch.
+    // A string at `off` in scratch, with `len` bytes of space.
     Scratch { off: i16, len: u32 },
 }
 
-// One word of a string comparison's operand.
+// One word of an operand of a string comparison.
 #[derive(Clone, Copy)]
 enum Word {
     Const(u64),
@@ -989,9 +1020,7 @@ impl StringOperand {
     }
 }
 
-// A literal's bytes as little-endian words covering `len` bytes, the NUL
-// and zero padding included.
-// The load size for an integer of `bytes` bytes: 1, 2, 4 or 8.
+// The load size for an integer of `bytes` bytes, which is 1, 2, 4 or 8.
 fn size_of_bytes(bytes: u32) -> Size {
     match bytes {
         8 => Size::U64,
@@ -1001,6 +1030,8 @@ fn size_of_bytes(bytes: u32) -> Size {
     }
 }
 
+// The bytes of a literal as little-endian words that cover `len` bytes,
+// including its NUL and zero padding.
 fn literal_words(bytes: &[u8], len: u32) -> Vec<u64> {
     let mut padded = bytes.to_vec();
     padded.resize(len.next_multiple_of(8) as usize, 0);
@@ -1010,8 +1041,8 @@ fn literal_words(bytes: &[u8], len: u32) -> Vec<u64> {
         .collect()
 }
 
-// How deeply string comparisons nest in a block: 0 without any, 1 with
-// comparisons whose operands have none, and so on.
+// Returns how deeply string comparisons are nested in a block: 0 if there are
+// none, 1 if no comparison has another one in its operands, and so on.
 fn block_compare_depth(block: &TypedBlock) -> u32 {
     fn depth(expr: &TypedExpr) -> u32 {
         let inner = crate::types::children(expr)
@@ -1028,8 +1059,7 @@ fn block_compare_depth(block: &TypedBlock) -> u32 {
     deepest
 }
 
-// Whether an expression copies strings into an area of its own while it is
-// worked out.
+// Whether evaluating an expression copies strings into an area of its own.
 fn uses_string_area(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::Binary { lhs, .. } => !lhs.ty.is_int(),
@@ -1043,16 +1073,16 @@ fn uses_string_area(expr: &TypedExpr) -> bool {
 
 struct Lower<'a> {
     b: Builder,
-    // Where each scratch variable of the block is in scratch, and its type.
+    // The position in scratch of each of the block's variables.
     vars: Vec<i16>,
     var_types: &'a [Type],
-    // How many bytes each has.
+    // The size in bytes of each variable.
     var_sizes: &'a [u32],
     // Where string comparisons copy their operands, and how many
     // comparisons are under way, one inside another.
     strings_base: i16,
     compare_level: i16,
-    // How much room each of them has.
+    // The size of the space for each level of string comparisons.
     string_area: i16,
     maps: &'a [CompiledMap],
     errors: MapId,
@@ -1060,13 +1090,14 @@ struct Lower<'a> {
     formats: &'a [CompiledFormat],
     ring: Option<MapId>,
     stacks: Option<MapId>,
-    // Whether user stacks are read with BPF_F_USER_BUILD_ID.
+    // Whether user stacks are read with `BPF_F_USER_BUILD_ID`.
     build_ids: bool,
-    // Identifies the program the process runs, stored after its ID.
+    // Identifies the program run by the process. It is stored after the
+    // process ID.
     image: Option<&'a TypedExpr>,
     start: Option<MapId>,
     stopped: Option<MapId>,
-    // Where a stack's frames are read, in scratch.
+    // Where in scratch the frames of a stack are read.
     stack_base: i16,
     // Where the key of a map read is built, in scratch, and how much room
     // one takes. A read in a read's key uses the next area.
@@ -1074,42 +1105,42 @@ struct Lower<'a> {
     lookup_size: i16,
     // How many map reads are under way, one inside another's key.
     read_level: i16,
-    // Where a pair's start time and kept values are built, in scratch.
+    // Where in scratch the start time and kept values of a pair are built.
     pair_base: i16,
     pairs: &'a [CompiledPair],
     scratch: MapId,
-    // Whether the block goes through an iterator.
+    // Whether the block is for an iterator.
     iterator: bool,
-    // Processes to do nothing in.
+    // The processes in which the program does nothing.
     exclude: &'a [u32],
-    // The one process to trace, if `-p` named one.
+    // The only process to trace, if `-p` was given.
     only: Option<u32>,
-    // The PID namespace `exclude` and `only` are in, if not the root one.
+    // The PID namespace of `exclude` and `only`, if it isn't the root one.
     namespace: Option<PidNamespace>,
-    // Temporary stack slots in use.
+    // How many temporary stack slots are in use.
     temps: usize,
-    // The most temporary slots in use at once so far, in the function
+    // The most temporary slots that have been in use at once in the function
     // being lowered.
     most_temps: usize,
-    // The most that any callback lowered so far had in use at once.
+    // The most temporary slots in use at once in any callback lowered so far.
     callback_temps: usize,
-    // Where each loop around the code being lowered ends, for `break`, and
-    // whether a `break` jumps there.
+    // Where `break` jumps to in each of the loops around the code being
+    // lowered, and whether any `break` does.
     breaks: Vec<(Label, bool)>,
-    // Where each loop's next pass starts, for `continue`, and whether a
-    // `continue` jumps there.
+    // Where `continue` jumps to in each of those loops, and whether any
+    // `continue` does.
     continues: Vec<(Label, bool)>,
-    // Where `return` jumps: the end of the block or pair handler being
-    // lowered, and whether a `return` jumps there.
+    // Where `return` jumps to, which is the end of the block or pair handler
+    // being lowered, and whether any `return` does.
     returns: Vec<(Label, bool)>,
-    // The errors map index that counts loops stopped after their most
-    // passes.
+    // The index in the errors map of the counter for loops that reached their
+    // limit on passes.
     cut_loops_index: u32,
     // The functions `bpf_loop` calls, lowered so far.
     callbacks: Vec<Callback>,
 }
 
-// What a loop's callback is called for.
+// What the callback of a loop is called for.
 #[derive(Clone, Copy)]
 enum Each<'a> {
     /// A pass of a counted loop.
@@ -1127,7 +1158,7 @@ impl Lower<'_> {
         let exit = self.b.label();
         self.mov(Reg::R6, Operand::Reg(Reg::R1));
 
-        // Do nothing once the run has stopped.
+        // Do nothing if the run has stopped.
         if let Some(stopped) = self.stopped {
             self.lookup_array(stopped, 0);
             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), exit);
@@ -1142,8 +1173,8 @@ impl Lower<'_> {
         ] = block.attach.as_slice()
         {
             self.next_object(*object, *task, *tgid, block.span, exit)?;
-        // Leave out excluded processes before anything else. Process IDs are
-        // at most 2^22, so they fit an immediate.
+        // Leave out excluded processes before doing anything else. Process IDs
+        // are at most 2^22, so they fit in an immediate.
         } else if !self.exclude.is_empty() || self.only.is_some() {
             let outside = self.b.label();
             let compared = self.b.label();
@@ -1153,9 +1184,9 @@ impl Lower<'_> {
                         .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
                     self.alu(AluOp::Rsh, Reg::R0, Operand::Imm(32));
                 }
-                // The process's ID in that namespace, which fails for one
-                // that isn't in it: never left out, and never the one
-                // process to trace.
+                // Get the process's ID in that namespace. This fails for a
+                // process that isn't in it. Such a process is never left out,
+                // and is never the only one to trace.
                 Some(namespace) => {
                     self.b.emit(Insn::LoadImm64 {
                         dst: Reg::R1,
@@ -1199,7 +1230,7 @@ impl Lower<'_> {
         }
 
         let maps = self.maps;
-        // A read of a map with a key builds the key in scratch.
+        // Reading a map that has a key builds the key in scratch.
         let mut reads_keyed_map = false;
         crate::types::visit_exprs(
             &block.stmts,
@@ -1261,9 +1292,10 @@ impl Lower<'_> {
         self.finish_block(index, block)
     }
 
-    // The start of an iterator's program: stops at the end, when the object
-    // is null, and at objects of other processes than the one to trace. The
-    // program runs in scry, so which process is current says nothing.
+    // Starts an iterator's program. It returns at the end of the iteration,
+    // when the object is null, and for objects that belong to a process other
+    // than the one to trace. The program always runs in scry's own process, so
+    // the current process can't be used for this.
     fn next_object(
         &mut self,
         object: u32,
@@ -1274,11 +1306,13 @@ impl Lower<'_> {
     ) -> Result<(), Diagnostic> {
         self.load_u64(Reg::R1, Reg::R6, object as i16);
         self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), exit);
-        // A byte of output for each object, so that a read of the iterator
-        // goes through only as many as it asks for bytes. Without any, it
-        // goes through up to a million. The output goes to the `seq_file` at
-        // the start of the `struct bpf_iter_meta` that the context starts
-        // with a pointer to.
+        // Write one byte of output for each object. Reading N bytes from the
+        // iterator then goes through at most N objects, whereas without any
+        // output, one read goes through up to a million.
+        //
+        // The output goes to a `seq_file`. The context starts with a pointer
+        // to a `struct bpf_iter_meta`, which starts with a pointer to that
+        // `seq_file`.
         self.b.emit(Insn::StoreImm {
             size: Size::U64,
             dst: Reg::R10,
@@ -1319,8 +1353,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Lowers statements, up to an `exit()` or `break`. Returns whether there
-    // was one, since nothing after it can be reached.
+    // Lowers statements until one that always leaves, such as `exit()` or
+    // `break`. Returns whether there was one, in which case nothing after it
+    // can be reached.
     fn stmts(&mut self, stmts: &[TypedStmt], exit: Label) -> Result<bool, Diagnostic> {
         let maps = self.maps;
         for stmt in stmts {
@@ -1344,7 +1379,8 @@ impl Lower<'_> {
                     return Ok(true);
                 }
                 TypedStmt::Pass { body, .. } => {
-                    // One pass of an unrolled loop: a `continue` jumps past it.
+                    // A pass of an unrolled loop. A `continue` jumps past the
+                    // rest of it.
                     let end = self.b.label();
                     self.continues.push((end, false));
                     let ended = self.stmts(body, exit);
@@ -1359,7 +1395,8 @@ impl Lower<'_> {
                     body,
                     ..
                 } => {
-                    // An unrolled loop's passes: a `break` jumps past them.
+                    // The passes of an unrolled loop. A `break` jumps past the
+                    // rest of them.
                     let end = self.b.label();
                     self.breaks.push((end, false));
                     let ended = self.stmts(body, exit);
@@ -1401,7 +1438,7 @@ impl Lower<'_> {
                     self.b
                         .jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), other_side);
                     let then_exits = self.stmts(then, exit)?;
-                    // After an exit() there is nothing to jump over.
+                    // There is nothing to jump over after an `exit()`.
                     if !then_exits {
                         self.b.jump(end);
                     }
@@ -1434,7 +1471,7 @@ impl Lower<'_> {
                             self.expr(predicate)?;
                             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), next);
                         }
-                        // A `return` leaves only this handler.
+                        // A `return` only leaves this handler.
                         self.returns.push((next, false));
                         let ended = self.stmts(&handler.stmts, exit);
                         let (_, returned) = self.returns.pop().expect("pushed above");
@@ -1464,7 +1501,7 @@ impl Lower<'_> {
                     // don't generate the statements after this.
                     return Ok(true);
                 }
-                // Userspace does these, when it reads the record.
+                // Userspace does these when it reads the record.
                 TypedStmt::Print { map, top, span } => {
                     let previous = self.b.set_span(*span);
                     self.load_const(Reg::R1, top.unwrap_or(0));
@@ -1513,11 +1550,14 @@ impl Lower<'_> {
         Ok(false)
     }
 
-    // A loop run as a loop: the body once for each value of the counter, up
-    // to the end, at most `max_passes` times. The verifier follows every
-    // pass, so it must see that the passes are bounded: the counter and end
-    // are in scratch, where it doesn't know their values, so a count of the
-    // passes so far is kept on the stack, where it does.
+    // Lowers a loop that runs as a loop: the body runs once for each value of
+    // the counter, up to but not including the end, and at most `max_passes`
+    // times.
+    //
+    // The verifier follows every pass, so it has to see that their number is
+    // limited. The counter and the end are in scratch, where it doesn't know
+    // their values. So this also counts the passes in a stack slot, where it
+    // does.
     fn counted_loop(
         &mut self,
         counter: &Counter,
@@ -1560,8 +1600,8 @@ impl Lower<'_> {
         self.breaks.pop();
         let (_, continued) = self.continues.pop().expect("pushed above");
         self.b.set_span(span);
-        // A body that always leaves without `continue` never comes back for
-        // another pass, and the kernel refuses code that can't be reached.
+        // If the body always leaves without `continue`, the end of the loop
+        // can't be reached, and the kernel refuses unreachable code.
         if !ended? || continued {
             self.b.bind(next);
             self.load_u64(Reg::R0, Reg::R10, passes);
@@ -1580,12 +1620,14 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // A loop run through `bpf_loop`: the body is a callback, which the
-    // verifier checks once however many passes it runs. The program passes
-    // it two stack slots: the context, and a flag the callback sets to say
-    // why it stopped early: `STOP_BREAK`, `STOP_EXIT` or `STOP_RETURN`. The counter
-    // and the end are scratch variables, which the callback reaches through
-    // r7, as the program does.
+    // Lowers a loop that runs through `bpf_loop`. The body becomes a callback,
+    // which the verifier checks only once, however many passes there are.
+    //
+    // The program passes two stack slots to the callback. The first holds the
+    // context. The callback sets the second to say why it stopped early:
+    // `STOP_BREAK`, `STOP_EXIT` or `STOP_RETURN`. The counter and the end are
+    // scratch variables, which the callback reaches through r7 like the
+    // program does.
     fn callback_loop(
         &mut self,
         counter: &Counter,
@@ -1603,8 +1645,8 @@ impl Lower<'_> {
         let context = self.push_temp(span)?;
         let done = self.b.label();
 
-        // How many passes: none if the counter starts at or past the end,
-        // else the difference, up to the most allowed.
+        // Calculate the number of passes: 0 if the counter starts at or after
+        // the end, or else the difference, limited to the most allowed.
         self.load_u64(Reg::R1, Reg::R7, var);
         self.load_u64(Reg::R2, Reg::R7, end_var);
         let at_end = if counter.signed {
@@ -1641,7 +1683,8 @@ impl Lower<'_> {
         self.b.emit(Insn::Call(BpfHelperFunction::Loop));
 
         self.leave_loop(stop, body, exit);
-        // A loop that stopped early wasn't cut short.
+        // A loop that stopped early on its own didn't reach its limit on
+        // passes.
         self.b.jump_if(JmpOp::Ne, Reg::R1, Operand::Imm(0), done);
         self.load_u64(Reg::R1, Reg::R10, wanted);
         self.b.jump_if(
@@ -1657,8 +1700,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // A loop through a map's entries: `bpf_for_each_map_elem` calls the body
-    // for each, with the same two stack slots as `callback_loop`'s.
+    // Lowers a loop through the entries of a map. `bpf_for_each_map_elem`
+    // calls the body for each entry, with the same two stack slots as in
+    // `callback_loop`.
     fn map_loop(
         &mut self,
         entry: Each,
@@ -1688,9 +1732,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // After a helper that ran `body` as a callback: goes on to where its
-    // `exit()` or `return` leads, by the flag at `stop`, which is left in
-    // r1.
+    // Finishes a loop whose helper ran `body` as a callback. If the callback
+    // left through `exit()` or `return`, according to the flag at `stop`, this
+    // jumps to where that goes. The flag is left in r1.
     fn leave_loop(&mut self, stop: i16, body: &[TypedStmt], exit: Label) {
         let has = |kind: fn(&TypedStmt) -> bool| all_stmts(body).into_iter().any(kind);
         self.load_u64(Reg::R1, Reg::R10, stop);
@@ -1707,9 +1751,10 @@ impl Lower<'_> {
         }
     }
 
-    // The callback for `callback_loop` or `map_loop`, as an index into
-    // `callbacks`. Its last argument points at the program's context slot,
-    // then its stop flag.
+    // Lowers the callback for `callback_loop` or `map_loop` and returns its
+    // index in `callbacks`. The callback's last argument points at two stack
+    // slots of the program: the context, then the flag that says why it
+    // stopped.
     fn lower_callback(
         &mut self,
         each: Each,
@@ -1743,9 +1788,9 @@ impl Lower<'_> {
         Ok(self.callbacks.len() - 1)
     }
 
-    // The start of a `map_loop` callback, which has the entry's key and
-    // value at r8 and r9: copies them into the loop's variables. The body
-    // can then delete the entry.
+    // Starts a `map_loop` callback by copying the entry's key and value, which
+    // r8 and r9 point to, into the variables of the loop. The body can then
+    // safely delete the entry.
     fn read_entry(&mut self, map: &CompiledMap, keys: &[usize], value: usize) {
         for (&var, &(ty, off)) in keys.iter().zip(&map.key.fields) {
             self.copy_words(Reg::R8, off as i16, self.vars[var], ty.size());
@@ -1792,8 +1837,8 @@ impl Lower<'_> {
             .iter()
             .any(|s| matches!(s, TypedStmt::Exit { .. }));
         self.b.set_span(span);
-        // A body that always leaves without `continue` never comes back for
-        // another pass, and the kernel refuses code that can't be reached.
+        // If the body always leaves without `continue`, the end of the loop
+        // can't be reached, and the kernel refuses unreachable code.
         if !ended || continued {
             self.b.bind(next);
             if let Each::Pass(counter) = each {
@@ -1829,9 +1874,10 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Leaves the current task's process ID, if `process`, else its thread
-    // ID, in r0, as scry's PID namespace sees it: 0 for a task outside it.
-    // In the initial namespace, these are `pid` and `tid`.
+    // Leaves an ID of the current task in r0, as seen in scry's own PID
+    // namespace. It is the process ID if `process`, and the thread ID
+    // otherwise. For a task outside that namespace it is 0. In the initial
+    // namespace, this is the same as `pid` and `tid`.
     fn id_in_namespace(&mut self, process: bool, span: Span) -> Result<(), Diagnostic> {
         let Some(namespace) = self.namespace else {
             self.b
@@ -1875,7 +1921,7 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Adds 1 to a slot of the errors map.
+    // Adds 1 to a counter in the errors map.
     fn count_error(&mut self, index: u32) {
         let done = self.b.label();
         self.lookup_array(self.errors, index as i32);
@@ -1884,14 +1930,15 @@ impl Lower<'_> {
         self.b.bind(done);
     }
 
-    // The errors map index of one of a pair's counters.
+    // The index in the errors map of one of a pair's counters.
     fn pair_counter(&self, pair: usize, counter: PairCounter) -> u32 {
         self.maps.len() as u32 + 1 + PAIR_COUNTERS * pair as u32 + counter as u32
     }
 
-    // Records that pair `pair` started for `keys`: the time and each kept
-    // value, built in scratch at `pair_base`, under the key. A start for a
-    // key that is already open replaces it, and is counted.
+    // Records that pair `pair` started for `keys`. The time and each kept
+    // value are built in scratch at `pair_base` and stored under the key. If
+    // the key already has an open start, the new one replaces it, and this is
+    // counted.
     fn pair_start(
         &mut self,
         pair: usize,
@@ -1903,7 +1950,7 @@ impl Lower<'_> {
         let compiled = &self.pairs[pair];
         let (map, key, value) = (compiled.map, compiled.key.clone(), compiled.value.clone());
         let base = self.pair_base;
-        // Strings need the bytes past their end zeroed.
+        // Strings need zeros in the bytes after their end.
         self.zero_range(base, value.size);
         let kept = KeyLayout {
             fields: value.fields[1..].to_vec(),
@@ -1942,9 +1989,10 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Pushes the start built in scratch at `pair_base` onto the stack of
-    // nested pair `pair` for the key at the start of scratch, making the
-    // stack if the key has none. A full stack or map counts the start.
+    // Pushes the start built in scratch at `pair_base` onto a nested pair's
+    // stack, for the key at the start of scratch. If the key has no stack,
+    // this creates one. If the stack or the map is full, the start is dropped
+    // and counted.
     fn nested_push(&mut self, pair: usize) {
         let compiled = &self.pairs[pair];
         let (map, record, size) = (compiled.map, compiled.value.size, compiled.map_value_size());
@@ -1954,8 +2002,9 @@ impl Lower<'_> {
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
         self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), found);
-        // An empty stack, after the start in scratch. If another CPU made
-        // one first, the insert fails and the lookup finds theirs.
+        // Insert an empty stack, built after the start in scratch. If another
+        // CPU inserts one first, this insert fails and the lookup finds the
+        // other CPU's stack.
         let empty = base + record as i16;
         self.zero_range(empty, size);
         self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
@@ -1972,7 +2021,8 @@ impl Lower<'_> {
         self.b.jump(done);
 
         self.b.bind(found);
-        // r8 is the stack: its depth, then the starts. r9 is the free slot.
+        // r8 points to the stack, which has the depth and then the starts. r9
+        // points to the free slot.
         self.mov(Reg::R8, Operand::Reg(Reg::R0));
         self.load_u64(Reg::R1, Reg::R8, 0);
         self.b.jump_if(
@@ -1999,18 +2049,20 @@ impl Lower<'_> {
         self.b.bind(done);
     }
 
-    // Pops the latest start of nested pair `pair` from the stack r0 points
-    // to, leaving r8 at the stack and r9 at the start. An empty stack
-    // counts as unmatched and leaves the program.
+    // Pops the latest start of nested pair `pair` from the stack that r0
+    // points to, leaving a pointer to the stack in r8 and to the start in r9.
+    // If the stack is empty, the end is counted as unmatched and the program
+    // returns.
     fn nested_pop(&mut self, pair: usize, exit: Label) {
         let record = self.pairs[pair].value.size;
         let (empty, popped) = (self.b.label(), self.b.label());
         self.mov(Reg::R8, Operand::Reg(Reg::R0));
         self.load_u64(Reg::R1, Reg::R8, 0);
-        // One unsigned comparison after subtracting: an empty stack wraps
-        // around, and the verifier learns the slot is in the value. Older
-        // kernels (5.10) don't narrow a range on `== 0`, so checking for 0
-        // first and subtracting after would leave -1 possible.
+        // Subtract first, then do a single unsigned comparison. For an empty
+        // stack the subtraction wraps around, and the comparison also shows
+        // the verifier that the slot is inside the value. Checking for 0
+        // before subtracting doesn't work: older kernels (5.10) don't narrow a
+        // range on `== 0`, so they would still consider -1 possible.
         self.alu(AluOp::Sub, Reg::R1, Operand::Imm(1));
         self.b
             .jump_if(JmpOp::Ge, Reg::R1, Operand::Imm(MAX_NESTING as i32), empty);
@@ -2035,13 +2087,14 @@ impl Lower<'_> {
         });
     }
 
-    // Ends pair `pair` for `keys`: copies the start time and kept values
-    // into `vars`, turns the start into the time since, and removes the
-    // entry. Without an open start, counts it and leaves the program.
+    // Ends pair `pair` for `keys`. This copies the start time and kept values
+    // into `vars`, replaces the start time with the time since then, and
+    // removes the entry. If there is no open start, it is counted and the
+    // program returns.
     //
-    // Only the end whose delete succeeds owns the start: two ends for one
-    // key on different CPUs can both find it, and the other one counts as
-    // unmatched rather than timing the same start twice.
+    // Two ends for the same key on different CPUs can both find the start.
+    // Only the one whose delete succeeds uses it, and the other is counted as
+    // unmatched, so no start is timed twice.
     fn pair_end(
         &mut self,
         pair: usize,
@@ -2079,7 +2132,7 @@ impl Lower<'_> {
             }
         }
         if nested {
-            // The stack goes once it is empty.
+            // Delete the stack once it is empty.
             let keep = self.b.label();
             self.load_u64(Reg::R1, Reg::R8, 0);
             self.b.jump_if(JmpOp::Ne, Reg::R1, Operand::Imm(0), keep);
@@ -2106,7 +2159,8 @@ impl Lower<'_> {
         self.b.emit(Insn::LoadMap { dst: Reg::R1, map });
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
-        // A copy of the unmatched path, so every jump goes forward.
+        // This repeats the code for an unmatched end, so that every jump goes
+        // forward.
         let owned = self.b.label();
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), owned);
         self.count_error(self.pair_counter(pair, PairCounter::Unmatched));
@@ -2148,8 +2202,9 @@ impl Lower<'_> {
         })
     }
 
-    // `@map[keys] = count()`, `sum(value)` and the like: update this CPU's
-    // value for the key, or insert a starting value if the key is new.
+    // Lowers `@map[keys] = count()`, `sum(value)` and the like. This updates
+    // the current CPU's value for the key, or inserts a starting value if the
+    // key is new.
     fn update(
         &mut self,
         map: &CompiledMap,
@@ -2168,8 +2223,8 @@ impl Lower<'_> {
             return Ok(());
         }
 
-        // The argument goes on the stack, where it survives the helper calls
-        // that build the key.
+        // The argument goes on the stack, which the helper calls made while
+        // building the key don't overwrite.
         if let Some(value) = value {
             self.expr(value)?;
             self.b.set_span(span);
@@ -2182,7 +2237,7 @@ impl Lower<'_> {
             return Ok(());
         }
         if map.is_array() {
-            // A one-entry array: the entry always exists.
+            // The map is a one-entry array, so the entry always exists.
             self.lookup_array(map.map, 0);
             self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
             self.apply(aggregate, done);
@@ -2223,18 +2278,20 @@ impl Lower<'_> {
         self.apply(aggregate, done);
         self.b.jump(done);
 
-        // Insert the starting value: 1 for a count, the argument for a sum,
-        // or the argument and 1 (set, or one value seen) for the others.
-        // BPF_ANY rather than BPF_NOEXIST: if another CPU inserted the key
-        // since our lookup, this sets only our CPU's value, which is still
-        // right.
+        // Insert the starting value: 1 for a count, the argument for a sum, or
+        // the argument and 1 for the others, where the 1 means that the value
+        // is set or counts it.
+        //
+        // This uses BPF_ANY rather than BPF_NOEXIST. If another CPU has
+        // inserted the key since our lookup, the insert only sets our CPU's
+        // value, which is still correct.
         self.b.bind(insert);
         let (first, second) = match aggregate {
             MapValue::Count
             | MapValue::Hist { .. }
             | MapValue::Lhist { .. }
             | MapValue::Llhist { .. } => (Some(1), None),
-            // `tseries_bucket` has stored the time after the argument.
+            // `tseries_bucket` has already stored the time after the argument.
             MapValue::Sum { .. } | MapValue::Tseries { .. } => (None, None),
             MapValue::Min { .. }
             | MapValue::Max { .. }
@@ -2269,7 +2326,8 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // `@map[keys] = value`, with the value already on the stack.
+    // Lowers `@map[keys] = value` for an integer, which is already on the
+    // stack.
     fn assign(
         &mut self,
         map: &CompiledMap,
@@ -2296,8 +2354,8 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // `@map[keys] = string` or `= tuple`: the key in scratch, the value
-    // after it, then one update.
+    // Lowers `@map[keys] = value` for a string or tuple. The key is built in
+    // scratch with the value after it, and then stored with one update.
     fn assign_raw(
         &mut self,
         map: &CompiledMap,
@@ -2320,12 +2378,13 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Sets the map's entry for the key at the start of scratch to the value
-    // at `base` + `off`. A failure means the map is full: count it.
+    // Sets the map's entry for the key at the start of scratch to the value at
+    // `base` + `off`. If this fails, the map is most likely full, and the
+    // failure is counted.
     fn update_elem(&mut self, map: &CompiledMap, base: Reg, off: i16) {
         let done = self.b.label();
         if map.stored.is_some() {
-            // Whether the key is new, so that a new one can be counted.
+            // Check whether the key is new, so that new keys can be counted.
             let missing = self.b.label();
             self.store_imm_u64(IS_NEW, 1);
             self.b.emit(Insn::LoadMap {
@@ -2351,10 +2410,11 @@ impl Lower<'_> {
         self.b.bind(done);
     }
 
-    // After an update that left its result in r0: counts a failure, most
-    // likely because the map is full, and a key added to a map that evicts.
-    // The key is a new one, unless `IS_NEW` says whether it is. Goes on or
-    // jumps to `done`.
+    // Counts the result of an update, which is in r0. A failure most likely
+    // means that the map is full. In a map that evicts entries, keys that were
+    // added are counted too. With `may_exist`, the slot at `IS_NEW` says
+    // whether the key is new. Otherwise it always is. This ends by continuing
+    // after the code or jumping to `done`.
     fn count_update(&mut self, map: &CompiledMap, may_exist: bool, done: Label) {
         let failed = self.b.label();
         match map.stored {
@@ -2373,8 +2433,8 @@ impl Lower<'_> {
         self.add_to_error(map.map.0 as u32, 1, done);
     }
 
-    // Adds `n` to a slot of the errors map, or jumps to `done` if it isn't
-    // there, which can't happen but which the verifier asks about.
+    // Adds `n` to a counter in the errors map. The lookup can't fail, but the
+    // verifier requires a check, which jumps to `done`.
     fn add_to_error(&mut self, index: u32, n: i32, done: Label) {
         self.lookup_array(self.errors, index as i32);
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), done);
@@ -2392,7 +2452,7 @@ impl Lower<'_> {
         });
     }
 
-    // `@map[keys]` as a value, into r0: 0 if the key isn't there.
+    // Evaluates `@map[keys]` into r0, or 0 if the key isn't in the map.
     fn read_map(
         &mut self,
         map: crate::types::MapId,
@@ -2421,8 +2481,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Looks up `@map[keys]`, leaving a pointer to its value in r0, or 0 if
-    // the key isn't there. The key is built in this level's lookup area.
+    // Looks up `@map[keys]`, leaving a pointer to its value in r0, or 0 if the
+    // key isn't in the map. The key is built in the lookup area for the
+    // current level.
     fn lookup_key(
         &mut self,
         map: crate::types::MapId,
@@ -2437,8 +2498,8 @@ impl Lower<'_> {
         self.lookup_in(map.map, &map.key, keys, span)
     }
 
-    // Looks up `keys`, laid out by `layout`, in `map`, leaving a pointer to
-    // the value in r0, or 0.
+    // Looks up `keys` in `map`, laid out as in `layout`. Leaves a pointer to
+    // the value in r0, or 0 if the key isn't in the map.
     fn lookup_in(
         &mut self,
         map: MapId,
@@ -2460,8 +2521,8 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Leaves in r0 a pointer to pair `pair`'s latest open start for `keys`,
-    // or jumps to `missing` if it has none.
+    // Leaves a pointer in r0 to the latest open start of pair `pair` for
+    // `keys`, or jumps to `missing` if there is none.
     fn find_open_start(
         &mut self,
         pair: usize,
@@ -2475,8 +2536,9 @@ impl Lower<'_> {
         self.lookup_in(map, &key, keys, span)?;
         self.b.jump_if(JmpOp::Eq, Reg::R0, Operand::Imm(0), missing);
         if nested {
-            // The top of the stack, checked as `nested_pop` does, so an
-            // empty stack wraps around and the verifier learns the bound.
+            // Get the top of the stack. This is checked in the same way as in
+            // `nested_pop`: the depth of an empty stack wraps around, and the
+            // comparison shows the verifier that the slot is inside the value.
             self.load_u64(Reg::R1, Reg::R0, 0);
             self.alu(AluOp::Sub, Reg::R1, Operand::Imm(1));
             self.b.jump_if(
@@ -2492,9 +2554,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Writes the histogram bucket for the argument on the stack into scratch
-    // at `off`, as `hist_bucket` defines it. floor(log2(v)) takes six
-    // halving steps, with no loop.
+    // Writes the histogram bucket of the argument on the stack into scratch at
+    // `off`, as defined by the `hist_bucket` function. floor(log2(v)) takes
+    // six halving steps, without a loop.
     fn hist_bucket(&mut self, off: i16, signed: bool) {
         let (value, bucket, shifted) = (Reg::R1, Reg::R0, Reg::R2);
         let store = self.b.label();
@@ -2524,10 +2586,10 @@ impl Lower<'_> {
         self.store_u64(Reg::R7, off, bucket);
     }
 
-    // Writes the `lhist()` bucket for the argument on the stack into scratch
-    // at `off`: 0 below `min`, 1 + (v - min) / step up to `max`, and the one
-    // after the last for `max` and above. A negative `min` compares as
-    // signed even for an unsigned value.
+    // Writes the `lhist()` bucket of the argument on the stack into scratch at
+    // `off`. The bucket is 0 below `min`, 1 + (v - min) / step up to `max`,
+    // and the one after that for `max` and above. If `min` is negative, even
+    // an unsigned value is compared as signed.
     fn lhist_bucket(&mut self, off: i16, signed: bool, min: i64, max: i64, step: i64) {
         let (value, bucket, limit) = (Reg::R1, Reg::R0, Reg::R2);
         let (below, at_least) = if signed || min < 0 {
@@ -2559,11 +2621,14 @@ impl Lower<'_> {
         self.store_u64(Reg::R7, off, bucket);
     }
 
-    // Stores the `llhist()` bucket of the value at `UPDATE` at r7+off: how
-    // many of `bounds` it is at or above. A binary search unrolled into a
-    // tree of comparisons, jumping only forward, so each value takes about
-    // log2(buckets) of them. The bounds fit an i64, so a signed comparison
-    // puts negative values in bucket 0.
+    // Writes the `llhist()` bucket of the argument on the stack into scratch
+    // at `off`. The bucket is the number of `bounds` that are less than or
+    // equal to the value.
+    //
+    // This is a binary search, unrolled into a tree of comparisons that only
+    // jumps forward, so each value takes about log2(buckets) comparisons. The
+    // bounds fit in an i64, so signed comparisons put negative values in
+    // bucket 0.
     fn llhist_bucket(&mut self, off: i16, signed: bool, bounds: &[u64]) {
         let (value, bucket) = (Reg::R1, Reg::R0);
         let at_least = if signed { JmpOp::Sge } else { JmpOp::Ge };
@@ -2579,8 +2644,9 @@ impl Lower<'_> {
         self.store_u64(Reg::R7, off, bucket);
     }
 
-    // Stores the `tseries()` bucket of the current time at r7+off, and the
-    // time itself at `UPDATE + 8`, the second word of a new entry.
+    // Writes the `tseries()` bucket of the current time into scratch at `off`,
+    // and the time itself at `UPDATE + 8`, which becomes the second word of a
+    // new entry.
     fn tseries_bucket(&mut self, off: i16, interval: u64, intervals: u32) {
         self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
         self.store_u64(Reg::R10, UPDATE + 8, Reg::R0);
@@ -2591,15 +2657,15 @@ impl Lower<'_> {
         self.store_u64(Reg::R7, off, Reg::R0);
     }
 
-    // Updates the bucket of a `tseries()` that r0 points to, with the
-    // argument and the time from the stack. Clobbers r1 to r4.
+    // Updates the `tseries()` bucket that r0 points to with the argument and
+    // the time from the stack. Clobbers r1 to r4.
     fn apply_tseries(&mut self, signed: bool, interval: u64, keeps: SeriesValue) {
         let (current, new) = (Reg::R1, Reg::R2);
         let replace = self.b.label();
         self.load_u64(new, Reg::R10, UPDATE);
         self.load_u64(Reg::R4, Reg::R10, UPDATE + 8);
-        // A bucket from an earlier interval starts again, and so does one
-        // this CPU has never updated, whose time is 0.
+        // Start the bucket again if it is left over from an earlier interval,
+        // or if this CPU has never updated it, in which case its time is 0.
         if keeps != SeriesValue::Last {
             self.load_u64(current, Reg::R0, 8);
             self.b.jump_if(JmpOp::Eq, current, Operand::Imm(0), replace);
@@ -2631,9 +2697,9 @@ impl Lower<'_> {
         self.store_u64(Reg::R0, 8, Reg::R1);
     }
 
-    // Sets r0 to the bucket of r1, known to be from `low` to `high`, then
-    // jumps to `store`, unless this is the tree's last leaf, which falls
-    // through to it. Clobbers r2.
+    // Sets r0 to the bucket of the value in r1, which is known to be between
+    // `low` and `high`. Every leaf of the tree then jumps to `store`, except
+    // for the last one, which is followed by it. Clobbers r2.
     fn bucket_tree(
         &mut self,
         bounds: &[u64],
@@ -2649,8 +2715,8 @@ impl Lower<'_> {
             }
             return;
         }
-        // The bucket is `middle` or above when the value reaches the bound
-        // that starts bucket `middle`.
+        // The bucket is `middle` or higher if the value is at least the bound
+        // where bucket `middle` starts.
         let middle = (low + high).div_ceil(2);
         let above = self.b.label();
         self.load_const(Reg::R2, bounds[middle - 1]);
@@ -2661,7 +2727,7 @@ impl Lower<'_> {
         self.bucket_tree(bounds, middle, high, at_least, store);
     }
 
-    // Updates the value r0 points to, with the argument from the stack.
+    // Updates the value that r0 points to with the argument from the stack.
     // Clobbers r1 to r4.
     fn apply(&mut self, aggregate: MapValue, done: Label) {
         let load = |b: &mut Builder, dst, src, off| {
@@ -2703,7 +2769,7 @@ impl Lower<'_> {
             }
             MapValue::Min { signed } | MapValue::Max { signed } => {
                 // Keep the current value if it is set and the new one doesn't
-                // beat it.
+                // replace it as the smallest or largest.
                 let keep = match (aggregate, signed) {
                     (MapValue::Min { .. }, false) => JmpOp::Ge,
                     (MapValue::Min { .. }, true) => JmpOp::Sge,
@@ -2728,8 +2794,8 @@ impl Lower<'_> {
         }
     }
 
-    // `printf(format, args)`: build a record in scratch and copy it into the
-    // ring buffer.
+    // Lowers `printf(format, args)`. The record is built in scratch and copied
+    // into the ring buffer.
     fn printf(&mut self, format: usize, args: &[TypedExpr], span: Span) -> Result<(), Diagnostic> {
         let previous = self.b.set_span(span);
         let layout = &self.formats[format].args;
@@ -2772,13 +2838,14 @@ impl Lower<'_> {
         self.b.bind(done);
     }
 
-    // Zeroes the first `size` bytes of scratch, a multiple of 8, so no stale
-    // bytes from the last event end up in a key or record.
+    // Zeroes the first `size` bytes of scratch, so that a key or record
+    // doesn't contain bytes left over from the last event. `size` is a
+    // multiple of 8.
     fn zero_scratch(&mut self, size: u32) {
         self.zero_range(0, size);
     }
 
-    // Zeroes `size` bytes of scratch at `start`, a multiple of 8.
+    // Zeroes `size` bytes of scratch at `start`. `size` is a multiple of 8.
     fn zero_range(&mut self, start: i16, size: u32) {
         for off in (0..size).step_by(8) {
             self.b.emit(Insn::StoreImm {
@@ -2790,7 +2857,8 @@ impl Lower<'_> {
         }
     }
 
-    // `delete(@map[keys])`. Deleting a key that isn't there does nothing.
+    // Lowers `delete(@map[keys])`. Deleting a key that isn't in the map does
+    // nothing.
     fn delete(
         &mut self,
         map: &CompiledMap,
@@ -2800,7 +2868,8 @@ impl Lower<'_> {
         let previous = self.b.set_span(span);
         self.zero_scratch(map.kernel_key_size());
         self.write_values(0, &map.key, keys, span)?;
-        // An entry of a histogram or series is a key per bucket, after the script's key.
+        // An entry of a histogram or series has one kernel key per bucket,
+        // with the bucket after the script's key.
         let buckets = match map.info.value {
             MapValue::Hist { .. } => Some(u64::from(hist_bucket(u64::MAX, false)) + 1),
             MapValue::Lhist { min, max, step, .. } => {
@@ -2822,7 +2891,7 @@ impl Lower<'_> {
             self.mov(Reg::R2, Operand::Reg(Reg::R7));
             self.b.emit(Insn::Call(BpfHelperFunction::MapDeleteElem));
             if let Some(stored) = map.stored {
-                // Deleted, rather than not there.
+                // Only count the key as removed if the delete found it.
                 let next = self.b.label();
                 self.b.jump_if(JmpOp::Ne, Reg::R0, Operand::Imm(0), next);
                 self.add_to_error(stored, -1, next);
@@ -2833,7 +2902,7 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // `$var = value`.
+    // Lowers `$var = value`.
     fn set_var(&mut self, var: usize, value: &TypedExpr, span: Span) -> Result<(), Diagnostic> {
         let previous = self.b.set_span(span);
         let off = self.vars[var];
@@ -2848,15 +2917,15 @@ impl Lower<'_> {
                     "the type checker keeps join(), buf() and ntop() of arrays out of variables"
                 )
             }
-            // Setting a variable to itself changes nothing, and zeroing it
-            // first would empty it.
+            // Assigning a variable to itself changes nothing. Zeroing the
+            // variable first would lose its value.
             Type::Str { .. } if value.kind == TypedExprKind::Var(var) => {}
-            // Zero the whole slot, even if this string is shorter: after an
-            // `if`, the variable is read as its longest string, and what an
-            // earlier one left behind would end up in a key.
+            // Zero the whole slot, even if this string is shorter. After an
+            // `if`, the variable is read at the length of its longest string,
+            // and bytes left from an earlier value would end up in a key.
             Type::Str { len } if reads_var(value, var) => {
-                // Build it at the start of scratch first, since zeroing the
-                // variable would empty what is read.
+                // The value reads the variable, which is zeroed before it is
+                // assigned, so build the string at the start of scratch first.
                 let size = value.ty.size();
                 self.zero_scratch(size);
                 self.string(value, 0, len as i32)?;
@@ -2875,8 +2944,8 @@ impl Lower<'_> {
                 };
                 let layout = KeyLayout::new(elements);
                 if let TypedExprKind::Tuple(_) = value.kind {
-                    // Build it at the start of scratch first, since its
-                    // elements can read the variable, as in
+                    // Build the tuple at the start of scratch first, because
+                    // its elements can read the variable, as in
                     // `$t = ($t.1, $t.0)`.
                     self.zero_scratch(layout.size);
                     self.tuple(value, 0, &layout)?;
@@ -2892,9 +2961,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // The layout of the tuple `expr` gives. A variable is laid out as wide
-    // as every tuple assigned to it, and a map as every tuple stored in
-    // it, which can be wider than the expression's own type.
+    // Returns the layout of the tuple `expr`. A variable or map is laid out
+    // for the widest of all the tuples assigned to it, which can be wider than
+    // the type of the expression itself.
     fn tuple_layout(&self, expr: &TypedExpr) -> KeyLayout {
         let ty = match &expr.kind {
             TypedExprKind::Var(var) => self.var_types[*var],
@@ -2910,9 +2979,10 @@ impl Lower<'_> {
         KeyLayout::new(elements)
     }
 
-    // Writes the tuple `value` into scratch at `off`, laid out by `layout`,
-    // which the caller zeroed. A tuple held elsewhere is copied element by
-    // element, since its strings can be shorter than the space's.
+    // Writes the tuple `value` into scratch at `off`, laid out as in `layout`.
+    // The caller has zeroed the space. A tuple from a variable or map is
+    // copied element by element, because the space for its strings can be a
+    // different size.
     fn tuple(&mut self, value: &TypedExpr, off: i16, layout: &KeyLayout) -> Result<(), Diagnostic> {
         self.b.set_span(value.span);
         match &value.kind {
@@ -2922,8 +2992,8 @@ impl Lower<'_> {
                 self.copy_tuple(Reg::R7, self.vars[*var], &from, off, layout);
             }
             TypedExprKind::MapRead { map, keys } => {
-                // A missing key leaves the zeroed space: zeros and empty
-                // strings.
+                // If the key isn't in the map, the space stays zeroed, which
+                // reads as zeros and empty strings.
                 let from = self.tuple_layout(value);
                 let missing = self.b.label();
                 self.lookup_key(*map, keys, value.span)?;
@@ -2936,9 +3006,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Copies a tuple laid out by `from` at `src` + `src_off` into scratch
-    // at `off`, laid out by `to`. Strings are zero after their NUL, so
-    // whole words are copied, as many as both spaces have.
+    // Copies a tuple laid out as in `from`, at `src` + `src_off`, into scratch
+    // at `off`, laid out as in `to`. Strings are zero after their NUL, so this
+    // copies whole words, as many as fit in both spaces.
     fn copy_tuple(&mut self, src: Reg, src_off: i16, from: &KeyLayout, off: i16, to: &KeyLayout) {
         for (&(from_ty, from_off), &(to_ty, to_off)) in from.fields.iter().zip(&to.fields) {
             let words = from_ty.size().min(to_ty.size());
@@ -2949,7 +3019,7 @@ impl Lower<'_> {
         }
     }
 
-    // Copies `size` bytes, a multiple of 8, within scratch.
+    // Copies `size` bytes within scratch. `size` is a multiple of 8.
     fn copy_words(&mut self, src: Reg, from: i16, off: i16, size: u32) {
         for done in (0..size as i16).step_by(8) {
             self.load_u64(Reg::R1, src, from + done);
@@ -2957,10 +3027,10 @@ impl Lower<'_> {
         }
     }
 
-    // Element `index` of a tuple in a variable or a map: where it is, as a
-    // register and offset, after any lookup, and its type in that layout.
-    // For a map, r0 is the value's address, and `missing` is jumped to if
-    // the key isn't there.
+    // Finds element `index` of a tuple in a variable or map. Returns its
+    // register and offset, and its type in the tuple's layout. For a map, this
+    // looks up the entry, leaves the address of its value in r0, and jumps to
+    // `missing` if the key isn't there.
     fn element(
         &mut self,
         tuple: &TypedExpr,
@@ -2980,7 +3050,8 @@ impl Lower<'_> {
         }
     }
 
-    // Evaluates `values` into scratch at `base` plus each field's offset.
+    // Evaluates `values` into scratch, each at `base` plus the offset of its
+    // field.
     fn write_values(
         &mut self,
         base: i16,
@@ -2991,7 +3062,8 @@ impl Lower<'_> {
         for (value, &(ty, off)) in values.iter().zip(&layout.fields) {
             let off = base + off as i16;
             match ty {
-                // A formatted value is an integer until userspace shows it.
+                // A formatted value is an integer until userspace shows it as
+                // text.
                 Type::Int { .. } | Type::Formatted(_) => {
                     self.expr(value)?;
                     self.b.set_span(span);
@@ -3004,8 +3076,9 @@ impl Lower<'_> {
                 }
                 Type::Stack { user, frames } => {
                     self.b.set_span(value.span);
-                    // A kept stack belongs to the start, possibly in a
-                    // different process. Copy both the hash and any PID.
+                    // A stack kept by a pair was recorded at its start,
+                    // possibly in a different process. Copy both the hash and
+                    // the process ID, if there is one.
                     match &value.kind {
                         TypedExprKind::Builtin(_) => self.stack(user, frames.depth, off)?,
                         TypedExprKind::Var(var) => {
@@ -3066,9 +3139,10 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // The caller zeroed the length and all padding. Pass the verifier-
-    // bounded length directly to the helper so even a short read ending at
-    // a page boundary never touches the next byte.
+    // The caller has zeroed the length and all the padding. The length given
+    // to the helper is the exact one, which the verifier knows is within
+    // bounds, rather than the maximum. A short read that ends at a page
+    // boundary then never touches the next page.
     fn prefix(
         &mut self,
         ptr: &TypedExpr,
@@ -3107,8 +3181,8 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Copies `len` bytes into scratch at `off`, whole: unlike strings,
-    // nothing after a NUL is masked.
+    // Copies `len` bytes into scratch at `off`. Unlike for strings, the bytes
+    // after a NUL are kept.
     fn bytes(&mut self, from: &BytesFrom, off: i16, len: u32) -> Result<(), Diagnostic> {
         match from {
             BytesFrom::Context { offset } => self.copy_context(*offset, off, len),
@@ -3118,7 +3192,7 @@ impl Lower<'_> {
                 self.mov(Reg::R1, Operand::Reg(Reg::R7));
                 self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
                 self.mov(Reg::R2, Operand::Imm(len as i32));
-                // A failed read zeroes the bytes.
+                // If the read fails, the helper zeroes the bytes.
                 self.b.emit(Insn::Call(if *user {
                     BpfHelperFunction::ProbeReadUser
                 } else {
@@ -3129,9 +3203,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Copies `len` bytes at `offset` in the context to scratch at `off`, in
-    // the largest pieces that keep both sides aligned: the verifier
-    // requires aligned context loads.
+    // Copies `len` bytes at `offset` in the context into scratch at `off`. It
+    // uses the largest pieces that keep both sides aligned, because the
+    // verifier requires context loads to be aligned.
     fn copy_context(&mut self, offset: u32, off: i16, len: u32) {
         let mut done = 0;
         while done < len {
@@ -3162,8 +3236,8 @@ impl Lower<'_> {
         }
     }
 
-    // Writes a string expression into scratch at `off`. The bytes past its
-    // end were zeroed by the caller.
+    // Writes a string expression into scratch at `off`. The caller has zeroed
+    // the space, including the bytes after the string's end.
     fn string(&mut self, value: &TypedExpr, off: i16, len: i32) -> Result<(), Diagnostic> {
         self.b.set_span(value.span);
         match &value.kind {
@@ -3191,7 +3265,8 @@ impl Lower<'_> {
                 self.mov(Reg::R1, Operand::Reg(Reg::R7));
                 self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
                 self.mov(Reg::R2, Operand::Imm(len));
-                // A failed read leaves the zeroed bytes, an empty string.
+                // If the read fails, the space stays zeroed, which is an empty
+                // string.
                 self.b
                     .emit(Insn::Call(BpfHelperFunction::ProbeReadKernelStr));
             }
@@ -3202,7 +3277,8 @@ impl Lower<'_> {
                 self.mov(Reg::R1, Operand::Reg(Reg::R7));
                 self.alu(AluOp::Add, Reg::R1, Operand::Imm(off.into()));
                 self.mov(Reg::R2, Operand::Imm(len));
-                // A failed read leaves the zeroed bytes, an empty string.
+                // If the read fails, the space stays zeroed, which is an empty
+                // string.
                 self.b.emit(Insn::Call(if *user {
                     BpfHelperFunction::ProbeReadUserStr
                 } else {
@@ -3216,8 +3292,8 @@ impl Lower<'_> {
             } => self.path(*slot, *through, *inside, value, off),
             TypedExprKind::StrConcat { lhs, rhs } => self.concat(lhs, rhs, off, value.span)?,
             TypedExprKind::Str(bytes) => {
-                // The caller zeroed the space, so only store the words that
-                // have bytes in them.
+                // The caller has zeroed the space, so only store the words
+                // that aren't all zero.
                 for (index, word) in literal_words(bytes, len as u32).into_iter().enumerate() {
                     if word != 0 {
                         self.load_const(Reg::R0, word);
@@ -3226,10 +3302,10 @@ impl Lower<'_> {
                 }
             }
             TypedExprKind::Var(var) => {
-                // Both sides are padded to 8 bytes with zeros, so copy whole
-                // words. The variable can be shorter than the space, as when
-                // a map's key is as long as its longest use; the rest of the
-                // space is already zero.
+                // Both sides are padded with zeros to a multiple of 8 bytes,
+                // so copy whole words. The variable can be shorter than the
+                // space, for example when a map's key is as long as its
+                // longest use. The rest of the space is already zero.
                 let from = self.vars[*var];
                 let own = match value.ty {
                     Type::Str { len: own } => (own as i32).min(len),
@@ -3250,7 +3326,8 @@ impl Lower<'_> {
                 then,
                 otherwise,
             } => {
-                // Whichever is written, the slot past it is already zero.
+                // Whichever side is written, the space after it is already
+                // zero.
                 let (other_side, end) = (self.b.label(), self.b.label());
                 self.expr(cond)?;
                 self.b
@@ -3266,7 +3343,7 @@ impl Lower<'_> {
                 keys,
                 part: StartPart::Kept(index),
             } => {
-                // Like a map's string, below.
+                // Copy whole words, as for a string from a map below.
                 let (ty, from) = self.pairs[*pair].value.fields[index + 1];
                 let Type::Str { len: own } = ty else {
                     unreachable!("a kept string")
@@ -3281,7 +3358,7 @@ impl Lower<'_> {
                 self.b.bind(missing);
             }
             TypedExprKind::Element { tuple, index } => {
-                // The caller zeroed the space, so a missing key leaves an
+                // The caller has zeroed the space, so a missing key leaves an
                 // empty string.
                 let missing = self.b.label();
                 let (src, from, ty) = self.element(tuple, *index, missing)?;
@@ -3293,9 +3370,9 @@ impl Lower<'_> {
                 self.b.bind(missing);
             }
             TypedExprKind::MapRead { map, keys } => {
-                // The caller zeroed the space, so a missing key leaves an
-                // empty string. The map's strings are zero after their NUL
-                // too, so copy whole words, as many as both have room for.
+                // The caller has zeroed the space, so a missing key leaves an
+                // empty string. Strings in maps are also zero after their NUL,
+                // so copy whole words, as many as fit in both spaces.
                 let own = value_size(self.maps[map.0].info.value) as i32;
                 let missing = self.b.label();
                 self.lookup_key(*map, keys, value.span)?;
@@ -3316,14 +3393,15 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // `lhs == rhs` (or `!=` when `equal` is false) for strings, into r0.
+    // Compares two strings, or only their first `limit` bytes. Leaves 1 in r0
+    // if they match and `equal` is true, or if they differ and `equal` is
+    // false, and leaves 0 otherwise.
     //
     // Every string in scratch is zero from its first NUL to the end of its
-    // space, rounded up to 8 bytes, so two strings are equal when their words
-    // are, taking missing words of the shorter space as zero. Under that
-    // rule, only the first word past the shorter space needs checking.
-    // Compares two strings, or only their first `limit` bytes, into r0:
-    // `equal` if they match, the opposite if not.
+    // space, which is rounded up to 8 bytes. Two strings are therefore equal
+    // if their words are, where any words missing from the shorter space count
+    // as zero. Of the words after the shorter space, only the first one needs
+    // to be checked.
     fn compare_strings(
         &mut self,
         equal: bool,
@@ -3346,8 +3424,8 @@ impl Lower<'_> {
         } else if wb > wa {
             pairs.push((b.word(wa), Word::Const(0)));
         }
-        // Only the words with the first `limit` bytes, and only those bytes
-        // of the last one.
+        // Only compare the words that contain the first `limit` bytes, and
+        // mask off any other bytes in the last one.
         let mut mask: Option<u64> = None;
         if let Some(limit) = limit {
             pairs.truncate(limit.div_ceil(8));
@@ -3368,7 +3446,8 @@ impl Lower<'_> {
             .enumerate()
             .map(|(i, (x, y))| (x, y, mask.filter(|_| i == last)))
             .collect();
-        // Words known at compile time decide nothing, or decide everything.
+        // Some pairs of words are known at compile time. If any of those
+        // differ, so do the strings. The ones that match need no code.
         let differ = pairs
             .iter()
             .any(|pair| matches!(pair, (Word::Const(x), Word::Const(y), _) if x != y));
@@ -3409,18 +3488,18 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // The scratch space for an expression that copies strings, taken until
-    // the caller lowers `compare_level` again: what is worked out before
-    // then uses the space after it.
+    // Returns the scratch space for an expression that copies strings, and
+    // reserves it until the caller lowers `compare_level` again. Anything
+    // evaluated before that uses the space after it.
     fn enter_string_area(&mut self) -> i16 {
         let area = self.strings_base + self.compare_level * self.string_area;
         self.compare_level += 1;
         area
     }
 
-    // Where a string comparison's operand is: a literal stays a constant, a
-    // variable is already in scratch, and anything else is written to
-    // `area`.
+    // Returns where an operand of a string comparison is. A literal stays a
+    // constant, a variable is already in scratch, and anything else is written
+    // to `area`.
     fn string_operand(&mut self, expr: &TypedExpr, area: i16) -> Result<StringOperand, Diagnostic> {
         let (Type::Str { len } | Type::Bytes { len, .. }) = expr.ty else {
             unreachable!("{:?} isn't a string or bytes", expr.ty)
@@ -3445,13 +3524,14 @@ impl Lower<'_> {
         })
     }
 
-    // Zeroes the bytes after the first NUL of the `len`-byte string at `off`
-    // in scratch, a multiple of 8. Kernels copy `char[N]` fields whole, so
-    // bytes past the NUL can hold anything, and in a key they would split
-    // one string into several entries that print the same.
+    // Zeroes the bytes after the first NUL of the string at `off` in scratch,
+    // which takes `len` bytes, a multiple of 8. The kernel copies whole
+    // `char[N]` fields, so the bytes after the NUL can hold anything. In a
+    // key, they would split one string into several entries that print the
+    // same.
     //
-    // There are no loops: in each 8-byte word, `(w - 0x01..01) & !w &
-    // 0x80..80` has its lowest set bit in the first zero byte, and every
+    // This doesn't use loops. In each 8-byte word, the lowest set bit of
+    // `(w - 0x01..01) & !w & 0x80..80` is in the first zero byte, and every
     // word after that one is zeroed.
     fn truncate_at_nul(&mut self, off: i16, len: u32) {
         const ONES: u64 = 0x0101_0101_0101_0101;
@@ -3477,9 +3557,9 @@ impl Lower<'_> {
             self.load_const(temp, HIGHS);
             self.alu(AluOp::And, zeros, Operand::Reg(temp));
             self.b.jump_if(JmpOp::Eq, zeros, Operand::Imm(0), next);
-            // Keep the bytes up to the zero byte: isolate its bit, then make
-            // a mask of every bit below and including it. For the last byte
-            // the shift overflows to 0, and 0 - 1 keeps the whole word.
+            // Keep the bytes up to the zero byte. Isolate its bit, then make a
+            // mask of that bit and every bit below it. If it is in the last
+            // byte, the shift overflows to 0, and 0 - 1 keeps the whole word.
             self.mov(temp, Operand::Reg(zeros));
             self.b.emit(Insn::Neg64 { dst: temp });
             self.alu(AluOp::And, zeros, Operand::Reg(temp));
@@ -3523,7 +3603,7 @@ impl Lower<'_> {
             TypedExprKind::Str(_) => unreachable!("a string isn't an integer"),
             TypedExprKind::Tuple(_) => unreachable!("a tuple isn't an integer"),
             TypedExprKind::Element { tuple, index } => {
-                // A missing key leaves 0 in r0.
+                // If the key is missing, 0 is left in r0.
                 let missing = self.b.label();
                 let (src, off, _) = self.element(tuple, *index, missing)?;
                 self.load_u64(Reg::R0, src, off);
@@ -3577,8 +3657,8 @@ impl Lower<'_> {
                 self.b.emit(Insn::Call(BpfHelperFunction::KtimeGetNs));
             }
             TypedExprKind::Builtin(Builtin::Elapsed) => {
-                // nsecs minus the start the runtime wrote, or 0 if the
-                // lookup somehow fails.
+                // Subtract the start time written by the runtime from `nsecs`.
+                // The result is 0 if the lookup somehow fails.
                 let start = self.start.expect("a start map when elapsed is used");
                 let missing = self.b.label();
                 let done = self.b.label();
@@ -3617,8 +3697,8 @@ impl Lower<'_> {
                         self.load_u64(Reg::R0, Reg::R0, off as i16);
                     }
                     StartPart::Ns => {
-                        // The start time waits on the stack through the
-                        // helper call.
+                        // Keep the start time on the stack during the helper
+                        // call.
                         let slot = self.push_temp(expr.span)?;
                         self.load_u64(Reg::R1, Reg::R0, 0);
                         self.store_u64(Reg::R10, slot, Reg::R1);
@@ -3674,8 +3754,8 @@ impl Lower<'_> {
                     2 => Size::U16,
                     _ => Size::U8,
                 };
-                // Loads zero-extend, so sign-extend smaller signed values by
-                // shifting them to the top and back.
+                // Loads zero-extend, so sign-extend signed values of less than
+                // 8 bytes by shifting them to the top and back.
                 self.b.emit(Insn::Load {
                     size: size_kind,
                     dst: Reg::R0,
@@ -3696,8 +3776,8 @@ impl Lower<'_> {
                 user,
             } => {
                 // bpf_probe_read_kernel(slot, size, ptr + offset), or the
-                // user version. A read that faults zeroes the slot, so it
-                // reads as 0.
+                // version for user memory. If the read faults, the helper
+                // zeroes the slot, so the value is 0.
                 self.expr(ptr)?;
                 self.b.set_span(expr.span);
                 let slot = self.push_temp(expr.span)?;
@@ -3780,7 +3860,8 @@ impl Lower<'_> {
         if !lhs.ty.is_int() {
             return self.compare_strings(op == BinaryOp::Eq, lhs, rhs, None, span);
         }
-        // `&&` and `||` skip the right side when the left decides the result.
+        // `&&` and `||` skip the right side if the left side decides the
+        // result.
         if let BinaryOp::And | BinaryOp::Or = op {
             let (decided, decided_value) = match op {
                 BinaryOp::And => (JmpOp::Eq, 0),
@@ -3800,8 +3881,8 @@ impl Lower<'_> {
             return Ok(());
         }
 
-        // Evaluate the left side, park it on the stack, evaluate the right
-        // side, then bring the left back into r1.
+        // Evaluate the left side and save it on the stack. Then evaluate the
+        // right side, and load the left side back into r1.
         self.expr(lhs)?;
         let slot = self.push_temp(span)?;
         self.store_u64(Reg::R10, slot, Reg::R0);
@@ -3855,14 +3936,15 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Sets r0 to r1 / r0 or r1 % r0, signed, rounding toward zero as in C.
-    // eBPF only gained signed division in kernel 6.6, so this divides the
-    // magnitudes and fixes the sign. Dividing by zero gives 0, and `%` by zero
-    // gives the dividend, matching eBPF's unsigned rules. `i64::MIN / -1`
-    // wraps to `i64::MIN`.
+    // Sets r0 to r1 / r0 or r1 % r0, signed and rounded toward zero as in C.
+    //
+    // eBPF only has signed division since Linux 6.6, so this divides the
+    // magnitudes and then fixes the sign. Dividing by zero gives 0, and `%` by
+    // zero gives the dividend, which matches eBPF's unsigned division.
+    // `i64::MIN / -1` wraps to `i64::MIN`.
     fn signed_divide(&mut self, op: BinaryOp) {
-        // r2 records whether to negate the result. The quotient's sign
-        // depends on both sides, the remainder's on the dividend only.
+        // r2 records whether to negate the result. The sign of a quotient
+        // depends on both sides, and that of a remainder only on the dividend.
         let is_div = op == BinaryOp::Div;
         self.mov(Reg::R2, Operand::Imm(0));
         self.make_positive(Reg::R1, true);
@@ -3876,7 +3958,8 @@ impl Lower<'_> {
         self.mov(Reg::R0, Operand::Reg(Reg::R1));
     }
 
-    // Negates `reg` if it is negative, and then flips r2 if `flip` is set.
+    // Negates `reg` if it is negative, in which case it also flips r2 if
+    // `flip` is set.
     fn make_positive(&mut self, reg: Reg, flip: bool) {
         let positive = self.b.label();
         self.b.jump_if(JmpOp::Sge, reg, Operand::Imm(0), positive);
@@ -3887,20 +3970,21 @@ impl Lower<'_> {
         self.b.bind(positive);
     }
 
-    // Reads into r0 the cookie of the socket that the pointer at `slot` in the
-    // context points to, or if `through`, that the pointer that far into it
-    // does. The pointers are loaded directly, as for `path()`, so that the
-    // verifier knows their types.
+    // Reads the cookie of a socket into r0. The context's value at `slot`
+    // points to the socket. If `through` is given, it instead points to a
+    // struct that has a pointer to the socket at that offset. The pointers are
+    // loaded directly, as for `path()`, so that the verifier knows their
+    // types.
     fn socket_cookie(&mut self, slot: u32, through: Option<u32>) {
         self.load_u64(Reg::R1, Reg::R6, slot as i16);
         if let Some(through) = through {
-            // The kernel makes this 0 if the address is bad.
+            // The kernel makes this load return 0 if the address is bad.
             self.load_u64(Reg::R1, Reg::R1, through as i16);
         }
-        // The helper follows the pointer without checking it, and the
-        // verifier lets a function's arguments and return value through. Many
-        // kernel functions return an error as a pointer: the last 4095
-        // addresses.
+        // The verifier accepts a function's arguments and return value here,
+        // but the helper follows the pointer without checking it. So skip the
+        // call for null and for errors returned as pointers, which are the
+        // last 4095 addresses.
         let (failed, done) = (self.b.label(), self.b.label());
         self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), failed);
         self.b
@@ -3921,11 +4005,11 @@ impl Lower<'_> {
         self.b.bind(end);
     }
 
-    // Reads the strings that the array of pointers at `ptr` points to into
-    // scratch at `off`, one per slot of JOIN_ARG_LEN bytes, up to the first
-    // null pointer or a pointer that can't be read. The slots were zeroed,
-    // so the ones not read stay empty. Unrolled: the verifier needs every
-    // slot's offset to be fixed.
+    // Reads strings into scratch at `off` through the array of pointers at
+    // `ptr`, each into a slot of `JOIN_ARG_LEN` bytes. It stops at the first
+    // null pointer, or the first pointer that can't be read. The caller has
+    // zeroed the slots, so the rest stay empty. The loop is unrolled because
+    // the verifier needs the offset of every slot to be fixed.
     fn join(&mut self, ptr: &TypedExpr, user: bool, off: i16) -> Result<(), Diagnostic> {
         let (read, read_str) = if user {
             (
@@ -3995,8 +4079,8 @@ impl Lower<'_> {
         Ok(slot)
     }
 
-    // Looks up `index` in a per-CPU array, leaving a pointer to this CPU's
-    // value, or null, in r0.
+    // Looks up `index` in a per-CPU array, leaving a pointer to the current
+    // CPU's value in r0, or null.
     fn lookup_array(&mut self, map: MapId, index: i32) {
         self.b.emit(Insn::StoreImm {
             size: Size::U32,
@@ -4010,7 +4094,8 @@ impl Lower<'_> {
         self.b.emit(Insn::Call(BpfHelperFunction::MapLookupElem));
     }
 
-    // Adds 1 to the u64 that r0 points to. Per-CPU values need no atomics.
+    // Adds 1 to the u64 that r0 points to. The value is per-CPU, so this
+    // doesn't need to be atomic.
     fn increment_r0(&mut self) {
         self.b.emit(Insn::Load {
             size: Size::U64,
@@ -4022,8 +4107,8 @@ impl Lower<'_> {
         self.store_u64(Reg::R0, 0, Reg::R1);
     }
 
-    // Uses a 32-bit immediate when the CPU's sign extension gives back
-    // `value`, and a two-slot 64-bit load otherwise.
+    // Loads a constant. This uses a 32-bit immediate if sign-extending it
+    // gives back `value`, and a two-slot 64-bit load otherwise.
     fn load_const(&mut self, dst: Reg, value: u64) {
         match i32::try_from(value as i64) {
             Ok(imm) => self.mov(dst, Operand::Imm(imm)),
@@ -4039,23 +4124,26 @@ impl Lower<'_> {
         self.b.emit(Insn::Alu64 { op, dst, src });
     }
 
-    // Writes a stack into a key at `off` in scratch: a hash of its frames,
-    // which are saved in the stacks map under that hash, then for a user
-    // stack the process ID. The hash has its top bit set; without it, the
-    // word is the error `bpf_get_stack` gave, for userspace to report.
+    // Writes a stack into a key at `off` in scratch. The key holds a hash of
+    // the frames, which are saved in the stacks map under that hash. For a
+    // user stack, the process ID follows it. The top bit of the hash is always
+    // set. If it isn't, the word is instead the error returned by
+    // `bpf_get_stack`, for userspace to report.
     //
-    // A hash map chains colliding hashes, unlike the kernel's stack trace
-    // map, which refuses a stack whose bucket holds another.
+    // This uses a hash map, which keeps stacks whose hashes collide in the
+    // same bucket. The kernel's own stack trace map instead refuses a stack if
+    // its bucket already holds another one.
     //
-    // With fewer than MAX_STACK_DEPTH frames, the rest of the saved value is
-    // left from earlier stacks, so userspace reads only `depth` of them.
+    // If there are fewer than `MAX_STACK_DEPTH` frames, the rest of the saved
+    // value is left over from earlier stacks, so userspace only reads `depth`
+    // of them.
     fn stack(&mut self, user: bool, depth: u8, off: i16) -> Result<(), Diagnostic> {
         let stacks = self.stacks.expect("a stack map when stacks are used");
         let failed = self.b.label();
         let done = self.b.label();
-        // bpf_get_stack(ctx, frames, size, flags) zeroes what it doesn't
-        // fill, so the hash and the saved frames don't depend on what was
-        // there before.
+        // bpf_get_stack(ctx, frames, size, flags) zeroes the part of the
+        // buffer that it doesn't fill, so what was there before doesn't affect
+        // the hash or the saved frames.
         self.mov(Reg::R1, Operand::Reg(Reg::R6));
         self.mov(Reg::R2, Operand::Reg(Reg::R7));
         self.alu(AluOp::Add, Reg::R2, Operand::Imm(self.stack_base.into()));
@@ -4096,9 +4184,9 @@ impl Lower<'_> {
         self.alu(AluOp::Or, Reg::R1, Operand::Reg(Reg::R2));
         self.store_u64(Reg::R7, off, Reg::R1);
 
-        // Save the frames, unless a stack with this hash is there already.
-        // A full map leaves the key pointing at nothing, which userspace
-        // reports as a lost stack.
+        // Save the frames, unless there is already a stack with this hash. If
+        // the map is full, the key refers to a stack that isn't there, which
+        // userspace reports as lost.
         self.b.emit(Insn::LoadMap {
             dst: Reg::R1,
             map: stacks,
@@ -4123,8 +4211,8 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // The process ID, as a u64 at `off`, then the identity of the program
-    // it runs over the upper half, when the kernel's types allow it.
+    // Writes the process ID as a u64 at `off`. If the kernel's types allow it,
+    // the upper half then gets the identity of the program run by the process.
     fn store_process(&mut self, off: i16) -> Result<(), Diagnostic> {
         self.b
             .emit(Insn::Call(BpfHelperFunction::GetCurrentPidTgid));
@@ -4187,7 +4275,7 @@ mod tests {
             let listing = listing(&compiled.object.programs[0]);
             listing.matches("call bpf_get_ns_current_pid_tgid").count()
         };
-        // In the initial namespace they are `pid` and `tid`.
+        // In the initial namespace, these are the same as `pid` and `tid`.
         assert_eq!(calls(None), 0);
         assert_eq!(
             calls(Some(PidNamespace {
@@ -4210,7 +4298,8 @@ mod tests {
         let one = length("io:end { return; }");
         let two = length("io:end { return; } io:end { @n = count(); }");
         assert!(two > one + 5, "{one} {two}");
-        // After `exit()`, the next handler can't be reached, and isn't kept.
+        // The handler after an `exit()` can't be reached, so it isn't
+        // generated.
         let exits = length("io:end { exit(); } io:end { @n = count(); }");
         assert_eq!(exits, length("io:end { exit(); }"));
     }
@@ -4309,8 +4398,8 @@ mod tests {
         );
     }
 
-    // The program's disassembly, one numbered line per instruction, with
-    // slot numbers as in the verifier log, callbacks included.
+    // Disassembles the program and its callbacks, one instruction per line,
+    // with slot numbers as in the verifier's log.
     fn listing(program: &Program) -> String {
         let mut out = String::new();
         let mut slot = 0;
@@ -4321,7 +4410,7 @@ mod tests {
         out
     }
 
-    // Null and error pointers never get to the helper.
+    // Null and error pointers are never passed to the helper.
     #[test]
     fn checks_the_pointer_socket_cookie_follows() {
         let text = "fentry:inet_sendmsg { @[socket_cookie(args.sock->sk)] = count(); }";
@@ -4370,8 +4459,8 @@ mod tests {
         let listing = listing(program);
         assert!(listing.contains("r2 = callback#0 ll"), "{listing}");
         assert!(listing.contains("call bpf_loop"), "{listing}");
-        // The callback gets the context and scratch back, and returns 1 for
-        // `break`, after setting the flag in the program's stack.
+        // The callback reloads the context and scratch pointers. For `break`,
+        // it sets the flag on the program's stack and returns 1.
         let callback = &program.callbacks[0];
         let lines: Vec<String> = callback.insns.iter().map(|i| i.to_string()).collect();
         assert_eq!(
@@ -4390,17 +4479,18 @@ mod tests {
         assert_eq!(callback.insns.last(), Some(&Insn::Exit));
     }
 
-    // Linux 6.8 adds a `bpf_loop` callback's stack to its program's, each
-    // rounded up to 32 bytes, and refuses a total over 512 bytes.
+    // Linux 6.8 adds the stack of a `bpf_loop` callback to its program's, each
+    // rounded up to 32 bytes, and refuses a total of more than 512 bytes.
     #[test]
     fn keeps_a_program_and_its_callbacks_within_one_stack() {
-        // On the stack scry gives scripts: a debug build's frames are large.
+        // Use the stack that scry gives scripts, because the frames of a debug
+        // build are large.
         crate::syntax::on_script_stack(keeps_within_one_stack).unwrap();
     }
 
     fn keeps_within_one_stack() {
-        // `pid + (pid + (...))` holds n temporaries at once, which with the
-        // update slot above them take 24 + 8n bytes.
+        // `pid + (pid + (...))` keeps n temporaries at once. With the update
+        // slot above them, that takes 24 + 8n bytes.
         let compile_nested = |n: usize| {
             let expr = (0..n).fold("pid".to_string(), |acc, _| format!("pid + ({acc})"));
             let text =
@@ -4512,7 +4602,8 @@ mod tests {
                 ("m0", MapType::PerCpuHash, 16, 8, DEFAULT_MAP_ENTRIES),
                 ("m1", MapType::PerCpuHash, 32, 8, DEFAULT_MAP_ENTRIES),
                 ("m2", MapType::PerCpuArray, 4, 8, 1),
-                // A counter per map, lost events and loops cut short.
+                // One counter per map, then lost events, then loops that
+                // reached their limit.
                 ("errors", MapType::PerCpuArray, 4, 8, 5),
                 ("scratch", MapType::PerCpuArray, 4, 32, 1),
             ]
@@ -4581,10 +4672,10 @@ mod tests {
         assert_eq!(map("m1"), (MapType::LruPerCpuHash, 20));
         assert_eq!(map("m2"), (MapType::PerCpuHash, 9000));
         assert_eq!(map("m3"), (MapType::Hash, DEFAULT_MAP_ENTRIES));
-        // Room for every stack in the largest map with stacks.
+        // Room for every stack in the largest map that has stacks.
         assert_eq!(map("stacks"), (MapType::Hash, 9000));
-        // Four maps, lost events and cut loops, then the keys stored in the
-        // two maps that evict.
+        // Counters for four maps, lost events and loops that reached their
+        // limit, then the stored keys of the two maps that evict entries.
         assert_eq!(map("errors"), (MapType::PerCpuArray, 8));
         let stored: Vec<_> = compiled.maps.iter().map(|m| m.stored).collect();
         assert_eq!(stored, [Some(6), Some(7), None, None]);
@@ -4595,7 +4686,8 @@ mod tests {
         let compiled = compile_ok(
             "tracepoint:a:b { @total = count(); @h[pid] = hist(pid); }\ntracepoint:c:d { delete(@total); delete(@h[1]); }",
         );
-        // A deleted map with no key is a hash under 8 zero bytes.
+        // A map with no key that is deleted from is a hash with a key of 8
+        // zero bytes.
         let total = &compiled.object.maps[0];
         assert_eq!((total.kind, total.key_size), (MapType::PerCpuHash, 8));
         let deletes = |program: &Program| {
@@ -4742,8 +4834,8 @@ mod tests {
         let compiled =
             compile_ok(r#"tracepoint:a:b /comm == "systemd-journal"/ { @n = count(); }"#);
         let text = listing(&compiled.object.programs[0]);
-        // comm's 16 bytes against the literal's 16, NUL included, as two
-        // words: "systemd-" and "journal\0".
+        // Two words of `comm` (16 bytes) are compared with the literal's,
+        // including its NUL: "systemd-" and "journal\0".
         assert!(
             text.contains(&format!("{:#x}", u64::from_le_bytes(*b"systemd-"))),
             "{text}"
@@ -4762,8 +4854,8 @@ mod tests {
             .unwrap();
         assert_eq!(scratch.value_size, RECORD_HEADER_SIZE + COMPARE_AREA);
 
-        // Literals against literals, or a literal too long to fit, are known
-        // at compile time.
+        // The result is known at compile time for two literals, or for a
+        // literal that is too long to match.
         for (predicate, result) in [
             (r#""ab" == "ab""#, 1),
             (r#""ab" != "ab""#, 0),
@@ -4817,8 +4909,8 @@ mod tests {
         assert_eq!(compiled.maps[0].kernel_key_size(), 8);
         assert_eq!(compiled.maps[1].kernel_key_size(), 24);
         let listing = listing(&compiled.object.programs[0]);
-        // Six halving steps for floor(log2) per histogram, then the bucket
-        // goes after the key.
+        // Each histogram takes six halving steps for floor(log2), and the
+        // bucket is stored after the key.
         assert_eq!(listing.matches("r2 >>= 32").count(), 2, "{listing}");
         assert!(listing.contains("*(u64 *)(r7 + 0) = r0"), "{listing}");
         assert!(listing.contains("*(u64 *)(r7 + 16) = r0"), "{listing}");
@@ -4867,7 +4959,7 @@ mod tests {
     fn keeps_strings_after_their_keys() {
         let compiled =
             compile_ok("tracepoint:a:b { @s[tid] = comm; @t = @s[tid]; printf(\"%s\", @s[tid]); }");
-        // A keyless map of strings is a hash under 8 zero bytes.
+        // A map of strings with no key is a hash with a key of 8 zero bytes.
         assert!(!compiled.maps[1].is_array());
         assert_eq!(compiled.maps[1].kernel_key_size(), 8);
         let def = |name: &str| {
@@ -4880,7 +4972,8 @@ mod tests {
         };
         assert_eq!(def("m0").value_size, 16);
         let text = listing(&compiled.object.programs[0]);
-        // comm goes after the 8-byte key, and the update's value is there.
+        // The value, `comm`, is built after the 8-byte key, and the update
+        // uses it from there.
         assert!(
             text.contains("r1 += 8\n") || text.contains("r1 += 8"),
             "{text}"
@@ -4901,8 +4994,8 @@ mod tests {
         // One more 8-byte key area.
         assert_eq!(scratch(&two), scratch(&one) + 8);
         let text = listing(&two.object.programs[0]);
-        // The outer key at the first area, the inner one at the next, and
-        // the inner read's result stored into the outer key.
+        // The outer key is in the first area and the inner one in the next.
+        // The result of the inner read is stored in the outer key.
         let base = scratch(&one) as usize - 8;
         let inner = format!("*(u64 *)(r7 + {}) = r0", base + 8);
         let outer = format!("*(u64 *)(r7 + {base}) = r0");
@@ -4929,8 +5022,9 @@ mod tests {
             .take_while(|line| !line.contains("*(u64 *)(r7 + 0) = r0"))
             .map(|line| line.split_once(": ").unwrap().1)
             .collect::<Vec<_>>();
-        // Halve the buckets at 4, then at 1 and 2, or at 8, 6 and 10. Every
-        // leaf but the last jumps to the store after the tree.
+        // Compare with bound 4 first, then with 1 and 2 below it, or 8, 6 and
+        // 10 above it. Every leaf except the last jumps to the store after the
+        // tree.
         assert_eq!(
             tree,
             [
@@ -4961,7 +5055,8 @@ mod tests {
                 "r0 = 6",
             ]
         );
-        // A signed value compares signed, so negative ones go in bucket 0.
+        // A signed value is compared as signed, so negative values go in
+        // bucket 0.
         let signed = compile_ok("tracepoint:a:b { @ = llhist(pid - 5, 10, 0, 0, 5); }");
         assert!(listing(&signed.object.programs[0]).contains("if r1 s>= r2 goto +10"));
     }
@@ -4995,7 +5090,7 @@ mod tests {
             ],
             "{text}"
         );
-        // The remainder's sign follows the dividend only.
+        // The sign of a remainder only depends on the dividend.
         let text = listing(&compile_ok("tracepoint:a:b /pid % -2/ { }").object.programs[0]);
         assert_eq!(text.matches("r2 ^= 1").count(), 1, "{text}");
         assert!(text.contains("r1 %= r0"), "{text}");
@@ -5050,7 +5145,7 @@ mod tests {
         assert_eq!(text.matches("call bpf_ringbuf_output").count(), 2, "{text}");
         assert!(text.contains("*(u32 *)(r7 + 0) = 2"), "{text}");
         assert!(text.contains("r3 = 8"), "{text}");
-        // Nothing after exit() is generated: @x is map#0.
+        // Nothing after `exit()` is generated. `@x` would be map#0.
         assert!(!text.contains("map#0"), "{text}");
     }
 
@@ -5113,15 +5208,16 @@ mod tests {
 
     #[test]
     fn reports_expressions_that_need_too_much_stack() {
-        // `1 + (1 + (...))` holds each left side in a temporary while the
-        // right side runs, so n levels need n temporaries at once.
+        // `1 + (1 + (...))` keeps each left side in a temporary while it
+        // evaluates the right side, so n levels need n temporaries at once.
         let nested = |n: usize| {
             let expr = (0..n).fold("1".to_string(), |acc, _| format!("1 + ({acc})"));
             let source = Source::new("-e", format!("tracepoint:a:b /{expr}/ {{ }}")).unwrap();
             let checked = types::check(&source, &parse(&source).unwrap(), &EveryTracepoint);
             compile(&checked.unwrap().script, DEFAULT_MAP_ENTRIES, &[], None)
         };
-        // On the stack scry gives scripts: a debug build's frames are large.
+        // Use the stack that scry gives scripts, because the frames of a debug
+        // build are large.
         crate::syntax::on_script_stack(|| {
             assert!(nested(MAX_TEMPS).is_ok());
             let err = nested(MAX_TEMPS + 1).unwrap_err();
@@ -5158,7 +5254,8 @@ mod tests {
         use crate::codegen::strategies::{FAKE, script};
 
         proptest! {
-            // Statements do the same in a macro as where it is used.
+            // Statements in a macro compile to the same code as they do where
+            // the macro is used.
             #[test]
             fn macros_compile_as_what_they_stand_for(text in script(&FAKE)) {
                 let start = "$x = 1; $y = 2; ";
@@ -5168,7 +5265,8 @@ mod tests {
                     match line.split_once(start) {
                         Some((head, body)) if !body.contains("return") => {
                             let body = body.strip_suffix('}').unwrap();
-                            // The last statement is one, not a value.
+                            // The last statement ends with `;`, so it isn't
+                            // the macro's value.
                             macros += &format!("macro b{i}($x, $y) {{ {body}; }}\n");
                             uses += &format!("{head}{start}b{i}($x, $y); }}\n");
                         }
