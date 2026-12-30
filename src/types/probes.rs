@@ -402,6 +402,7 @@ impl Checker<'_> {
         self.probes.push(ProbeArgs {
             what: format!("iterator `{}`", iterator.name()),
             label: point.name(),
+            kind: ProbeKind::Iter,
             user_memory: false,
             registers: false,
             binary: None,
@@ -474,6 +475,7 @@ impl Checker<'_> {
             self.probes.push(ProbeArgs {
                 what: format!("raw tracepoint `{name}`"),
                 label: point.name(),
+                kind: ProbeKind::Other,
                 user_memory: false,
                 registers: false,
                 binary: None,
@@ -511,6 +513,7 @@ impl Checker<'_> {
         self.probes.push(ProbeArgs {
             what: format!("`{}`", point.name()),
             label: point.name(),
+            kind: ProbeKind::Other,
             user_memory: false,
             registers: false,
             binary: None,
@@ -557,6 +560,7 @@ impl Checker<'_> {
         self.probes.push(ProbeArgs {
             what: format!("tracepoint `{category}:{name}`"),
             label: format!("{category}:{name}"),
+            kind: ProbeKind::Other,
             user_memory: category == "syscalls",
             registers: false,
             binary: None,
@@ -1016,6 +1020,7 @@ impl Checker<'_> {
         self.probes.push(ProbeArgs {
             what,
             label: point.name(),
+            kind: ProbeKind::Other,
             user_memory: true,
             registers: true,
             binary: Some(path.to_string()),
@@ -1136,6 +1141,7 @@ impl Checker<'_> {
             self.probes.push(ProbeArgs {
                 what: format!("usdt `{}:{}`", site.provider, site.name),
                 label: point.name(),
+                kind: ProbeKind::Other,
                 user_memory: true,
                 registers: true,
                 binary: Some(path.to_string()),
@@ -1248,6 +1254,11 @@ impl Checker<'_> {
             self.probes.push(ProbeArgs {
                 what: point.name().replacen(':', " `", 1) + "`",
                 label: point.name(),
+                kind: if ret {
+                    ProbeKind::Fexit
+                } else {
+                    ProbeKind::Fentry
+                },
                 user_memory: false,
                 registers: false,
                 binary: None,
@@ -1345,6 +1356,11 @@ impl Checker<'_> {
         self.probes.push(ProbeArgs {
             what: point.name().replacen(':', " `", 1) + "`",
             label: point.name(),
+            kind: match kind {
+                FunctionProbe::Fentry => ProbeKind::Fentry,
+                FunctionProbe::Fexit => ProbeKind::Fexit,
+                FunctionProbe::Kprobe | FunctionProbe::Kretprobe => ProbeKind::Other,
+            },
             user_memory: false,
             registers: matches!(kind, FunctionProbe::Kprobe | FunctionProbe::Kretprobe),
             binary: None,

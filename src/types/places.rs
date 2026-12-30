@@ -81,6 +81,7 @@ fn read_bits(
         .into_iter()
         .find(|size| size * 8 >= shift + bits)
         .expect("bitfields within 8 bytes are checked");
+    let ty = Type::Int { signed };
     let loaded = TypedExpr {
         kind: TypedExprKind::Load {
             ptr: Box::new(ptr),
@@ -88,23 +89,11 @@ fn read_bits(
             size,
             user,
         },
-        ty: Type::Int { signed },
+        ty,
         span,
     };
-    let int = |value: u64| TypedExpr {
-        kind: TypedExprKind::Int(value),
-        ty: Type::U64,
-        span,
-    };
-    let binary = |op, lhs: TypedExpr, rhs: TypedExpr| TypedExpr {
-        kind: TypedExprKind::Binary {
-            op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-        },
-        ty: Type::Int { signed },
-        span,
-    };
+    let int = |value| TypedExpr::uint(value, span);
+    let binary = |op, lhs, rhs| TypedExpr::binary(op, lhs, rhs, ty, span);
     let value = if signed {
         let up = binary(BinaryOp::Shl, loaded, int(u64::from(64 - shift - bits)));
         binary(BinaryOp::Shr, up, int(u64::from(64 - bits)))
@@ -117,7 +106,7 @@ fn read_bits(
         };
         binary(BinaryOp::BitAnd, down, int(mask))
     };
-    (value.kind, Type::Int { signed })
+    (value.kind, ty)
 }
 
 // An array index, which is known either when the script is checked or only
@@ -139,20 +128,8 @@ pub(super) fn element_address(
     len: Option<u32>,
 ) -> TypedExpr {
     let span = index.span;
-    let int = |value: u64| TypedExpr {
-        kind: TypedExprKind::Int(value),
-        ty: Type::U64,
-        span,
-    };
-    let binary = |op, lhs: TypedExpr, rhs: TypedExpr| TypedExpr {
-        kind: TypedExprKind::Binary {
-            op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-        },
-        ty: Type::U64,
-        span,
-    };
+    let int = |value| TypedExpr::uint(value, span);
+    let binary = |op, lhs, rhs| TypedExpr::binary(op, lhs, rhs, Type::U64, span);
     // The comparison is unsigned, so a negative index is also past the end.
     let index = TypedExpr {
         ty: Type::U64,
@@ -248,19 +225,8 @@ pub(super) fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
         return ptr;
     }
     let span = ptr.span;
-    TypedExpr {
-        kind: TypedExprKind::Binary {
-            op: BinaryOp::Add,
-            lhs: Box::new(ptr),
-            rhs: Box::new(TypedExpr {
-                kind: TypedExprKind::Int(offset.into()),
-                ty: Type::U64,
-                span,
-            }),
-        },
-        ty: Type::U64,
-        span,
-    }
+    let offset = TypedExpr::uint(offset.into(), span);
+    TypedExpr::binary(BinaryOp::Add, ptr, offset, Type::U64, span)
 }
 
 // Returns the value of an argument or return value, as an expression and its
@@ -300,11 +266,7 @@ pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
             };
             let base = match base {
                 Some(offset) => register(offset),
-                None => TypedExpr {
-                    kind: TypedExprKind::Int(0),
-                    ty: Type::U64,
-                    span,
-                },
+                None => TypedExpr::uint(0, span),
             };
             let base = match index {
                 Some((index, scale)) => element_address(base, register(index), scale.into(), None),
@@ -528,10 +490,12 @@ impl Checker<'_> {
             },
             _ => return Err(usage(Code::WrongArgCount, span)),
         };
-        let iterator = self.probes.iter().all(|p| p.label.starts_with("iter:"));
-        let trampoline =
-            |p: &&ProbeArgs| p.label.starts_with("fentry:") || p.label.starts_with("fexit:");
-        if let Some(probe) = self.probes.iter().find(|p| !iterator && !trampoline(p)) {
+        let iterator = self.probes.iter().all(|p| p.kind == ProbeKind::Iter);
+        if let Some(probe) = self
+            .probes
+            .iter()
+            .find(|p| !iterator && !p.kind.is_trampoline())
+        {
             return Err(unsupported(
                 span,
                 format!(
@@ -620,9 +584,7 @@ impl Checker<'_> {
             return Err(usage(Code::WrongArgCount, span));
         };
         let read_only = "`sk->__sk_common.skc_cookie.counter` reads the cookie in any kernel probe, and is 0 if the socket has none yet";
-        let trampoline =
-            |p: &&ProbeArgs| p.label.starts_with("fentry:") || p.label.starts_with("fexit:");
-        if let Some(probe) = self.probes.iter().find(|p| !trampoline(p)) {
+        if let Some(probe) = self.probes.iter().find(|p| !p.kind.is_trampoline()) {
             return Err(unsupported(
                 span,
                 format!(
@@ -684,7 +646,7 @@ impl Checker<'_> {
         let Some((TypedExprKind::Context, slot)) = pointer_at(&ptr) else {
             return Err(indirect());
         };
-        if !from_retval(arg) && self.probes.iter().any(|p| p.label.starts_with("fexit:")) {
+        if !from_retval(arg) && self.probes.iter().any(|p| p.kind == ProbeKind::Fexit) {
             return Err(unsupported(
                 arg.span,
                 "`socket_cookie()` can't take a function's arguments in fexit probes: the function may have freed the socket",
@@ -1220,7 +1182,7 @@ pub(super) fn image_identity(target: &dyn Target) -> Option<TypedExpr> {
         offset(mm, "start_code")?,
     );
     let span = Span::new(0, 0);
-    let int = |kind| TypedExpr {
+    let word = |kind| TypedExpr {
         kind,
         ty: Type::U64,
         span,
@@ -1228,33 +1190,27 @@ pub(super) fn image_identity(target: &dyn Target) -> Option<TypedExpr> {
     // If the read faults, for example because `mm` is null in a kernel thread,
     // the result is 0.
     let load = |ptr, offset| {
-        int(TypedExprKind::Load {
+        word(TypedExprKind::Load {
             ptr: Box::new(ptr),
             offset,
             size: 8,
             user: false,
         })
     };
-    let binary = |op, lhs, rhs| {
-        int(TypedExprKind::Binary {
-            op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-        })
-    };
-    let current = || int(TypedExprKind::Builtin(Builtin::CurTask));
+    let binary = |op, lhs, rhs| TypedExpr::binary(op, lhs, rhs, Type::U64, span);
+    let current = || word(TypedExprKind::Builtin(Builtin::CurTask));
     // The start time in /proc is that of the thread group leader. If another
     // thread calls exec, it takes over that start time.
     let ticks = binary(
         BinaryOp::Div,
         load(load(current(), leader), start),
-        int(TypedExprKind::Int(1_000_000_000 / crate::arch::USER_HZ)),
+        TypedExpr::uint(1_000_000_000 / crate::arch::USER_HZ, span),
     );
     let start_code = load(load(current(), mm_field), code);
     let folded = binary(
         BinaryOp::BitXor,
         start_code.clone(),
-        binary(BinaryOp::Shr, start_code, int(TypedExprKind::Int(32))),
+        binary(BinaryOp::Shr, start_code, TypedExpr::uint(32, span)),
     );
     Some(binary(BinaryOp::BitXor, ticks, folded))
 }

@@ -1244,6 +1244,30 @@ pub struct TypedExpr {
     pub span: Span,
 }
 
+impl TypedExpr {
+    /// An unsigned constant.
+    fn uint(value: u64, span: Span) -> TypedExpr {
+        TypedExpr {
+            kind: TypedExprKind::Int(value),
+            ty: Type::U64,
+            span,
+        }
+    }
+
+    /// `lhs op rhs`, with a result of type `ty`.
+    fn binary(op: BinaryOp, lhs: TypedExpr, rhs: TypedExpr, ty: Type, span: Span) -> TypedExpr {
+        TypedExpr {
+            kind: TypedExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            ty,
+            span,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedExprKind {
     Int(u64),
@@ -1912,44 +1936,21 @@ fn int_cast(operand: TypedExpr, size: u32, signed: bool) -> TypedExpr {
     if size == 8 {
         return TypedExpr { ty, ..operand };
     }
-    let int = |n: u64| {
-        Box::new(TypedExpr {
-            kind: TypedExprKind::Int(n),
-            ty: Type::U64,
-            span,
-        })
-    };
     let bits = u64::from(size) * 8;
     if !signed {
-        return TypedExpr {
-            kind: TypedExprKind::Binary {
-                op: BinaryOp::BitAnd,
-                lhs: Box::new(TypedExpr { ty, ..operand }),
-                rhs: int((1 << bits) - 1),
-            },
+        let mask = TypedExpr::uint((1 << bits) - 1, span);
+        return TypedExpr::binary(
+            BinaryOp::BitAnd,
+            TypedExpr { ty, ..operand },
+            mask,
             ty,
             span,
-        };
+        );
     }
     // The shift right is arithmetic because its left side is signed.
-    let up = TypedExpr {
-        kind: TypedExprKind::Binary {
-            op: BinaryOp::Shl,
-            lhs: Box::new(operand),
-            rhs: int(64 - bits),
-        },
-        ty,
-        span,
-    };
-    TypedExpr {
-        kind: TypedExprKind::Binary {
-            op: BinaryOp::Shr,
-            lhs: Box::new(up),
-            rhs: int(64 - bits),
-        },
-        ty,
-        span,
-    }
+    let shift = TypedExpr::uint(64 - bits, span);
+    let up = TypedExpr::binary(BinaryOp::Shl, operand, shift.clone(), ty, span);
+    TypedExpr::binary(BinaryOp::Shr, up, shift, ty, span)
 }
 
 /// Returns the arguments and return value of a user function. These are
@@ -2695,6 +2696,23 @@ struct VarInfo {
     span: Span,
 }
 
+// The kinds of probe that some functions depend on, because the kernel only
+// allows the helpers behind them in programs of those kinds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeKind {
+    Fentry,
+    Fexit,
+    Iter,
+    Other,
+}
+
+impl ProbeKind {
+    // Whether the kernel calls the program through a trampoline.
+    fn is_trampoline(self) -> bool {
+        matches!(self, ProbeKind::Fentry | ProbeKind::Fexit)
+    }
+}
+
 // The arguments and return value of a probe, or the reasons why we couldn't
 // read them.
 #[derive(Clone)]
@@ -2703,6 +2721,7 @@ struct ProbeArgs {
     what: String,
     // The probe in notes that compare probes, such as "sched:sched_switch".
     label: String,
+    kind: ProbeKind,
     // Whether pointers point to user memory, which is the case for syscall
     // tracepoints and uprobes.
     user_memory: bool,
