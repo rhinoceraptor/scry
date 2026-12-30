@@ -19,7 +19,7 @@ pub mod tracepoint;
 use std::time::Duration;
 
 use crate::format;
-use crate::protocol::{LogLinear, Report, Value};
+use crate::protocol::{Linear, LogLinear, MAX_HIST_BUCKETS, Report, Value};
 use crate::syntax::ast::{self, AssignOp, BinaryOp, ExprKind, HashKind, Place, StmtKind, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic, Severity};
 use crate::syntax::macros::{is_script_arg, shown_var};
@@ -503,7 +503,7 @@ pub enum MapValue {
     /// How many values fell in each bucket of width `step` from `min` up to
     /// `max`, from `lhist(x, min, max, step)`. The map has the same layout as
     /// for `hist()`. Bucket 0 is for values below `min`, followed by
-    /// [`MapValue::lhist_buckets`] buckets, and one for values of `max` and
+    /// [`Linear::buckets`] buckets, and one for values of `max` and
     /// above.
     Lhist {
         signed: bool,
@@ -635,12 +635,6 @@ impl MapValue {
             | MapValue::Tseries { signed, .. }
             | MapValue::Value { signed } => signed,
         }
-    }
-
-    /// The number of buckets that an `lhist()` has between its `min` and
-    /// `max`.
-    pub fn lhist_buckets(min: i64, max: i64, step: i64) -> u64 {
-        ((max as i128 - min as i128) as u128).div_ceil(step as u128) as u64
     }
 
     /// Whether the map's kernel key also has a bucket, which it does for
@@ -3672,13 +3666,18 @@ impl Checker<'_> {
                         "`lhist()`'s step must be above 0",
                     ));
                 }
-                let buckets = MapValue::lhist_buckets(min_value, max_value, step_value);
-                if buckets > MAX_LHIST_BUCKETS {
+                let linear = Linear {
+                    min: min_value,
+                    max: max_value,
+                    step: step_value,
+                };
+                let buckets = linear.buckets();
+                if buckets > MAX_HIST_BUCKETS {
                     return Err(Diagnostic::new(
                         Code::TypeMismatch,
                         step.span,
                         format!(
-                            "`lhist()` would have {buckets} buckets, more than {MAX_LHIST_BUCKETS}; use a larger step"
+                            "`lhist()` would have {buckets} buckets, more than {MAX_HIST_BUCKETS}; use a larger step"
                         ),
                     ));
                 }
@@ -4327,11 +4326,11 @@ impl Checker<'_> {
             steps: steps_value,
         };
         let buckets = log.bounds().len() as u64 + 1;
-        if buckets > MAX_LHIST_BUCKETS {
+        if buckets > MAX_HIST_BUCKETS {
             return refuse(
                 steps.span,
                 format!(
-                    "`llhist()` would have {buckets} buckets, more than {MAX_LHIST_BUCKETS}; use fewer powers or fewer buckets per power"
+                    "`llhist()` would have {buckets} buckets, more than {MAX_HIST_BUCKETS}; use fewer powers or fewer buckets per power"
                 ),
             );
         }
@@ -4352,11 +4351,11 @@ impl Checker<'_> {
             .with_note("a plain number is nanoseconds; write `100ms` or `1s`"));
         }
         let intervals_value = self.constant(intervals, "`tseries()`'s number of intervals")?;
-        if !(1..=MAX_LHIST_BUCKETS as i64).contains(&intervals_value) {
+        if !(1..=MAX_HIST_BUCKETS as i64).contains(&intervals_value) {
             return Err(Diagnostic::new(
                 Code::TypeMismatch,
                 intervals.span,
-                format!("`tseries()` keeps from 1 to {MAX_LHIST_BUCKETS} intervals"),
+                format!("`tseries()` keeps from 1 to {MAX_HIST_BUCKETS} intervals"),
             ));
         }
         let keeps = match limits.get(2) {
@@ -6401,10 +6400,6 @@ fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
 const AGGREGATES: [&str; 10] = [
     "count", "sum", "min", "max", "avg", "stats", "hist", "lhist", "llhist", "tseries",
 ];
-
-/// The most buckets that an `lhist()` can have between its smallest and
-/// largest values.
-pub const MAX_LHIST_BUCKETS: u64 = 1000;
 
 /// The shortest interval of a `tseries()`, in nanoseconds. Times are shown
 /// with milliseconds.

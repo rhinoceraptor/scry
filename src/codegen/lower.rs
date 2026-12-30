@@ -17,7 +17,7 @@ mod strings;
 use super::insn::{AluOp, BpfHelperFunction, Insn, JmpOp, MapId, Operand, Reg, Size, SwapWidth};
 use super::{Callback, CallbackKind, MapDef, MapType, Object, Program, validate};
 use crate::ir::{Builder, Label};
-use crate::protocol::{Process, Report};
+use crate::protocol::{Linear, Process, Report};
 use crate::syntax::ast::{BinaryOp, UnaryOp};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
@@ -2607,7 +2607,7 @@ impl Lower<'_> {
         self.mov(bucket, Operand::Imm(0));
         self.load_const(limit, min as u64);
         self.b.jump_if(below, value, Operand::Reg(limit), store);
-        let buckets = MapValue::lhist_buckets(min, max, step);
+        let buckets = Linear { min, max, step }.buckets();
         self.load_const(bucket, buckets + 1);
         self.load_const(limit, max as u64);
         self.b.jump_if(at_least, value, Operand::Reg(limit), store);
@@ -2872,9 +2872,7 @@ impl Lower<'_> {
         // with the bucket after the script's key.
         let buckets = match map.info.value {
             MapValue::Hist { .. } => Some(u64::from(hist_bucket(u64::MAX, false)) + 1),
-            MapValue::Lhist { min, max, step, .. } => {
-                Some(MapValue::lhist_buckets(min, max, step) + 2)
-            }
+            MapValue::Lhist { min, max, step, .. } => Some(Linear { min, max, step }.buckets() + 2),
             MapValue::Llhist { log, .. } => Some(log.bounds().len() as u64 + 1),
             MapValue::Tseries { intervals, .. } => Some(u64::from(intervals)),
             _ => None,

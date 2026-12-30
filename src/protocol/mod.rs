@@ -214,7 +214,15 @@ pub struct Bucket {
     pub count: u64,
 }
 
+/// The most buckets that an `lhist()` or `llhist()` can have between its
+/// smallest and largest bounds. This is also the most intervals that a
+/// `tseries()` can keep.
+pub const MAX_HIST_BUCKETS: u64 = 1000;
+
 impl Bucket {
+    /// The last bucket of a `hist()`, which holds values from `2^63` up.
+    const LAST: u32 = 65;
+
     /// The smallest and largest value in the bucket. These are signed so that
     /// bucket 0 can start at `i64::MIN`.
     pub fn range(&self) -> (i128, i128) {
@@ -247,6 +255,13 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// The number of buckets between `min` and `max`. `min` must be below
+    /// `max`, and `step` above 0.
+    pub fn buckets(&self) -> u64 {
+        let width = i128::from(self.max) - i128::from(self.min);
+        (width as u128).div_ceil(self.step as u128) as u64
+    }
+
     /// The smallest and largest value in a bucket. Bucket 0 has no smallest
     /// value and the last bucket has no largest, and for those this is `None`.
     pub fn range(&self, index: u32) -> (Option<i128>, Option<i128>) {
@@ -341,6 +356,43 @@ impl LogLinear {
 }
 
 impl Aggregate {
+    /// Whether a histogram has a shape that the checker allows, and only
+    /// buckets that exist in that shape. The code that labels and draws
+    /// buckets relies on this, so replies from an agent have to be checked.
+    /// This is true for everything other than histograms.
+    pub fn has_valid_buckets(&self) -> bool {
+        let (buckets, last) = match self {
+            Aggregate::Hist(buckets) => (buckets, u64::from(Bucket::LAST)),
+            Aggregate::Lhist { linear, buckets } => {
+                if linear.min >= linear.max
+                    || linear.step <= 0
+                    || linear.buckets() > MAX_HIST_BUCKETS
+                {
+                    return false;
+                }
+                // One more bucket holds the values of `max` and above.
+                (buckets, linear.buckets() + 1)
+            }
+            Aggregate::Llhist { log, buckets } => {
+                let bounds = log.bounds().len() as u64;
+                if bounds == 0 || bounds > MAX_HIST_BUCKETS {
+                    return false;
+                }
+                (buckets, bounds)
+            }
+            Aggregate::Count(_)
+            | Aggregate::Sum(_)
+            | Aggregate::Min(_)
+            | Aggregate::Max(_)
+            | Aggregate::Avg { .. }
+            | Aggregate::Stats { .. }
+            | Aggregate::Tseries { .. }
+            | Aggregate::Value(_)
+            | Aggregate::Age(_) => return true,
+        };
+        buckets.iter().all(|b| u64::from(b.index) <= last)
+    }
+
     /// Divides the numbers in the value by `by`, rounding toward zero, for
     /// `normalize()`. This doesn't change the number of values in an `avg()`
     /// or `stats()`, or histograms, which can't be normalized.

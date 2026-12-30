@@ -49,7 +49,7 @@ Cleanups that keep behavior the same unless they are listed as fixes or message 
 ### Fixes
 
 - [x] Unroll every pass of a loop that has both a `continue` and a `break`, `return` or `exit()`. Before, only the first pass was generated.
-- [ ] Refuse replies from an agent whose histogram buckets can't exist. An index that is too large panics in `output`, or draws an endless histogram.
+- [x] Refuse replies from an agent whose histogram buckets can't exist. An index that was too large panicked in `output`, or drew an endless histogram.
 
 ### Messages
 

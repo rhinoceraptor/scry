@@ -453,6 +453,7 @@ impl Agent {
                 bail!("the agent exited before it finished");
             };
             clean(&mut reply);
+            check(&reply)?;
             let last = matches!(reply, Reply::Done | Reply::Failed { .. });
             on_reply(reply);
             if last {
@@ -689,6 +690,19 @@ fn notice(text: &[u8]) {
     let _ = unsafe { libc::write(libc::STDERR_FILENO, text.as_ptr().cast(), text.len()) };
 }
 
+// Refuses a reply with histogram buckets that can't exist. The agent's host may
+// not be trustworthy, and drawing such a histogram could panic or never end.
+fn check(reply: &Reply) -> Result<()> {
+    if let Reply::Message(Message::Map(snapshot)) = reply {
+        ensure!(
+            snapshot.entries.iter().all(|e| e.value.has_valid_buckets()),
+            "the agent sent a histogram for `{}` with buckets that can't exist",
+            snapshot.name
+        );
+    }
+    Ok(())
+}
+
 // Escapes control characters in the text of a reply from another host. Traced
 // values are escaped when they are printed, so this only covers text that is
 // printed unchanged.
@@ -750,7 +764,11 @@ fn clean(reply: &mut Reply) {
         Reply::Message(Message::Map(snapshot)) => text(&mut snapshot.name),
         Reply::Message(Message::Pair(stats)) => text(&mut stats.name),
         Reply::Message(Message::Finished {
-            reason: StopReason::Signal { name },
+            reason:
+                StopReason::Signal { name }
+                | StopReason::CommandExited {
+                    signal: Some(name), ..
+                },
             ..
         }) => text(name),
         Reply::Message(_) => {}
@@ -766,7 +784,9 @@ fn clean(reply: &mut Reply) {
 mod tests {
     use super::*;
     use crate::protocol::wire::read_frame;
-    use crate::protocol::{Action, Limits};
+    use crate::protocol::{
+        Action, Aggregate, Bucket, Limits, Linear, LogLinear, MapEntry, MapSnapshot,
+    };
     use crate::syntax::diagnostic::{Code, Diagnostic};
     use crate::syntax::span::Span;
 
@@ -941,5 +961,70 @@ mod tests {
         };
         assert_eq!(diagnostic.message, "bad \\x1b[2J name");
         assert_eq!(diagnostic.notes, ["line one\nline two"]);
+    }
+
+    fn check_histogram(value: Aggregate) -> Result<()> {
+        check(&Reply::Message(Message::Map(MapSnapshot {
+            name: "@h".to_string(),
+            entries: vec![MapEntry {
+                key: Vec::new(),
+                value,
+            }],
+            failed_updates: 0,
+            evicted: false,
+            divided_by: None,
+        })))
+    }
+
+    fn bucket(index: u32) -> Vec<Bucket> {
+        vec![Bucket { index, count: 1 }]
+    }
+
+    #[test]
+    fn refuses_hist_buckets_that_cant_exist() {
+        check_histogram(Aggregate::Hist(bucket(65))).unwrap();
+        let err = check_histogram(Aggregate::Hist(bucket(66))).unwrap_err();
+        assert!(err.to_string().contains("`@h`"), "{err}");
+    }
+
+    #[test]
+    fn refuses_lhist_buckets_that_cant_exist() {
+        let lhist = |step, index| Aggregate::Lhist {
+            linear: Linear {
+                min: 0,
+                max: 25,
+                step,
+            },
+            buckets: bucket(index),
+        };
+        check_histogram(lhist(10, 4)).unwrap();
+        check_histogram(lhist(10, 5)).unwrap_err();
+        check_histogram(lhist(0, 1)).unwrap_err();
+        check_histogram(Aggregate::Lhist {
+            linear: Linear {
+                min: i64::MIN,
+                max: i64::MAX,
+                step: 1,
+            },
+            buckets: bucket(u32::MAX),
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn refuses_llhist_buckets_that_cant_exist() {
+        let llhist = |factor, index| Aggregate::Llhist {
+            log: LogLinear {
+                factor,
+                low: 0,
+                high: 1,
+                steps: 10,
+            },
+            buckets: bucket(index),
+        };
+        let bounds = 19;
+        check_histogram(llhist(10, bounds)).unwrap();
+        check_histogram(llhist(10, bounds + 1)).unwrap_err();
+        check_histogram(llhist(0, 0)).unwrap_err();
     }
 }
