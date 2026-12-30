@@ -80,7 +80,7 @@ when a separate connection is needed. Scry uses `%C`.
   - `validate::bytecode` on two slots ran out of memory at 16 GB, so longer functions are left to the property tests.
   - `places::element_address` through `types::evaluate` didn't finish in 10 minutes even with constant element sizes. The root tests cover it against the real verifier instead.
   - Verus could prove `bytecode` for any length, but only if it is first rewritten in Verus's subset, with loop invariants that every change must keep up to date. That isn't worth it while codegen still changes, and the kernel verifier already checks everything that we emit.
-- Root tests are the `#[ignore]`d tests in `runtime.rs`, which load programs into a real kernel. Run them with `just vm-test VM` on each VM. These are the larger ones:
+- Root tests are the `#[ignore]`d tests in `runtime/tests.rs`, which load programs into a real kernel. Run them with `just vm-test VM` on each VM. These are the larger ones:
   - `generated_scripts_pass_the_verifier` loads scripts from the generator of the property tests (`codegen::strategies`), so that the verifier checks what `codegen::validate` can't. The scripts are on `openat`, and on `vfs_read` and `vfs_write` through every kind of kernel function probe, with and without `bpf_loop`. The test fails if the verifier rejects a script, or if some probe never loads at all. If the verifier gives up because there are too many paths, that is counted but isn't a failure. It tries 200 scripts. For more, run the test binary in the VM with `sudo env SCRY_GENERATED_SCRIPTS=1000`.
   - `kernel_arithmetic_matches_userspace` checks that programs calculate the right results, which the verifier can't do. It generates expressions with every operator and cast, and inputs at the limits of each width. `BEGIN` prints them through `types::evaluate`, and a probe on a system call that passes the same inputs prints them from the kernel. The two must be equal. It tries 25 scripts of 16 expressions. Set `SCRY_ARITHMETIC_SCRIPTS` for more.
   - `struct_reads_match_userspace` does the same for kernel structs. `kprobe`, `kretprobe`, `fentry` and `fexit` on `vfs_read` print members of `curtask` and of the file that a thread reads, including array elements past the end. Each must equal what the test knows from `getpid`, `stat`, `fcntl` and similar calls.
@@ -96,7 +96,7 @@ when a separate connection is needed. Scry uses `%C`.
   - `just itest-coverage VM` runs the integration tests with an instrumented static scry, and writes to `target/llvm-cov/integration`. It fetches the profiles from the VM afterwards (see [the integration guide](../tests/integration/README.md#coverage)).
   - `just coverage-all VM` puts both in one report, in `target/llvm-cov/all`. A report only reads profiles from binaries that were built with the same flags. The unit tests are therefore built in the same way as the integration tests here, in release mode for musl.
 
-  The root tests in `runtime.rs` aren't included in any of them.
+  The root tests in `runtime/tests.rs` aren't included in any of them.
 
 A codegen change isn't finished until its output has passed the real verifier, on the x86_64 VM at least. If you can't run privileged tests, say so and provide the exact command to run. Never claim that untested codegen works.
 
@@ -113,4 +113,4 @@ Testing pitfalls:
 
 Keep [the language reference](language.md) in sync with syntax changes.
 
-- Register portable top-level `examples/*.scry` in `EXAMPLES` in [runtime.rs](../src/runtime.rs). The parser test checks the list and the ignored root test loads every entry. [Tool ports](../examples/tools/README.md) have target-specific requirements and live in `TOOLS` in the same file. The ignored `tool_examples_attach` test checks and attaches them where prerequisites are available. Use `just vm-test ubuntu-26 tool_examples_attach --nocapture` to see skips.
+- Register portable top-level `examples/*.scry` in `EXAMPLES` in [runtime/tests.rs](../src/runtime/tests.rs). The parser test checks the list and the ignored root test loads every entry. [Tool ports](../examples/tools/README.md) have target-specific requirements and live in `TOOLS` in the same file. The ignored `tool_examples_attach` test checks and attaches them where prerequisites are available. Use `just vm-test ubuntu-26 tool_examples_attach --nocapture` to see skips.

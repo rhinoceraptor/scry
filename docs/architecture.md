@@ -44,8 +44,8 @@ Paths are relative to [src](../src/).
 | `ir` | Instructions with symbolic labels and a span each; `finish()` resolves jumps |
 | `codegen/` | `insn` (encoding, helper allowlist, disassembler), `lower` (typed script to programs), `validate` (independent check of the encoded bytecode before loading), `mod` (`Compiled`, map definitions) |
 | `elf` | In-memory ELF object for aya |
-| `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
-| `runtime.rs`, `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `raw` (maps with values of varying size, through `bpf(2)`), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`, `syscall_entry` (per-CPU check), `trampoline` (module BTF), `refcount` (USDT). Emits messages, never prints |
+| `format`, `timefmt` | `printf` format parsing (checker and output share it) and byte counts; our own strftime subset |
+| `runtime.rs`, `runtime/` | The run loop and limits; `load` (loading programs and attaching them), `verifier` (the error for a refused program), `maps` (reading, clearing and decoding), `raw` (access to maps through `bpf(2)`), `stacks` (symbolization), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`, `syscall_entry` (per-CPU check), `trampoline` (module BTF), `refcount` (USDT), `tests` (including the root tests). Emits messages, never prints |
 | `protocol/` | Versioned messages; `wire`: postcard frames for remote mode |
 | `output` | Human text, JSON Lines or folded stacks (`folded`) from messages; escapes traced text; keeps several hosts apart (`hosts`) |
 | `flamegraph` | The `flamegraph` command's script, and the SVG it draws from folded stacks |
@@ -95,7 +95,7 @@ Paths are relative to [src](../src/).
   - The first parameter is the tracepoint's own data, which isn't in the context. The slots of the context are read like those of a trampoline.
   - To find a tracepoint in a module, scry searches the raw bytes of each module's BTF for the name. `runtime/trampoline.rs` loads the program.
   - Wildcards in `scry probes` don't match raw tracepoints.
-- Iterators (`types/iterators.rs`) are BPF iterators. `Session::run_iterators` reads each one to its end after `BEGIN`, and they are never pinned. Their arguments come from `struct bpf_iter__NAME`.
+- Iterators (`types/iterators.rs`) are BPF iterators. `Run::run_iterators` reads each one to its end after `BEGIN`, and they are never pinned. Their arguments come from `struct bpf_iter__NAME`.
   - Output goes through the ring buffer, as for any other probe. The iterator's own output is only used for pacing. The program writes one byte to it per object with `bpf_seq_write`. scry reads 64 bytes at a time, or one if the script uses the ring buffer, then drains the ring buffer and checks signals and limits. Without this, one read would go through up to a million objects and overflow the ring buffer.
   - `bpf_seq_write` is on the allowlist because it only writes to the reader's own buffer.
   - The current task is scry itself. Builtins that describe it, and reads of user memory, are therefore refused, and scry's own processes aren't excluded. `-p` compares `args.task->tgid`, which can't work from another PID namespace, so it is refused there.

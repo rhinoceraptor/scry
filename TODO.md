@@ -79,7 +79,7 @@ Cleanups that keep behavior the same unless they are listed as fixes or message 
 
 ### Files
 
-- [ ] Move the root tests out of `runtime.rs`, and loading and attaching into a submodule.
+- [x] Move the root tests out of `runtime.rs`, and loading and attaching into a submodule.
 - [ ] Split `codegen/lower.rs` and `types/mod.rs` by feature.
 
 ## Longer-term ideas
