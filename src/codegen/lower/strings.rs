@@ -1,8 +1,8 @@
 //! Strings: reading and comparing them, and the functions `strlen()`,
 //! `str_concat()`, `strstr()`, `strcontains()` and `path()`.
 //!
-//! The functions work on strings copied into scratch, a word at a time and with no
-//! loops: every offset is fixed when the program is generated. They rely on
+//! The functions work on strings copied into scratch, a word at a time and with
+//! no loops: every offset is fixed when the program is generated. They rely on
 //! every string being zero from its first NUL to the end of its space.
 
 use super::*;
