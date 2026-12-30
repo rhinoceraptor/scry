@@ -2696,6 +2696,23 @@ struct VarInfo {
     span: Span,
 }
 
+// What is known about each variable at one point in a block, in the order of
+// `Checker::vars`. Variables assigned later aren't in it.
+struct VarStates(Vec<VarState>);
+
+struct VarState {
+    // As in `VarInfo`.
+    set: bool,
+    ty: Type,
+}
+
+impl VarStates {
+    // Whether variable `id` was set. One that didn't exist yet wasn't.
+    fn is_set(&self, id: usize) -> bool {
+        self.0.get(id).is_some_and(|state| state.set)
+    }
+}
+
 // The kinds of probe that some functions depend on, because the kernel only
 // allows the helpers behind them in programs of those kinds.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3133,12 +3150,11 @@ impl Checker<'_> {
         counters: Vec<(String, LoopCounter)>,
         body: &ast::Block,
     ) -> Result<(Vec<TypedStmt>, u64), Diagnostic> {
-        let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
-        let types_before = self.var_types();
+        let before = self.var_states();
         let outer_counters = self.counters.len();
         self.counters.extend(counters);
         self.in_loop = true;
-        self.loop_vars = types_before.len();
+        self.loop_vars = self.vars.len();
         let outer_deepest = std::mem::replace(&mut self.deepest, self.unrolled);
         let typed = self.stmts(&body.stmts);
         let deepest = std::mem::replace(&mut self.deepest, outer_deepest);
@@ -3147,10 +3163,7 @@ impl Checker<'_> {
         let typed = typed?;
         // The body may not run at all, so a variable that is only set in it
         // isn't set after the loop.
-        for (i, var) in self.vars.iter_mut().enumerate() {
-            var.set = before.get(i).copied().unwrap_or(false);
-        }
-        self.widen_vars_after_loop(&types_before);
+        self.leave_loop(&before);
         Ok((typed, deepest))
     }
 
@@ -3348,15 +3361,13 @@ impl Checker<'_> {
         let outer = self.unrolled;
         self.unrolled = outer.saturating_mul(passes).max(outer);
         self.deepest = self.deepest.max(self.unrolled);
-        let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
-        let types_before = self.var_types();
+        let before = self.var_states();
         let mut typed = Vec::new();
         let mut result = Ok(());
         for value in first..last.max(first) {
             self.counters
                 .push((var.to_string(), LoopCounter::Constant(value as u64)));
-            let pass_before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
-            let pass_types = self.var_types();
+            let before_pass = self.var_states();
             let pass = self.stmts(&body.stmts);
             self.counters.pop();
             match pass {
@@ -3364,10 +3375,7 @@ impl Checker<'_> {
                 // therefore needs a statement of its own, and variables set in
                 // it may not be set after it.
                 Ok(pass) if continues(&pass) => {
-                    for (i, var) in self.vars.iter_mut().enumerate() {
-                        var.set = pass_before.get(i).copied().unwrap_or(false);
-                    }
-                    self.widen_vars_after_loop(&pass_types);
+                    self.leave_loop(&before_pass);
                     typed.push(TypedStmt::Pass { body: pass, span });
                 }
                 Ok(pass) => typed.extend(pass),
@@ -3389,10 +3397,7 @@ impl Checker<'_> {
         }
         // A `break` can skip any part of the loop, so variables that are only
         // set in the loop aren't set after it.
-        for (i, var) in self.vars.iter_mut().enumerate() {
-            var.set = before.get(i).copied().unwrap_or(false);
-        }
-        self.widen_vars_after_loop(&types_before);
+        self.leave_loop(&before);
         Ok(vec![TypedStmt::Loop {
             counter: None,
             body: typed,
@@ -3400,25 +3405,43 @@ impl Checker<'_> {
         }])
     }
 
-    fn var_types(&self) -> Vec<Type> {
-        self.vars.iter().map(|v| v.ty).collect()
+    fn var_states(&self) -> VarStates {
+        let state = |var: &VarInfo| VarState {
+            set: var.set,
+            ty: var.ty,
+        };
+        VarStates(self.vars.iter().map(state).collect())
+    }
+
+    // Goes back to `before`, to check another path from the same point.
+    // Variables assigned since then aren't set.
+    fn restore_vars(&mut self, before: &VarStates) {
+        for (id, var) in self.vars.iter_mut().enumerate() {
+            var.set = before.is_set(id);
+            if let Some(state) = before.0.get(id) {
+                var.ty = state.ty;
+            }
+        }
     }
 
     // Widens the types of variables where two paths meet. A variable can then
     // hold its value from either path, with the types in `self.vars` or in
     // `other`.
-    fn widen_vars(&mut self, other: &[Type]) {
-        for (var, &other) in self.vars.iter_mut().zip(other) {
-            if let Some(widened) = var.ty.widen(other) {
+    fn widen_vars(&mut self, other: &VarStates) {
+        for (var, other) in self.vars.iter_mut().zip(&other.0) {
+            if let Some(widened) = var.ty.widen(other.ty) {
                 var.ty = widened;
             }
         }
     }
 
-    // Widens the types of variables after a loop, which can end after any
-    // number of passes, including none, or in the middle of one. `before` has
-    // the types before the loop.
-    fn widen_vars_after_loop(&mut self, before: &[Type]) {
+    // Updates the variables after a loop, which can end after any number of
+    // passes, including none, or in the middle of one. Only variables that
+    // were set `before` the loop are certain to be set after it.
+    fn leave_loop(&mut self, before: &VarStates) {
+        for (id, var) in self.vars.iter_mut().enumerate() {
+            var.set = before.is_set(id);
+        }
         self.widen_vars(before);
         for var in &mut self.vars {
             if let Type::Str { .. } = var.ty {
@@ -3456,17 +3479,10 @@ impl Checker<'_> {
         span: Span,
     ) -> Result<TypedStmt, Diagnostic> {
         let cond = self.int_expr(cond, "an `if` condition")?;
-        let before: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
-        let types_before = self.var_types();
+        let before = self.var_states();
         let then = self.stmts(&then.stmts)?;
-        let after_then: Vec<bool> = self.vars.iter().map(|v| v.set).collect();
-        let then_types = self.var_types();
-        for (i, var) in self.vars.iter_mut().enumerate() {
-            var.set = before.get(i).copied().unwrap_or(false);
-            if let Some(ty) = types_before.get(i) {
-                var.ty = *ty;
-            }
-        }
+        let after_then = self.var_states();
+        self.restore_vars(&before);
         let otherwise = match otherwise {
             Some(block) => self.stmts(&block.stmts)?,
             None => Vec::new(),
@@ -3475,15 +3491,15 @@ impl Checker<'_> {
             then.iter().any(always_leaves),
             otherwise.iter().any(always_leaves),
         );
-        for (i, var) in self.vars.iter_mut().enumerate() {
-            let in_then = after_then.get(i).copied().unwrap_or(false);
+        for (id, var) in self.vars.iter_mut().enumerate() {
+            let in_then = after_then.is_set(id);
             var.set = match (then_exits, otherwise_exits) {
                 (true, _) => var.set,
                 (_, true) => in_then,
                 _ => in_then && var.set,
             };
         }
-        self.widen_vars(&then_types);
+        self.widen_vars(&after_then);
         Ok(TypedStmt::If {
             cond,
             then,
