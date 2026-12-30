@@ -112,8 +112,8 @@ pub enum Formatted {
     /// A time from `nsecs`, formatted by `strftime()` with the format at this
     /// index in [`TypedScript::time_formats`][super::TypedScript::time_formats].
     Time { format: u32 },
-    /// The name of a value of a kernel enum, from [`TypedScript::enums`][super::TypedScript::enums] at
-    /// this index.
+    /// The name of a value of a kernel enum, at this index in
+    /// [`TypedScript::enums`][super::TypedScript::enums].
     Enum { names: u32 },
     /// The symbol at a kernel address: `ksym(x)`.
     KernelSymbol,
