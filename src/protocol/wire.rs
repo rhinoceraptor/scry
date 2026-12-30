@@ -1,10 +1,10 @@
-//! Frames for sending protocol values over a byte stream, such as an SSH
-//! session's stdin and stdout.
+//! Frames for sending protocol values over a byte stream, such as the stdin
+//! and stdout of an SSH session.
 //!
-//! A frame is a 4-byte little-endian length, then that many bytes of
-//! [postcard](https://docs.rs/postcard)-encoded value. Frames are capped at
-//! [`MAX_FRAME_BYTES`], so a broken or hostile peer can't make us allocate
-//! without limit.
+//! A frame is a 4-byte little-endian length, followed by that many bytes of
+//! [postcard](https://docs.rs/postcard)-encoded value. The length is limited
+//! to [`MAX_FRAME_BYTES`], so that a broken or hostile peer can't make us
+//! allocate any amount of memory.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// The largest frame either side accepts. A request carries the script,
+/// The largest frame that either side accepts. Requests contain the script,
 /// which is at most 1 MiB, and replies are smaller than that.
 pub const MAX_FRAME_BYTES: u32 = 4 << 20;
 
@@ -20,9 +20,9 @@ pub const MAX_FRAME_BYTES: u32 = 4 << 20;
 #[derive(Debug)]
 pub enum FrameError {
     Io(io::Error),
-    /// The peer announced a frame over [`MAX_FRAME_BYTES`].
+    /// The peer announced a frame larger than [`MAX_FRAME_BYTES`].
     TooLarge(u32),
-    /// The frame's bytes don't decode as the expected value, most likely
+    /// The bytes of the frame don't decode as the expected value, most likely
     /// because the peer runs a different version.
     Malformed(String),
 }
@@ -66,8 +66,8 @@ pub fn write_frame<T: Serialize>(out: &mut impl Write, value: &T) -> io::Result<
     out.write_all(&bytes)
 }
 
-/// Reads one frame and decodes it. Returns `None` if the stream ends cleanly
-/// before the frame starts.
+/// Reads and decodes one frame. Returns `None` if the stream ends before the
+/// frame starts.
 pub fn read_frame<T: DeserializeOwned>(input: &mut impl Read) -> Result<Option<T>, FrameError> {
     let mut header = [0; 4];
     let mut filled = 0;
@@ -169,7 +169,8 @@ mod tests {
             read_frame::<Hello>(&mut [4, 0, 0, 0, 1].as_slice()),
             Err(FrameError::Io(_))
         ));
-        // A frame that holds something else: an enum tag out of range.
+        // A frame with a different kind of value, whose enum tag is out of
+        // range.
         let mut stream = Vec::new();
         write_frame(&mut stream, &200u32).unwrap();
         assert!(matches!(
@@ -185,15 +186,15 @@ mod tests {
         use crate::protocol::strategies::{aggregate, value};
 
         proptest! {
-            // Whatever a broken or hostile peer sends, reading it gives a
-            // value or an error, never a panic.
+            // Reading anything from a broken or hostile peer gives a value or
+            // an error, and never panics.
             #[test]
             fn reads_any_bytes(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
                 let _ = read_frame::<Reply>(&mut bytes.as_slice());
                 let _ = read_frame::<Request>(&mut bytes.as_slice());
             }
 
-            // The same, for bytes that pass the length check.
+            // The same as above, but for frames with a valid length.
             #[test]
             fn reads_any_frame_body(body in prop::collection::vec(any::<u8>(), 0..256)) {
                 let mut stream = (body.len() as u32).to_le_bytes().to_vec();
@@ -216,8 +217,9 @@ mod tests {
                 prop_assert!(input.is_empty());
             }
 
-            // A stream cut anywhere inside a frame is an error, never a
-            // shorter value, and cut between frames is a clean end.
+            // A stream that is cut inside a frame gives an error, and never a
+            // shorter value. A stream that is cut between frames ends
+            // normally.
             #[test]
             fn notices_cut_frames(values in prop::collection::vec(value(), 0..4), cut in any::<prop::sample::Index>()) {
                 let mut stream = Vec::new();
