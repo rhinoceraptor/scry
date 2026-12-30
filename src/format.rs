@@ -9,6 +9,8 @@
 //! `u`, `x`, `X`, `o`, `p`, `s`, `c` and `%%`, with the addition of `r`, `rx`
 //! and `rh` for bytes. Every integer is 64 bits, so the length modifiers `l`,
 //! `ll`, `z`, `h` and `hh` are accepted and ignored.
+//!
+//! [`format_bytes`] formats the byte counts in scry's own messages.
 
 use crate::output::escape;
 use crate::protocol::Value;
@@ -364,6 +366,24 @@ pub fn parse(text: &str) -> Result<Format, FormatError> {
     Ok(Format { segments })
 }
 
+/// Formats a byte count for people, such as `64 MiB` or `1.5 KiB`.
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    // Round to one decimal first, so that 447.99 shows as 448 rather than
+    // 448.0.
+    let rounded = format!("{value:.1}");
+    format!("{} {}", rounded.trim_end_matches(".0"), UNITS[unit])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +601,13 @@ mod props {
             let backslashes = bytes.iter().filter(|&&b| b == b'\\').count();
             prop_assert_eq!(shown.len(), bytes.len() + 3 * escaped + backslashes);
         }
+    }
+
+    #[test]
+    fn formats_bytes() {
+        assert_eq!(format_bytes(512), "512 bytes");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(64 << 20), "64 MiB");
+        assert_eq!(format_bytes(458_740), "448 KiB");
     }
 }

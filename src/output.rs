@@ -13,11 +13,11 @@ use std::time::Duration;
 use serde_json::{Value as Json, json};
 
 use crate::format;
+use crate::format::format_bytes;
 use crate::protocol::{
     Aggregate, Bucket, CheckStatus, DoctorCheck, Limits, MapEntry, MapMeta, MapSnapshot, Message,
     PairMeta, Plan, Point, ProbeInfo, StopReason, Value,
 };
-use crate::runtime::format_bytes;
 use crate::syntax::diagnostic::{Diagnostic, Severity};
 use crate::syntax::span::Source;
 

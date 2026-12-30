@@ -245,7 +245,7 @@ fn memlock(version: Option<(u32, u32)>) -> DoctorCheck {
         CheckStatus::Ok,
         format!(
             "RLIMIT_MEMLOCK is {}; this kernel charges BPF memory to it, and each run raises it by what it needs",
-            crate::runtime::format_bytes(limit.rlim_cur as u64)
+            crate::format::format_bytes(limit.rlim_cur as u64)
         ),
     )
 }

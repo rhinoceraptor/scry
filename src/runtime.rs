@@ -34,6 +34,7 @@ use crate::codegen::lower::{
     CLEAR_ZERO, Compiled, CompiledFormat, RECORD_CLEAR, RECORD_EXIT, RECORD_HEADER_SIZE,
     RECORD_NORMALIZE, RECORD_PRINT, RECORD_PRINT_OPEN, RECORD_PRINTA, RECORD_PRINTF,
 };
+use crate::format::format_bytes;
 use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, StopReason, Value};
 use crate::syntax::span::Span;
 use crate::types::{AttachPoint, Keep, Stat, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
@@ -1348,24 +1349,6 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Val
     }
 }
 
-/// Formats a byte count for people, such as `64 MiB` or `1.5 KiB`.
-pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} bytes");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    // Round to one decimal first, so that 447.99 shows as 448 rather than
-    // 448.0.
-    let rounded = format!("{value:.1}");
-    format!("{} {}", rounded.trim_end_matches(".0"), UNITS[unit])
-}
-
 /// Returns `CLOCK_MONOTONIC` in nanoseconds, which is the clock read by
 /// `bpf_ktime_get_ns`.
 fn monotonic_ns() -> u64 {
@@ -1390,14 +1373,6 @@ mod tests {
     use crate::syntax::span::Source;
     use crate::types::check;
     use crate::types::target::{EveryTracepoint, LocalTarget, Lookup, Target};
-
-    #[test]
-    fn formats_bytes() {
-        assert_eq!(format_bytes(512), "512 bytes");
-        assert_eq!(format_bytes(1536), "1.5 KiB");
-        assert_eq!(format_bytes(64 << 20), "64 MiB");
-        assert_eq!(format_bytes(458_740), "448 KiB");
-    }
 
     fn compile_with(text: &str, target: &dyn Target, map_entries: u32) -> Compiled {
         let source = Source::new("-e", text).unwrap();
