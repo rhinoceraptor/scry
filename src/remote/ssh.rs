@@ -23,6 +23,57 @@ const SERVER_ALIVE_SECS: u32 = 15;
 /// so follow-up queries skip the login.
 const CONTROL_PERSIST: &str = "10m";
 
+/// Reads a `--host` value: `ssh://[USER@]HOST[:PORT]`, or a name to pass to
+/// ssh as it is. Returns what to pass to ssh. That is `USER@HOST` for a URL
+/// where it says the same, so that messages are short and a host given both
+/// ways is recognized as one.
+pub fn parse_destination(value: &str) -> Result<String, String> {
+    let Some(rest) = value.strip_prefix("ssh://") else {
+        if value.contains("://") {
+            return Err("expected ssh://USER@HOST".to_string());
+        }
+        return Ok(value.to_string());
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.contains(['/', '?', '#']) {
+        return Err("expected nothing after the host and port".to_string());
+    }
+    let (user, address) = match rest.rsplit_once('@') {
+        Some((user, address)) => (Some(user), address),
+        None => (None, rest),
+    };
+    match user {
+        Some("") => return Err("the user is empty".to_string()),
+        // It would be in the process list and the run log.
+        Some(user) if user.contains(':') => {
+            return Err("a password can't be given here; ssh asks for it".to_string());
+        }
+        _ => {}
+    }
+    // An IPv6 address is in brackets, to tell its colons from the port's.
+    let (host, after) = match address.strip_prefix('[') {
+        Some(address) => address.split_once(']').ok_or("the [ has no ]")?,
+        None => address.split_at(address.find(':').unwrap_or(address.len())),
+    };
+    if host.is_empty() || host.starts_with('-') {
+        return Err("expected a host name after ssh://".to_string());
+    }
+    if !after.is_empty() {
+        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        if port.is_none_or(|port| port == 0) {
+            return Err("the port must be a number from 1 to 65535".to_string());
+        }
+    }
+    // ssh takes a port, or a user with %XX escapes, only in a URL.
+    if !after.is_empty() || user.is_some_and(|user| user.contains('%')) {
+        return Ok(format!("ssh://{rest}"));
+    }
+    Ok(match user {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_string(),
+    })
+}
+
 /// How to reach one host.
 #[derive(Debug, Clone)]
 pub struct Ssh {
@@ -222,6 +273,43 @@ mod tests {
         let quiet = ssh("ssh", Some("web1"), &["-T"]).without_questions();
         assert_eq!(quiet.unwrap().options, ["-T", "-o", "BatchMode=yes"]);
         assert!(ssh("wrapper", None, &[]).without_questions().is_none());
+    }
+
+    #[test]
+    fn reads_ssh_urls() {
+        for (value, destination) in [
+            ("ssh://jack@web1", "jack@web1"),
+            ("ssh://web1/", "web1"),
+            ("ssh://jack@[::1]", "jack@::1"),
+            // Only a URL can say these.
+            ("ssh://jack@web1:2222", "ssh://jack@web1:2222"),
+            ("ssh://jack@[::1]:2222/", "ssh://jack@[::1]:2222"),
+            ("ssh://a%40b@web1", "ssh://a%40b@web1"),
+            // Not a URL: ssh reads it.
+            ("jack@web1", "jack@web1"),
+        ] {
+            assert_eq!(parse_destination(value).as_deref(), Ok(destination));
+        }
+    }
+
+    #[test]
+    fn refuses_bad_ssh_urls() {
+        for value in [
+            "http://web1",
+            "ssh://",
+            "ssh://@web1",
+            "ssh://jack@",
+            "ssh://jack:secret@web1",
+            "ssh://-oProxyCommand=x",
+            "ssh://web1/path",
+            "ssh://web1:",
+            "ssh://web1:0",
+            "ssh://web1:65536",
+            "ssh://[::1",
+            "ssh://[::1]x",
+        ] {
+            assert!(parse_destination(value).is_err(), "{value}");
+        }
     }
 
     #[test]

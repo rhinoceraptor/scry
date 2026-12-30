@@ -164,7 +164,7 @@ pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<
         (false, SudoCheck::Works) => Become::Sudo,
         (false, SudoCheck::Password) => Become::SudoPassword,
         (false, SudoCheck::Missing | SudoCheck::NotAsked) => bail!(
-            "tracing needs root on the host, and it has no sudo; log in as root with --host root@HOST"
+            "tracing needs root on the host, and it has no sudo; log in as root with --host ssh://root@HOST"
         ),
     };
     let mut notices = Vec::new();

@@ -20,7 +20,7 @@ Runs a script until Ctrl-C, `exit()`, `--duration` or another limit, then prints
 sudo scry run -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
 
 # Trace latency for ZFS read, write, open, fsync on remote system
-sudo scry run --host user@192.168.1.2 -e '
+sudo scry run --host ssh://user@192.168.1.2 -e '
 probeset zfs_call_enter = kprobe:zpl_iter_read,
     kprobe:zpl_iter_write,
     kprobe:zpl_open,
@@ -155,7 +155,7 @@ Samples every CPU's stacks 99 times a second until Ctrl-C or `--duration`, then 
 ```bash
 sudo scry flamegraph --duration 30s            # writes flamegraph.svg
 sudo scry flamegraph -p 4121 -o api.svg        # one process
-scry flamegraph --host web1 --folded > web1.folded
+scry flamegraph --host ssh://web1 --folded > web1.folded
 ```
 
 `-p` and `-c` sample only that process, not the processes it starts, so profile a shell command with `-c 'exec make'` rather than `-c 'make'`. User stacks need frame pointers. Without them, or once a short-lived process has exited, frames show as their file or `[unknown]`. `--build-ids` names the frames of processes that exit within a second.

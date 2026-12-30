@@ -1,6 +1,6 @@
 # Remote mode: how scry reaches a host
 
-`scry run --host web1 ...` traces a host that has nothing installed. This
+`scry run --host ssh://user@web1 ...` traces a host that has nothing installed. This
 page describes exactly what happens there, so that you, your security team
 and anyone reading the host's logs can tell what scry did.
 
@@ -34,7 +34,7 @@ On the host:
 - Optional: Python 3.8 or later, so the copy can run from memory. Without it,
   scry uses a temporary file instead.
 
-`scry doctor --host web1` checks all of this and reports anything missing.
+`scry doctor --host ssh://user@web1` checks all of this and reports anything missing.
 
 ## Connecting
 
@@ -42,8 +42,11 @@ scry runs the system `ssh`, never an SSH library. Your `~/.ssh/config`,
 keys, agent, jump hosts and `ProxyCommand` tunnels (such as GCP IAP or AWS
 Session Manager) all work as they do for `ssh` itself.
 
-- `--host NAME` is anything `ssh` accepts: `web1`, `admin@10.0.0.5`, or a
-  name from your config.
+- `--host ssh://USER@HOST:PORT` names the host. The user and port are
+  optional, and come from your config if left out. `HOST` can be a name from
+  your config, or an IPv6 address in brackets. A password is refused, since it
+  would show in the process list. Anything else `ssh` accepts, such as `web1`
+  or `admin@10.0.0.5`, works too.
 - `--ssh-command 'CMD'` replaces `ssh` with another command, for wrappers
   such as `gcloud compute ssh web1 --`. scry appends its own arguments.
 
@@ -67,16 +70,15 @@ If your ssh config sets a fixed `ControlPath` with no user in it, a run as
 ## Several hosts
 
 Give `--host` again for each further host, and `run`, `check`, `probes`,
-`doctor` and `flamegraph` work on all of them at once. In most shells,
-`--host={web1,web2,web3}` is short for that.
+`doctor` and `flamegraph` work on all of them at once.
 
 ```
-scry run --host={web1,web10} --duration 10s -e 'tracepoint:sched:sched_switch /comm == "nginx"/ { @ = count(); }'
+scry run --host ssh://user@web1 --host ssh://user@web10 --duration 10s -e 'tracepoint:sched:sched_switch /comm == "nginx"/ { @ = count(); }'
 ```
 
 ```
-web1  | @: 412
-web10 | @: 398
+user@web1  | @: 412
+user@web10 | @: 398
 ```
 
 - Every line of text starts with its host. A `printf` that doesn't end its

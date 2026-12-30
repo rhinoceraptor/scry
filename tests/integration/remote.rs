@@ -598,7 +598,7 @@ fn several_hosts_at_once() {
         .local()
         .args(["run", "--json", "--duration", "2s", "--ssh-command"])
         .arg(two_names(&ctx))
-        .args(["--host", "one", "--host", "two", "-e", SCRIPT])
+        .args(["--host", "ssh://one", "--host", "ssh://two", "-e", SCRIPT])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

@@ -15,6 +15,7 @@ use scry::output::hosts::{self, HostWriter};
 use scry::output::{Format, Output, escape_text};
 use scry::protocol::{Action, Import, Limits, Message, Reply, Request, StopReason};
 use scry::remote::many::{self, Event};
+use scry::remote::ssh::parse_destination;
 use scry::runlog::{self, Outcome, RunLog, RunStart};
 use scry::runtime::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_PROBES};
 use scry::syntax::on_script_stack;
@@ -163,11 +164,11 @@ struct DoctorArgs {
 /// Where to run. Without these, the script runs on this machine.
 #[derive(Args)]
 struct RemoteArgs {
-    /// Run on this host over SSH: anything `ssh` accepts, such as user@web1
-    /// or a name from ~/.ssh/config. Give it again for each further host to
-    /// run on all of them at once, with each one's output marked. Limits
-    /// such as --max-events are for each host
-    #[arg(long, value_name = "HOST")]
+    /// Run on this host over SSH, such as ssh://user@web1. A port can follow,
+    /// and a name from ~/.ssh/config works too. Give it again for each
+    /// further host to run on all of them at once, with each one's output
+    /// marked. Limits such as --max-events are for each host
+    #[arg(long, value_name = "ssh://USER@HOST", value_parser = parse_destination)]
     host: Vec<String>,
     /// Reach the host with this shell command instead of `ssh`, such as
     /// 'gcloud compute ssh web1 --'. The remote command is added at the end
@@ -975,7 +976,7 @@ mod tests {
             let result = execute(&invocation, Format::Human, &mut out, &mut status);
             result.unwrap_err().to_string()
         };
-        let twice = refusal(&["--host", "a", "--host", "b", "--host", "a"]);
+        let twice = refusal(&["--host", "a", "--host", "b", "--host", "ssh://a"]);
         assert_eq!(twice, "--host a is given twice");
         let hosts = ["--host", "a", "--host", "b"];
         let approved = refusal(&[&hosts[..], &["--approved", "0123"]].concat());
