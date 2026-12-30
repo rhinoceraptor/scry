@@ -1,8 +1,9 @@
-//! Reads hash maps through `bpf(2)` directly, for values whose sizes vary more
-//! than aya's typed maps can handle. These are the maps of open pair starts,
-//! whose values are a start time and up to [`MAX_CAPTURES`] kept values, and
-//! maps of strings and tuples. Only [`delete`] changes a map, and only one of
-//! our own.
+//! Reads and writes maps through `bpf(2)` directly, because the sizes of their
+//! keys and values are only known when a script is compiled, and aya's typed
+//! maps need them earlier. These are the script's maps, and the maps of open
+//! pair starts, whose values are a start time and up to [`MAX_CAPTURES`] kept
+//! values. Only [`delete`] and [`replace`] change a map, and only one of our
+//! own.
 //!
 //! [`MAX_CAPTURES`]: crate::types::MAX_CAPTURES
 
@@ -13,18 +14,23 @@ use anyhow::{Result, bail};
 use aya::maps::Map;
 
 const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
 const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
 const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 const BPF_MAP_LOOKUP_BATCH: libc::c_long = 24;
+
+/// Only update a key that is already in the map.
+const BPF_EXIST: u64 = 2;
 
 /// The most entries to read from one map. A map can't have more than
 /// `--map-entries` in any case.
 const MAX_ENTRIES: usize = 1 << 24;
 
 /// Reads every entry in a hash map: the bytes of its key, and its value as
-/// `u64`s.
+/// `u64`s. For a per-CPU map, `value_words` is the size of all CPUs' values
+/// together.
 pub fn entries(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
-    let fd = hash_fd(map)?;
+    let fd = map_fd(map)?;
     let mut found = Vec::new();
     let mut key: Option<Vec<u8>> = None;
     loop {
@@ -45,10 +51,12 @@ pub fn entries(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Ve
     Ok(found)
 }
 
-/// Returns the value for one key as `u64`s, or `None` if the key isn't there.
+/// Returns the value for one key of a hash map or array as `u64`s, or `None` if
+/// the key isn't there. For a per-CPU map, `value_words` is the size of all
+/// CPUs' values together.
 pub fn get(map: &Map, key: &[u8], value_words: usize) -> Result<Option<Vec<u64>>> {
     let mut value = vec![0u64; value_words];
-    Ok(lookup(hash_fd(map)?, key, &mut value)?.then_some(value))
+    Ok(lookup(map_fd(map)?, key, &mut value)?.then_some(value))
 }
 
 /// Deletes a key. Returns `false` if the key was already gone, for example
@@ -57,22 +65,40 @@ pub fn delete(map: &Map, key: &[u8]) -> Result<bool> {
     Ok(call(
         BPF_MAP_DELETE_ELEM,
         &KeyAttr {
-            map_fd: hash_fd(map)?.as_raw_fd() as u32,
+            map_fd: map_fd(map)?.as_raw_fd() as u32,
             pad: 0,
             key: key.as_ptr() as u64,
-            out: 0,
+            value: 0,
             flags: 0,
         },
     )?)
 }
 
-fn hash_fd(map: &Map) -> Result<BorrowedFd<'_>> {
+/// Replaces the value of a key in a hash map or array. Returns `false` if the
+/// key was already gone, and doesn't add it back. For a per-CPU map, `value`
+/// has the values of all CPUs in turn.
+pub fn replace(map: &Map, key: &[u8], value: &[u64]) -> Result<bool> {
+    Ok(call(
+        BPF_MAP_UPDATE_ELEM,
+        &KeyAttr {
+            map_fd: map_fd(map)?.as_raw_fd() as u32,
+            pad: 0,
+            key: key.as_ptr() as u64,
+            value: value.as_ptr() as u64,
+            flags: BPF_EXIST,
+        },
+    )?)
+}
+
+fn map_fd(map: &Map) -> Result<BorrowedFd<'_>> {
     match map {
-        Map::HashMap(data)
+        Map::Array(data)
+        | Map::PerCpuArray(data)
+        | Map::HashMap(data)
         | Map::PerCpuHashMap(data)
         | Map::LruHashMap(data)
         | Map::PerCpuLruHashMap(data) => Ok(data.fd().as_fd()),
-        _ => bail!("expected a hash map"),
+        _ => bail!("expected a hash map or an array"),
     }
 }
 
@@ -86,7 +112,7 @@ const BATCH: usize = 256;
 /// gone. For a per-CPU map, `value_words` is the size of all CPUs' values
 /// together.
 pub fn batch(map: &Map, key_size: usize, value_words: usize) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
-    let fd = hash_fd(map)?.as_raw_fd() as u32;
+    let fd = map_fd(map)?.as_raw_fd() as u32;
     let mut found = Vec::new();
     let mut size = BATCH;
     let mut keys = vec![0u8; size * key_size];
@@ -163,8 +189,8 @@ struct KeyAttr {
     map_fd: u32,
     pad: u32,
     key: u64,
-    // The buffer for the next key, or for the value.
-    out: u64,
+    // The buffer for the next key or for the value, or the value to write.
+    value: u64,
     flags: u64,
 }
 
@@ -198,7 +224,7 @@ fn next_key(fd: BorrowedFd, key: Option<&[u8]>, next: &mut [u8]) -> io::Result<b
             map_fd: fd.as_raw_fd() as u32,
             pad: 0,
             key: key.map_or(0, |k| k.as_ptr() as u64),
-            out: next.as_mut_ptr() as u64,
+            value: next.as_mut_ptr() as u64,
             flags: 0,
         },
     )
@@ -212,7 +238,7 @@ fn lookup(fd: BorrowedFd, key: &[u8], value: &mut [u64]) -> io::Result<bool> {
             map_fd: fd.as_raw_fd() as u32,
             pad: 0,
             key: key.as_ptr() as u64,
-            out: value.as_mut_ptr() as u64,
+            value: value.as_mut_ptr() as u64,
             flags: 0,
         },
     )

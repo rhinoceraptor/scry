@@ -2,14 +2,13 @@
 //!
 //! aya's typed maps need key and value types whose sizes are known at compile
 //! time, but the sizes in a script are only known when the script is compiled.
-//! aya implements its `Pod` trait for arrays, so this module picks the array
-//! type that matches each map's sizes.
+//! So this module reads and writes them as bytes, with [`raw`]. The errors map
+//! always has the same type, and is read with aya.
 
-use anyhow::{Result, bail};
-use aya::Pod;
-use aya::maps::{Array, HashMap, Map, MapData, MapError, PerCpuArray, PerCpuHashMap, PerCpuValues};
+use anyhow::{Context, Result, bail};
+use aya::maps::{Map, MapData, PerCpuArray, PerCpuValues};
 
-use crate::codegen::lower::{CompiledMap, KeyLayout, MAX_KEY_SIZE, value_size};
+use crate::codegen::lower::{CompiledMap, KeyLayout, value_size};
 use std::collections::BTreeMap;
 
 use super::raw;
@@ -18,40 +17,9 @@ use super::stacks::Image;
 use crate::protocol::{Aggregate, Bucket, Linear, MapEntry, Point, Value};
 use crate::types::{Frames, JOIN_ARG_LEN, JOIN_ARGS, MapValue, SeriesValue, Type};
 
-/// One CPU's value, which is one `u64`, or two for `min`, `max` and `avg`.
-trait Slot: Pod {
-    fn words(&self) -> [u64; 2];
-}
-
-impl Slot for u64 {
-    fn words(&self) -> [u64; 2] {
-        [*self, 0]
-    }
-}
-
-impl Slot for [u64; 2] {
-    fn words(&self) -> [u64; 2] {
-        *self
-    }
-}
-
-// Keys, each with its per-CPU values.
+// Keys, each with its per-CPU values. A value is one `u64`, or two for `min`,
+// `max`, `avg`, `stats` and `tseries`.
 type Raw = Vec<(Vec<u8>, Vec<[u64; 2]>)>;
-
-// Calls `$f::<N, V>($arg)`, where N is the map's key size and V its value
-// type.
-macro_rules! dispatch {
-    ($compiled:expr, $f:ident, $arg:expr) => {
-        dispatch!(@sizes $compiled, $f, $arg; 8 16 24 32 40 48 56 64 72 80 88 96 104 112 120 128)
-    };
-    (@sizes $compiled:expr, $f:ident, $arg:expr; $($size:literal)*) => {
-        match ($compiled.kernel_key_size(), value_size($compiled.info.value) == 16) {
-            $(($size, false) => $f::<$size, u64>($arg),
-              ($size, true) => $f::<$size, [u64; 2]>($arg),)*
-            (size, _) => unreachable!("key size {size} isn't a multiple of 8 up to {MAX_KEY_SIZE}"),
-        }
-    };
-}
 
 /// Names a stack from its key. The arguments are the hash of its frames (or
 /// the error that kept it from being recorded), the frames to show, and the
@@ -67,11 +35,11 @@ pub fn read_map(
     shown: &Shown,
 ) -> Result<Vec<MapEntry>> {
     if compiled.is_raw() {
-        return Ok(read_raw_values(compiled, map, shown)?
+        return Ok(read_words(compiled, map)?
             .into_iter()
-            .map(|(key, value)| MapEntry {
+            .map(|(key, words)| MapEntry {
                 key: decode_key(&compiled.key, &key, stacks, shown),
-                value: Aggregate::Value(value),
+                value: Aggregate::Value(raw_value(compiled, &words, shown)),
             })
             .collect());
     }
@@ -99,26 +67,6 @@ pub fn read_map(
                 value: merge(compiled.info.value, &cpus)?,
             })
         })
-        .collect())
-}
-
-/// Reads every key and value of a map of strings or tuples. aya's typed maps
-/// can't hold values of arbitrary length, so this uses [`raw`].
-fn read_raw_values(
-    compiled: &CompiledMap,
-    map: &Map,
-    shown: &Shown,
-) -> Result<Vec<(Vec<u8>, Value)>> {
-    let words = value_size(compiled.info.value) as usize / 8;
-    let key_size = compiled.kernel_key_size() as usize;
-    let entries = if compiled.is_lru() {
-        raw::batch(map, key_size, words)?
-    } else {
-        raw::entries(map, key_size, words)?
-    };
-    Ok(entries
-        .into_iter()
-        .map(|(key, value)| (key, raw_value(compiled, &value, shown)))
         .collect())
 }
 
@@ -154,197 +102,112 @@ pub fn encode_key(compiled: &CompiledMap, values: &[Value]) -> Vec<u8> {
     key
 }
 
-/// Returns the value for a key laid out by [`encode_key`], merged across CPUs.
-/// This is `Ok(None)` if the map doesn't have the key, and `Ok(Some(None))` if
-/// it has the key but there is nothing in the entry, such as a `min`, `max` or
-/// `avg` after `zero()`.
-pub fn lookup(
-    compiled: &CompiledMap,
-    map: &Map,
-    key: &[u8],
-    shown: &Shown,
-) -> Result<Option<Option<Aggregate>>> {
-    if compiled.is_raw() {
-        let words = value_size(compiled.info.value) as usize / 8;
-        let value = raw::get(map, key, words)?;
-        return Ok(value.map(|words| Some(Aggregate::Value(raw_value(compiled, &words, shown)))));
-    }
-    let cpus = if compiled.is_array() {
-        read_raw(compiled, map)?.pop().map(|(_, cpus)| cpus)
-    } else if compiled.is_shared() {
-        dispatch!(compiled, get_shared_hash, (map, key))?
-    } else {
-        dispatch!(compiled, get_hash, (map, key))?
+/// What a map has for a key.
+pub enum Entry {
+    /// The map doesn't have the key.
+    Missing,
+    /// The map has the key, but there is nothing in the entry, such as a
+    /// `min`, `max` or `avg` after `zero()`.
+    Empty,
+    Value(Aggregate),
+}
+
+/// Returns the entry for a key laid out by [`encode_key`], merged across CPUs.
+pub fn lookup(compiled: &CompiledMap, map: &Map, key: &[u8], shown: &Shown) -> Result<Entry> {
+    let key = if compiled.is_array() { &ARRAY_KEY } else { key };
+    let Some(words) = raw::get(map, key, value_words(compiled)?)? else {
+        return Ok(Entry::Missing);
     };
-    Ok(cpus.map(|cpus| merge(compiled.info.value, &cpus)))
+    if compiled.is_raw() {
+        let value = raw_value(compiled, &words, shown);
+        return Ok(Entry::Value(Aggregate::Value(value)));
+    }
+    Ok(
+        match merge(compiled.info.value, &by_cpu(compiled, &words)) {
+            Some(value) => Entry::Value(value),
+            None => Entry::Empty,
+        },
+    )
 }
 
-fn get_shared_hash<const N: usize, V: Slot>(
-    (map, key): (&Map, &[u8]),
-) -> Result<Option<Vec<[u64; 2]>>> {
-    let hash: HashMap<&MapData, [u8; N], V> = map.try_into()?;
-    match hash.get(&key.try_into()?, 0) {
-        Ok(value) => Ok(Some(vec![value.words()])),
-        Err(MapError::KeyNotFound) => Ok(None),
-        Err(err) => Err(err.into()),
+// The kernel's key for the only entry of an array.
+const ARRAY_KEY: [u8; 4] = [0; 4];
+
+// Returns the size of a map's value in `u64`s. If each CPU has a value of its
+// own, this is the size of all of them together.
+fn value_words(compiled: &CompiledMap) -> Result<usize> {
+    let words = value_size(compiled.info.value) as usize / 8;
+    if compiled.is_shared() {
+        return Ok(words);
     }
+    let cpus = aya::util::nr_cpus()
+        .map_err(|(path, err)| anyhow::Error::new(err).context(format!("reading {path}")))?;
+    Ok(words * cpus.get() as usize)
 }
 
-fn get_hash<const N: usize, V: Slot>((map, key): (&Map, &[u8])) -> Result<Option<Vec<[u64; 2]>>> {
-    let hash: PerCpuHashMap<&MapData, [u8; N], V> = map.try_into()?;
-    match hash.get(&key.try_into()?, 0) {
-        Ok(values) => Ok(Some(values.iter().map(Slot::words).collect())),
-        Err(MapError::KeyNotFound) => Ok(None),
-        Err(err) => Err(err.into()),
+// Splits the words of an entry into the value of each CPU. A shared map has a
+// single value.
+fn by_cpu(compiled: &CompiledMap, words: &[u64]) -> Vec<[u64; 2]> {
+    words
+        .chunks(value_size(compiled.info.value) as usize / 8)
+        .map(|value| [value[0], value.get(1).copied().unwrap_or(0)])
+        .collect()
+}
+
+// Reads every key and value of a map. The value of a per-CPU map has the words
+// of each CPU in turn. An array has one entry, which is returned with an empty
+// key.
+fn read_words(compiled: &CompiledMap, map: &Map) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
+    let words = value_words(compiled)?;
+    if compiled.is_array() {
+        let value = raw::get(map, &ARRAY_KEY, words)?.context("an array has no entry")?;
+        return Ok(vec![(Vec::new(), value)]);
     }
+    let key_size = compiled.kernel_key_size() as usize;
+    if compiled.is_lru() {
+        // `raw::entries` asks for the key after each key, but the kernel
+        // starts over if that key is gone. If probes keep adding keys, which
+        // evicts others, such a read might never end.
+        return raw::batch(map, key_size, words);
+    }
+    raw::entries(map, key_size, words)
 }
 
 // Reads every key of a map with its values: one per CPU, or a single one for a
 // shared map.
 fn read_raw(compiled: &CompiledMap, map: &Map) -> Result<Raw> {
-    if compiled.is_lru() {
-        let words = value_size(compiled.info.value) as usize / 8;
-        let entries = read_lru(compiled, map)?.into_iter().map(|(key, value)| {
-            let cpus = value
-                .chunks(words)
-                .map(|w| [w[0], w.get(1).copied().unwrap_or(0)])
-                .collect();
-            (key, cpus)
-        });
-        return Ok(entries.collect());
-    }
-    Ok(if compiled.is_shared() {
-        if compiled.is_array() {
-            let array: Array<&MapData, u64> = map.try_into()?;
-            vec![(Vec::new(), vec![[array.get(&0, 0)?, 0]])]
-        } else {
-            dispatch!(compiled, read_shared_hash, map)?
-        }
-    } else if compiled.is_array() {
-        if value_size(compiled.info.value) == 16 {
-            read_array::<[u64; 2]>(map)?
-        } else {
-            read_array::<u64>(map)?
-        }
-    } else {
-        dispatch!(compiled, read_hash, map)?
-    })
+    Ok(read_words(compiled, map)?
+        .into_iter()
+        .map(|(key, words)| (key, by_cpu(compiled, &words)))
+        .collect())
 }
 
-// Reads every key and value of a map that evicts entries. A per-CPU value has
-// the words of each CPU in turn.
-//
-// Other maps are read by asking for the key after each key, but the kernel
-// starts over if that key is gone. If probes keep adding keys, which evicts
-// others, such a read might never end.
-fn read_lru(compiled: &CompiledMap, map: &Map) -> Result<Vec<(Vec<u8>, Vec<u64>)>> {
-    let mut words = value_size(compiled.info.value) as usize / 8;
-    if !compiled.is_shared() {
-        words *= aya::util::nr_cpus()
-            .map_err(|(path, err)| anyhow::Error::new(err).context(format!("reading {path}")))?
-            .get() as usize;
-    }
-    raw::batch(map, compiled.kernel_key_size() as usize, words)
-}
-
-/// Reads the keys of a hash map, without their values.
+/// Reads the keys of a hash map, without their values. An array has no keys.
 pub fn read_keys(compiled: &CompiledMap, map: &Map) -> Result<Vec<Vec<u8>>> {
-    if compiled.is_lru() {
-        let entries = read_lru(compiled, map)?;
-        return Ok(entries.into_iter().map(|(key, _)| key).collect());
-    }
     if compiled.is_array() {
         return Ok(Vec::new());
     }
-    if compiled.is_raw() {
-        let words = value_size(compiled.info.value) as usize / 8;
-        return Ok(
-            raw::entries(map, compiled.kernel_key_size() as usize, words)?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect(),
-        );
-    }
-    if compiled.is_shared() {
-        return dispatch!(compiled, shared_hash_keys, map);
-    }
-    dispatch!(compiled, hash_keys, map)
-}
-
-fn shared_hash_keys<const N: usize, V: Slot>(map: &Map) -> Result<Vec<Vec<u8>>> {
-    let hash: HashMap<&MapData, [u8; N], V> = map.try_into()?;
-    Ok(hash
-        .keys()
-        .map(|k| k.map(|k| k.to_vec()))
-        .collect::<Result<_, _>>()?)
-}
-
-fn read_shared_hash<const N: usize, V: Slot>(map: &Map) -> Result<Raw> {
-    let hash: HashMap<&MapData, [u8; N], V> = map.try_into()?;
-    hash.iter()
-        .map(|entry| {
-            let (key, value) = entry?;
-            Ok((key.to_vec(), vec![value.words()]))
-        })
-        .collect()
-}
-
-fn clear_shared_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
-    let mut hash: HashMap<&mut MapData, [u8; N], V> = map.try_into()?;
-    let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
-    for key in keys {
-        // A probe may have deleted the key in the meantime.
-        let _ = hash.remove(&key);
-    }
-    Ok(())
-}
-
-fn hash_keys<const N: usize, V: Slot>(map: &Map) -> Result<Vec<Vec<u8>>> {
-    let hash: PerCpuHashMap<&MapData, [u8; N], V> = map.try_into()?;
-    Ok(hash
-        .keys()
-        .map(|k| k.map(|k| k.to_vec()))
-        .collect::<Result<_, _>>()?)
+    let entries = read_words(compiled, map)?;
+    Ok(entries.into_iter().map(|(key, _)| key).collect())
 }
 
 /// Removes every entry of a map. A map with no key is a one-entry array, so
 /// its entry is zeroed instead.
-pub fn clear_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
-    if compiled.is_raw() || compiled.is_lru() {
-        for key in read_keys(compiled, map)? {
-            raw::delete(map, &key)?;
-        }
-        return Ok(());
-    }
-    if compiled.is_shared() {
-        if compiled.is_array() {
-            let mut array: Array<&mut MapData, u64> = map.try_into()?;
-            array.set(0, &0, 0)?;
-            return Ok(());
-        }
-        return dispatch!(compiled, clear_shared_hash, map);
-    }
+pub fn clear_map(compiled: &CompiledMap, map: &Map) -> Result<()> {
     if compiled.is_array() {
-        if value_size(compiled.info.value) == 16 {
-            zero_array::<[u64; 2]>(map, 0, cpus)
-        } else {
-            zero_array::<u64>(map, 0, cpus)
-        }
-    } else {
-        dispatch!(compiled, clear_hash, map)
+        return zero_map(compiled, map);
     }
-}
-
-/// Zeroes entry `index` of a per-CPU array of `V`.
-fn zero_array<V: Slot + Default + Clone>(map: &mut Map, index: u32, cpus: usize) -> Result<()> {
-    let mut array: PerCpuArray<&mut MapData, V> = map.try_into()?;
-    array.set(index, PerCpuValues::try_from(vec![V::default(); cpus])?, 0)?;
+    for key in read_keys(compiled, map)? {
+        raw::delete(map, &key)?;
+    }
     Ok(())
 }
 
 /// Zeroes one counter in the errors map.
 pub fn zero_counter(map: &mut Map, index: u32, cpus: usize) -> Result<()> {
-    zero_array::<u64>(map, index, cpus)
+    let mut array: PerCpuArray<&mut MapData, u64> = map.try_into()?;
+    array.set(index, PerCpuValues::try_from(vec![0; cpus])?, 0)?;
+    Ok(())
 }
 
 /// Like [`read_counter`], but for a counter that probes also decrease. The
@@ -363,71 +226,21 @@ pub fn read_counter(map: &Map, index: u32) -> Result<u64> {
     Ok(sum(&array.get(&index, 0)?))
 }
 
-fn read_array<V: Slot>(map: &Map) -> Result<Raw> {
-    let array: PerCpuArray<&MapData, V> = map.try_into()?;
-    let values = array.get(&0, 0)?;
-    Ok(vec![(Vec::new(), values.iter().map(Slot::words).collect())])
-}
-
-fn read_hash<const N: usize, V: Slot>(map: &Map) -> Result<Raw> {
-    let hash: PerCpuHashMap<&MapData, [u8; N], V> = map.try_into()?;
-    hash.iter()
-        .map(|entry| {
-            let (key, values) = entry?;
-            Ok((key.to_vec(), values.iter().map(Slot::words).collect()))
-        })
-        .collect()
-}
-
-fn clear_hash<const N: usize, V: Slot>(map: &mut Map) -> Result<()> {
-    let mut hash: PerCpuHashMap<&mut MapData, [u8; N], V> = map.try_into()?;
-    // Collect the keys first, because removing entries while iterating could
-    // skip some.
-    let keys = hash.keys().collect::<Result<Vec<_>, _>>()?;
-    for key in keys {
-        // A probe may have deleted the key in the meantime.
-        let _ = hash.remove(&key);
-    }
-    Ok(())
-}
-
 /// Sets every value of a map to zero but keeps its keys, for `zero()`. If a
 /// probe deletes a key in the meantime, it stays deleted.
-pub fn zero_map(compiled: &CompiledMap, map: &mut Map, cpus: usize) -> Result<()> {
+pub fn zero_map(compiled: &CompiledMap, map: &Map) -> Result<()> {
     if compiled.is_raw() {
         bail!("a map of strings can't be zeroed");
     }
+    let zeros = vec![0; value_words(compiled)?];
     if compiled.is_array() {
-        return clear_map(compiled, map, cpus);
+        raw::replace(map, &ARRAY_KEY, &zeros)?;
+        return Ok(());
     }
-    let keys = read_keys(compiled, map)?;
-    if compiled.is_shared() {
-        return dispatch!(compiled, zero_shared_hash, (map, &keys));
-    }
-    dispatch!(compiled, zero_hash, (map, &keys, cpus))
-}
-
-// Only replace values that are still there, so that deleted keys don't come
-// back.
-const BPF_EXIST: u64 = 2;
-
-fn zero_shared_hash<const N: usize, V: Slot + Default>(
-    (map, keys): (&mut Map, &[Vec<u8>]),
-) -> Result<()> {
-    let mut hash: HashMap<&mut MapData, [u8; N], V> = map.try_into()?;
-    for key in keys {
-        let _ = hash.insert(&<[u8; N]>::try_from(&key[..])?, &V::default(), BPF_EXIST);
-    }
-    Ok(())
-}
-
-fn zero_hash<const N: usize, V: Slot + Default + Clone>(
-    (map, keys, cpus): (&mut Map, &[Vec<u8>], usize),
-) -> Result<()> {
-    let mut hash: PerCpuHashMap<&mut MapData, [u8; N], V> = map.try_into()?;
-    for key in keys {
-        let zeros = PerCpuValues::try_from(vec![V::default(); cpus])?;
-        let _ = hash.insert(&<[u8; N]>::try_from(&key[..])?, zeros, BPF_EXIST);
+    for key in read_keys(compiled, map)? {
+        // Continue if this fails. A map that evicts entries may have no room
+        // for the new value while probes are adding keys.
+        let _ = raw::replace(map, &key, &zeros);
     }
     Ok(())
 }
@@ -436,7 +249,7 @@ fn zero_hash<const N: usize, V: Slot + Default + Clone>(
 /// `print(@m, keep)`, and removes the rest, for `trunc()`. All buckets of a
 /// histogram count as one entry. Returns how many of the kernel's keys were
 /// removed.
-pub fn trunc_map(compiled: &CompiledMap, map: &mut Map, keep: usize) -> Result<usize> {
+pub fn trunc_map(compiled: &CompiledMap, map: &Map, keep: usize) -> Result<usize> {
     if compiled.is_raw() {
         bail!("a map of strings can't be truncated");
     }
@@ -608,7 +421,7 @@ fn merge(value: MapValue, cpus: &[[u64; 2]]) -> Option<Aggregate> {
         }
         MapValue::Tseries { .. } => unreachable!("series are merged by merge_tseries"),
         MapValue::Str { .. } | MapValue::Tuple(_) => {
-            unreachable!("strings and tuples are read by read_raw_values")
+            unreachable!("strings and tuples are decoded by raw_value")
         }
         MapValue::Count => Aggregate::Count(cpus.iter().fold(0u64, |t, v| t.saturating_add(v[0]))),
         // There is one shared value, which is read like the value of a single

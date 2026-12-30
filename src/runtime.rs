@@ -38,6 +38,7 @@ use crate::protocol::{self, Aggregate, Limits, MapMeta, MapSnapshot, Message, St
 use crate::syntax::span::Span;
 use crate::types::{AttachPoint, Keep, Stat, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
 pub use load::{Loaded, load};
+use maps::Entry;
 use signals::StopSignals;
 pub use verifier::VerifierRejected;
 
@@ -809,25 +810,28 @@ impl Session<'_> {
         let key = maps::encode_key(compiled, &keys);
         let found = maps::lookup(compiled, &self.maps[map.0], &key, &self.shown)
             .with_context(|| format!("reading {} failed", compiled.info.display_name()))?;
-        let found = match expr.kind {
-            TypedExprKind::HasKey { .. } => Some(Value::Uint(u64::from(found.is_some()))),
-            TypedExprKind::MapStat { stat, .. } => match found.flatten() {
-                Some(Aggregate::Stats {
+        let value = match (&expr.kind, found) {
+            (TypedExprKind::HasKey { .. }, found) => {
+                Some(Value::Uint(u64::from(!matches!(found, Entry::Missing))))
+            }
+            (
+                TypedExprKind::MapStat { stat, .. },
+                Entry::Value(Aggregate::Stats {
                     count,
                     average,
                     total,
-                }) => Some(match stat {
-                    Stat::Count => Value::Uint(count),
-                    Stat::Avg => average,
-                    Stat::Total => total,
                 }),
-                _ => None,
-            },
-            _ => found.flatten().and_then(Aggregate::number),
+            ) => Some(match stat {
+                Stat::Count => Value::Uint(count),
+                Stat::Avg => average,
+                Stat::Total => total,
+            }),
+            (TypedExprKind::MapRead { .. }, Entry::Value(value)) => value.number(),
+            _ => None,
         };
         // If the key isn't there or has nothing in it yet, the result is 0 or
         // an empty string.
-        expr.kind = written_value(found, expr.ty, expr.span);
+        expr.kind = written_value(value, expr.ty, expr.span);
         Ok(())
     }
 
@@ -1027,10 +1031,10 @@ impl Session<'_> {
     // count of failed updates, because only that makes room for every key.
     fn clear(&mut self, index: usize, keep: Keep) -> Result<()> {
         let compiled = &self.compiled.maps[index];
-        let map = &mut self.maps[index];
+        let map = &self.maps[index];
         match keep {
             Keep::Nothing => {
-                maps::clear_map(compiled, map, self.cpus)?;
+                maps::clear_map(compiled, map)?;
                 self.truncated[index] = 0;
                 if let Some(stored) = compiled.stored {
                     maps::zero_counter(&mut self.errors, stored, self.cpus)?;
@@ -1038,7 +1042,7 @@ impl Session<'_> {
                 let failed = self.compiled.errors_layout().failed_updates(index);
                 maps::zero_counter(&mut self.errors, failed, self.cpus)
             }
-            Keep::Keys => maps::zero_map(compiled, map, self.cpus),
+            Keep::Keys => maps::zero_map(compiled, map),
             Keep::Largest(n) => {
                 self.truncated[index] += maps::trunc_map(compiled, map, n as usize)? as i64;
                 Ok(())

@@ -110,7 +110,8 @@ pub fn test() -> Result<Option<EntryCpus>> {
     let mut fired = Vec::new();
     for &cpu in &cpus {
         let key = maps::encode_key(info, &[Value::Uint(cpu as u64)]);
-        if maps::lookup(info, &map, &key, &super::shown::Shown::default())?.is_some() {
+        let entry = maps::lookup(info, &map, &key, &super::shown::Shown::default())?;
+        if !matches!(entry, maps::Entry::Missing) {
             fired.push(cpu);
         }
     }
