@@ -1,8 +1,8 @@
-//! What differs between the architectures we support: where a kprobe finds
-//! a function's arguments and return value in `struct pt_regs`.
+//! The differences between the architectures we support, such as where a
+//! function's arguments and return value are in `struct pt_regs`.
 //!
-//! scry compiles on the machine it traces, so the architecture is the one
-//! this binary was built for.
+//! scry compiles scripts on the machine being traced, so the architecture is
+//! always the one this binary was built for.
 
 /// The byte offset in `struct pt_regs` of the register holding argument
 /// `index` (from 0) at a function's entry, for the arguments passed in
@@ -18,29 +18,30 @@ pub const RETVAL_OFFSET: u32 = imp::RETVAL_OFFSET;
 /// How many arguments are passed in registers.
 pub const REGISTER_ARGS: usize = imp::ARG_OFFSETS.len();
 
-/// The byte offset in `struct pt_regs` of the register an assembler calls
-/// `name`, such as `rdi` or `edi` on x86_64 and `x0` or `w0` on aarch64.
-/// Narrower names give the same offset: their bits are at the start of the
-/// register on these little-endian machines.
+/// The byte offset in `struct pt_regs` of the register called `name` in
+/// assembly, such as `rdi` or `edi` on x86_64 and `x0` or `w0` on aarch64. The
+/// names for part of a register give the same offset as the whole register,
+/// because both architectures are little-endian and the low bits come first.
 pub fn register_offset(name: &str) -> Option<u32> {
     imp::register_offset(name)
 }
 
 /// The byte offset in `struct pt_regs` of a whole 64-bit register, for
-/// `reg("rax")`. Narrower names are refused rather than read as wide ones.
+/// `reg("rax")`. A name for part of a register, such as `eax`, is refused,
+/// because reading it would return all 64 bits.
 pub fn whole_register_offset(name: &str) -> Option<u32> {
     imp::whole_register_offset(name)
 }
 
-/// The names [`whole_register_offset`] takes, for messages.
+/// The names accepted by [`whole_register_offset`], for error messages.
 pub const WHOLE_REGISTERS: &str = imp::WHOLE_REGISTERS;
 
-/// The size of every instruction, if they all have the same, in which case
-/// each starts at a multiple of it.
+/// The size of an instruction, on architectures where all instructions are the
+/// same size. Every instruction then starts at a multiple of it.
 pub const INSTRUCTION_SIZE: Option<u64> = imp::INSTRUCTION_SIZE;
 
-/// The length of the instruction at the start of `code`, from a `bits`-bit
-/// program, or `None` if there isn't a valid one.
+/// The length of the instruction at the start of `code`, or `None` if it isn't
+/// a valid instruction. `bits` is 32 or 64, for the kind of program.
 pub fn instruction_len(code: &[u8], bits: u32) -> Option<usize> {
     imp::instruction_len(code, bits)
 }
@@ -138,9 +139,9 @@ mod imp {
     }
 }
 
-/// The clock ticks per second that `/proc/PID/stat` counts process start
-/// times in (`USER_HZ`). Both architectures use 100, whatever the kernel's
-/// own tick rate.
+/// How many clock ticks per second the kernel uses for process start times in
+/// `/proc/PID/stat` (`USER_HZ`). It is 100 on both architectures, whatever the
+/// kernel's own tick rate.
 pub const USER_HZ: u64 = 100;
 
 /// Native Linux syscall IDs on the traced host. The two ABIs share the

@@ -18,13 +18,14 @@ pub const VMLINUX: &str = "/sys/kernel/btf/vmlinux";
 
 const MAGIC: u16 = 0xeb9f;
 const HEADER_LEN: usize = 24;
-/// Nesting of anonymous structs and unions, typedefs and modifiers that a
-/// lookup follows before it gives up. Real kernels stay far below this.
+/// The most anonymous structs and unions, typedefs and modifiers that a lookup
+/// follows, one inside another, before it gives up. Real kernels stay far
+/// below this.
 const MAX_DEPTH: usize = 32;
-/// Anonymous structs and unions that one member lookup looks inside before
-/// it gives up. The depth limit alone allows a lookup to branch at every
-/// level, which BTF whose members point back at their own struct would
-/// make take forever.
+/// The most anonymous structs and unions that one member lookup looks inside
+/// before it gives up. The depth limit alone isn't enough: if the members of a
+/// struct point back at the struct itself, the lookup can branch at every
+/// level and would take practically forever.
 const MAX_ANONYMOUS: usize = 4096;
 
 /// A type's ID in a [`Btf`]. 0 is `void`.
@@ -32,29 +33,29 @@ pub type TypeId = u32;
 
 /// Kernel types read from BTF.
 ///
-/// A kernel module's BTF is split BTF: it goes on from the kernel's, so
-/// its type IDs, string offsets (and here member and parameter indexes)
-/// start where the base's end. A split `Btf` answers for both, sending
-/// anything below its own start to the base, so a module's types are the
-/// kernel's types plus its own.
+/// A kernel module has split BTF, which only describes the module's own types
+/// and continues the numbering of the kernel's BTF (its base). Type IDs and
+/// string offsets, and here also the member and parameter indexes, start where
+/// the base's end. A split `Btf` looks up anything below its own start in the
+/// base, so it covers the kernel's types as well as the module's.
 pub struct Btf {
     base: Option<&'static Btf>,
-    // Where this BTF's own types, strings, members and parameters start:
-    // all 0 without a base.
+    // The first type ID, string offset, member index and parameter index that
+    // belong to this BTF rather than its base. All are 0 without a base.
     first_type: u32,
     first_string: u32,
     first_member: u32,
     first_param: u32,
     first_value: u32,
     strings: Vec<u8>,
-    // Without a base, index 0 is `void`, so a type's ID is its index.
+    // Without a base, `void` is at index 0, so a type's ID is also its index.
     types: Vec<Kind>,
     members: Vec<Member>,
     params: Vec<Param>,
     values: Vec<EnumValue>,
     // This BTF's own functions.
     functions: OnceLock<HashMap<String, TypeId>>,
-    // Its own `btf_trace_NAME` typedefs, by NAME.
+    // This BTF's own `btf_trace_NAME` typedefs, keyed by NAME.
     raw_tracepoints: OnceLock<HashMap<String, TypeId>>,
 }
 
@@ -67,7 +68,7 @@ pub enum Kind {
         name: u32,
         size: u32,
         signed: bool,
-        /// A bool or char, as BTF marks them.
+        /// Whether BTF marks it as a bool or char.
         bool: bool,
     },
     Ptr {
@@ -83,7 +84,7 @@ pub enum Kind {
         name: u32,
         size: u32,
         signed: bool,
-        /// The range of its values, for [`Btf::enum_values`].
+        /// The range of the enum's values, for [`Btf::enum_values`].
         values: (u32, u32),
     },
     /// A struct or union declared but not defined here.
@@ -95,8 +96,8 @@ pub enum Kind {
         name: u32,
         to: TypeId,
     },
-    /// `const`, `volatile`, `restrict`, or a type tag: the same type for
-    /// reading.
+    /// `const`, `volatile`, `restrict` or a type tag. None of them change how
+    /// the type is read.
     Modifier {
         to: TypeId,
         what: &'static str,
@@ -113,7 +114,7 @@ pub enum Kind {
         name: u32,
         size: u32,
     },
-    /// Variables, data sections and declaration tags: not needed here.
+    /// Variables, data sections and declaration tags, which we don't use.
     Other,
 }
 
@@ -137,7 +138,8 @@ pub struct Member {
     pub bitfield_size: u32,
 }
 
-/// A name an enum gives a value. A signed enum's values are sign-extended.
+/// One of an enum's names and its value. The values of a signed enum are
+/// sign-extended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnumValue {
     pub name: u32,
@@ -168,7 +170,7 @@ pub struct FoundMember {
     pub bitfield_size: u32,
 }
 
-/// How the name of the typedef describing a tracepoint starts.
+/// The prefix of the names of the typedefs that describe tracepoints.
 pub const RAW_TRACEPOINT_PREFIX: &str = "btf_trace_";
 
 impl fmt::Debug for Btf {
@@ -192,8 +194,8 @@ fn error(message: impl Into<String>) -> BtfError {
     BtfError(message.into())
 }
 
-// Reads little pieces of a byte slice, failing rather than panicking on
-// truncated data.
+// Reads integers from a byte slice, returning an error rather than panicking
+// when the data is cut short.
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -223,7 +225,8 @@ impl Btf {
         Btf::parse_with(data, None)
     }
 
-    /// Parses a kernel module's split BTF, which goes on from `base`.
+    /// Parses a kernel module's split BTF, whose type IDs and strings continue
+    /// those of `base`.
     pub fn parse_split(data: &[u8], base: &'static Btf) -> Result<Btf, BtfError> {
         Btf::parse_with(data, Some(base))
     }
@@ -434,7 +437,7 @@ impl Btf {
         self.len() <= 1
     }
 
-    /// The BTF this one goes on from, for a kernel module's.
+    /// The BTF that this one extends, if this is a kernel module's.
     pub fn base(&self) -> Option<&'static Btf> {
         self.base
     }
@@ -476,7 +479,8 @@ impl Btf {
         }
     }
 
-    /// The values an enum names, in the range its [`Kind::Enum`] gives.
+    /// The values of an enum. `(start, end)` is the range from its
+    /// [`Kind::Enum`].
     pub fn enum_values(&self, (start, end): (u32, u32)) -> &[EnumValue] {
         match (start.checked_sub(self.first_value), self.base) {
             (Some(own), _) => self
@@ -531,7 +535,9 @@ impl Btf {
         }
     }
 
-    /// A concrete layout, even if the BTF has no pointer to this type.
+    /// The type ID of the struct called `name`. Unlike
+    /// [`Btf::pointer_to_struct`], this doesn't need the BTF to have a pointer
+    /// to the struct.
     pub fn struct_id(&self, name: &str) -> Option<TypeId> {
         (1..self.len() as TypeId)
             .find(|&id| matches!(self.kind(id), Kind::Struct(c) if self.name(c.name) == name))
@@ -548,8 +554,8 @@ impl Btf {
         })
     }
 
-    /// The names of the functions this BTF describes itself (not its
-    /// base's), in no particular order.
+    /// The names of the functions described by this BTF itself, without its
+    /// base's, in no particular order.
     pub fn function_names(&self) -> impl Iterator<Item = &str> {
         self.function_index().keys().map(String::as_str)
     }
@@ -559,8 +565,8 @@ impl Btf {
             let mut index = HashMap::new();
             for (id, kind) in self.types.iter().enumerate() {
                 if let Kind::Func { name, .. } = kind {
-                    // A name can appear twice (static functions in two
-                    // files); the first is kept.
+                    // Static functions in two files can have the same name.
+                    // The first is kept.
                     index
                         .entry(self.name(*name).to_string())
                         .or_insert(self.first_type + id as TypeId);
@@ -570,8 +576,8 @@ impl Btf {
         })
     }
 
-    /// The type ID of the function called `name`, if this BTF describes it
-    /// itself.
+    /// The type ID of the function called `name`, if it is described by this
+    /// BTF itself rather than its base.
     pub fn function_id(&self, name: &str) -> Option<TypeId> {
         self.function_index().get(name).copied()
     }
@@ -584,8 +590,8 @@ impl Btf {
         }
     }
 
-    /// A function's parameters and return type, if this BTF describes it
-    /// itself.
+    /// The parameters and return type of the function called `name`, if it is
+    /// described by this BTF itself rather than its base.
     pub fn function(&self, name: &str) -> Option<Signature> {
         let id = *self.function_index().get(name)?;
         let Kind::Func { proto, .. } = self.kind(id) else {
@@ -594,7 +600,7 @@ impl Btf {
         self.signature(*proto)
     }
 
-    // A function prototype's parameters and return type.
+    // The parameters and return type of a function prototype.
     fn signature(&self, proto: TypeId) -> Option<Signature> {
         let Kind::FuncProto { ret, params } = self.kind(proto) else {
             return None;
@@ -602,15 +608,15 @@ impl Btf {
         let params = self
             .params(*params)
             .iter()
-            // A trailing `...` is a parameter of type 0.
+            // BTF represents a trailing `...` as a parameter of type 0.
             .filter(|p| p.ty != 0)
             .map(|p| (self.name(p.name).to_string(), p.ty))
             .collect();
         Some(Signature { params, ret: *ret })
     }
 
-    /// The names of the tracepoints this BTF describes itself, for raw
-    /// tracepoint probes, in no particular order.
+    /// The names of the tracepoints described by this BTF itself, without its
+    /// base's, for raw tracepoint probes. They are in no particular order.
     pub fn raw_tracepoint_names(&self) -> impl Iterator<Item = &str> {
         self.raw_tracepoint_index().keys().map(String::as_str)
     }
@@ -631,17 +637,20 @@ impl Btf {
         })
     }
 
-    /// The type ID the kernel knows the tracepoint `name` by, if this BTF
-    /// describes it itself.
+    /// The type ID by which the kernel identifies the tracepoint `name`, if it
+    /// is described by this BTF itself rather than its base.
     pub fn raw_tracepoint_id(&self, name: &str) -> Option<TypeId> {
         self.raw_tracepoint_index().get(name).copied()
     }
 
-    /// What the tracepoint `name` is passed, if this BTF describes it
-    /// itself. `btf_trace_NAME` is a pointer to a function, whose parameters
-    /// have types but no names. `__traceiter_NAME` (Linux 5.10) is a
-    /// function with the same ones, named, and before it `__bpf_trace_NAME`,
-    /// for tracepoints that don't share it with others.
+    /// The arguments of the tracepoint `name`, if it is described by this BTF
+    /// itself rather than its base.
+    ///
+    /// `btf_trace_NAME` is a typedef of a pointer to a function whose
+    /// parameters have types but no names. The names come from a function with
+    /// the same parameters: `__traceiter_NAME` since Linux 5.10, or
+    /// `__bpf_trace_NAME` before that, which only exists for tracepoints that
+    /// don't share it with others.
     pub fn raw_tracepoint(&self, name: &str) -> Option<Signature> {
         let pointer = self.resolve(self.raw_tracepoint_id(name)?);
         let Kind::Ptr { to } = self.kind(pointer) else {
@@ -662,7 +671,8 @@ impl Btf {
                 break;
             }
         }
-        // The first is the tracepoint's own data, which programs don't get.
+        // The first parameter is the tracepoint's own data, which isn't passed
+        // to programs.
         if signature.params.is_empty() {
             return None;
         }
@@ -757,7 +767,7 @@ impl Btf {
     }
 }
 
-/// Writes BTF, for tests: a target with a handful of made-up kernel types.
+/// Writes BTF for tests, with a handful of made-up kernel types.
 #[cfg(test)]
 pub mod builder {
     use super::TypeId;
@@ -778,8 +788,8 @@ pub mod builder {
             }
         }
 
-        /// Writes split BTF that goes on from `base`, as a kernel module's
-        /// does: its first string has no NUL before it.
+        /// Writes split BTF that extends `base`, as a kernel module's does.
+        /// Its first string has no NUL before it.
         pub fn split(base: &super::Btf) -> Builder {
             Builder {
                 count: base.len() as u32 - 1,
@@ -825,7 +835,7 @@ pub mod builder {
             id
         }
 
-        /// The id the next type will get, for types that refer to
+        /// The ID that the next type will get, for types that refer to
         /// themselves.
         pub fn next_id(&self) -> TypeId {
             self.count + 1
@@ -1089,8 +1099,9 @@ mod tests {
         let long = b.int("long", 8, true);
         b.raw_tracepoint("named", &[("cpu", int), ("delta", long)]);
         b.raw_tracepoint("empty", &[]);
-        // Without the function that names them, as before Linux 5.10, or
-        // with one that doesn't match, they have no names.
+        // The parameters have no names without the function that provides
+        // them, as before Linux 5.10, or when that function's parameters don't
+        // match.
         let proto = b.function("unrelated", &[("", int), ("", long)], 0) - 1;
         let pointer = b.ptr(proto);
         b.typedef("btf_trace_unnamed", pointer);
@@ -1159,8 +1170,8 @@ mod props {
     use super::builder::Builder;
     use super::*;
 
-    // One type for the builder to write. References are type IDs that may
-    // point anywhere, including at the type itself or past the end.
+    // A type for the builder to write. References are type IDs that may point
+    // anywhere, including at the type itself or past the end.
     #[derive(Debug, Clone)]
     enum Spec {
         Int(u32),
@@ -1225,8 +1236,8 @@ mod props {
         (1u32..12).prop_flat_map(|types| prop::collection::vec(spec(types), types as usize))
     }
 
-    // Asks everything the checker asks of a type, of every type and a few
-    // past the end. None of it may panic, overflow the stack or run away,
+    // Looks up everything the checker needs, for every type and a few IDs past
+    // the end. No lookup may panic, overflow the stack or run forever,
     // whatever the types refer to.
     fn walk(btf: &Btf) {
         for id in 0..btf.len() as TypeId + 3 {
@@ -1247,9 +1258,9 @@ mod props {
         let _ = btf.function_names().count();
     }
 
-    // Two shapes the tests below found: an array of itself, which once
-    // overflowed the stack, and a struct of anonymous copies of itself,
-    // whose member lookup once branched at every level.
+    // Two shapes found by the property tests below: an array of itself, which
+    // once overflowed the stack, and a struct made of anonymous copies of
+    // itself, for which a member lookup once branched at every level.
     #[test]
     fn walks_types_that_contain_themselves() {
         let mut b = Builder::new();
@@ -1273,8 +1284,8 @@ mod props {
             walk(&Btf::parse(&build(&specs)).unwrap());
         }
 
-        // BTF with some of its bytes changed either parses into types that
-        // are safe to walk or is refused.
+        // BTF with some of its bytes changed is either refused, or parsed into
+        // types that are safe to look up.
         #[test]
         fn parses_damaged_btf_or_refuses_it(
             specs in type_graph(),

@@ -1,7 +1,7 @@
-//! Cgroup v2 IDs and paths, for `cgroupid()` and `cgroup_path()`. A
-//! cgroup's ID, which `cgroup` gives, is its directory's inode number.
-//! Paths are from the root of the cgroup v2 hierarchy, such as
-//! `/system.slice/ssh.service`.
+//! Converts between cgroup v2 IDs and paths, for `cgroupid()` and
+//! `cgroup_path()`. A cgroup's ID, as returned by the `cgroup` builtin, is the
+//! inode number of its directory. Paths start at the root of the cgroup v2
+//! hierarchy, such as `/system.slice/ssh.service`.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -11,7 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-/// The type of a file handle holding a kernfs node's ID (`FILEID_KERNFS`).
+/// The type of a file handle that holds the ID of a kernfs node
+/// (`FILEID_KERNFS`).
 const FILEID_KERNFS: i32 = 0xfe;
 
 /// The cgroup v2 hierarchy, where it is mounted.
@@ -31,8 +32,8 @@ impl Cgroups {
         Ok(Cgroups { mount, root })
     }
 
-    /// The ID of the cgroup at `path`: from the hierarchy's root, or as a
-    /// whole path such as `/sys/fs/cgroup/system.slice`.
+    /// The ID of the cgroup at `path`, which either starts at the root of the
+    /// hierarchy or is a full path such as `/sys/fs/cgroup/system.slice`.
     pub fn id(&self, path: &str) -> Result<u64, String> {
         let path = under(&self.mount, path)?;
         let describe = |err: io::Error| match err.kind() {
@@ -47,9 +48,9 @@ impl Cgroups {
         Ok(found.ino())
     }
 
-    /// The path of the cgroup with this ID, if it still exists. The kernel
-    /// looks it up by ID, rather than us walking every cgroup, which needs
-    /// `CAP_DAC_READ_SEARCH`.
+    /// The path of the cgroup with this ID, if it still exists. This asks the
+    /// kernel to look it up by ID, which needs `CAP_DAC_READ_SEARCH`, rather
+    /// than walking every cgroup.
     pub fn path(&self, id: u64) -> Option<Vec<u8>> {
         /// `struct file_handle`, with a kernfs ID as the handle.
         #[repr(C)]
@@ -86,8 +87,8 @@ impl Cgroups {
     }
 }
 
-// Where cgroup v2 is mounted, from `/proc/self/mounts`: the first, if it is
-// in several places. Hosts still using v1 often have it at
+// Finds where cgroup v2 is mounted, from `/proc/self/mounts`. If it is mounted
+// in several places, the first is used. Hosts still using v1 often have it at
 // `/sys/fs/cgroup/unified`.
 fn find_mount(mounts: &str) -> Option<PathBuf> {
     mounts.lines().find_map(|line| {

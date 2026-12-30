@@ -13,20 +13,20 @@ use sha2::{Digest, Sha256};
 
 use crate::protocol::{Import, Limits, TargetInfo};
 
-/// How many hex digits of the SHA-256 a hash shows. 64 bits is plenty to
+/// How many hex digits of the SHA-256 hash are shown. 64 bits are plenty to
 /// catch accidental changes, and short enough to read and paste.
 const HASH_DIGITS: usize = 16;
 
 /// What a plan hash covers.
 pub struct PlanIdentity<'a> {
     pub script: &'a str,
-    /// The files it imports. Their names aren't covered: what they say is.
+    /// The imported files. The hash covers their contents but not their names.
     pub imports: &'a [Import],
     /// The script's arguments.
     pub params: &'a [String],
-    /// The process `-p` names.
+    /// The process given with `-p`.
     pub pid: Option<u32>,
-    /// The command `-c` starts.
+    /// The command given with `-c`.
     pub command: Option<&'a str>,
     pub limits: &'a Limits,
     pub include_self: bool,
@@ -36,11 +36,12 @@ pub struct PlanIdentity<'a> {
 }
 
 impl PlanIdentity<'_> {
-    /// The hash, as lowercase hex.
+    /// Returns the hash as lowercase hex.
     pub fn hash(&self) -> String {
         let mut hasher = Fields(Sha256::new());
-        // Bump the version whenever what goes in changes, so an old hash
-        // never matches a plan it didn't cover.
+        // Change the version whenever a field is added, removed or reordered,
+        // so that an old hash never matches a plan with fields it didn't
+        // cover.
         hasher.field(b"scry plan v4");
         hasher.field(self.script.as_bytes());
         hasher.field(&(self.imports.len() as u64).to_le_bytes());
@@ -90,14 +91,14 @@ impl PlanIdentity<'_> {
     }
 }
 
-/// Whether `approved`, as the user typed it, names the plan hash `hash`.
-/// Case and surrounding spaces don't matter.
+/// Whether `approved`, as typed by the user, is the plan hash `hash`. Case and
+/// surrounding spaces are ignored.
 pub fn matches(approved: &str, hash: &str) -> bool {
     approved.trim().eq_ignore_ascii_case(hash)
 }
 
-// Feeds length-prefixed fields to a hasher, so that two different lists of
-// fields can never hash the same bytes.
+// Hashes each field with its length in front, so that two different lists of
+// fields never hash the same bytes.
 struct Fields(Sha256);
 
 impl Fields {
@@ -243,7 +244,7 @@ mod tests {
         let base = with(&[("a.scry", "k:x { }")]);
         assert_ne!(base, with(&[("a.scry", "k:y { }")]));
         assert_ne!(base, with(&[("a.scry", "k:x { }"), ("b.scry", "")]));
-        // The same files from another directory are the same plan.
+        // The same files imported from another directory make the same plan.
         assert_eq!(base, with(&[("../lib/a.scry", "k:x { }")]));
     }
 
