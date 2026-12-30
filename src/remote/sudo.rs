@@ -13,6 +13,7 @@
 //! an answer. The password is held only while it is written, and the memory
 //! is cleared afterwards. It is never stored, logged or put on a command line.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd};
@@ -57,8 +58,27 @@ struct Shared {
     /// A copy of the bootstrap's stdin, until it is ready.
     stdin: Mutex<Option<File>>,
     /// Why the bootstrap was stopped, if we stopped it.
-    failure: Mutex<Option<String>>,
+    failure: Mutex<Option<Failure>>,
 }
+
+/// Why asking for a password stopped the bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The user pressed Ctrl-C at the prompt.
+    Cancelled,
+    Other(String),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Failure::Cancelled => write!(f, "cancelled at the sudo password prompt"),
+            Failure::Other(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
 
 /// Prepares to answer sudo's prompts for the process group `group`, which
 /// reads `stdin`, the session's input.
@@ -86,7 +106,7 @@ impl Handle {
 
     /// Why the bootstrap was stopped, if it was stopped for asking something
     /// we couldn't answer.
-    pub fn failure(&self) -> Option<String> {
+    pub fn failure(&self) -> Option<Failure> {
         lock(&self.shared.failure).clone()
     }
 }
@@ -121,10 +141,12 @@ impl Answerer {
                         self.answered = true;
                         return true;
                     }
-                    Err(err) => format!("sending the password to sudo failed: {err}"),
+                    Err(err) => {
+                        Failure::Other(format!("sending the password to sudo failed: {err}"))
+                    }
                 },
-                Ok(None) => "cancelled at the sudo password prompt".to_string(),
-                Err(err) => format!("asking for the sudo password failed: {err}"),
+                Ok(None) => Failure::Cancelled,
+                Err(err) => Failure::Other(format!("asking for the sudo password failed: {err}")),
             };
             drop(stdin);
             self.stop(failure);
@@ -133,16 +155,16 @@ impl Answerer {
         if waited {
             let question = escape_text(String::from_utf8_lossy(text).trim());
             drop(stdin);
-            self.stop(format!(
+            self.stop(Failure::Other(format!(
                 "the host asked {question:?} while starting sudo; scry can only answer sudo's password prompt"
-            ));
+            )));
             return true;
         }
         false
     }
 
     // Records why, then ends the local ssh, which ends the remote side.
-    fn stop(&mut self, failure: String) {
+    fn stop(&mut self, failure: Failure) {
         *lock(&self.shared.failure) = Some(failure);
         lock(&self.shared.stdin).take();
         // SAFETY: kill takes no pointers. The group is our ssh's, made for it.

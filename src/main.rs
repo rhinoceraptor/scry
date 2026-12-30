@@ -641,7 +641,7 @@ fn deliver(request: &Request, remote: &RemoteArgs, presenter: &mut Presenter) ->
         }
         remote::agent::call(
             connection.command,
-            Some(&connection.bootstrap),
+            Some(connection.bootstrap),
             request,
             &mut |reply| presenter.reply(reply),
         )?;

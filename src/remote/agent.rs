@@ -22,7 +22,8 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -199,7 +200,7 @@ struct Link {
     finished: Mutex<bool>,
     heard: Mutex<Instant>,
     // Set before the run is stopped for losing the local side.
-    lost: std::sync::atomic::AtomicBool,
+    lost: AtomicBool,
 }
 
 impl Link {
@@ -208,18 +209,18 @@ impl Link {
             runner,
             finished: Mutex::new(false),
             heard: Mutex::new(Instant::now()),
-            lost: std::sync::atomic::AtomicBool::new(false),
+            lost: AtomicBool::new(false),
         }
     }
 
     // Stops the run because the local side is gone.
     fn lose(&self) {
-        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.lost.store(true, Ordering::SeqCst);
         self.signal(libc::SIGHUP);
     }
 
     fn is_lost(&self) -> bool {
-        self.lost.load(std::sync::atomic::Ordering::SeqCst)
+        self.lost.load(Ordering::SeqCst)
     }
 
     fn heard(&self) {
@@ -302,74 +303,133 @@ fn monitor(link: &Link, timeout: Duration, grace: Duration, give_up: impl FnOnce
 /// Starts an agent with `command` and sends it `request`, and passes each
 /// reply to `on_reply`. With `bootstrap`, the command is a bootstrap: once
 /// it is ready, answering sudo's password prompt meanwhile if asked to, it
-/// is sent the binary first. Text in the replies has its control characters
-/// escaped, since the agent's host may not be trustworthy.
+/// is sent the binary first.
 ///
-/// The agent runs in its own process group, so a Ctrl-C in this terminal
-/// reaches only us. The first Ctrl-C (or SIGTERM or SIGHUP) asks the agent
-/// to stop and send its results; a second one exits without waiting.
+/// The first Ctrl-C (or SIGTERM or SIGHUP) asks the agent to stop and send
+/// its results; a second one exits without waiting.
 pub fn call(
-    mut command: Command,
-    bootstrap: Option<&Bootstrap>,
+    command: Command,
+    bootstrap: Option<Bootstrap>,
     request: &Request,
     on_reply: &mut dyn FnMut(Reply),
 ) -> Result<()> {
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    // Spawn before blocking signals, since the mask is inherited across
-    // exec, but block them before starting any thread, since threads
-    // inherit it too, and a thread without them blocked would take them.
-    let mut child = command.spawn().context("starting the agent failed")?;
-    let signals = StopSignals::block().context("blocking signals failed")?;
-    let mut stdin = child.stdin.take();
-    let (answerer, answering) = match bootstrap {
-        Some(bootstrap) if bootstrap.sudo_password => {
-            let input = stdin.as_ref().expect("stdin is piped");
-            let (answerer, handle) = sudo::answerer(input, child.id(), &bootstrap.target)
-                .context("preparing to answer sudo failed")?;
-            (Some(answerer), Some(handle))
-        }
-        _ => (None, None),
-    };
-    relay_stderr(child.stderr.take().expect("stderr is piped"), answerer);
-    let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let mut agent = Agent::spawn(command, bootstrap, String::new())?;
+    let signals = BlockedSignals::block()?;
+    let result = agent.wait_ready().and_then(|()| {
+        let watcher = StopWatcher::start("Stopping the remote run...\n");
+        agent.converse(request, watcher.request(), on_reply)
+    });
+    let result = agent.close(result);
+    drop(signals);
+    result
+}
 
-    let mut stopper = None;
-    let mut converse = || -> Result<()> {
-        if let Some(bootstrap) = bootstrap {
-            let ready = super::bootstrap::wait_ready(&mut stdout);
-            if let Some(handle) = &answering {
-                handle.finish();
-                if let Some(failure) = handle.failure() {
-                    bail!(failure);
-                }
-            }
-            ready?;
-            let input = stdin.as_mut().expect("stdin is piped");
+/// The local side of one agent, from starting its command to its end:
+/// [`spawn`](Agent::spawn), [`wait_ready`](Agent::wait_ready),
+/// [`converse`](Agent::converse), then always [`close`](Agent::close).
+///
+/// The agent's command runs in its own process group, so a Ctrl-C in this
+/// terminal reaches only us.
+pub struct Agent {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    bootstrap: Option<Bootstrap>,
+    /// Put before each line of its stderr.
+    label: String,
+}
+
+impl Agent {
+    /// Starts `command`. Call this before blocking signals, since the mask is
+    /// inherited across exec. Block them before the other steps, which start
+    /// threads: threads inherit the mask too, and one without them blocked
+    /// would take them.
+    pub fn spawn(
+        mut command: Command,
+        bootstrap: Option<Bootstrap>,
+        label: String,
+    ) -> Result<Agent> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .context("starting the agent failed")?;
+        Ok(Agent {
+            stdin: child.stdin.take(),
+            stdout: BufReader::new(child.stdout.take().expect("stdout is piped")),
+            child,
+            bootstrap,
+            label,
+        })
+    }
+
+    /// Whether getting ready may ask for a password on the terminal.
+    pub fn asks_for_password(&self) -> bool {
+        self.bootstrap.as_ref().is_some_and(|b| b.sudo_password)
+    }
+
+    /// Starts passing on its stderr, and waits until its bootstrap, if it has
+    /// one, can take the binary. Asks for sudo's password if it wants one.
+    pub fn wait_ready(&mut self) -> Result<()> {
+        let stderr = self.child.stderr.take().expect("this is called once");
+        let label = self.label.clone();
+        let Some(bootstrap) = &self.bootstrap else {
+            relay_stderr(stderr, None, label);
+            return Ok(());
+        };
+        if !bootstrap.sudo_password {
+            relay_stderr(stderr, None, label);
+            return super::bootstrap::wait_ready(&mut self.stdout);
+        }
+        let input = self.stdin.as_ref().expect("stdin is piped");
+        let (answerer, handle) = sudo::answerer(input, self.child.id(), &bootstrap.target)
+            .context("preparing to answer sudo failed")?;
+        relay_stderr(stderr, Some(answerer), label);
+        let ready = super::bootstrap::wait_ready(&mut self.stdout);
+        // This also closes the answerer's copy of stdin, which must happen
+        // for the agent to see the end of its input.
+        handle.finish();
+        match handle.failure() {
+            Some(failure) => Err(failure.into()),
+            None => ready,
+        }
+    }
+
+    /// Sends the binary, if there is a bootstrap to take it, and `request`,
+    /// and passes on the replies until the last. Asks the agent to stop once
+    /// `stop` is set. Text in the replies has its control characters escaped,
+    /// since the agent's host may not be trustworthy.
+    pub fn converse(
+        &mut self,
+        request: &Request,
+        stop: &StopRequest,
+        on_reply: &mut dyn FnMut(Reply),
+    ) -> Result<()> {
+        let mut input = self.stdin.take().expect("this is called once");
+        if let Some(bootstrap) = &self.bootstrap {
             // The agent doesn't talk until it has started, so if this
             // fails, reading its hello reports why.
             let _ = input
                 .write_all(&bootstrap.binary)
                 .and_then(|()| input.flush());
         }
-        let hello: Hello = read_frame(&mut stdout)?
+        let hello: Hello = read_frame(&mut self.stdout)?
             .ok_or_else(|| anyhow!("the agent exited before it started talking"))?;
         ensure!(
             hello.version == VERSION,
             "the agent is scry {}, but this is scry {VERSION}",
             escape_text(&hello.version)
         );
-        let mut input = stdin.take().expect("stdin is piped");
         write_frame(&mut input, &Hello::ours())?;
         write_frame(&mut input, request)?;
         input.flush()?;
-        // From here the stopper owns the agent's stdin.
-        stopper = Some(Stopper::start(input));
+        // From here this owns the agent's stdin. Dropping it closes that,
+        // which tells the agent we're gone, if it is still running.
+        let _keeper = LinkKeeper::start(input, stop.clone());
         loop {
-            let Some(mut reply) = read_frame::<Reply>(&mut stdout)? else {
+            let Some(mut reply) = read_frame::<Reply>(&mut self.stdout)? else {
                 bail!("the agent exited before it finished");
             };
             clean(&mut reply);
@@ -379,78 +439,170 @@ pub fn call(
                 return Ok(());
             }
         }
-    };
-    let result = converse();
-    // Our copy of its stdin must close too, for it to see the end.
-    if let Some(handle) = &answering {
-        handle.finish();
     }
-    // Closing its stdin tells the agent we're gone, if it is still running.
-    if let Some(stopper) = stopper {
-        stopper.finish();
+
+    /// Closes the agent's input, if it is still open, and waits for its
+    /// command to end. Adds how that ended to an error in `result`.
+    pub fn close(mut self, result: Result<()>) -> Result<()> {
+        drop(self.stdin.take());
+        let status = self.child.wait().context("waiting for the agent failed")?;
+        result.with_context(|| format!("the agent failed ({status})"))
     }
-    drop(stdin);
-    let status = child.wait().context("waiting for the agent failed")?;
-    // Swallow any signal still pending, so it doesn't fire once the mask is
-    // restored.
-    while let Ok(Some(_)) = signals.wait(Duration::ZERO) {}
-    result.with_context(|| format!("the agent failed ({status})"))
+
+    /// Ends the agent's command without starting the agent.
+    pub fn abandon(mut self) {
+        // SAFETY: kill takes no pointers. The group was made for the child,
+        // which hasn't been waited for, so its ID is still in use.
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
 }
 
-// Waits for stop signals on its own thread while the agent runs, and
-// passes them on.
-struct Stopper {
-    done: Arc<Mutex<bool>>,
-    thread: thread::JoinHandle<()>,
+/// Keeps the stop signals blocked on this thread, and discards any still
+/// pending when dropped, so none fires once the mask is restored.
+pub struct BlockedSignals(StopSignals);
+
+impl BlockedSignals {
+    pub fn block() -> Result<BlockedSignals> {
+        let signals = StopSignals::block().context("blocking signals failed")?;
+        Ok(BlockedSignals(signals))
+    }
 }
 
-impl Stopper {
-    fn start(mut agent: impl Write + Send + 'static) -> Stopper {
-        let done = Arc::new(Mutex::new(false));
-        let flag = Arc::clone(&done);
+impl Drop for BlockedSignals {
+    fn drop(&mut self) {
+        while let Ok(Some(_)) = self.0.wait(Duration::ZERO) {}
+    }
+}
+
+/// Whether the user has asked for the run to stop.
+#[derive(Clone, Default)]
+pub struct StopRequest(Arc<AtomicBool>);
+
+impl StopRequest {
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// How often the threads below look at their flags.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Waits for stop signals on its own thread, for every agent of a run. The
+/// first sets the [`StopRequest`]. The second exits: the agents stop when
+/// their input closes.
+pub struct StopWatcher {
+    request: StopRequest,
+    done: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl StopWatcher {
+    /// The stop signals must be blocked on the calling thread. `stopping` is
+    /// printed on the first signal.
+    pub fn start(stopping: &'static str) -> StopWatcher {
+        let request = StopRequest::default();
+        let done = Arc::new(AtomicBool::new(false));
+        let (requested, flag) = (request.clone(), Arc::clone(&done));
         let thread = thread::spawn(move || {
             // The mask is inherited from the spawning thread, so this only
             // gets a handle to wait with.
             let Ok(signals) = StopSignals::block() else {
                 return;
             };
-            let mut asked = false;
-            let mut pinged = Instant::now();
-            while !*flag.lock().unwrap_or_else(|e| e.into_inner()) {
-                if pinged.elapsed() >= PING_INTERVAL {
-                    pinged = Instant::now();
-                    let _ = write_frame(&mut agent, &Control::Ping).and_then(|()| agent.flush());
-                }
-                match signals.wait(Duration::from_millis(100)) {
-                    Ok(Some(signal)) if !asked => {
-                        asked = true;
+            while !flag.load(Ordering::SeqCst) {
+                match signals.wait(TICK) {
+                    Ok(Some(signal)) if !requested.is_set() => {
                         crate::runtime::signals::end_echoed_line(signal);
-                        notice(b"Stopping the remote run...\n");
-                        let _ =
-                            write_frame(&mut agent, &Control::Stop).and_then(|()| agent.flush());
+                        notice(stopping.as_bytes());
+                        requested.set();
                     }
-                    // A second signal: don't wait for the results. The
-                    // agent stops when its input closes.
                     Ok(Some(signal)) => std::process::exit(128 + signal),
                     Ok(None) => {}
                     Err(_) => return,
                 }
             }
         });
-        Stopper { done, thread }
+        StopWatcher {
+            request,
+            done,
+            thread: Some(thread),
+        }
     }
 
-    // Stops the thread, which closes the agent's stdin.
-    fn finish(self) {
-        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        let _ = self.thread.join();
+    pub fn request(&self) -> &StopRequest {
+        &self.request
+    }
+}
+
+impl Drop for StopWatcher {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+// Pings an agent on its own thread while it runs, and passes on a request to
+// stop. Dropping it closes the agent's stdin.
+struct LinkKeeper {
+    done: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl LinkKeeper {
+    fn start(mut agent: impl Write + Send + 'static, stop: StopRequest) -> LinkKeeper {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let thread = thread::spawn(move || {
+            // Errors are left to the thread reading the replies, which sees
+            // the agent's output end.
+            let mut send = |control| write_frame(&mut agent, &control).and_then(|()| agent.flush());
+            let mut asked = false;
+            let mut pinged = Instant::now();
+            while !flag.load(Ordering::SeqCst) {
+                if pinged.elapsed() >= PING_INTERVAL {
+                    pinged = Instant::now();
+                    let _ = send(Control::Ping);
+                }
+                if !asked && stop.is_set() {
+                    asked = true;
+                    let _ = send(Control::Stop);
+                }
+                thread::sleep(TICK);
+            }
+        });
+        LinkKeeper {
+            done,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for LinkKeeper {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
 // Copies the agent's stderr (and ssh's) to ours a line at a time, with
 // control characters escaped: the host may not be trustworthy. With an
 // answerer, it also answers sudo's password prompt, which ends no line.
-fn relay_stderr(stderr: impl Read + AsRawFd + Send + 'static, mut answerer: Option<Answerer>) {
+// `label` goes before each line.
+fn relay_stderr(
+    stderr: impl Read + AsRawFd + Send + 'static,
+    mut answerer: Option<Answerer>,
+    label: String,
+) {
     thread::spawn(move || {
         let fd = stderr.as_raw_fd();
         let mut lines = BufReader::new(stderr);
@@ -479,7 +631,7 @@ fn relay_stderr(stderr: impl Read + AsRawFd + Send + 'static, mut answerer: Opti
             } else if ended {
                 let text = String::from_utf8_lossy(&partial);
                 let text = escape_text(text.trim_end_matches('\n')).replace('\n', "\\n");
-                notice(format!("{text}\n").as_bytes());
+                notice(format!("{label}{text}\n").as_bytes());
                 partial.clear();
             } else if answerer.as_mut().is_some_and(|a| a.look(&partial, false)) {
                 partial.clear();
@@ -487,7 +639,7 @@ fn relay_stderr(stderr: impl Read + AsRawFd + Send + 'static, mut answerer: Opti
         }
         if !partial.is_empty() {
             let text = escape_text(&String::from_utf8_lossy(&partial));
-            notice(format!("{text}\n").as_bytes());
+            notice(format!("{label}{text}\n").as_bytes());
         }
     });
 }
