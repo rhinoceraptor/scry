@@ -1,14 +1,14 @@
-//! Names the kernel's numbers have: errors, for `strerror()`, and signals,
-//! for `signal_name()`. The numbers are the same on x86_64 and aarch64.
+//! The names of error numbers, for `strerror()`, and of signals, for
+//! `signal_name()`. The numbers are the same on x86_64 and aarch64.
 
 /// The largest error number the kernel returns as a negative value
 /// (`MAX_ERRNO`).
 const MAX_ERRNO: u64 = 4095;
 
-/// What error `value` means, taking an error number or, as kernel functions
-/// and system calls return it, its negative.
+/// Returns the meaning of an error number. `value` can also be negative, which
+/// is how kernel functions and system calls return errors.
 pub fn error(value: u64) -> Option<&'static str> {
-    // A C `int` in a register can leave the high half zero.
+    // If the value was a C `int`, the high half of the register may be zero.
     let from_int = i64::from(value as u32 as i32);
     let number = if value.wrapping_neg() <= MAX_ERRNO {
         value.wrapping_neg()
@@ -25,12 +25,13 @@ pub fn error(value: u64) -> Option<&'static str> {
     (!text.is_empty()).then_some(text)
 }
 
-/// The signal numbered `signal`, such as `SIGINT`.
+/// Returns the name of a signal, such as `SIGINT`.
 pub fn signal(signal: u64) -> Option<String> {
     let number = usize::try_from(signal).ok()?;
     match number {
         1..=31 => Some(SIGNALS[number - 1].to_string()),
-        // Numbered as programs see them: libc keeps 32 and 33.
+        // These are the numbers seen by programs. libc reserves 32 and 33 for
+        // itself.
         34 => Some("SIGRTMIN".to_string()),
         35..=64 => Some(format!("SIGRTMIN+{}", number - 34)),
         _ => None,
@@ -48,7 +49,8 @@ const SIGNALS: [&str; 31] = [
     /* 31 */ "SIGSYS",
 ];
 
-// Errors that stay inside the kernel, which probes can still see returned.
+// Errors that are only used inside the kernel. Probes can still see functions
+// return them.
 const KERNEL_ERRORS: [(u64, &str); 8] = [
     (512, "Interrupted, to be restarted (ERESTARTSYS)"),
     (513, "Interrupted, to be restarted (ERESTARTNOINTR)"),
@@ -209,7 +211,7 @@ mod tests {
         for no_such_file in [2, -2i64 as u64, u64::from(-2i32 as u32)] {
             assert_eq!(error(no_such_file), Some("No such file or directory"));
         }
-        // The table's numbers against libc's.
+        // Compare the numbers in the table with libc's.
         for (number, text) in [
             (libc::EDEADLK, "Resource deadlock avoided"),
             (libc::ENOTSOCK, "Socket operation on non-socket"),

@@ -1,7 +1,7 @@
-//! Remote mode: scry on this machine against the VM over SSH, the way a user
-//! would run it. Covers delivery and its fallbacks, privileges, the run log,
-//! and every way a run can end: Ctrl-C, kill -9, a lost or quiet connection,
-//! a killed agent.
+//! Tests of remote mode, with scry on this machine and the VM as the remote
+//! host over SSH, as a user would run it. They cover the ways to deliver the
+//! agent, privileges, the run log, and every way that a run can end: Ctrl-C,
+//! kill -9, a lost or quiet connection, and a killed agent.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -23,7 +23,8 @@ const SCRIPT: &str = "tracepoint:sched:sched_switch { @[comm] = count(); }";
 const SUDO_USER: &str = "scrypw";
 const SUDO_PASSWORD: &str = "scry-test-password";
 
-/// scry sends itself to the host, so it must be able to run there.
+/// Skips the test if scry can't run on the host. It sends itself there, so the
+/// architectures must be the same.
 macro_rules! require_same_arch {
     ($ctx:expr) => {
         if !$ctx.same_arch {
@@ -36,8 +37,8 @@ macro_rules! require_same_arch {
     };
 }
 
-/// Starts a run over SSH in the background, with `ssh` as the SSH command,
-/// and waits until it has attached.
+/// Starts a run over SSH in the background, using `ssh` as the SSH command,
+/// and waits until its probes are attached.
 fn start_run(ctx: &Ctx, ssh: &str, args: &[&str]) -> Job {
     let mut command = ctx.local();
     command.arg("run").args(ctx.ssh_args(ssh)).args(args);
@@ -46,7 +47,7 @@ fn start_run(ctx: &Ctx, ssh: &str, args: &[&str]) -> Job {
     job
 }
 
-/// The public key Lima logs in with.
+/// Returns the public key that Lima logs in with.
 fn lima_key() -> String {
     let home = std::env::var_os("HOME").expect("HOME is set");
     let path = Path::new(&home).join(".lima/_config/user.pub");
@@ -56,9 +57,9 @@ fn lima_key() -> String {
         .to_owned()
 }
 
-/// `--ssh-command` and `--host` to log in as `user`. Lima's ControlPath has
-/// no user in it, so without ControlPath=none this would reuse the Lima
-/// user's master connection.
+/// Returns `--ssh-command` and `--host` arguments to log in as `user`. Lima's
+/// ControlPath doesn't include the user, so without ControlPath=none this
+/// would reuse the master connection of the Lima user.
 fn ssh_args_as(ctx: &Ctx, user: &str) -> [String; 4] {
     [
         "--ssh-command".into(),
@@ -68,9 +69,9 @@ fn ssh_args_as(ctx: &Ctx, user: &str) -> [String; 4] {
     ]
 }
 
-/// An ssh config that reaches the VM by two names, `one` and `two`, and in
-/// which `gone` refuses connections. Runs on several hosts are tested with
-/// these, since only one VM runs at a time.
+/// Returns the path of an ssh config in which the VM has two names, `one` and
+/// `two`, and `gone` refuses connections. This is how runs on several hosts
+/// are tested, because only one VM runs at a time.
 fn two_names(ctx: &Ctx) -> String {
     let lima = fs::read_to_string(&ctx.vm.ssh_config).expect("Lima's ssh config");
     let names = lima.replace(&format!("Host {}\n", ctx.vm.host), "Host one two gone\n");
@@ -82,8 +83,7 @@ fn two_names(ctx: &Ctx) -> String {
     format!("ssh -F {}", path.display())
 }
 
-/// Adds a user who logs in with the Lima key, but whose sudo wants a
-/// password.
+/// Adds a user who logs in with the Lima key, but needs a password for sudo.
 fn add_sudo_user(ctx: &Ctx) {
     let vm = &ctx.vm;
     vm.will_undo(&format!(
@@ -102,8 +102,8 @@ fn add_sudo_user(ctx: &Ctx) {
     ));
 }
 
-/// Runs a script as the sudo user in a terminal of its own, typing `typed`
-/// a few seconds in, when sudo should be asking.
+/// Runs a script as the sudo user in a separate terminal, and types `typed`
+/// after a few seconds, when sudo should be asking for the password.
 fn run_typing(ctx: &Ctx, typed: &str) -> Finished {
     run_typing_with(ctx, &ssh_args_as(ctx, SUDO_USER), typed)
 }
@@ -125,7 +125,8 @@ fn run_typing_with(ctx: &Ctx, ssh_args: &[String], typed: &str) -> Finished {
     )
 }
 
-/// A run over SSH whose bootstrap may not make the system call `block`.
+/// Runs a script over SSH where the bootstrap isn't allowed to make the system
+/// call `block`.
 fn run_blocking(ctx: &Ctx, block: &str) {
     let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/integration/blocking-ssh.sh");
     let ssh = format!(
@@ -169,7 +170,8 @@ fn runs_from_memory() {
 fn flamegraph_over_ssh() {
     let ctx = setup();
     require_same_arch!(ctx);
-    // Something to sample, gone by itself shortly after the run.
+    // This is a process to sample, which exits by itself shortly after the
+    // run.
     ctx.vm
         .sh("nohup timeout 5 sh -c 'while :; do :; done' > /dev/null 2>&1 &");
     let path = ctx.state_home.join("remote-flamegraph.svg");
@@ -269,7 +271,7 @@ fn memfd_noexec_2() {
 fn as_root_without_sudo() {
     let ctx = setup();
     require_same_arch!(ctx);
-    // Root logs in with the Lima key for the moment.
+    // Let root log in with the Lima key during this test.
     let vm = &ctx.vm;
     vm.out("sudo install -d -m 700 /root/.ssh");
     if vm
@@ -293,7 +295,7 @@ fn as_root_without_sudo() {
         .args(["--duration", "1s", "-e", SCRIPT]);
     let output = assert_cmd::Command::from_std(command).output().unwrap();
     vm.undo();
-    // Without sudo, it isn't among the processes left out.
+    // Without sudo, it isn't one of the processes that are left out.
     output
         .assert()
         .success()
@@ -482,9 +484,10 @@ fn ctrl_c() {
 fn ctrl_c_in_a_terminal() {
     let ctx = setup();
     require_same_arch!(ctx);
-    // Typed in a terminal, unlike the signal above. With stderr a terminal,
-    // the newline after the echoed ^C once took a lock the printing thread
-    // held, so the stop and the pings never went out.
+    // Here Ctrl-C is typed in a terminal, unlike the signal above. If stderr
+    // is a terminal, scry writes a newline after the echoed ^C. That once took
+    // a lock held by the printing thread, so the request to stop and the pings
+    // were never sent.
     let mut command = vec![ctx.bin.display().to_string(), "run".into()];
     command.extend(ctx.ssh_args("ssh"));
     command.extend(["-e".into(), SCRIPT.into()]);
@@ -506,7 +509,8 @@ fn kill_9_of_the_local_side() {
     require_same_arch!(ctx);
     let job = start_run(&ctx, "ssh", &["-e", SCRIPT]);
     job.signal(libc::SIGKILL);
-    // What matters is that the VM is left clean, which the fixture checks.
+    // What matters is that the VM is clean afterwards, which the fixture
+    // checks.
     job.finish();
 }
 
@@ -528,12 +532,12 @@ fn a_quiet_link() {
     let ctx = setup();
     require_same_arch!(ctx);
     // The connection goes quiet without closing, as when a laptop sleeps. The
-    // run's ssh holds its own connection, so stopping it stops only this
-    // link.
+    // ssh process of this run has a separate connection, so stopping it
+    // doesn't affect any other.
     let job = start_run(&ctx, "ssh -o ControlMaster=no", &["-e", SCRIPT]);
     let ssh = job.child("ssh");
     send_signal(ssh, libc::SIGSTOP);
-    // The agent gives up after 30s of quiet.
+    // The agent stops after 30s without receiving anything.
     thread::sleep(Duration::from_secs(40));
     let left = ctx.vm.leftovers();
     send_signal(ssh, libc::SIGCONT);
@@ -606,16 +610,17 @@ fn several_hosts_at_once() {
     for host in ["one", "two"] {
         let of_host = lines.iter().filter(|l| l["host"] == host);
         let types: Vec<&str> = of_host.map(|l| l["type"].as_str().unwrap()).collect();
-        // The warning is that sched_switch is busy.
+        // The warning is about sched_switch, which fires very often.
         let expected = ["notice", "warning", "started", "map", "finished"];
         assert_eq!(types, expected, "{host}");
     }
     assert!(lines.iter().all(|l| l["host"].is_string()), "{lines:?}");
-    // They ran at the same time: both started before either finished.
+    // The two ran at the same time, because both started before either
+    // finished.
     let at = |kind: &str| lines.iter().position(|l| l["type"] == kind).unwrap();
     let started = lines.iter().rposition(|l| l["type"] == "started").unwrap();
     assert!(started < at("finished"), "{lines:?}");
-    // Each host has its own start and end in the run log.
+    // The run log has a start and an end for each host.
     let log = json_lines(&fs::read(&log).unwrap());
     for host in ["one", "two"] {
         let start = log.iter().find(|l| l["host"] == host).unwrap();
@@ -650,7 +655,8 @@ fn a_failed_host_leaves_the_others_running() {
 fn draws_the_hosts_that_worked() {
     let ctx = setup();
     require_same_arch!(ctx);
-    // Something to sample, gone by itself shortly after the run.
+    // This is a process to sample, which exits by itself shortly after the
+    // run.
     ctx.vm
         .sh("nohup timeout 8 sh -c 'while :; do :; done' > /dev/null 2>&1 &");
     let mut command = ctx.local();
@@ -712,7 +718,7 @@ fn asks_for_each_hosts_sudo_password() {
         both.assert_says(&format!("{} | Stopped after 1.0s", user_at(name)));
     }
     both.assert_lacks(SUDO_PASSWORD);
-    // Ctrl-C at the first prompt is for every host.
+    // Ctrl-C at the first prompt cancels the run on every host.
     cancelled.assert_failure();
     cancelled.assert_says("failed on 2 of 2 hosts");
     cancelled.assert_lacks(&format!("sudo password for {}", user_at("two")));

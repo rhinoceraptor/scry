@@ -1,5 +1,6 @@
-//! The commands and limits, run on the VM: check, --approved, probes,
-//! doctor, errors, every way a run stops, self-exclusion and escaping.
+//! Tests of the commands and limits, run on the VM: `check`, `--approved`,
+//! `probes`, `doctor`, errors, every way that a run can stop, leaving out
+//! scry's own processes, and escaping.
 
 use predicates::prelude::*;
 use predicates::str::contains;
@@ -10,7 +11,7 @@ use crate::support::{Ctx, Trace, VM_BIN, json_lines, setup};
 
 const QUIET: &str = "tracepoint:sched:sched_process_exit /pid == 1/ { @ = count(); }";
 
-/// The codes of the warnings `check` gives.
+/// Returns the codes of the warnings from `check`.
 fn warning_codes(ctx: &Ctx, args: &[&str]) -> Vec<String> {
     let mut command = vec!["check", "--json"];
     command.extend(args);
@@ -22,7 +23,7 @@ fn warning_codes(ctx: &Ctx, args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// `scry run --json` on the VM in a PID namespace of its own, as in a
+/// Runs `scry run --json` on the VM in a separate PID namespace, as in a
 /// container.
 fn in_namespace(ctx: &Ctx, args: &[&str]) -> Trace {
     let mut command = vec![
@@ -39,7 +40,7 @@ fn in_namespace(ctx: &Ctx, args: &[&str]) -> Trace {
     Trace::from(ctx.vm.command(command).output().unwrap())
 }
 
-/// The `name` of each process a run left out.
+/// Returns the `name` of each process that a run left out.
 fn excluded(run: &Trace) -> Vec<&str> {
     run.started()["excluded"]
         .as_array()
@@ -53,8 +54,8 @@ fn excluded(run: &Trace) -> Vec<&str> {
 #[ignore = "needs a test VM"]
 fn results_come_before_detaching_many_probes() {
     let ctx = setup();
-    // Detaching takes the kernel about 50ms a probe, so with 20 or more the
-    // programs are told to stop, and the results come first.
+    // Detaching takes the kernel about 50ms for each probe. With 20 probes or
+    // more, the programs are told to stop, and the results are printed first.
     let names = [
         "read", "write", "openat", "close", "lseek", "mmap", "munmap", "brk", "ioctl", "pread64",
         "pwrite64", "readv", "writev", "dup", "dup3", "getpid", "getppid", "getuid", "geteuid",
@@ -389,7 +390,7 @@ fn leaves_its_own_processes_out() {
 #[ignore = "needs a test VM"]
 fn c_and_self_exclusion_in_a_pid_namespace() {
     let ctx = setup();
-    // As in a container: scry's process IDs aren't the ones probes see, so
+    // In a container, scry's process IDs aren't the ones that probes see, so
     // they are looked up in its namespace.
     let run = in_namespace(
         &ctx,
@@ -402,7 +403,7 @@ fn c_and_self_exclusion_in_a_pid_namespace() {
     );
     run.assert_ok();
     assert_eq!(run.value("@n")["count"], 5, "dd's reads");
-    // `cpid` and `pid(curr_ns)` are the namespace's IDs, and `pid` isn't.
+    // `cpid` and `pid(curr_ns)` are IDs in the namespace, and `pid` isn't.
     let run = in_namespace(
         &ctx,
         &[
@@ -491,7 +492,7 @@ fn probes_lists_and_describes_probes() {
     lists(&["kprobe:vfs_rea*"], "kprobe:vfs_read");
     lists(&["-v", "fexit:vfs_read"], "retval");
     lists(&["uprobe:libc:mallo*"], "malloc");
-    // The linker script libc.so isn't an ELF file, so it isn't listed.
+    // libc.so is a linker script rather than an ELF file, so it isn't listed.
     ctx.on(["probes", "uprobe:/usr/lib/*-linux-gnu/libc.so*:mallo*"])
         .assert()
         .success()
@@ -504,8 +505,8 @@ fn doctor_finds_the_vm_ready() {
     let ctx = setup();
     ctx.on(["doctor"]).assert().success();
     let output = ctx.on(["doctor", "--json"]).unwrap();
-    // The VMs' kernel is pinned to one that runs syscall entry probes on
-    // every CPU; this fails if a VM moved off it.
+    // The kernel of the VMs is pinned to a version that runs syscall entry
+    // probes on every CPU. This fails if a VM has a different kernel.
     let entry = json_lines(&output.stdout)
         .into_iter()
         .find(|c| c["name"] == "syscall-entry")
@@ -522,8 +523,8 @@ fn doctor_finds_the_vm_ready() {
 fn traced_text_is_escaped() {
     let ctx = setup();
     let script = r#"tracepoint:syscalls:sys_enter_openat { @[str(args.filename)] = count(); printf("%s\n", str(args.filename)); }"#;
-    // A file name holding an escape sequence: the open fails, but the name is
-    // traced. `exec`, so cat replaces the traced shell.
+    // The name of this file contains an escape sequence. Opening it fails, but
+    // the name is still traced. The `exec` makes cat replace the traced shell.
     let command = r#"exec cat "$(printf '/tmp/x\033[31my')""#;
     ctx.on(["run", "-c", command, "-e", script])
         .assert()
@@ -565,7 +566,7 @@ fn imports_files_and_covers_them_in_the_plan() {
         "{lines:?}"
     );
 
-    // A change to only the imported file is a change of plan.
+    // Changing only the imported file also changes the plan.
     ctx.vm
         .out("echo '// changed' | sudo tee -a /var/lib/scry-import/lib/reads.scry");
     let lines = run(&approved);
@@ -574,7 +575,7 @@ fn imports_files_and_covers_them_in_the_plan() {
         "{lines:?}"
     );
 
-    // An error in it names it.
+    // An error in the imported file includes the name of the file.
     ctx.vm
         .out("echo 'k:vfs_read { nope(); }' | sudo tee -a /var/lib/scry-import/lib/reads.scry");
     let lines = run(&approved);

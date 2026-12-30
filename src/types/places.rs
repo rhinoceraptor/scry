@@ -1,28 +1,27 @@
-//! Values with a type from the kernel's BTF: where they are, and how
-//! members are read through them.
+//! Values with a type from the kernel's BTF, and how their members are read.
 
 use super::*;
 
-// A value with a type from the kernel's BTF, and where it is.
+// A value with a type from the kernel's BTF, and its location.
 pub(super) struct KernelPlace {
     pub(super) place: Location,
     pub(super) ty: crate::btf::TypeId,
-    // Whether the place, and what a pointer there points to, is in user
-    // memory: only when the script says so with `uptr()`.
+    // Whether the value is in user memory, along with what it points to if it
+    // is a pointer. This is only set if the script says so with `uptr()`.
     pub(super) user: bool,
 }
 
 pub(super) enum Location {
-    // Already read, such as a register.
+    // The value has already been read, for example from a register.
     Value(TypedExpr),
-    // In memory, `offset` bytes past the address `ptr` gives.
+    // In memory, `offset` bytes after the address `ptr`.
     Memory {
         ptr: TypedExpr,
         offset: u32,
     },
-    // A bitfield: `bits` bits, starting `shift` bits into the byte at
-    // `offset` past `ptr`, counting from the least significant bit, as
-    // little-endian machines lay them out.
+    // A bitfield of `bits` bits. It starts `shift` bits into the byte at
+    // `offset` from `ptr`, counting from the least significant bit, as on
+    // little-endian machines.
     Bits {
         ptr: TypedExpr,
         offset: u32,
@@ -45,8 +44,8 @@ impl KernelPlace {
         }
     }
 
-    // The integer of `size` bytes at this place. Its signedness is left to
-    // the caller.
+    // Returns the integer of `size` bytes at this location. The caller decides
+    // whether it is signed.
     pub(super) fn load(self, size: u32, span: Span) -> TypedExpr {
         match self.place {
             Location::Value(value) => value,
@@ -65,10 +64,10 @@ impl KernelPlace {
     }
 }
 
-// The bitfield of `bits` bits, `shift` bits into the byte at `offset` past
-// `ptr`: the smallest load that covers it, then shifted down and masked,
-// or shifted up and back down arithmetically when signed, which extends
-// its sign.
+// Reads the bitfield of `bits` bits that starts `shift` bits into the byte at
+// `offset` from `ptr`. This does the smallest load that covers the bitfield.
+// An unsigned value is then shifted down and masked. A signed value is shifted
+// up and back down arithmetically, which extends its sign.
 fn read_bits(
     ptr: TypedExpr,
     offset: u32,
@@ -121,16 +120,18 @@ fn read_bits(
     (value.kind, Type::Int { signed })
 }
 
-// An index, known when checking or only when the probe runs.
+// An array index, which is known either when the script is checked or only
+// when the probe runs.
 pub(super) enum Index {
     Constant(u64),
     Runtime(TypedExpr),
 }
 
-// The address of element `index`, of `size` bytes, in the array at `base`.
-// With the array's length, an index past its end, or negative, gives 0
-// instead, so reading the element gives 0 or an empty string. A pointer has
-// no length, and is indexed as C does.
+// Returns the address of element `index` in the array at `base`, whose
+// elements have `size` bytes. If the length of the array is known, an index
+// that is negative or past the end gives address 0, so that reading the
+// element gives 0 or an empty string. A pointer has no length, so its index
+// isn't checked, as in C.
 pub(super) fn element_address(
     base: TypedExpr,
     index: TypedExpr,
@@ -152,15 +153,16 @@ pub(super) fn element_address(
         ty: Type::U64,
         span,
     };
-    // Unsigned, so a negative index is past the end too.
+    // The comparison is unsigned, so a negative index is also past the end.
     let index = TypedExpr {
         ty: Type::U64,
         ..index
     };
-    // The address is worked out from the index again, so the verifier can't
-    // tell it was checked: masked to the array's size, rounded up to a power
-    // of two, it can see it is small, which it needs for an offset from the
-    // context. The check decides what is read.
+    // The address is calculated from the original index, so the verifier can't
+    // tell that the index was checked. Mask the index to the size of the
+    // array, rounded up to a power of two. The verifier then knows that it is
+    // small, which it requires for an offset from the context. The check still
+    // decides which element is read.
     let masked = match len {
         Some(len) => binary(
             BinaryOp::BitAnd,
@@ -196,7 +198,7 @@ fn indirect_path(span: Span) -> Diagnostic {
     .with_note("such as `args.path`, or `args.file->f_path`: the kernel doesn't trust an address found any other way")
 }
 
-// Whether the members in `expr` are of a value given its type by a cast.
+// Whether `expr` reads members of a value that got its type from a cast.
 fn has_cast(expr: &ast::Expr) -> bool {
     match &expr.kind {
         ExprKind::Field { base, .. } => has_cast(base),
@@ -205,7 +207,7 @@ fn has_cast(expr: &ast::Expr) -> bool {
     }
 }
 
-// Whether `expr` is `retval` or a member reached from it.
+// Whether `expr` is `retval`, or a member reached through it.
 fn from_retval(expr: &ast::Expr) -> bool {
     match &expr.kind {
         ExprKind::Field { base, .. } => from_retval(base),
@@ -214,15 +216,17 @@ fn from_retval(expr: &ast::Expr) -> bool {
     }
 }
 
-// Whether `ty` is a `struct sock_common`, or a struct whose first member is
-// one or starts with one, as `struct sock` and `struct tcp_sock` do.
+// Whether `ty` is a `struct sock_common`, or a struct that starts with one,
+// directly or through its first member, such as `struct sock` and
+// `struct tcp_sock`.
 fn starts_with_sock(btf: &crate::btf::Btf, ty: crate::btf::TypeId) -> bool {
     use crate::btf::Kind;
     let Some(common) = btf.struct_id("sock_common") else {
         return false;
     };
     let mut ty = btf.resolve(ty);
-    // Each is inside the last, so this ends, but BTF is the host's word.
+    // Each struct is inside the previous one, so this should always end. The
+    // limit is there because the BTF comes from the host and may be wrong.
     for _ in 0..16 {
         if ty == common {
             return true;
@@ -238,7 +242,7 @@ fn starts_with_sock(btf: &crate::btf::Btf, ty: crate::btf::TypeId) -> bool {
     false
 }
 
-// `ptr + offset`, as an address.
+// Returns `ptr + offset` as an address.
 pub(super) fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
     if offset == 0 {
         return ptr;
@@ -259,7 +263,8 @@ pub(super) fn offset_by(ptr: TypedExpr, offset: u32) -> TypedExpr {
     }
 }
 
-// The value of an argument or return value, as an expression and its type.
+// Returns the value of an argument or return value, as an expression and its
+// type.
 pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
     let span = Span::new(0, 0);
     let int = || match field.kind {
@@ -308,7 +313,7 @@ pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
             return (
                 TypedExprKind::Load {
                     ptr: Box::new(base),
-                    // Added as a 32-bit immediate, so a negative
+                    // This is added as a 32-bit immediate, so a negative
                     // displacement wraps back.
                     offset: disp as u32,
                     size,
@@ -358,9 +363,9 @@ pub(super) fn field_value(field: &Field) -> (TypedExprKind, Type) {
     }
 }
 
-// A function argument or return value in a register at `offset` in the
-// context, typed from BTF.
-// What `expr` reads a pointer in kernel memory from, and how far into it.
+// Returns the expression that a pointer in kernel memory was read through, and
+// the offset at which it was read. Returns `None` if `expr` isn't such a
+// pointer.
 fn pointer_at(expr: &TypedExpr) -> Option<(&TypedExprKind, u32)> {
     match &expr.kind {
         TypedExprKind::Load {
@@ -373,6 +378,8 @@ fn pointer_at(expr: &TypedExpr) -> Option<(&TypedExprKind, u32)> {
     }
 }
 
+// Creates a function argument or return value with a type from BTF, in the
+// register at `offset` in the context.
 pub(super) fn btf_field(
     btf: &crate::btf::Btf,
     name: String,
@@ -405,8 +412,8 @@ pub(super) fn btf_field(
 }
 
 impl Checker<'_> {
-    // The types of the block's probes: the kernel's, or for a function in
-    // a module, its module's, which include the kernel's.
+    // Returns the types for the block's probes. These are the kernel's, or for
+    // a function in a module, those of the module, which include the kernel's.
     pub(super) fn btf(&self, span: Span) -> Result<&crate::btf::Btf, Diagnostic> {
         let types = match self.probes.iter().find_map(|p| p.module.as_deref()) {
             Some(module) => self.target.module_btf(module),
@@ -421,8 +428,8 @@ impl Checker<'_> {
         })
     }
 
-    // Only the layout comes from BTF. A user argument never becomes
-    // a kernel pointer. Only scalar fields are supported.
+    // Only the layout is taken from BTF. A user argument never becomes a
+    // kernel pointer, and only integer fields are supported.
     pub(super) fn user_field(
         &mut self,
         args: &[ast::Expr],
@@ -489,9 +496,9 @@ impl Checker<'_> {
         }
     }
 
-    // `path(p)` or `path(p, n)`: `p` is a `struct path`, or a pointer to
-    // one. The kernel checks that it is one, and only knows that of what it
-    // passed to the program itself.
+    // Checks `path(p)` or `path(p, n)`, where `p` is a `struct path` or a
+    // pointer to one. The kernel verifies the type of the pointer, and it only
+    // knows the types of pointers that it passed to the program itself.
     #[inline(never)]
     pub(super) fn path(
         &mut self,
@@ -561,8 +568,9 @@ impl Checker<'_> {
         if place.user || has_cast(arg) {
             return Err(indirect_path(arg.span));
         }
-        // An iterator's program can follow one pointer from its argument,
-        // for `args.vma->vm_file->f_path`: the kernel still knows its type.
+        // The program of an iterator can read through one pointer in its
+        // argument, for `args.vma->vm_file->f_path`. The kernel still knows
+        // the type of the result.
         let (slot, through) = match pointer_at(&ptr) {
             Some((TypedExprKind::Context, slot)) => (slot, None),
             Some((_, member)) if iterator => {
@@ -586,11 +594,13 @@ impl Checker<'_> {
         ))
     }
 
-    // `socket_cookie(sk)`: `sk` is a pointer to a `struct sock`, or to a struct
-    // that starts with one. The kernel gives the socket a cookie if it has
-    // none, without checking that the socket is still there, and the verifier
-    // doesn't either. So this only takes sockets the traced function is using:
-    // its arguments as it starts, and what it returns.
+    // Checks `socket_cookie(sk)`, where `sk` is a pointer to a `struct sock`
+    // or to a struct that starts with one.
+    //
+    // If the socket has no cookie, the kernel assigns one. Neither the kernel
+    // nor the verifier checks that the socket still exists. We therefore only
+    // allow sockets that the traced function is using: its arguments when it
+    // starts, and its return value.
     #[inline(never)]
     pub(super) fn socket_cookie(
         &mut self,
@@ -649,8 +659,8 @@ impl Checker<'_> {
         }
         let (ptr, through) = match place.place {
             Location::Value(ptr) => (ptr, None),
-            // A `struct socket` keeps its `sk` for as long as it is open. Other
-            // structs can point to a socket that is gone.
+            // A `struct socket` keeps its `sk` for as long as it is open.
+            // Other structs can point to a socket that no longer exists.
             Location::Memory { ptr, offset } => {
                 let ExprKind::Field {
                     base, arrow: true, ..
@@ -692,9 +702,10 @@ impl Checker<'_> {
         Ok((TypedExprKind::SocketCookie { slot, through }, Type::U64))
     }
 
-    // Where `expr` is, if it has a kernel type: `args.NAME` of a kernel
-    // function, `retval`, or a member reached from one of them. `None` for
-    // anything else, such as a tracepoint's argument.
+    // Returns the location of `expr`, if it has a kernel type. That can be
+    // `args.NAME` of a kernel function, `retval`, or a member reached through
+    // one of them. Returns `None` for anything else, such as the argument of a
+    // tracepoint.
     pub(super) fn kernel_place(
         &mut self,
         expr: &ast::Expr,
@@ -772,15 +783,16 @@ impl Checker<'_> {
                     .iter()
                     .find(|(n, _)| n == name)
                     .map_or(&[][..], |(_, path)| path);
-                // Such as ppid, which is curtask->real_parent->tgid.
+                // For example, ppid is curtask->real_parent->tgid.
                 let mut place = task;
                 for member in path {
                     place = self.member(place, member, true, expr.span)?;
                 }
                 Ok(Some(place))
             }
-            // `uptr(p)` of a pointer with a kernel type: the pointer is read
-            // from where it was, and what it points to is in user memory.
+            // This is `uptr(p)` for a pointer with a kernel type. The pointer
+            // itself is read from where it was, and what it points to is in
+            // user memory.
             ExprKind::Call { name, args } if name == "uptr" || name == "kptr" => {
                 let [arg] = args.as_slice() else {
                     return Ok(None);
@@ -828,8 +840,8 @@ impl Checker<'_> {
         }
     }
 
-    // The member `name` of the struct or union at `place`, or of the one it
-    // points to.
+    // Finds the member `name` of the struct or union at `place`, or of the one
+    // that `place` points to.
     pub(super) fn member(
         &self,
         place: KernelPlace,
@@ -947,8 +959,8 @@ impl Checker<'_> {
         })
     }
 
-    // Element `index` of the array at `place`, or of the memory it points
-    // to.
+    // Finds element `index` of the array at `place`, or of the memory that
+    // `place` points to.
     fn element(
         &mut self,
         place: KernelPlace,
@@ -1006,8 +1018,9 @@ impl Checker<'_> {
         };
         let i = match index {
             Index::Constant(i) => i,
-            // Worked out when the probe runs: the element's address, which
-            // is 0 past an array's end, so reading it gives 0.
+            // The address of the element is calculated when the probe runs. It
+            // is 0 if the index is past the end of an array, and reading from
+            // it then gives 0.
             Index::Runtime(index) => {
                 let ptr = element_address(offset_by(ptr, offset), index, size, len);
                 return Ok(KernelPlace {
@@ -1033,8 +1046,8 @@ impl Checker<'_> {
         })
     }
 
-    // An index: a constant, which must be from 0, or an integer worked out
-    // when the probe runs.
+    // Checks an index, which is either a constant that isn't negative, or an
+    // integer that is calculated when the probe runs.
     pub(super) fn index(&mut self, index: &ast::Expr) -> Result<Index, Diagnostic> {
         let mut typed = self.int_expr(index, "an index")?;
         if is_constant(&typed) {
@@ -1049,8 +1062,9 @@ impl Checker<'_> {
         }
     }
 
-    // BEGIN, END and interval blocks run in scry itself, not in the kernel,
-    // so they have no memory to read through a pointer.
+    // Refuses reads through pointers in BEGIN, END and interval blocks. These
+    // run in scry itself rather than in the kernel, so there is no memory for
+    // them to read.
     pub(super) fn refuse_reads_in_userspace(&self, span: Span) -> Result<(), Diagnostic> {
         if self.context.in_userspace() {
             return Err(unsupported(
@@ -1061,8 +1075,8 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // Reads the value at `place`: an integer, a pointer (as an address) or
-    // a `char` array (as a string).
+    // Reads the value at `place`, which is an integer, a pointer (read as an
+    // address) or a `char` array (read as a string).
     pub(super) fn finish_place(
         &self,
         place: KernelPlace,
@@ -1143,8 +1157,8 @@ impl Checker<'_> {
     }
 }
 
-// Whether the address `name()` gives is in user memory, for the functions
-// that say.
+// Whether the address returned by `name()` is in user memory. Returns `None`
+// for functions that don't say.
 pub(super) fn address_space_of(name: &str) -> Option<bool> {
     match name {
         "uptr" | "uaddr" => Some(true),
@@ -1153,10 +1167,11 @@ pub(super) fn address_space_of(name: &str) -> Option<bool> {
     }
 }
 
-// Whether `expr` says it is an address in user memory, or in the kernel's,
-// by the function it comes from. Adding to one, or casting it to an integer
-// as `container_of()` does, keeps it, and a pointer read through one is
-// taken to be in the same memory.
+// Whether `expr` is an address in user memory or in kernel memory, according
+// to the function that it comes from. Returns `None` if there is no such
+// function. Adding to an address keeps this information, and so does casting
+// it to an integer, as `container_of()` does. A pointer that is read from one
+// kind of memory is assumed to point to the same kind.
 fn address_space(expr: &ast::Expr) -> Option<bool> {
     match &expr.kind {
         ExprKind::Call { name, .. } => address_space_of(name),
@@ -1172,7 +1187,7 @@ fn address_space(expr: &ast::Expr) -> Option<bool> {
     }
 }
 
-// An array or pointer indexed with more than one index.
+// Returns the error for an array or pointer with more than one index.
 pub(super) fn one_index(span: Span) -> Diagnostic {
     Diagnostic::new(
         Code::TypeMismatch,
@@ -1181,16 +1196,18 @@ pub(super) fn one_index(span: Span) -> Diagnostic {
     )
 }
 
-/// What a probe computes to tell apart the programs a process ID has run,
-/// for user stacks and addresses: `runtime::stacks::identity` of the
-/// process's start time, in the clock ticks of `/proc/PID/stat`, and the
-/// start of its code. `None` if the kernel's types lack a field it reads,
-/// and then user stacks are named by process ID alone.
+/// Builds the expression with which a probe tells apart the programs that a
+/// process ID has run, for user stacks and addresses. It is
+/// `runtime::stacks::identity` of the start time of the process, in the clock
+/// ticks of `/proc/PID/stat`, and the start of its code. Returns `None` if the
+/// kernel's types lack a field that it reads. User stacks are then named by
+/// the process ID alone.
 pub(super) fn image_identity(target: &dyn Target) -> Option<TypedExpr> {
     let btf = target.btf().ok()?;
     let task = btf.struct_id("task_struct")?;
     let mm = btf.struct_id("mm_struct")?;
-    // The byte offset of a member of 8 bytes, like each of these.
+    // Returns the offset of a member. All of the members used here have 8
+    // bytes.
     let offset = |id, name| {
         let found = btf.member(id, name)?;
         let whole = found.bitfield_size == 0 && found.bit_offset % 8 == 0;
@@ -1208,7 +1225,8 @@ pub(super) fn image_identity(target: &dyn Target) -> Option<TypedExpr> {
         ty: Type::U64,
         span,
     };
-    // A read that faults, as through a kernel thread's null `mm`, gives 0.
+    // If the read faults, for example because `mm` is null in a kernel thread,
+    // the result is 0.
     let load = |ptr, offset| {
         int(TypedExprKind::Load {
             ptr: Box::new(ptr),
@@ -1225,8 +1243,8 @@ pub(super) fn image_identity(target: &dyn Target) -> Option<TypedExpr> {
         })
     };
     let current = || int(TypedExprKind::Builtin(Builtin::CurTask));
-    // /proc counts the thread group leader's start, which an exec from
-    // another thread takes over.
+    // The start time in /proc is that of the thread group leader. If another
+    // thread calls exec, it takes over that start time.
     let ticks = binary(
         BinaryOp::Div,
         load(load(current(), leader), start),

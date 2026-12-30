@@ -1,9 +1,9 @@
-//! Running scripts on other hosts.
+//! Runs scripts on other hosts.
 //!
 //! An agent is this same binary, started on the traced host with the hidden
-//! `agent` command. It reads a [`Request`](crate::protocol::Request) on
-//! stdin, compiles and runs it there with [`session`](crate::session), and
-//! sends the replies back on stdout as [`wire`](crate::protocol::wire)
+//! `agent` command. It reads a [`Request`](crate::protocol::Request) from
+//! stdin, compiles and runs the script there with [`session`](crate::session),
+//! and sends the replies back on stdout as [`wire`](crate::protocol::wire)
 //! frames.
 
 pub mod agent;
@@ -20,40 +20,41 @@ use anyhow::{Context, Result, bail};
 
 use crate::output::escape_text;
 
-/// Where and how to run remotely.
+/// Which host to run on, and how.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub host: Option<String>,
     pub ssh_command: Option<String>,
-    /// Skip the memfd and run from a temp file, for testing.
+    /// Run from a temp file rather than a memfd.
     pub force_temp_file: bool,
 }
 
-/// A host checked and ready to start an agent on.
+/// A host that was checked and is ready for an agent to be started.
 pub struct Connection {
-    /// Starts the agent. It reads [`Bootstrap::binary`] from stdin first.
+    /// The command that starts the agent. It first reads [`Bootstrap::binary`]
+    /// from stdin.
     pub command: Command,
     pub bootstrap: Bootstrap,
-    /// Things to tell the user, such as why a temp file is used.
+    /// Messages for the user, such as why a temp file is used.
     pub notices: Vec<String>,
-    /// What to call the host in messages.
+    /// The name of the host in messages.
     pub target: String,
 }
 
-/// What starting an agent from this binary needs, besides the command.
+/// What is needed to start an agent from this binary, besides the command.
 pub struct Bootstrap {
-    /// Shared, since every host is sent the same one.
+    /// The binary to send. It is shared because all hosts get the same one.
     pub binary: Arc<Vec<u8>>,
-    /// Whether to answer sudo's password prompt, asking on the terminal.
+    /// Whether to answer sudo's password prompt by asking on the terminal.
     pub sudo_password: bool,
-    /// What to call the host in the prompt.
+    /// The name of the host in the password prompt.
     pub target: String,
 }
 
-/// Checks the host and prepares the command that starts an agent there.
-/// The preflight runs in the foreground, so ssh can ask for a password or a
-/// host key on the terminal. With our own ControlMaster, it also opens the
-/// connection the agent then reuses.
+/// Checks the host and prepares the command that starts an agent there. The
+/// preflight runs in the foreground, so ssh can ask for a password or about a
+/// host key on the terminal. If we use our own ControlMaster, this also opens
+/// the connection that the agent then reuses.
 pub fn connect(options: &Options) -> Result<Connection> {
     let binary = Arc::new(bootstrap::this_binary()?);
     let ssh = ssh::Ssh::new(options.host.as_deref(), options.ssh_command.as_deref())?;
@@ -69,7 +70,7 @@ fn run_preflight(ssh: &ssh::Ssh) -> Result<Output> {
         .context("running ssh failed")
 }
 
-// Decides from what the preflight printed how to start an agent.
+// Decides how to start an agent, based on the output of the preflight.
 fn preflight_result(
     ssh: &ssh::Ssh,
     output: &Output,
@@ -95,8 +96,8 @@ fn preflight_result(
         );
     }
     let mut command = ssh.command(&bootstrap::command(&plan, binary.len()));
-    // `call` sets up the pipes; this keeps a stray terminal read from
-    // stopping us.
+    // `call` sets up the pipes later. This prevents ssh from being stopped for
+    // reading from the terminal in the meantime.
     command.stdin(Stdio::null());
     Ok(Connection {
         command,

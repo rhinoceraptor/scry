@@ -1,30 +1,32 @@
-//! Maps as folded stacks, the input of flamegraph.pl, inferno, speedscope
-//! and the like: one line per key, its parts from the root down separated
-//! by `;`, then a space and the count.
+//! Prints maps as folded stacks, which are the input format of flamegraph.pl,
+//! inferno, speedscope and similar tools. There is one line per key: its parts
+//! separated by `;`, starting at the root, then a space and the count.
 //!
 //! ```text
 //! bash;_start;main;read;entry_SYSCALL_64;do_syscall_64;ksys_read 37
 //! ```
 //!
-//! Stacks come leaf first, so their frames are reversed. Each frame keeps
-//! only its function's name: offsets and files would split one function
-//! into many boxes. Other key parts, such as `comm`, are one frame each.
+//! Stacks are recorded starting at the innermost frame, so their frames are
+//! reversed. Each frame only keeps the name of its function, because the
+//! offsets and files would split one function into many boxes. Other parts of
+//! the key, such as `comm`, become one frame each.
 
 use crate::format::{escape_raw, tuple_text};
 use crate::protocol::{Aggregate, MapEntry, MapMeta, Value};
 
 use super::escape;
 
-/// Whether a map holds values `line` can fold, by its value type.
+/// Whether a map's values can be folded, based on their type.
 pub(super) fn foldable(map: &MapMeta) -> bool {
     map.value == "count()" || map.value.starts_with("sum(")
 }
 
-/// The entry's folded stack and its count, or `None` if its value isn't a
-/// count or a sum that is at least zero. An entry whose count is zero is
-/// left out too, as a box with no width. `roots` are put before the key's
-/// own parts. Keys that differ only in their frames' offsets
-/// give the same stack, which the caller adds up.
+/// Returns the folded stack of an entry and its count. `roots` are put before
+/// the parts of the key. Returns `None` if the value isn't a count or sum
+/// greater than zero, since a zero would be a box with no width.
+///
+/// Keys that only differ in the offsets of their frames give the same stack.
+/// The caller adds those up.
 pub(super) fn fold(entry: &MapEntry, roots: &[&str]) -> Option<(String, u64)> {
     let count = count(&entry.value)?;
     if count == 0 {
@@ -58,7 +60,7 @@ fn push_part(part: &Value, frames: &mut Vec<String>) {
         Value::Str(bytes) => escape(bytes),
         Value::Bytes(bytes) => escape_raw(bytes),
         Value::Tuple(items) => tuple_text(items),
-        // The reason is left out so that every lost stack is one box.
+        // Leave out the reason, so that all lost stacks share one box.
         Value::Stack { lost: Some(_), .. } => "[lost stack]".to_string(),
         Value::Stack { frames: stack, .. } => {
             frames.extend(
@@ -73,13 +75,16 @@ fn push_part(part: &Value, frames: &mut Vec<String>) {
     frames.push(clean(&text));
 }
 
-/// The name of the function a frame is in, as the runtime wrote it:
-/// `vfs_read+0x1f`, `ext4_file_read_iter+0x5 [ext4]` and
-/// `main+0x10 (/usr/bin/bash)` are each just the name. A frame with no
-/// name, such as `0x7f3a12 (/usr/lib/libc.so.6)`, becomes its file in
-/// brackets, and one with no file becomes `[unknown]`. The address that
-/// `kstack(perf)` puts first is left out, and from `kstack(raw)` it is all
-/// there is.
+/// Returns the name of the function in a frame written by the runtime.
+///
+/// - `vfs_read+0x1f`, `ext4_file_read_iter+0x5 [ext4]` and
+///   `main+0x10 (/usr/bin/bash)` each become only the function name.
+/// - A frame with no function name, such as `0x7f3a12 (/usr/lib/libc.so.6)`,
+///   becomes the name of its file in brackets.
+/// - A frame with neither becomes `[unknown]`.
+///
+/// The address that `kstack(perf)` puts first is removed. For `kstack(raw)`,
+/// the address is all there is.
 fn frame_name(frame: &str) -> String {
     let (address, rest) = frame.split_once(' ').unwrap_or((frame, ""));
     let is_address = address.len() == 16 && address.bytes().all(|b| b.is_ascii_hexdigit());
@@ -95,15 +100,15 @@ fn frame_name(frame: &str) -> String {
         .split_once(" (")
         .and_then(|(_, rest)| rest.strip_suffix(')'));
     match file {
-        // `[vdso]` and the like are already in brackets.
+        // Names such as `[vdso]` are already in brackets.
         Some(file) if file.starts_with('[') => file.to_string(),
         Some(file) if file.starts_with('/') => format!("[{file}]"),
         _ => "[unknown]".to_string(),
     }
 }
 
-// The text before the first `+0x` that is followed by hex digits and then
-// the end or a space.
+// Returns the text before the first `+0x` that is followed by hex digits and
+// then the end or a space.
 fn function_name(frame: &str) -> Option<&str> {
     let mut from = 0;
     while let Some(found) = frame[from..].find("+0x") {
@@ -119,7 +124,8 @@ fn function_name(frame: &str) -> Option<&str> {
     None
 }
 
-// Text already escaped for printing, with no `;`, which separates frames.
+// Replaces any `;` in text already escaped for printing, because `;` separates
+// frames.
 fn clean(text: &str) -> String {
     text.replace(';', ":")
 }
@@ -155,7 +161,7 @@ mod tests {
             frame_name("std::vector<int>::push_back(int const&)+0x2a (/opt/a b/x)"),
             "std::vector<int>::push_back(int const&)"
         );
-        // A name with `+0x` in it that isn't an offset.
+        // A name that contains `+0x` without it being an offset.
         assert_eq!(frame_name("a+0xzz+0x4 (/x)"), "a+0xzz");
         assert_eq!(
             frame_name("0x7f3a12 (/usr/lib/libc.so.6)"),

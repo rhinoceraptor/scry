@@ -20,18 +20,19 @@ pub struct Object {
 /// One eBPF program, and where to attach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
-    /// The program's symbol name. The kernel keeps only 15 bytes of it.
+    /// The program's symbol name. The kernel only keeps its first 15 bytes.
     pub name: String,
     pub insns: Vec<Insn>,
     /// The script span each instruction came from, one per instruction.
     pub spans: Vec<Span>,
     pub attach: Vec<AttachPoint>,
-    /// Functions that `bpf_loop` and `bpf_for_each_map_elem` call, referred to by `Insn::LoadFunc`.
-    /// aya appends them after the program's own instructions, in order.
+    /// Functions called by `bpf_loop` and `bpf_for_each_map_elem`, referred to
+    /// by `Insn::LoadFunc`. aya appends them after the program's own
+    /// instructions, in order.
     pub callbacks: Vec<Callback>,
 }
 
-/// Which helper calls a [`Callback`], and so what it is given.
+/// Which helper calls a [`Callback`], which decides the arguments it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallbackKind {
     /// `bpf_loop`: `long f(u64 index, void *ctx)`.
@@ -41,8 +42,8 @@ pub enum CallbackKind {
     MapElement,
 }
 
-/// A function the program passes to a helper that runs it many times. It
-/// returns 0 to go on and 1 to stop.
+/// A function that the program passes to a helper, which runs it many times.
+/// It returns 0 to continue and 1 to stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Callback {
     pub kind: CallbackKind,
@@ -52,8 +53,9 @@ pub struct Callback {
 }
 
 impl Program {
-    /// The instructions as the kernel sees them once aya has linked the
-    /// callbacks in after the program's own, with their spans.
+    /// The instructions as the kernel sees them, with their spans: the
+    /// program's own, then those of its callbacks, which aya links in after
+    /// it.
     pub fn linked(&self) -> impl Iterator<Item = (&Insn, &Span)> {
         self.insns.iter().zip(&self.spans).chain(
             self.callbacks
@@ -62,37 +64,37 @@ impl Program {
         )
     }
 
-    /// The name of callback number `index`'s symbol.
+    /// The symbol name of callback number `index`.
     pub fn callback_name(&self, index: usize) -> String {
         format!("{}_loop{index}", self.name)
     }
 }
 
 impl Object {
-    /// Estimates the kernel memory the maps will take on a host with `cpus`
-    /// possible CPUs, in bytes. Erring high is fine: this decides whether a
-    /// run is allowed, before anything is loaded.
+    /// Estimates how much kernel memory the maps will take on a host with
+    /// `cpus` possible CPUs, in bytes. The estimate decides whether a run is
+    /// allowed, before anything is loaded, so it is better too high than too
+    /// low.
     pub fn estimated_memory(&self, cpus: u32) -> u64 {
         self.maps.iter().map(|map| map.estimated_memory(cpus)).sum()
     }
 }
 
-/// What a map's own kernel struct is counted as, whatever its kind. It is a
-/// few hundred bytes, and its size differs between kernels.
+/// The size we assume for a map's own kernel struct, whatever its kind. It is
+/// really a few hundred bytes, and differs between kernels.
 const MAP_STRUCT: u64 = 4 << 10;
 
 impl MapDef {
-    /// Estimates the kernel memory this map will take on a host with `cpus`
-    /// possible CPUs, in bytes, erring high. The root test
-    /// `estimates_at_least_the_map_memory_the_kernel_charges` compares it
-    /// with what the kernel charges.
+    /// Estimates how much kernel memory this map will take on a host with
+    /// `cpus` possible CPUs, in bytes, erring on the high side. The root test
+    /// `estimates_at_least_the_map_memory_the_kernel_charges` compares the
+    /// estimate with what the kernel charges.
     ///
     /// Hash maps are preallocated: every entry is allocated up front, with a
-    /// per-CPU copy of its value. Each entry also carries a kernel header,
-    /// counted here as 64 bytes, and each bucket (one per entry, rounded up to
-    /// a power of two) is 16 bytes. A hash map shared by all CPUs has an
-    /// extra entry for each CPU, and a per-CPU array a pointer for each
-    /// entry.
+    /// copy of its value per CPU. Each entry also has a kernel header, counted
+    /// here as 64 bytes, and each bucket (one per entry, rounded up to a power
+    /// of two) takes 16 bytes. A hash map shared by all CPUs has an extra
+    /// entry for each CPU, and a per-CPU array has a pointer for each entry.
     pub fn estimated_memory(&self, cpus: u32) -> u64 {
         let entries = u64::from(self.max_entries);
         let key = u64::from(self.key_size).next_multiple_of(8);
@@ -120,8 +122,8 @@ impl MapDef {
 /// an eBPF map definition - legacy maps for now, not BTF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapDef {
-    /// The map's symbol name. The kernel keeps only 15 bytes of it, and
-    /// allows only letters, digits, `_` and `.`.
+    /// The map's symbol name. The kernel only keeps its first 15 bytes, and
+    /// only allows letters, digits, `_` and `.`.
     pub name: String,
     pub kind: MapType,
     pub key_size: u32,
@@ -141,14 +143,15 @@ pub enum MapType {
     Hash,
     /// An array shared by all CPUs.
     Array,
-    /// Like `Hash`, but a full map evicts the keys used least recently.
+    /// Like `Hash`, but a full map evicts the least recently used keys.
     LruHash,
-    /// Like `PerCpuHash`, evicting as `LruHash` does.
+    /// Like `PerCpuHash`, but a full map evicts the least recently used keys.
     LruPerCpuHash,
 }
 
 impl MapType {
-    /// What to call the kind of map: as a script declares it, if it can.
+    /// The name of this kind of map, as declared in a script if scripts can
+    /// declare it.
     pub fn name(self) -> &'static str {
         match self {
             MapType::PerCpuHash => "percpuhash",

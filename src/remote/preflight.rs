@@ -1,17 +1,17 @@
-//! Checking a host before anything is sent to it.
+//! Checks a host before anything is sent to it.
 //!
-//! One `sh` script, run as the SSH user, reports the architecture, kernel,
-//! BTF, privileges, and what is available to start the agent with. Nothing
-//! is installed or changed, apart from a temporary directory it removes
-//! again.
+//! A single `sh` script, run as the SSH user, reports the architecture,
+//! kernel, BTF, privileges, and what is available to start the agent with. It
+//! doesn't install or change anything, apart from a temporary directory that
+//! it removes again.
 
 use anyhow::{Result, bail};
 
-/// The script, as `key=value` lines on stdout. It is passed to the remote
-/// login shell in single quotes, so it must not contain `'` or `\`.
+/// The script, which prints `key=value` lines on stdout. It is passed to the
+/// remote login shell in single quotes, so it must not contain `'` or `\`.
 ///
-/// `execdir` is the first temporary directory where a file can be run;
-/// `/tmp` and `/dev/shm` are often mounted `noexec`.
+/// `execdir` is the first temporary directory from which files can be
+/// executed. `/tmp` and `/dev/shm` are often mounted with `noexec`.
 pub const SCRIPT: &str = r##"
 echo "arch=$(uname -m)"
 echo "kernel=$(uname -r)"
@@ -32,24 +32,26 @@ for d in "${TMPDIR:-/tmp}" /tmp /var/tmp /dev/shm; do
 done
 "##;
 
-/// The oldest kernel we support: 5.8 brings the ring buffer, `CAP_BPF` and
+/// The oldest kernel we support. 5.8 added the ring buffer, `CAP_BPF` and
 /// `CAP_PERFMON`.
 const MIN_KERNEL: (u32, u32) = (5, 8);
 
-/// What the script found.
+/// The results reported by the script.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub arch: String,
     pub kernel: String,
     pub root: bool,
-    /// Whether sudo works without a password. Only asked when not root.
+    /// Whether sudo works without a password. This is only checked if the user
+    /// isn't root.
     pub sudo: SudoCheck,
     pub btf: bool,
-    /// Whether Python 3.8+ with `os.memfd_create` is there.
+    /// Whether the host has Python 3.8 or later with `os.memfd_create`.
     pub python: bool,
-    /// `vm.memfd_noexec`, on kernels that have it (6.3 and later).
+    /// The value of `vm.memfd_noexec`, on kernels that have it (6.3 and
+    /// later).
     pub memfd_noexec: Option<u8>,
-    /// The first temporary directory where files can be run.
+    /// The first temporary directory from which files can be executed.
     pub exec_dir: Option<String>,
 }
 
@@ -75,7 +77,8 @@ impl Report {
                 "btf" => report.btf = value == "yes",
                 "python" => report.python = value == "yes",
                 "memfd_noexec" => report.memfd_noexec = value.parse().ok(),
-                // Only paths the script tried, which are plain.
+                // Only accept paths like the ones that the script tries,
+                // without special characters.
                 "execdir" if is_plain_path(value) => report.exec_dir = Some(value.to_string()),
                 _ => {}
             }
@@ -87,13 +90,14 @@ impl Report {
 /// What the preflight found out about sudo.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SudoCheck {
-    /// Already root, so not asked.
+    /// Not checked, because the user is already root.
     #[default]
     NotAsked,
     /// `sudo -n` works.
     Works,
-    /// sudo is there, but `sudo -n` fails. It may want a password, or the
-    /// user may not be allowed to use it, which sudo only says after asking.
+    /// sudo exists, but `sudo -n` fails. Either it needs a password or the
+    /// user isn't allowed to use it. sudo only says which after asking for the
+    /// password.
     Password,
     /// There is no sudo.
     Missing,
@@ -110,36 +114,38 @@ pub enum Become {
     SudoPassword,
 }
 
-/// How to start the agent.
+/// How the agent's binary gets onto the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
-    /// From a memfd, with Python. `flags` go to `memfd_create`. If the exec
-    /// fails anyway, Python falls back to a file in `fallback_dir`, if any.
+    /// Run from a memfd by Python. `flags` are for `memfd_create`. If running
+    /// it fails, Python falls back to a file in `fallback_dir`, if there is
+    /// one.
     Memfd {
         flags: u32,
         fallback_dir: Option<String>,
     },
-    /// From a file in a private directory under `dir`, removed once the
-    /// agent starts.
+    /// Run from a file in a private directory under `dir`. The file is removed
+    /// once the agent has started.
     TempFile { dir: String },
 }
 
-/// What to do on the host, decided from a [`Report`].
+/// What to do on the host, based on a [`Report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// How the agent becomes root.
     pub become_root: Become,
     pub delivery: Delivery,
-    /// Things the user should know, such as why the temp file is used.
+    /// Messages for the user, such as why a temp file is used.
     pub notices: Vec<String>,
 }
 
 const MFD_CLOEXEC: u32 = 1;
-/// Asks for an executable memfd, on kernels with `vm.memfd_noexec`.
+/// The flag that asks for an executable memfd, on kernels with
+/// `vm.memfd_noexec`.
 const MFD_EXEC: u32 = 0x10;
 
-/// Decides how to start the agent, or says why it can't be. `force_temp_file`
-/// skips the memfd, for testing.
+/// Decides how to start the agent. The error says why it can't be started.
+/// `force_temp_file` skips the memfd.
 pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<Plan> {
     if report.arch.is_empty() {
         bail!("the host didn't answer the checks; is its shell sh-compatible?");
@@ -185,8 +191,8 @@ pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<
     };
     let delivery = match memfd {
         Ok(()) => Delivery::Memfd {
-            // Without MFD_EXEC, kernels with the sysctl log a warning, or
-            // make the memfd non-executable when it is 1.
+            // Without MFD_EXEC, kernels that have the sysctl log a warning, or
+            // make the memfd non-executable if the sysctl is 1.
             flags: MFD_CLOEXEC
                 | if report.memfd_noexec.is_some() {
                     MFD_EXEC
@@ -212,15 +218,15 @@ pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<
     })
 }
 
-/// The major and minor version from `uname -r`, such as (6, 12) from
+/// Parses the major and minor version from `uname -r`, such as (6, 12) from
 /// "6.12.48+deb13-amd64".
 pub fn kernel_version(release: &str) -> Option<(u32, u32)> {
     let mut parts = release.split(|c: char| !c.is_ascii_digit());
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-/// Whether `path` is absolute and plain enough to pass to a remote shell
-/// without quoting.
+/// Whether `path` is absolute and has no characters that need quoting in a
+/// remote shell.
 pub fn is_plain_path(path: &str) -> bool {
     path.starts_with('/')
         && path

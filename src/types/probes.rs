@@ -1,9 +1,9 @@
-//! Finding what each probe in a script attaches to, and what it can read.
+//! Finds what each probe in a script attaches to, and what it can read.
 
 use super::*;
 
-/// `script` with its arguments put into probe names, as in
-/// `uprobe:$1:malloc`, or `None` if no probe names one.
+/// Returns `script` with its arguments inserted into the names of probes, as
+/// in `uprobe:$1:malloc`. Returns `None` if no probe uses an argument.
 pub(super) fn with_params(
     script: &ast::Script,
     params: &[String],
@@ -33,8 +33,9 @@ pub(super) fn with_params(
     Ok(Some(script))
 }
 
-// Puts each `$N` in `probe` in its place. An argument can hold colons, as
-// in `$1` = `sched:sched_switch`, but only characters a probe could hold.
+// Replaces each `$N` in `probe`. An argument can contain colons, as when `$1`
+// is `sched:sched_switch`, but otherwise only the characters that are allowed
+// in a probe.
 fn substitute(probe: &mut ast::Probe, params: &[String]) -> Result<(), Diagnostic> {
     let spec = probe.parts.join(":");
     if !spec.contains('$') {
@@ -65,8 +66,9 @@ fn substitute(probe: &mut ast::Probe, params: &[String]) -> Result<(), Diagnosti
     }
     out.push_str(rest);
     let mut parts: Vec<String> = out.split(':').map(str::to_string).collect();
-    // A kind the argument gave may be short. One written in the script
-    // already isn't, unless it is a pair's name.
+    // If the kind comes from an argument, it may be a short name. Short names
+    // written in the script have already been replaced, except where they are
+    // the name of a pair.
     if probe.parts[0].contains('$') {
         parts[0] = ast::probe_kind(&parts[0]).to_string();
     }
@@ -74,9 +76,10 @@ fn substitute(probe: &mut ast::Probe, params: &[String]) -> Result<(), Diagnosti
     Ok(())
 }
 
-// `BEGIN`, `END` or an `interval` probe alone makes a userspace block.
-// Mixing them with other probes is an error the checker reports. An
-// interval's period is filled in by `Checker::block`.
+// Returns where a block runs. A `BEGIN`, `END` or `interval` probe by itself
+// makes a userspace block. If it is mixed with other probes, the checker
+// reports an error. The period of an interval is filled in later by
+// `Checker::block`.
 pub(super) fn block_kind(block: &ast::ProbeBlock) -> BlockKind {
     match block.probes[0].parts.as_slice() {
         [name] if name == "BEGIN" => BlockKind::Begin,
@@ -88,7 +91,7 @@ pub(super) fn block_kind(block: &ast::ProbeBlock) -> BlockKind {
     }
 }
 
-// The period of `interval:s:N`, `interval:ms:N`, `interval:Ns` or
+// Parses the period of `interval:s:N`, `interval:ms:N`, `interval:Ns` or
 // `interval:Nms`.
 pub(super) fn interval_period(probe: &ast::Probe) -> Result<Duration, Diagnostic> {
     let invalid = |message: String| {
@@ -132,8 +135,9 @@ pub(super) fn interval_period(probe: &ast::Probe) -> Result<Duration, Diagnostic
     Ok(period)
 }
 
-// The rate of `profile:hz:N`, `profile:s:N`, `profile:ms:N` or
-// `profile:us:N`, also written `profile:99hz` or `profile:10ms`.
+// Parses the rate of `profile:hz:N`, `profile:s:N`, `profile:ms:N` or
+// `profile:us:N`, which can also be written as `profile:99hz` or
+// `profile:10ms`.
 pub(super) fn profile_rate(probe: &ast::Probe) -> Result<ProfileRate, Diagnostic> {
     let invalid = |message: String| {
         Diagnostic::new(Code::InvalidProbe, probe.span, message)
@@ -185,7 +189,8 @@ pub(super) fn profile_rate(probe: &ast::Probe) -> Result<ProfileRate, Diagnostic
     }
 }
 
-// `FUNCTION+OFFSET` as the function and the offset, 0 if there is none.
+// Splits `FUNCTION+OFFSET` into the function and the offset, which is 0 if
+// there is none.
 fn split_offset<'a>(probe: &ast::Probe, name: &'a str) -> Result<(&'a str, u64), Diagnostic> {
     let Some((function, offset)) = name.split_once('+') else {
         return Ok((name, 0));
@@ -212,33 +217,33 @@ fn split_offset<'a>(probe: &ast::Probe, name: &'a str) -> Result<(&'a str, u64),
     Ok((function, parsed))
 }
 
-// A number of bytes: decimal, or hex with `0x`.
+// Parses a number of bytes, which is decimal, or hex with `0x`.
 fn parse_offset(text: &str) -> Option<u64> {
     let (digits, radix) = match text.strip_prefix("0x") {
         Some(digits) => (digits, 16),
         None => (text, 10),
     };
-    // `from_str_radix` takes a sign too.
+    // `from_str_radix` would also accept a sign.
     if digits.starts_with(['+', '-']) {
         return None;
     }
     u64::from_str_radix(digits, radix).ok()
 }
 
-// Why there are no arguments inside a function.
+// The reason why there are no arguments inside a function.
 const NO_ARGS_INSIDE: &str = "past a function's start, the registers that held its arguments may hold something else by then; `reg()` reads them as they are";
 
 impl Checker<'_> {
-    // Adds the tracepoints `probe` names to `attach`: one, or every match of
-    // a wildcard. A tracepoint already there isn't added again, since it
-    // would count every event twice.
+    // Adds the tracepoints for `probe` to `attach`: a single one, or every
+    // match of a wildcard. A tracepoint that is already in the list isn't
+    // added again, because every event would then be counted twice.
     pub(super) fn probe(
         &mut self,
         probe: &ast::Probe,
         attach: &mut Vec<AttachPoint>,
     ) -> Result<(), Diagnostic> {
-        // Probe text is limited to ASCII letters, digits and a few symbols by
-        // the lexer, so it's safe to quote in messages.
+        // The lexer only allows ASCII letters, digits and a few symbols in a
+        // probe, so it is safe to quote in messages.
         let spec = probe.parts.join(":");
         let kind = probe.parts[0].as_str();
         if kind == "BEGIN" || kind == "END" || kind == "interval" {
@@ -348,7 +353,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // Adds the iterator `probe` names.
+    // Adds the iterator for `probe`.
     fn iterator(
         &mut self,
         probe: &ast::Probe,
@@ -408,9 +413,9 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // Adds the raw tracepoints `probe` names: one, or every match of a
-    // wildcard. They come from the kernel's types rather than tracefs, so
-    // they have no category.
+    // Adds the raw tracepoints for `probe`: a single one, or every match of a
+    // wildcard. They come from the kernel's types rather than tracefs, so they
+    // have no category.
     fn raw_tracepoint(
         &mut self,
         probe: &ast::Probe,
@@ -496,8 +501,8 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // Adds a probe that samples whatever is running, unless it is there
-    // already.
+    // Adds a probe that samples whatever is running, unless it is already in
+    // the list.
     fn sampling_point(&mut self, point: AttachPoint, attach: &mut Vec<AttachPoint>) {
         if attach.iter().any(|a| a.name() == point.name()) {
             return;
@@ -518,7 +523,7 @@ impl Checker<'_> {
         attach.push(point);
     }
 
-    // Adds one tracepoint, with what looking it up found, and its arguments
+    // Adds a tracepoint, given the result of looking it up, and its arguments
     // for `args`.
     pub(super) fn tracepoint(
         &mut self,
@@ -537,8 +542,8 @@ impl Checker<'_> {
         }
         let fields = match lookup {
             Lookup::Found(format) => Ok(parse_format(&format, category)),
-            // A wildcard only matches listed tracepoints, so this is a race
-            // with the tracepoint going away.
+            // A wildcard only matches tracepoints that were listed, so this
+            // only happens if the tracepoint has been removed since then.
             Lookup::Missing => Err("it doesn't exist".to_string()),
             Lookup::Unknown(reason) => {
                 self.warnings.push(Diagnostic::warning(
@@ -566,7 +571,7 @@ impl Checker<'_> {
         });
     }
 
-    // Adds the kernel functions `probe` names: one, or every match of a
+    // Adds the kernel functions for `probe`: a single one, or every match of a
     // wildcard.
     pub(super) fn kprobe(
         &mut self,
@@ -670,8 +675,8 @@ impl Checker<'_> {
         self.kernel_function(module, function, into, ret, probe.span, attach)
     }
 
-    // Checks that `into` is inside the function. Whether an instruction
-    // starts there, the kernel checks when the probe attaches.
+    // Checks that `into` is inside the function. When the probe is attached,
+    // the kernel checks whether an instruction starts there.
     fn check_offset(
         &mut self,
         module: Option<&str>,
@@ -709,8 +714,9 @@ impl Checker<'_> {
         }
     }
 
-    // Checks that `module`, or the kernel itself, has `function`: ftrace
-    // lists it there, or the module's BTF does, which doesn't need root.
+    // Checks that `function` is in `module`, or in the kernel itself. Either
+    // ftrace lists it there, or it is in the module's BTF, which can be read
+    // without root.
     fn check_module(&mut self, module: &str, function: &str, span: Span) -> Result<(), Diagnostic> {
         let btf = match module {
             target::KERNEL => self.target.btf(),
@@ -760,8 +766,9 @@ impl Checker<'_> {
         })
     }
 
-    // The files a user probe's file part names, with their symbols: one,
-    // or every ELF file an absolute path with wildcards matches.
+    // Returns the files for the file part of a user probe, with their symbols.
+    // This is a single file, or every ELF file that matches an absolute path
+    // with wildcards.
     fn user_files(
         &self,
         probe: &ast::Probe,
@@ -806,9 +813,9 @@ impl Checker<'_> {
         Ok(files)
     }
 
-    // `uprobe:BINARY:SYMBOL` and `uretprobe:BINARY:SYMBOL`, where SYMBOL
-    // may have wildcards. User programs have no BTF, so the arguments are
-    // the registers that carry them, as 64-bit values.
+    // Adds `uprobe:BINARY:SYMBOL` or `uretprobe:BINARY:SYMBOL`, where SYMBOL
+    // can have wildcards. User programs have no BTF, so the arguments are the
+    // registers that they are passed in, as 64-bit values.
     pub(super) fn uprobe(
         &mut self,
         probe: &ast::Probe,
@@ -916,8 +923,8 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // `uprobe:BINARY:0xADDRESS`: an address in the file, as `objdump` and
-    // `nm` show it, not one in a running process.
+    // Adds `uprobe:BINARY:0xADDRESS`. The address is the one in the file, as
+    // shown by `objdump` and `nm`, rather than one in a running process.
     fn user_address_probe(
         &mut self,
         probe: &ast::Probe,
@@ -984,7 +991,7 @@ impl Checker<'_> {
             })
     }
 
-    // Adds a place in a program or library, unless it is there already.
+    // Adds a place in a program or library, unless it is already in the list.
     fn user_point(
         &mut self,
         point: AttachPoint,
@@ -998,7 +1005,7 @@ impl Checker<'_> {
         else {
             unreachable!("a user probe");
         };
-        // One already there would count every event twice.
+        // Adding the same probe twice would count every event twice.
         if attach.iter().any(|a| a.name() == point.name()) {
             return;
         }
@@ -1019,9 +1026,10 @@ impl Checker<'_> {
         attach.push(point);
     }
 
-    // `usdt:BINARY:PROVIDER:NAME`, or `usdt:BINARY:NAME` for any provider,
-    // where the provider and name may have wildcards. Each site of a probe
-    // is attached on its own, since its arguments have their own places.
+    // Adds `usdt:BINARY:PROVIDER:NAME`, or `usdt:BINARY:NAME` for any
+    // provider. The provider and the name can have wildcards. Each site of a
+    // probe is attached separately, because its arguments are in different
+    // places.
     pub(super) fn usdt(
         &mut self,
         probe: &ast::Probe,
@@ -1072,8 +1080,9 @@ impl Checker<'_> {
         let mut guarded = Vec::new();
         let mut guarded_files = Vec::new();
         for (path, table, site) in matches {
-            // A guarded probe's code only runs while a counter in the
-            // process is raised. The kernel raises it while we're attached.
+            // The code of a guarded probe only runs while a counter in the
+            // process is above zero. The kernel raises the counter while we
+            // are attached.
             let semaphore = if site.semaphore == 0 {
                 None
             } else {
@@ -1087,7 +1096,7 @@ impl Checker<'_> {
                         ),
                     ));
                 };
-                // The kernel takes the offset in 32 bits.
+                // The kernel takes this offset in 32 bits.
                 if offset > u64::from(u32::MAX) {
                     return Err(unsupported(
                         probe.span,
@@ -1166,9 +1175,9 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // `fentry:bpf:NAME` or `fentry:bpf:ID:NAME`, whose parts after `bpf` are
-    // `rest`: every function with that name, or matching it, in the loaded BPF
-    // programs or in the one with that ID.
+    // Adds `fentry:bpf:NAME` or `fentry:bpf:ID:NAME`, where `rest` has the
+    // parts after `bpf`. This adds every function that matches the name in the
+    // loaded BPF programs, or only in the one with that ID.
     fn bpf_program(
         &mut self,
         probe: &ast::Probe,
@@ -1193,8 +1202,8 @@ impl Checker<'_> {
             [id, name] => (Some(id.parse::<u32>().map_err(|_| invalid())?), name),
             _ => return Err(invalid()),
         };
-        // The program's ID is part of the probe, so there is nothing to go on
-        // with if programs can't be listed.
+        // The probe needs the ID of the program, so there is nothing we can do
+        // if programs can't be listed.
         let all = self.target.bpf_functions().map_err(|reason| {
             Diagnostic::new(
                 Code::ProbeUnverified,
@@ -1227,9 +1236,10 @@ impl Checker<'_> {
             if attach.iter().any(|a| a.name() == point.name()) {
                 continue;
             }
-            // The kernel passes a program's own arguments, or five registers
-            // if they don't match its BTF, without saying which. The return
-            // value comes after them, so it can't be placed either.
+            // The kernel passes the program's own arguments, or five registers
+            // if they don't match its BTF, and doesn't say which. The return
+            // value comes after the arguments, so its position isn't known
+            // either.
             let unknown = |what: &str| {
                 format!(
                     "the kernel doesn't say how a BPF program's {what} passed, so there is nothing to read"
@@ -1250,9 +1260,9 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // Adds one kernel function, with its arguments (at entry) or return
-    // value (at return), from its BTF signature. `named` is the module the
-    // script says it is in.
+    // Adds one kernel function, with its arguments (at entry) or its return
+    // value (at return) from its BTF signature. `named` is the module given in
+    // the script.
     pub(super) fn kernel_function(
         &mut self,
         named: Option<&str>,
@@ -1312,7 +1322,7 @@ impl Checker<'_> {
         if let AttachPoint::Function { module: m, .. } = &mut point {
             m.clone_from(&module);
         }
-        // A trampoline is loaded with its function's BTF.
+        // A trampoline is loaded with the BTF that describes its function.
         if module.is_none()
             && matches!(kind, FunctionProbe::Fentry | FunctionProbe::Fexit)
             && let Some(module) = match named {
@@ -1346,12 +1356,13 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // `retval`: the same in every probe of the block.
+    // Checks `retval`, which must be the same in every probe of the block.
     pub(super) fn retval(&self, span: Span) -> Result<(TypedExprKind, Type), Diagnostic> {
         Ok(field_value(&self.retval_field(span)?))
     }
 
-    // The field `retval` reads, the same in every probe of the block.
+    // Returns the field that `retval` reads, which must be the same in every
+    // probe of the block.
     pub(super) fn retval_field(&self, span: Span) -> Result<Field, Diagnostic> {
         if self.context.in_userspace() {
             return Err(Diagnostic::new(

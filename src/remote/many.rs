@@ -1,12 +1,15 @@
-//! Running one request on several hosts at once.
+//! Runs one request on several hosts at once.
 //!
-//! Each host has its own connection and agent, so a host that fails or is
-//! slow doesn't stop the others. What only one can use at a time is the
-//! terminal. So the hosts are first checked together, with ssh told not to ask
-//! anything, and those where it needed to are checked again one at a time.
-//! Then sudo passwords are asked for one at a time, before any agent is
-//! started, so no output arrives while a password is typed. The hosts that
-//! need no password wait for this too.
+//! Each host has its own connection and agent, so a host that fails or is slow
+//! doesn't affect the others. The terminal, however, can only be used for one
+//! host at a time:
+//!
+//! 1. All hosts are checked at the same time, with ssh told not to ask any
+//!    questions. The hosts where ssh needed to ask something are then checked
+//!    again, one at a time.
+//! 2. Sudo passwords are asked for one at a time, before any agent is started,
+//!    so that no output appears while a password is being typed. Hosts that
+//!    don't need a password wait for this too.
 
 use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,25 +25,26 @@ use super::{Connection, Options, bootstrap, preflight_result, run_preflight};
 use crate::protocol::{Reply, Request};
 
 /// How many hosts are checked at once. sshd starts refusing logins when more
-/// than 10 are under way (`MaxStartups`), which a jump host shared by all of
-/// them would reach.
+/// than 10 are in progress (`MaxStartups`), which could happen on a jump host
+/// shared by all of them.
 const MAX_CONNECTING: usize = 8;
 
-/// How many replies can wait to be printed. When it is full the agents'
-/// connections back up, and they drop events and count them.
+/// How many events can be waiting to be printed. When the queue is full, the
+/// agents' connections back up, and the agents drop events and count them.
 const EVENT_QUEUE: usize = 256;
 
 /// One of the hosts to run on.
 pub struct Host {
     pub options: Options,
-    /// Put before each line the host's ssh or agent writes to stderr.
+    /// The label put before each line that the host's ssh or agent writes to
+    /// stderr.
     pub label: String,
 }
 
-/// Something that happened on a host. `Ended` comes once for each host, and
-/// last.
+/// Something that happened on a host. The last event of every host is `Ended`,
+/// which is sent exactly once.
 pub enum Event {
-    /// It was checked and an agent is about to be started there.
+    /// The host was checked, and an agent is about to be started there.
     Connected {
         target: String,
         notices: Vec<String>,
@@ -49,9 +53,9 @@ pub enum Event {
     Ended(Result<()>),
 }
 
-/// Runs `request` on every host, and passes on what happens with the host's
-/// index in `hosts`. The first stop signal asks every agent to stop and send
-/// its results, and a second exits.
+/// Runs `request` on every host. Events are passed on with the index of the
+/// host in `hosts`. The first stop signal asks every agent to stop and send
+/// its results, and a second one exits.
 pub fn call(
     hosts: &[Host],
     request: &Request,
@@ -72,8 +76,8 @@ pub fn call(
             Err(err) => on_event(index, Event::Ended(Err(err))),
         }
     }
-    // Every command has been started, so none inherits the mask, and no
-    // thread has been, so all of them do.
+    // Every command has been started by now, so none of them inherits the
+    // mask. No threads have been started yet, so all of them do.
     let _signals = BlockedSignals::block()?;
     let agents = ask_for_passwords(agents, on_event);
     let watcher = StopWatcher::start("Stopping the remote runs...\n");
@@ -100,9 +104,9 @@ pub fn call(
     Ok(())
 }
 
-// Gets the agents whose sudo wants a password ready, one at a time. Returns
-// the agents still to run, and whether each is ready. Ctrl-C at a prompt is
-// for all the hosts, so it ends every one.
+// Gets the agents that need a sudo password ready, one at a time. Returns the
+// agents that are still to be run, and whether each is ready. Ctrl-C at any of
+// the prompts stops all the hosts.
 fn ask_for_passwords(
     agents: Vec<(usize, Agent)>,
     on_event: &mut dyn FnMut(usize, Event),
@@ -150,8 +154,8 @@ fn connect(hosts: &[Host]) -> Result<Vec<Result<Connection>>> {
     let checked = in_parallel(hosts, |host| {
         let options = &host.options;
         let ssh = Ssh::new(options.host.as_deref(), options.ssh_command.as_deref())?;
-        // Only plain ssh can be told not to ask, so a wrapper has to wait
-        // for the terminal.
+        // We can only tell plain ssh not to ask anything. A wrapper has to
+        // wait for its turn on the terminal.
         let output = match ssh.without_questions() {
             Some(quiet) => Some(run_preflight(&quiet)?).filter(|o| !wanted_to_ask(o)),
             None => None,
@@ -167,19 +171,20 @@ fn connect(hosts: &[Host]) -> Result<Vec<Result<Connection>>> {
                 Some(output) => output,
                 None => run_preflight(&ssh)?,
             };
-            // The agents start together, so ssh mustn't ask then either.
-            // Usually it won't need to, since they share the connection that
-            // the check opened.
+            // The agents are started at the same time, so ssh must not ask
+            // anything then either. It usually doesn't need to, because it
+            // reuses the connection opened by the check.
             let ssh = ssh.without_questions().unwrap_or(ssh);
             preflight_result(&ssh, &output, host.options.force_temp_file, &binary)
         })
         .collect())
 }
 
-// Whether ssh failed for want of something it could have asked on the
-// terminal, such as a password or whether to trust a new host key.
+// Whether ssh failed because it needed to ask something on the terminal, such
+// as a password or whether to trust a new host key.
 fn wanted_to_ask(output: &Output) -> bool {
-    /// ssh's own exit status when it fails, rather than the remote command's.
+    /// The exit status of ssh when it fails itself, rather than the remote
+    /// command.
     const SSH_FAILED: i32 = 255;
     let stderr = String::from_utf8_lossy(&output.stderr);
     output.status.code() == Some(SSH_FAILED)
@@ -189,8 +194,8 @@ fn wanted_to_ask(output: &Output) -> bool {
             .any(|text| stderr.contains(text))
 }
 
-// Calls `work` on each item, at most `MAX_CONNECTING` at a time, and gives the
-// results in the items' order.
+// Calls `work` on each item, at most `MAX_CONNECTING` at a time. The results
+// are in the order of the items.
 fn in_parallel<T: Sync, R: Send>(
     items: &[T],
     work: impl Fn(&T) -> Result<R> + Sync,

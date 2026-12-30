@@ -1,7 +1,8 @@
 //! Loads a compiled script, attaches it, waits, and reads the results back.
 //!
-//! The runtime never prints. It reports through [`protocol::Message`]s, so the
-//! same code can serve a local terminal and, later, a remote agent.
+//! The runtime never prints. It reports what happened as
+//! [`protocol::Message`]s, so the same code works for a local terminal and for
+//! a remote agent.
 
 pub mod command;
 mod maps;
@@ -42,45 +43,49 @@ use crate::syntax::span::Span;
 use crate::types::{AttachPoint, Keep, Stat, Type, TypedExpr, TypedStmt, evaluate, evaluate_str};
 use signals::StopSignals;
 
-/// The map memory a run may use unless the user raises it, in bytes.
+/// The most memory that a run's maps may use, in bytes, unless the user raises
+/// it.
 pub const DEFAULT_MAX_MAP_MEMORY: u64 = 64 << 20;
 
-/// How many `printf` events a run prints, unless the user says otherwise,
-/// before it stops.
+/// How many `printf` events a run prints before it stops, unless the user
+/// gives another limit.
 pub const DEFAULT_MAX_EVENTS: u64 = 10_000;
-/// From how many probes a run says that it is detaching them.
+/// Runs with at least this many probes say that they are detaching them.
 const DETACH_NOTICE_PROBES: usize = crate::codegen::lower::STOP_FLAG_PROBES;
 
-/// How long to wait after telling the programs the run stopped, for those
-/// already running to finish. They take microseconds.
+/// After the programs are told that the run has stopped, we wait this long for
+/// any that are already running to finish. They take microseconds.
 const STOP_GRACE: Duration = Duration::from_millis(20);
 
-/// The most probes a script may attach to unless `--max-probes` says more.
+/// The most probes that a script may attach to, unless `--max-probes` raises
+/// it.
 pub const DEFAULT_MAX_PROBES: u32 = 100;
 
-/// How often the ring buffer is read. The kernel side doesn't wake us for
-/// each event, so this bounds how late output appears.
+/// How often the ring buffer is read. The kernel side doesn't wake us for each
+/// event, so output can appear this much later than the event.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// How often a run with user stacks reads the memory maps of processes it
-/// hasn't seen, so it can name their frames after they exit.
+/// How often a run with user stacks looks for processes that it hasn't seen
+/// and reads their memory maps, so that it can name their frames after they
+/// exit.
 const PROCESS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How long to wait for a signal at a time when nothing else is due.
+/// How long to wait for a signal when nothing else is due.
 const IDLE_WAIT: Duration = Duration::from_secs(3600);
 
-/// Runs `compiled` until `limits.duration` passes (if set), `exit()`, an
-/// event limit, or a signal (SIGINT, SIGTERM or SIGHUP) asks it to stop,
-/// then reports each map's contents.
+/// Runs `compiled` until it is time to stop, then reports the contents of each
+/// map. A run stops when `limits.duration` has passed (if it is set), when the
+/// script calls `exit()`, at the event limit, or on a signal (SIGINT, SIGTERM
+/// or SIGHUP).
 ///
 /// The probes are detached before the maps are read, so the results are a
-/// consistent snapshot. They are also detached if this returns early or the
-/// process dies, because the kernel ties them to our file descriptors.
+/// consistent snapshot. The probes are also detached if this returns early or
+/// the process dies, because the kernel ties them to our file descriptors.
 pub fn run(compiled: &Compiled, limits: &Limits, emit: &mut dyn FnMut(Message)) -> Result<()> {
     run_command(compiled, limits, None, emit)
 }
 
-/// Like [`run`], with the command `-c` started: released once `BEGIN` has
-/// run, and the run stops when it exits.
+/// Like [`run`], but for a command started with `-c`. The command starts
+/// running after `BEGIN`, and the run stops when it exits.
 pub fn run_command(
     compiled: &Compiled,
     limits: &Limits,
@@ -94,12 +99,12 @@ pub fn run_command(
     let cpus = nr_cpus().map_err(|(path, err)| anyhow::anyhow!("can't read {path}: {err}"))?;
     let estimated_map_memory = check_map_memory(compiled, limits, cpus.get())?;
 
-    // Block the stop signals before loading, so a Ctrl-C from here on is
-    // handled by us and never kills the process halfway through.
+    // Block the stop signals before loading. From here on, we handle a Ctrl-C
+    // ourselves, and it can't kill the process halfway through.
     let signals = StopSignals::block().context("blocking signals failed")?;
 
     // Some kernels lose syscall entry events on all CPUs but one. Test for
-    // it before attaching anything of the script's.
+    // this before attaching any of the script's probes.
     if attaches_syscall_entry(compiled)
         && let Ok(Some(cpus)) = syscall_entry::test()
         && !cpus.complete()
@@ -110,7 +115,8 @@ pub fn run_command(
         });
     }
 
-    // When the run started, in `bpf_ktime_get_ns` time, for `elapsed`.
+    // The time when the run started, as returned by `bpf_ktime_get_ns`, for
+    // `elapsed`.
     let start_ns = monotonic_ns();
     memlock::make_room(estimated_map_memory);
     let Loaded {
@@ -176,19 +182,19 @@ pub fn run_command(
     };
     let started = Instant::now();
     let deadline = limits.duration.map(|d| started + d);
-    // With nothing attached, no intervals and no time limit, nothing could
-    // happen after BEGIN and the iterators.
+    // If nothing is attached and there are no intervals and no time limit,
+    // nothing can happen after BEGIN and the iterators.
     let idle = compiled.object.programs.len() == iterators.len()
         && compiled.intervals.is_empty()
         && deadline.is_none();
-    // When each `interval` block runs next.
+    // When each `interval` block is next due.
     let mut next_runs: Vec<Instant> = compiled
         .intervals
         .iter()
         .map(|interval| started + interval.period)
         .collect();
-    // When to next look for processes with user stacks, to read their
-    // memory maps before they exit.
+    // When to look again for processes with user stacks, to read their memory
+    // maps before they exit.
     let mut next_process_scan = started + PROCESS_SCAN_INTERVAL;
     let mut begin = session.run_userspace(&compiled.begin, emit)?;
     if begin.is_none() {
@@ -229,7 +235,8 @@ pub fn run_command(
             }
             if let Some(ring) = &mut ring
                 && let Some(reason) = {
-                    // Back in time for the next signal check or the deadline.
+                    // Return in time for the next signal check or the
+                    // deadline.
                     let until = Instant::now() + POLL_INTERVAL;
                     let until = deadline.map_or(until, |deadline| deadline.min(until));
                     session.drain(ring, Some(until), emit)?
@@ -245,8 +252,9 @@ pub fn run_command(
                 session.remember_processes();
                 next_process_scan = Instant::now() + PROCESS_SCAN_INTERVAL;
             }
-            // Run the intervals that are due, in script order. Runs missed
-            // while we were busy are skipped rather than run back to back.
+            // Run the intervals that are due, in script order. If we were busy
+            // and missed some runs, skip them rather than running them back to
+            // back.
             let now = Instant::now();
             for (interval, next) in compiled.intervals.iter().zip(&mut next_runs) {
                 if *next > now {
@@ -263,10 +271,10 @@ pub fn run_command(
     };
     let elapsed = started.elapsed();
 
-    // Detach and unload the programs. The maps live on in `session`. The
-    // kernel takes about 50ms per tracepoint, one at a time, so with many
-    // probes the programs are told to stop instead, and detached once the
-    // results are out.
+    // Detach and unload the programs. `session` keeps the maps. The kernel
+    // detaches tracepoints one at a time and takes about 50ms for each. With
+    // many probes, we therefore tell the programs to stop, and only detach
+    // them once the results have been printed.
     let probes = compiled
         .object
         .programs
@@ -290,7 +298,7 @@ pub fn run_command(
     }
 
     // Print what was sent before the probes were detached, unless the script
-    // already asked to stop.
+    // had already asked to stop.
     if let (
         StopReason::TimeLimit
         | StopReason::Signal { .. }
@@ -302,21 +310,22 @@ pub fn run_command(
         session.drain(ring, None, emit)?;
     }
 
-    // `END` runs to its end or to an `exit()`, which has nothing left to stop.
+    // `END` runs to its end or to an `exit()`. There is nothing left for that
+    // `exit()` to stop.
     session.run_userspace(&compiled.end, emit)?;
 
-    // Print every map that has something in it. A map that `END` cleared is
-    // skipped, as is one no probe ever updated.
+    // Print every map that has something in it. This skips maps that `END`
+    // cleared or that no probe ever updated.
     for index in 0..compiled.maps.len() {
         let mut snapshot = session.snapshot(index)?;
-        // `self->x` variables are threads' state, not results, but a full
-        // one still reports what it refused.
+        // `self->x` variables hold the state of threads rather than results.
+        // If one was full, its failed updates are still reported.
         if crate::syntax::ast::is_thread_map(&compiled.maps[index].info.name) {
             snapshot.entries.clear();
         }
-        // A map with no key always has its one entry, so a zero count or sum
-        // there means nothing was recorded. A keyed map's zeros are results,
-        // such as after `zero()`.
+        // A map with no key always has its one entry, so a count or sum of
+        // zero there means that nothing was recorded. In a map with keys,
+        // zeros are results, for example after `zero()`.
         let keyless = compiled.maps[index].info.key.is_empty();
         let empty = snapshot.entries.iter().all(|e| {
             keyless
@@ -352,8 +361,8 @@ pub fn run_command(
     Ok(())
 }
 
-// Detaches and unloads the programs, unless that is done already, saying
-// why there's a wait when there are many probes.
+// Detaches and unloads the programs, unless that has already been done. If
+// there are many probes, this tells the user why there is a wait.
 fn detach(
     attached: &mut Option<(Vec<std::os::fd::OwnedFd>, Ebpf)>,
     probes: usize,
@@ -370,49 +379,51 @@ fn detach(
     }
 }
 
-// What a run holds once its programs are loaded: the maps, and the counts
-// of events printed and lost.
+// The state of a run once its programs are loaded: the maps, and how many
+// events were printed and lost.
 struct Session<'a> {
     compiled: &'a Compiled,
     limits: &'a Limits,
     cpus: usize,
     maps: Vec<Map>,
     errors: Map,
-    // Names the frames of stacks, if the script keeps any.
+    // Names the frames of stacks, if any of the script's maps have them.
     stacks: Option<stacks::Stacks>,
     printed: u64,
-    // Records too short for their format, which would be a bug. They are
-    // reported as lost rather than ending the run.
+    // Records that are too short for their format, which would be a bug. They
+    // are reported as lost, and the run continues.
     malformed: u64,
-    // Loops in userspace blocks stopped after their most passes.
+    // How many loops in userspace blocks reached their limit on passes.
     cut_loops: u64,
-    // When the run started, in `bpf_ktime_get_ns` time.
+    // The time when the run started, as returned by `bpf_ktime_get_ns`.
     start_ns: u64,
     // The maps of open pair starts, in the order of `Compiled::pairs`.
     pair_maps: Vec<Map>,
     // Shows user names, addresses and times as text.
     shown: shown::Shown,
-    // What `normalize()` divides each map's values by, 1 if nothing.
+    // The number that `normalize()` divides each map's values by, or 1.
     divisors: Vec<u64>,
-    // How many keys `trunc()` removed from each map, which the count of keys
-    // probes stored doesn't know about.
+    // How many keys `trunc()` removed from each map. The count of keys stored
+    // by probes doesn't include these removals.
     truncated: Vec<i64>,
 }
 
-// Where a userspace block goes after a statement.
+// What to do after a statement in a userspace block.
 enum Flow {
     Next,
-    // Out of the innermost loop.
+    // Leave the innermost loop.
     Break,
-    // On to the innermost loop's next pass.
+    // Continue with the next pass of the innermost loop.
     Continue,
-    // Out of the block.
+    // Leave the block.
     Return,
     Stop(StopReason),
 }
 
-// sysinfo exports the three avenrun words shifted from FSHIFT (11) to
-// SI_LOAD_SHIFT (16). No symbol addresses or kernel memory access needed.
+// Returns the kernel's three load averages (`avenrun`) in its own fixed-point
+// format, with FSHIFT (11) fraction bits. sysinfo returns them with
+// SI_LOAD_SHIFT (16) bits, so they are shifted back. Reading them this way
+// needs no symbol addresses or access to kernel memory.
 fn avenrun() -> Result<[u64; 3]> {
     // SAFETY: sysinfo writes into our suitably sized buffer. Zeroing also
     // initializes reserved bytes beyond the fields written by the kernel.
@@ -425,14 +436,15 @@ fn avenrun() -> Result<[u64; 3]> {
 }
 
 impl Session<'_> {
-    // Runs `BEGIN`, `END` or `interval` statements. Returns why to stop, if one says to.
+    // Runs the statements of a `BEGIN`, `END` or `interval` block. If one of
+    // them stops the run, returns the reason.
     fn run_userspace(
         &mut self,
         stmts: &[TypedStmt],
         emit: &mut dyn FnMut(Message),
     ) -> Result<Option<StopReason>> {
-        // Time, load averages and `len(@map)` are filled in once with the
-        // values userspace blocks read from outside, as of now.
+        // The time, the load averages and `len(@map)` come from outside the
+        // block. Read their current values once, before running it.
         let mut filled;
         let mut stmts = stmts;
         let mut uses_time = false;
@@ -478,8 +490,8 @@ impl Session<'_> {
         })
     }
 
-    // Runs each iterator's program for everything it goes through. Returns
-    // why to stop, if something says to.
+    // Runs each iterator's program for all of its objects. If something stops
+    // the run, returns the reason.
     fn run_iterators(
         &mut self,
         iterators: Vec<std::fs::File>,
@@ -489,16 +501,17 @@ impl Session<'_> {
         emit: &mut dyn FnMut(Message),
     ) -> Result<Option<StopReason>> {
         use std::io::Read;
-        // Each object is a byte, so this is how many the kernel goes through
-        // before what they sent is read from the ring buffer. One at a time,
-        // since even one may send thousands of records.
+        // The programs write one byte per object, so the size of a read limits
+        // how many objects the kernel goes through before we read the ring
+        // buffer. If there is a ring buffer, read one byte at a time, because
+        // even one object may send thousands of records.
         let mut objects = [0; 64];
         let at_once = if ring.is_some() { 1 } else { objects.len() };
         for mut iterator in iterators {
             loop {
                 let done = match iterator.read(&mut objects[..at_once]) {
                     Ok(read) => read == 0,
-                    // The kernel wants a rest, or a signal came.
+                    // The kernel paused the iteration, or a signal arrived.
                     Err(err)
                         if matches!(
                             err.kind(),
@@ -510,7 +523,7 @@ impl Session<'_> {
                     Err(err) => return Err(err).context("reading an iterator failed"),
                 };
                 if let Some(ring) = ring {
-                    // Other probes may be filling it too.
+                    // Other probes may be filling the ring buffer too.
                     let until = Instant::now() + POLL_INTERVAL;
                     let until = deadline.map_or(until, |deadline| deadline.min(until));
                     if let Some(reason) = self.drain(ring, Some(until), emit)? {
@@ -537,8 +550,8 @@ impl Session<'_> {
         Ok(None)
     }
 
-    // Runs a userspace block's statements, up to an `exit()`, a `break` or a
-    // limit.
+    // Runs the statements of a userspace block, until an `exit()`, a `break`
+    // or a limit.
     fn run_stmts(
         &mut self,
         stmts: &[TypedStmt],
@@ -590,8 +603,9 @@ impl Session<'_> {
                     body,
                     ..
                 } => {
-                    // As the kernel's loops do: the bounds once, then at most
-                    // its most passes, counting a loop cut short.
+                    // This works like the loops in the kernel: the bounds are
+                    // evaluated once, the number of passes is limited, and a
+                    // loop that reaches the limit is counted.
                     let start = self.read_maps(&counter.start, vars)?;
                     let start = evaluate(&start, vars);
                     let end = self.read_maps(&counter.end, vars)?;
@@ -632,9 +646,9 @@ impl Session<'_> {
                     body,
                     ..
                 } => {
-                    // The entries as they are now, in the order `print()`
-                    // shows them. Like other reads of the map, these ignore
-                    // `normalize()`.
+                    // Go through the current entries, in the order that
+                    // `print()` shows them. Like other reads of the map, this
+                    // ignores `normalize()`.
                     let mut entries = self.entries(map.0)?;
                     entries.sort_by(|a, b| {
                         (a.value.magnitude().cmp(&b.value.magnitude()))
@@ -642,7 +656,7 @@ impl Session<'_> {
                     });
                     for entry in entries {
                         let number = match entry.value {
-                            // The tuple the checker gave the variable, in the
+                            // The checker made this variable a tuple, in the
                             // order of `Stat`.
                             Aggregate::Stats {
                                 count,
@@ -698,12 +712,12 @@ impl Session<'_> {
                     emit(Message::Map(MapSnapshot {
                         name: format!("open({name})"),
                         entries,
-                        // The pair's own counts follow, drops among them.
+                        // These are reported in the pair's own counts below.
                         failed_updates: 0,
                         evicted: false,
                         divided_by: None,
                     }));
-                    // What it couldn't match so far, next to what is open.
+                    // Also report what the pair couldn't match so far.
                     let stats = self.pair_stats(*pair, false)?;
                     if stats.restarted + stats.unmatched + stats.dropped + stats.too_deep > 0 {
                         emit(Message::Pair(stats));
@@ -716,15 +730,17 @@ impl Session<'_> {
                 TypedStmt::Print { map, top, .. } => {
                     let mut snapshot = self.snapshot(map.0)?;
                     if let Some(top) = top {
-                        // The largest first, ties in key order, as printed.
+                        // Put the largest first, with ties in key order, as
+                        // when printing.
                         snapshot
                             .entries
                             .sort_by_key(|e| std::cmp::Reverse(e.value.magnitude()));
                         snapshot.entries.truncate(*top as usize);
                     }
                     emit(Message::Map(snapshot));
-                    // A print counts toward the event limit like a printf,
-                    // so an interval that prints a map stays bounded.
+                    // Count a print toward the event limit, like a printf.
+                    // Otherwise an interval that prints a map could produce
+                    // unlimited output.
                     self.printed += 1;
                     if self.printed >= self.limits.max_events {
                         return Ok(Flow::Stop(StopReason::EventLimit));
@@ -739,7 +755,8 @@ impl Session<'_> {
                     ..
                 } => {
                     let mut snapshot = self.snapshot(map.0)?;
-                    // The largest last, ties in key order, as print() shows.
+                    // Put the largest last, with ties in key order, like
+                    // `print()`.
                     snapshot.entries.sort_by(|a, b| {
                         (a.value.magnitude().cmp(&b.value.magnitude()))
                             .then_with(|| a.key.cmp(&b.key))
@@ -755,7 +772,8 @@ impl Session<'_> {
                             args,
                         });
                     }
-                    // Like print(), one event however many lines.
+                    // Like `print()`, this counts as one event however many
+                    // lines it prints.
                     self.printed += 1;
                     if self.printed >= self.limits.max_events {
                         return Ok(Flow::Stop(StopReason::EventLimit));
@@ -770,8 +788,9 @@ impl Session<'_> {
         Ok(Flow::Next)
     }
 
-    // `expr` with each map read and `has_key()` in it replaced by what the
-    // map holds now. Keys are evaluated first, so they can read maps too.
+    // Returns `expr` with each map read and `has_key()` in it replaced by the
+    // map's current value. Keys are evaluated first, so they can contain map
+    // reads too.
     fn read_maps(&self, expr: &TypedExpr, vars: &[Value]) -> Result<TypedExpr> {
         let mut expr = expr.clone();
         self.fill_reads(&mut expr, vars)?;
@@ -812,13 +831,14 @@ impl Session<'_> {
             },
             _ => found.flatten().and_then(Aggregate::number),
         };
-        // A key that isn't there, or holds nothing yet, reads as 0 or an
-        // empty string.
+        // If the key isn't there or has nothing in it yet, the result is 0 or
+        // an empty string.
         expr.kind = written_value(found, expr.ty, expr.span);
         Ok(())
     }
 
-    // Reports a `printf`, and stops the run once enough have been printed.
+    // Reports a `printf`, and stops the run once enough events have been
+    // printed.
     fn printf(
         &mut self,
         format: u32,
@@ -838,10 +858,10 @@ impl Session<'_> {
         (self.printed >= self.limits.max_events).then_some(StopReason::EventLimit)
     }
 
-    // Reads the records in the ring buffer, until it is empty or, if there
-    // is one, `until`. Probes that fire fast enough refill it as fast as it
-    // is read, and the run must still get back to its time limit and
-    // signals. Returns why to stop, if a record says to.
+    // Reads the records in the ring buffer, until it is empty or, if `until`
+    // is given, until that time. Probes that fire often enough can fill the
+    // buffer as fast as it is read, and the run still has to check its time
+    // limit and signals. If a record stops the run, returns the reason.
     fn drain(
         &mut self,
         ring: &mut RingBuf<MapData>,
@@ -850,7 +870,8 @@ impl Session<'_> {
     ) -> Result<Option<StopReason>> {
         let mut read = 0u64;
         loop {
-            // Checked before taking a record: one taken is consumed.
+            // Check this before taking a record, because taking one consumes
+            // it.
             if read.is_multiple_of(256) && until.is_some_and(|until| Instant::now() >= until) {
                 return Ok(None);
             }
@@ -872,8 +893,8 @@ impl Session<'_> {
                     continue;
                 }
             };
-            // print() and clear() from a probe, done as a userspace block
-            // would. The index comes from the kernel, so it is checked.
+            // Do the `print()` or `clear()` of a probe in the same way as in a
+            // userspace block. The index comes from the kernel, so check it.
             let known = match &action {
                 TypedStmt::Print { map, .. }
                 | TypedStmt::Clear { map, .. }
@@ -885,7 +906,7 @@ impl Session<'_> {
                     value_at,
                     ..
                 } => {
-                    // The format must be one made for this map.
+                    // The format must be one that was made for this map.
                     map.0 < self.compiled.maps.len()
                         && self.compiled.formats.get(*format).is_some_and(|f| {
                             let key = self.compiled.maps[map.0].key.fields.len();
@@ -905,7 +926,7 @@ impl Session<'_> {
         Ok(None)
     }
 
-    // Every entry of a map, merged across CPUs.
+    // Returns every entry of a map, merged across CPUs.
     fn entries(&self, index: usize) -> Result<Vec<protocol::MapEntry>> {
         let compiled_map = &self.compiled.maps[index];
         let namer = self
@@ -947,24 +968,26 @@ impl Session<'_> {
     }
 
     // Whether the kernel evicted entries from a map to make room for others.
-    // It doesn't say when it does, and it evicts in batches, so a map that
-    // lost entries needn't be full: compare the keys probes stored with the
-    // keys still there. Two CPUs adding a key at once count it twice, so
-    // this can also be true when nothing was evicted.
+    //
+    // The kernel doesn't report evictions. It also evicts in batches, so a map
+    // that lost entries isn't necessarily full. We compare the number of keys
+    // stored by probes with the number of keys still in the map. If two CPUs
+    // add the same key at once, it is counted twice, so this can also return
+    // true when nothing was evicted.
     fn evicted(&self, index: usize) -> Result<bool> {
         let compiled = &self.compiled.maps[index];
         let Some(stored) = compiled.stored else {
             return Ok(false);
         };
-        // Counted before the keys are read, so a key a probe adds meanwhile
-        // doesn't look evicted.
+        // Read this count before the keys, so that a key added by a probe in
+        // the meantime doesn't look evicted.
         let stored = maps::read_balance(&self.errors, stored)?;
         let left = maps::read_keys(compiled, &self.maps[index])?.len() as i64;
         Ok(stored - self.truncated[index] > left)
     }
 
-    // Whether some map's keys hold user stacks, whose processes are worth
-    // remembering while they run.
+    // Whether any map has user stacks in its keys. If so, the memory maps of
+    // their processes should be read while they are running.
     fn watches_processes(&self) -> bool {
         self.stacks.is_some()
             && self.compiled.maps.iter().any(|m| {
@@ -975,9 +998,10 @@ impl Session<'_> {
             })
     }
 
-    // Reads the memory maps of processes with user stacks in the maps, so
-    // their frames can be named even if they exit before the run ends.
-    // Failures only mean a stack shows addresses, so they are ignored.
+    // Reads the memory maps of the processes whose user stacks are in the
+    // maps, so that their frames can be named even if they exit before the run
+    // ends. Failures are ignored, because they only mean that a stack shows
+    // addresses.
     fn remember_processes(&self) {
         let Some(stacks) = &self.stacks else { return };
         for (compiled_map, map) in self.compiled.maps.iter().zip(&self.maps) {
@@ -1003,9 +1027,9 @@ impl Session<'_> {
         }
     }
 
-    // Removes every entry of a map, and zeroes its count of failed updates.
+    // Removes, zeroes or truncates the entries of a map, depending on `keep`:
     // `clear()`, `zero()` or `trunc()`. Only a full clear resets the map's
-    // count of failed updates, since only it makes room for every key.
+    // count of failed updates, because only that makes room for every key.
     fn clear(&mut self, index: usize, keep: Keep) -> Result<()> {
         let compiled = &self.compiled.maps[index];
         let map = &mut self.maps[index];
@@ -1026,12 +1050,12 @@ impl Session<'_> {
         }
     }
 
-    // Sums one slot of the errors map across CPUs.
+    // Returns the sum of one counter in the errors map across CPUs.
     fn read_errors(&self, index: u32) -> Result<u64> {
         maps::read_counter(&self.errors, index)
     }
 
-    // The open starts of a pair: each key, and its start time.
+    // Returns the open starts of a pair, each with its key and start time.
     fn open_pairs(&self, pair: usize) -> Result<Vec<(Vec<Value>, u64)>> {
         let compiled = &self.compiled.pairs[pair];
         let words = compiled.map_value_size() as usize / 8;
@@ -1042,7 +1066,7 @@ impl Session<'_> {
         for (key, value) in entries {
             let key = maps::decode_key(&compiled.key, &key, None, &self.shown);
             if compiled.info.nested {
-                // The depth, then a start per open level.
+                // The value has the depth, then each open start.
                 let depth = value[0].min(u64::from(crate::types::MAX_NESTING)) as usize;
                 for level in 0..depth {
                     open.push((key.clone(), value[1 + level * record]));
@@ -1054,7 +1078,8 @@ impl Session<'_> {
         Ok(open)
     }
 
-    // What a pair counted: starts still open, and what couldn't be matched.
+    // Returns a pair's counts: the starts that are still open, and what
+    // couldn't be matched.
     fn pair_stats(&self, pair: usize, stopped: bool) -> Result<PairStats> {
         let counter = |c| self.read_errors(self.compiled.pair_counter_index(pair, c));
         Ok(PairStats {
@@ -1077,12 +1102,12 @@ enum Record {
         args: Vec<Value>,
     },
     Exit,
-    /// `print()` or `clear()`, sent by a probe for userspace to do.
+    /// A `print()` or `clear()` in a probe, which userspace carries out.
     Action(TypedStmt),
 }
 
-// Decodes a record written by the code in `codegen::lower`: a `u32` kind, a
-// `u32` format index, and then the arguments.
+// Decodes a record written by the code from `codegen::lower`. It has a `u32`
+// kind and a `u32` format index, followed by the arguments.
 fn decode_record(formats: &[CompiledFormat], bytes: &[u8], shown: &shown::Shown) -> Option<Record> {
     let header = RECORD_HEADER_SIZE as usize;
     let word = |at: usize| Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
@@ -1145,8 +1170,8 @@ fn decode_record(formats: &[CompiledFormat], bytes: &[u8], shown: &shown::Shown)
     }
 }
 
-/// Estimates the map memory `compiled` needs on `cpus` possible CPUs, and
-/// refuses if it is over the limit.
+/// Estimates how much memory the maps of `compiled` need on `cpus` possible
+/// CPUs. Returns an error if that is over the limit.
 pub fn check_map_memory(
     compiled: &Compiled,
     limits: &Limits,
@@ -1163,7 +1188,8 @@ pub fn check_map_memory(
     Ok(estimated)
 }
 
-/// What `check` and [`Message::Started`] say about the script's maps.
+/// Returns the description of the script's maps for `check` and
+/// [`Message::Started`].
 pub fn map_metas(compiled: &Compiled) -> Vec<MapMeta> {
     compiled
         .maps
@@ -1182,15 +1208,16 @@ pub fn map_metas(compiled: &Compiled) -> Vec<MapMeta> {
         .collect()
 }
 
-/// Loaded programs, attached until this is dropped or the process exits.
+/// Loaded programs. They stay attached until this is dropped or the process
+/// exits.
 pub struct Loaded {
     pub ebpf: Ebpf,
-    /// What we attached ourselves: uprobes for USDT probes with a
-    /// semaphore, each removed, and its semaphore lowered, when its
-    /// descriptor closes; and links of trampolines on module functions.
+    /// Descriptors for what we attached without aya. For a USDT probe with a
+    /// semaphore, closing the descriptor removes the uprobe and lowers the
+    /// semaphore. The others are the links of trampolines on module functions.
     pub uprobes: Vec<std::os::fd::OwnedFd>,
-    /// The iterators, in script order. Reading one to its end runs its
-    /// program for each object.
+    /// The iterators, in script order. Reading one to its end runs its program
+    /// for each object.
     pub iterators: Vec<std::fs::File>,
 }
 
@@ -1198,12 +1225,13 @@ pub struct Loaded {
 ///
 /// If the verifier rejects a program, the error is a [`VerifierRejected`].
 pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
-    // Refuse anything codegen shouldn't have emitted, such as a helper off
-    // the allowlist, before the kernel sees it.
+    // Refuse anything that codegen should never emit, such as a helper that
+    // isn't on the allowlist, before the kernel sees it.
     crate::codegen::validate::object(&compiled.object)?;
     let elf = build_object(&compiled.object).context("building the ELF object failed")?;
     let mut ebpf = Ebpf::load(&elf).context("loading the ELF object failed")?;
-    // Written before anything is attached, so `elapsed` never sees it unset.
+    // Write this before attaching anything, so that `elapsed` always finds it
+    // set.
     if let Some(start) = compiled.start {
         let name = &compiled.object.maps[start.0].name;
         let map = ebpf
@@ -1213,14 +1241,14 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
             .set(0, &start_ns, 0)
             .context("setting the run's start time failed")?;
     }
-    // aya reads the kernel's BTF itself to load trampolines, once.
+    // aya needs the kernel's BTF to load trampolines. Read it once.
     let mut kernel_btf = None;
     let mut uprobes = Vec::new();
     let mut iterators = Vec::new();
     for program in &compiled.object.programs {
-        // A trampoline on a module function or a BPF program, or a raw
-        // tracepoint in a module, is loaded with the module's BTF or the
-        // program, which aya can't do.
+        // aya can't load a trampoline on a module function or a BPF program,
+        // or a raw tracepoint in a module. These need the module's BTF or a
+        // descriptor of the program.
         let on = if let Some((attach_type, module, name)) = in_module(program) {
             use crate::types::target::{LocalTarget, Target};
             let btf = LocalTarget.module_btf(module).map_err(anyhow::Error::msg)?;
@@ -1274,8 +1302,8 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
             }
             continue;
         }
-        // A trampoline is loaded for the one function it attaches to, and a
-        // raw tracepoint's program for its tracepoint.
+        // A trampoline is loaded for the one function that it attaches to, and
+        // the program of a raw tracepoint for its tracepoint.
         let function = match program.attach.as_slice() {
             [
                 AttachPoint::Function {
@@ -1349,7 +1377,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                 }
                 .into());
             }
-            // ENOTSUPP (524): no trampolines on this kernel or architecture.
+            // ENOTSUPP (524): this kernel or architecture has no trampolines.
             Err(ProgramError::SyscallError(err))
                 if function.is_some() && err.io_error.raw_os_error() == Some(524) =>
             {
@@ -1379,7 +1407,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                     let fd = p.fd().with_context(failed)?;
                     let uprobe = refcount::attach(fd.as_fd(), binary, *offset, *semaphore)
                         .map_err(|err| match err.raw_os_error() {
-                            // Also what a kernel gives when the probe is
+                            // The kernel also returns this if the probe is
                             // already attached with a different semaphore.
                             Some(libc::EINVAL) => anyhow::anyhow!(
                                 "the kernel refused to raise the probe's semaphore: {err}"
@@ -1405,10 +1433,11 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                         .as_ref()
                         .filter(|module| *module != crate::types::target::KERNEL)
                         .map(|module| format!("{module}:{function}"));
-                    // The kernel takes `MODULE:FUNCTION`, except that some
-                    // versions since 6.6 look for a function with all of
-                    // that as its name. Those refuse a plain name that
-                    // several functions have, so it can't pick another.
+                    // The kernel accepts `MODULE:FUNCTION`, except that some
+                    // versions since 6.6 look for a function with that whole
+                    // string as its name. For those, use the plain name. They
+                    // refuse a plain name that several functions share, so
+                    // this can't attach to the wrong one.
                     let attached = match qualified {
                         Some(name) => match p.attach(name, *into) {
                             Err(err) if os_error(&err) == Some(libc::ENOENT) => {
@@ -1419,7 +1448,7 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                         None => p.attach(function, *into),
                     };
                     match attached {
-                        // The kernel decodes the function to check.
+                        // The kernel decodes the function to check the offset.
                         Err(err) if *into != 0 && os_error(&err) == Some(libc::EILSEQ) => {
                             bail!("{}: no instruction starts there", failed())
                         }
@@ -1431,8 +1460,8 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
                     AttachPoint::User { binary, offset, .. }
                     | AttachPoint::Usdt { binary, offset, .. },
                 ) => {
-                    // The checker found the offset, so what is attached is
-                    // what `check` showed.
+                    // Use the offset found by the checker, so that we attach
+                    // to exactly what `check` showed.
                     let at = aya::programs::uprobe::UProbeAttachLocation::AbsoluteOffset(*offset);
                     p.attach(
                         [at],
@@ -1494,8 +1523,9 @@ pub fn load(compiled: &Compiled, start_ns: u64) -> Result<Loaded> {
     })
 }
 
-// How `program` attaches, the module it traces and the name of what it
-// traces there, if it has to be loaded with that module's BTF.
+// If `program` has to be loaded with the BTF of a module or with another BPF
+// program, returns how it attaches, the module, and the name of what it traces
+// there.
 fn in_module(program: &Program) -> Option<(AttachType, &str, &str)> {
     match program.attach.as_slice() {
         [
@@ -1524,7 +1554,7 @@ fn in_module(program: &Program) -> Option<(AttachType, &str, &str)> {
     }
 }
 
-// Opens a perf event on each online CPU, for every process, and attaches
+// Opens a perf event for every process on each online CPU, and attaches
 // `program` to it.
 fn attach_on_every_cpu(
     program: &mut aya::programs::PerfEvent,
@@ -1540,7 +1570,8 @@ fn attach_on_every_cpu(
             continue;
         };
         let failed = format!("attaching to {} on CPU {cpu} failed", attach.name());
-        // What the kernel says for an event nothing here counts.
+        // The kernel returns these for an event that nothing on this machine
+        // can count.
         let missing = [libc::ENOENT, libc::ENODEV, libc::EOPNOTSUPP];
         if let AttachPoint::Event { kind, event, .. } = attach
             && os_error(&err).is_some_and(|errno| missing.contains(&errno))
@@ -1583,8 +1614,9 @@ impl fmt::Display for MapMemoryLimit {
 impl std::error::Error for MapMemoryLimit {}
 
 /// The kernel's verifier refused a program. That is a bug in our code
-/// generation, not in the script, but `span` points at the part of the
-/// script whose code failed, when the log says which instruction it was.
+/// generation rather than in the script. If the log says which instruction it
+/// was, `span` points at the part of the script that the instruction came
+/// from.
 #[derive(Debug)]
 pub struct VerifierRejected {
     pub program: String,
@@ -1596,18 +1628,19 @@ pub struct VerifierRejected {
 }
 
 impl VerifierRejected {
-    /// Whether the verifier gave up rather than finding a fault. It follows
-    /// every path, and gives up past a limit: a script can be correct and
-    /// still have too many, mostly from loops. Linux 5.17 and later say "is
-    /// too complex"; before, "BPF program is too large".
+    /// Whether the verifier gave up, rather than finding a fault. It follows
+    /// every path through a program, and gives up when there are too many,
+    /// which can also happen for a correct script. Loops are the most common
+    /// cause. Linux 5.17 and later say "is too complex", and earlier versions
+    /// "BPF program is too large".
     pub fn too_complex(&self) -> bool {
         ["is too complex", "BPF program is too large"]
             .iter()
             .any(|limit| self.log.contains(limit))
     }
 
-    /// Whether it refused `path()` in this function. The kernel has a list
-    /// of the few functions a trampoline may call `bpf_d_path` in, which
+    /// Whether the verifier refused `path()` in this function. The kernel only
+    /// allows `bpf_d_path` in trampolines on a few functions. Its list of them
     /// can't be read, and differs between versions.
     pub fn path_not_allowed(&self) -> bool {
         self.log.contains("helper call is not allowed in probe")
@@ -1648,8 +1681,8 @@ impl fmt::Display for VerifierRejected {
 
 impl std::error::Error for VerifierRejected {}
 
-// The verifier prints each instruction it checks as `N: (opcode) ...`, where
-// N is the slot. The last one it printed is where it stopped.
+// The verifier prints each instruction that it checks as `N: (opcode) ...`,
+// where N is the slot. It stopped at the last one that it printed.
 fn failing_span(program: &Program, log: &str) -> Option<Span> {
     let slot: usize = log
         .lines()
@@ -1665,10 +1698,11 @@ fn failing_span(program: &Program, log: &str) -> Option<Span> {
     None
 }
 
-// Whether the script attaches to a `syscalls:sys_enter_*` tracepoint of a
-// system call whose event reads user memory, which the kernels in
-// `syscall_entry` lose. Those events have a field holding what they read,
-// such as `__data_loc char[] __filename_val`. A format we can't read counts.
+// Whether the script attaches to a `syscalls:sys_enter_*` tracepoint that
+// reads user memory, which is the kind whose events are lost on the kernels
+// described in `syscall_entry`. The format of such an event has a field for
+// the memory it read, such as `__data_loc char[] __filename_val`. If a format
+// can't be read, this assumes that it has one.
 fn attaches_syscall_entry(compiled: &Compiled) -> bool {
     use crate::types::target::{LocalTarget, Lookup, Target};
     compiled
@@ -1689,7 +1723,8 @@ fn attaches_syscall_entry(compiled: &Compiled) -> bool {
         })
 }
 
-// Whether a syscall event's format has a field for user memory it read.
+// Whether the format of a syscall event has a field for user memory that it
+// read.
 fn reads_user_memory(format: &str) -> bool {
     format.lines().any(|line| {
         line.trim_start().starts_with("field:__data_loc")
@@ -1706,9 +1741,9 @@ fn take_map(ebpf: &mut Ebpf, compiled: &Compiled, index: usize) -> Result<Map> {
         .with_context(|| format!("map {name:?} is missing from the object"))
 }
 
-// The value a map read gave, written out as an expression of type `ty`, for
-// the statement to evaluate. A key that isn't there, or holds nothing yet,
-// reads as 0, an empty string, or a tuple of those.
+// Returns the result of a map read as an expression of type `ty`, for the
+// statement to evaluate. If the key isn't there or has nothing in it yet, the
+// result is 0, an empty string, or a tuple of those.
 fn written_value(found: Option<Value>, ty: Type, span: Span) -> TypedExprKind {
     match (found, ty) {
         (Some(Value::Int(n)), _) => TypedExprKind::Int(n as u64),
@@ -1736,11 +1771,11 @@ fn written_value(found: Option<Value>, ty: Type, span: Span) -> TypedExprKind {
     }
 }
 
-// Evaluates an expression in userspace as the value it would have in an
-// event.
+// Evaluates an expression in userspace, giving the same kind of value that it
+// would have in an event.
 fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Value {
-    // Part of a map's key, from a loop through the map, which the runtime
-    // has already made into what is shown, such as a stack's frames.
+    // This is part of a key, in a loop through a map. The runtime has already
+    // converted it to what is shown, such as the frames of a stack.
     if let TypedExprKind::Var(var) = expr.kind
         && !matches!(expr.ty, Type::Int { .. } | Type::Str { .. })
     {
@@ -1769,7 +1804,7 @@ fn evaluate_value(expr: &TypedExpr, vars: &[Value], shown: &shown::Shown) -> Val
     }
 }
 
-// The kernel's reason for an error, if it came from a system call.
+// Returns the errno of an error, if it came from a system call.
 fn os_error(err: &(dyn std::error::Error + 'static)) -> Option<i32> {
     std::iter::successors(Some(err), |err| err.source())
         .find_map(|err| err.downcast_ref::<std::io::Error>())?
@@ -1792,12 +1827,14 @@ pub fn format_bytes(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    // Round to one decimal first, so 447.99 shows as 448, not 448.0.
+    // Round to one decimal first, so that 447.99 shows as 448 rather than
+    // 448.0.
     let rounded = format!("{value:.1}");
     format!("{} {}", rounded.trim_end_matches(".0"), UNITS[unit])
 }
 
-/// `CLOCK_MONOTONIC` in nanoseconds: the clock `bpf_ktime_get_ns` reads.
+/// Returns `CLOCK_MONOTONIC` in nanoseconds, which is the clock read by
+/// `bpf_ktime_get_ns`.
 fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -1928,10 +1965,9 @@ mod tests {
         assert!(err.to_string().contains("time limit"), "{err}");
     }
 
-    // Runs `compiled` for a moment while a thread named "syscaller" makes
-    // syscalls, and returns every message.
-    // Whether a run's probes are attached: set from `Started` until the run
-    // returns. Root tests run one at a time.
+    // Whether the probes of a run are attached. This is set from `Started`
+    // until the run returns. Root tests run one at a time, so one flag is
+    // enough.
     static ATTACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     pub(super) struct Attached;
@@ -1949,9 +1985,10 @@ mod tests {
         }
     }
 
-    // Waits until a run's probes are attached, so a workload started next to
-    // the run isn't over before then. Loading takes much longer on some
-    // kernels and on the emulated arm64 VM than a fixed delay allows.
+    // Waits until the probes of a run are attached, so that a workload started
+    // alongside the run doesn't finish before then. A fixed delay isn't
+    // enough, because loading takes much longer on some kernels and on the
+    // emulated arm64 VM.
     fn wait_for_attach() {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !ATTACHED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1960,12 +1997,14 @@ mod tests {
         }
     }
 
+    // Runs `compiled` for a moment while a thread named "syscaller" makes
+    // system calls, and returns every message.
     fn run_briefly(compiled: &Compiled) -> Vec<Message> {
         run_briefly_with(compiled, &limits(Duration::from_millis(400)))
     }
 
-    // Runs `compiled` while a thread called "syscaller" makes system calls
-    // for 300ms.
+    // Runs `compiled` with these limits while a thread named "syscaller" makes
+    // system calls for 300ms.
     fn run_briefly_with(compiled: &Compiled, limits: &Limits) -> Vec<Message> {
         let worker = thread::Builder::new()
             .name("syscaller".to_string())
@@ -2027,7 +2066,8 @@ mod tests {
                 args: vec![Value::Int(-5), Value::Str(b"bash".to_vec())],
             })
         );
-        // Too short for its format, or an unknown format or kind.
+        // Records that are too short for their format, or have an unknown
+        // format or kind.
         assert_eq!(decode_record(events, &record[..24]), None);
         record[4] = 7;
         assert_eq!(decode_record(events, &record), None);
@@ -2086,7 +2126,7 @@ mod tests {
                 span
             }))
         );
-        // Dividing by 0 is never sent, so it is malformed.
+        // The kernel never sends a division by 0, so this is malformed.
         print[8..16].copy_from_slice(&0u64.to_ne_bytes());
         assert_eq!(decode_record(events, &print), None);
         print[0..4].copy_from_slice(&RECORD_PRINTA.to_ne_bytes());
@@ -2107,7 +2147,7 @@ mod tests {
         );
     }
 
-    // Needs root. Every system call our own process makes sends an event.
+    // Needs root. Every system call made by our own process sends an event.
     #[test]
     #[ignore]
     fn sends_printf_events_to_userspace() {
@@ -2128,11 +2168,12 @@ mod tests {
             "{events:?}"
         );
         assert!(events.iter().any(|args| args[1] == syscaller), "{events:?}");
-        // No check on lost events: the syscaller makes far more calls than a
-        // 256 KiB ring buffer read every 100ms can hold.
+        // This doesn't check for lost events, because the syscaller makes far
+        // more calls than a 256 KiB ring buffer can hold when it is read every
+        // 100ms.
     }
 
-    // Needs root. exit() ends a run long before its time limit.
+    // Needs root. `exit()` ends a run long before its time limit.
     #[test]
     #[ignore]
     fn exit_stops_the_run() {
@@ -2152,8 +2193,8 @@ mod tests {
         assert!(snapshots(&messages)[0].entries[0].value.magnitude() > 0);
     }
 
-    // Needs root. exit() and an unrolled loop in a loop whose bounds aren't
-    // constants, which is a `bpf_loop` callback from 5.17.
+    // Needs root. `exit()` and an unrolled loop work inside a loop whose
+    // bounds aren't constants, which is a `bpf_loop` callback since 5.17.
     #[test]
     #[ignore]
     fn exit_stops_a_loop() {
@@ -2214,8 +2255,8 @@ mod tests {
         assert_eq!(printfs(&messages).len(), 5);
     }
 
-    // Needs root. BEGIN runs before any event is printed, END after the
-    // probes are detached, and a map END clears isn't printed at the end.
+    // Needs root. BEGIN runs before any event is printed, and END after the
+    // probes are detached. A map that END clears isn't printed at the end.
     #[test]
     #[ignore]
     fn runs_begin_and_end_in_userspace() {
@@ -2256,8 +2297,8 @@ mod tests {
         assert!(snapshots(&messages)[0].entries[0].value.magnitude() > 0);
     }
 
-    // Needs root. With many probes, the programs are told the run stopped,
-    // and the results come before they are detached.
+    // Needs root. With many probes, the programs are told that the run has
+    // stopped, and the results are printed before the probes are detached.
     #[test]
     #[ignore]
     fn prints_results_before_detaching_many_probes() {
@@ -2294,7 +2335,7 @@ mod tests {
         assert!(!snapshots(&messages)[0].entries.is_empty());
     }
 
-    // Needs root. A script that is only BEGIN and exit() attaches nothing and
+    // Needs root. A script with only BEGIN and `exit()` attaches nothing and
     // ends at once.
     #[test]
     #[ignore]
@@ -2315,8 +2356,8 @@ mod tests {
         assert_eq!(printfs(&messages).len(), 1);
     }
 
-    // Needs root. Reads a syscall's integer and string arguments: our own
-    // open() of a path that doesn't exist.
+    // Needs root. Reads the integer and string arguments of a system call,
+    // when this process opens a path that doesn't exist.
     #[test]
     #[ignore]
     fn reads_syscall_arguments() {
@@ -2328,12 +2369,13 @@ mod tests {
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
         );
-        // Call openat directly: musl's open() uses the open syscall.
+        // Call openat directly, because musl's open() uses the open system
+        // call.
         let opener = thread::spawn(|| {
             wait_for_attach();
             for _ in 0..50 {
                 let path = c"/scry-test/missing";
-                // AT_FDCWD zero-extended, as glibc's callers pass it: only
+                // Pass AT_FDCWD zero-extended, as callers in glibc do. Only
                 // the low 32 bits of an `int` argument should count.
                 let fd = unsafe {
                     libc::syscall(
@@ -2363,8 +2405,7 @@ mod tests {
         assert!(keys.contains(&&expected), "{keys:?}");
     }
 
-    // Needs root. Computes with scratch variables, and copies string
-    // variables into keys and printf records.
+    // Recognizes the syscall events that read user memory from their formats.
     #[test]
     fn finds_syscall_events_that_read_user_memory() {
         let openat = "\tfield:int __syscall_nr;\toffset:8;\tsize:4;\tsigned:1;
@@ -2376,6 +2417,8 @@ mod tests {
         assert!(!reads_user_memory(close));
     }
 
+    // Needs root. Computes with scratch variables, and copies string variables
+    // into keys and `printf` records.
     #[test]
     #[ignore]
     fn uses_scratch_variables_in_the_kernel() {
@@ -2417,8 +2460,8 @@ mod tests {
             .iter()
             .map(|e| &e.key)
             .collect();
-        // Only one key: the shorter string left no bytes of the longer one
-        // behind.
+        // There is only one key, because no bytes of the longer string were
+        // left after the shorter one.
         let expected = vec![Value::Int(-200), path.clone(), short.clone()];
         let ours: Vec<_> = keys.iter().filter(|k| k[1] == path).collect();
         assert_eq!(ours, [&&expected], "{keys:?}");
@@ -2428,8 +2471,8 @@ mod tests {
         );
     }
 
-    // Needs root. Counts our system calls by number, but deletes the entry
-    // for getppid each time, so it never shows.
+    // Needs root. Counts our system calls by number. The entry for getppid is
+    // deleted each time, so it never shows.
     #[test]
     #[ignore]
     fn deletes_map_entries_in_the_kernel() {
@@ -2463,8 +2506,8 @@ mod tests {
         assert!(!keys.contains(&&vec![Value::Int(getppid)]), "{keys:?}");
     }
 
-    // Needs root. Runs interval blocks on their timers while the probes are
-    // attached, until one calls exit().
+    // Needs root. Runs `interval` blocks on their timers while the probes are
+    // attached, until one of them calls `exit()`.
     #[test]
     #[ignore]
     fn runs_interval_blocks() {
@@ -2485,10 +2528,11 @@ mod tests {
             Duration::from_millis(440) <= elapsed && elapsed < Duration::from_millis(1000),
             "{elapsed:?}"
         );
-        // Ticks at 100, 200, 300 and 400ms. Allow one fewer on a slow host.
+        // The ticks are at 100, 200, 300 and 400ms. Allow one fewer on a slow
+        // host.
         let ticks = printfs(&messages).len();
         assert!((3..=4).contains(&ticks), "{messages:?}");
-        // `print(@n)` from the interval, then `@n` again at the end.
+        // `@n` is printed once by the interval and once at the end.
         let prints = snapshots(&messages)
             .iter()
             .filter(|s| s.name == "@n")
@@ -2496,10 +2540,10 @@ mod tests {
         assert_eq!(prints, 2, "{messages:?}");
     }
 
-    // Needs root. `block_rq_issue` copies its `char rwbs[8]` whole, leaving
-    // whatever was in the trace buffer after the NUL. Those bytes must not
-    // reach the key, or one kind of request shows up as several entries that
-    // print the same. Skips if the tracepoint is missing.
+    // Needs root. `block_rq_issue` copies the whole of its `char rwbs[8]`,
+    // including whatever was in the trace buffer after the NUL. If those bytes
+    // got into the key, one kind of request would show up as several entries
+    // that print the same. The test is skipped if the tracepoint is missing.
     #[test]
     #[ignore]
     fn ignores_bytes_after_the_nul_in_char_arrays() {
@@ -2508,8 +2552,9 @@ mod tests {
             return;
         }
         let compiled = compile_with(
-            // sched_switch's next_comm overlaps the bytes after rwbs in the
-            // per-CPU trace buffer, so attaching it leaves names there.
+            // In the per-CPU trace buffer, sched_switch's `next_comm` overlaps
+            // the bytes after `rwbs`. Attaching to it leaves the names of
+            // processes there.
             "tracepoint:block:block_rq_issue { @[args.rwbs] = count(); }
              tracepoint:sched:sched_switch { @switches = count(); }",
             &LocalTarget,
@@ -2517,7 +2562,7 @@ mod tests {
         );
         let writer = thread::spawn(|| {
             wait_for_attach();
-            // /tmp may be a tmpfs, so write somewhere on disk.
+            // /tmp may be a tmpfs, so write to a directory that is on disk.
             let path = "/var/tmp/scry-block-test";
             for _ in 0..5 {
                 let status = std::process::Command::new("dd")
@@ -2543,8 +2588,8 @@ mod tests {
         assert_eq!(unique.len(), keys.len(), "{keys:?}");
     }
 
-    // The scripts in examples/, built into the test binary so the root tests
-    // can load them inside a VM that has no copy of the source.
+    // The scripts in examples/. They are built into the test binary so that
+    // the root tests can load them in a VM that has no copy of the source.
     const EXAMPLES: [(&str, &str); 25] = [
         (
             "bash-commands",
@@ -2725,7 +2770,8 @@ mod tests {
             let result = parse(&source)
                 .and_then(|script| check(&source, &script, &LocalTarget))
                 .and_then(|checked| {
-                    // Allow a broad vfs_* expansion in this VM, with an explicit cap.
+                    // Expanding `vfs_*` in this VM needs a higher limit than
+                    // the default.
                     crate::types::check_probe_limit(&checked.script, 256)?;
                     compile(&checked.script, 128, &[], None)
                 })
@@ -2743,8 +2789,9 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    // The local kernel's tracepoints, with `bpf_loop` or as if it lacked
-    // it, so one kernel's verifier sees loops lowered both ways.
+    // The tracepoints of the local kernel, either with `bpf_loop` or as if the
+    // kernel didn't have it. This way, the verifier of a single kernel checks
+    // loops lowered in both ways.
     struct Kernel {
         bpf_loop: bool,
     }
@@ -2783,13 +2830,16 @@ mod tests {
         }
     }
 
-    // Needs root. Loads scripts from the codegen property test's generator
-    // on `openat`, and kprobes, fentry and fexit on `vfs_read` reading its
-    // structs, so the kernel's verifier judges the branches, loops,
-    // callbacks and struct reads that `codegen::validate` can't. The verifier giving up on
-    // too many paths is a limit scripts can hit, which scry explains, so
-    // it's counted rather than failed. `SCRY_GENERATED_SCRIPTS` sets how
-    // many to try.
+    // Needs root. Loads generated scripts, from the same generator as
+    // codegen's property test. They attach to `openat`, and to `vfs_read` with
+    // kprobes, fentry and fexit that read its structs. This has the kernel's
+    // verifier check the branches, loops, callbacks and struct reads, which
+    // `codegen::validate` can't.
+    //
+    // The verifier can give up on a script with too many paths. scry explains
+    // this to the user when it happens, so the test counts such scripts
+    // instead of failing. `SCRY_GENERATED_SCRIPTS` sets how many scripts to
+    // try.
     #[test]
     #[ignore]
     fn generated_scripts_pass_the_verifier() {
@@ -2864,11 +2914,12 @@ mod tests {
         );
     }
 
-    // Needs root. The kernel's arithmetic gives what `types::evaluate` does
-    // in userspace for `BEGIN` and `END` blocks. Each script works out the
-    // same generated expressions twice: in `BEGIN`, from constants, and in
-    // a probe, from a system call's arguments, which codegen can't fold
-    // away. `SCRY_ARITHMETIC_SCRIPTS` sets how many scripts to try.
+    // Needs root. The kernel's arithmetic gives the same results as
+    // `types::evaluate`, which is used for `BEGIN` and `END` blocks in
+    // userspace. Each script calculates the same generated expressions twice:
+    // in `BEGIN` from constants, and in a probe from the arguments of a system
+    // call, which codegen can't fold into constants. `SCRY_ARITHMETIC_SCRIPTS`
+    // sets how many scripts to try.
     #[test]
     #[ignore]
     fn kernel_arithmetic_matches_userspace() {
@@ -2878,8 +2929,8 @@ mod tests {
 
         use crate::codegen::strategies::{ARITHMETIC_VARS, arithmetic, arithmetic_input};
 
-        // A system call number nothing has: the call fails with ENOSYS,
-        // after `raw_syscalls:sys_enter` has seen its arguments.
+        // A system call number that isn't used. The call fails with ENOSYS,
+        // but `raw_syscalls:sys_enter` still sees its arguments.
         const CALL: i64 = 4040;
         const EXPRESSIONS: usize = 16;
         let scripts: usize = std::env::var("SCRY_ARITHMETIC_SCRIPTS")
@@ -2904,8 +2955,8 @@ mod tests {
                     .collect();
                 sets.join(" ")
             };
-            // Each value printed with its side, 0 for userspace and 1 for
-            // the kernel, and which expression it is.
+            // Print each value with the side it is from (0 for userspace and 1
+            // for the kernel) and the index of its expression.
             let print = |side: u8| {
                 let prints: Vec<String> = expressions
                     .iter()
@@ -2958,8 +3009,8 @@ mod tests {
                 "the probe never ran: {:?}",
                 finished(&messages)
             );
-            // The first value printed for each side and expression: the
-            // probe may run again before `exit()` stops it.
+            // Keep the first value printed for each side and expression,
+            // because the probe may run again before `exit()` stops it.
             let mut values = std::collections::HashMap::new();
             for args in printfs(&messages) {
                 let [Value::Int(side), Value::Int(i), value] = args else {
@@ -2990,11 +3041,12 @@ mod tests {
         assert!(refused.len() < scripts / 4, "too many scripts refused");
     }
 
-    // Needs root. Struct reads in every kind of kernel function probe give
-    // what the test knows from userspace: the reading thread's IDs and name,
-    // and the file's inode, mode, size, flags and name. Indexes are offset by
-    // `$z`, which is 0 but not a constant, so they are masked at runtime
-    // rather than checked when compiling, and run past each array's end.
+    // Needs root. Struct reads in every kind of kernel function probe match
+    // what the test knows from userspace: the IDs and name of the reading
+    // thread, and the inode, mode, size, flags and name of the file. Array
+    // indexes include `$z`, which is 0 but not a constant, so the generated
+    // code has to check them when the probe runs. Some of them are past the
+    // end of the array.
     #[test]
     #[ignore]
     fn struct_reads_match_userspace() {
@@ -3014,7 +3066,7 @@ mod tests {
         // SAFETY: getppid can't fail.
         let ppid = unsafe { libc::getppid() };
 
-        // The thread that reads, which waits for the probes to attach.
+        // This thread reads the file, once the probes are attached.
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tid_sender, tid) = std::sync::mpsc::channel();
         let reader = {
@@ -3039,13 +3091,14 @@ mod tests {
         };
         let tid = tid.recv().unwrap();
 
-        // What each check prints, and what it should print. Strings are
-        // expected as bytes, integers as numbers whatever their sign.
+        // What a check should print. Strings are compared as bytes, and
+        // integers as numbers regardless of their sign.
         enum Expect {
             Int(i128),
             Str(Vec<u8>),
         }
-        // A check's name, the expression it prints, and what it should be.
+        // The name of a check, the expression that it prints, and the expected
+        // value.
         type Check = (String, String, Expect);
         let comm = b"scry-rd";
         let mut comm_bytes = comm.to_vec();
@@ -3069,7 +3122,7 @@ mod tests {
                 Expect::Str(comm.to_vec()),
             ),
         ];
-        // Past the end of `comm`, and far past it, reads 0.
+        // Reading past the end of `comm` gives 0, however far past it is.
         for k in [0u64, 3, 6, 7, 15, 16, 17, 100, 1 << 32, u64::MAX] {
             let byte = usize::try_from(k).ok().and_then(|k| comm_bytes.get(k));
             task.push((
@@ -3110,7 +3163,7 @@ mod tests {
                 "args.file->f_flags".into(),
                 Expect::Int(flags.into()),
             ),
-            // FMODE_READ, for a file opened to read.
+            // FMODE_READ, because the file was opened for reading.
             (
                 "read".into(),
                 "args.file->f_mode & 1".into(),
@@ -3127,7 +3180,7 @@ mod tests {
                 Expect::Int(name.len() as i128),
             ),
         ];
-        // Through a pointer, as C does, up to the name's NUL.
+        // Index a pointer, as in C, up to the NUL at the end of the name.
         for (k, byte) in name.bytes().chain([0]).enumerate() {
             file_checks.push((
                 format!("name[{k}]"),
@@ -3176,7 +3229,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         result.unwrap_or_else(|err| panic!("{err:#}"));
 
-        // The first value each probe printed for each check.
+        // The first value printed by each probe for each check.
         let mut printed = std::collections::HashMap::new();
         for args in printfs(&messages) {
             let [Value::Str(kind), Value::Str(check), value] = args else {
@@ -3208,12 +3261,13 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    // Needs root. Every event is printed or reported lost, even when far
-    // more come than the ring buffer holds: a thread makes system calls,
-    // each printing a large record, and `count()`, which can't be lost,
-    // counts them in the kernel too. The calls either end before the run
-    // does, or are still coming when the time limit stops it, so events are
-    // left in the ring buffer as the probes detach.
+    // Needs root. Every event is either printed or reported as lost, even when
+    // there are far more of them than the ring buffer can hold. A thread makes
+    // system calls that each print a large record, and `count()`, which can't
+    // lose events, counts them in the kernel too. The calls either end before
+    // the run does, or are still being made when the time limit stops it. In
+    // that case, there are still events in the ring buffer when the probes are
+    // detached.
     #[test]
     #[ignore]
     fn reports_every_event_it_loses() {
@@ -3259,7 +3313,8 @@ mod tests {
                 max_events: u64::MAX,
                 ..limits(duration)
             };
-            // Millions of events can come: count them rather than keep them.
+            // There can be millions of events, so count them rather than keep
+            // them.
             let (mut messages, mut printed) = (Vec::new(), 0u64);
             let result = run(&compiled, &limits, &mut |m| match m {
                 Message::Printf { .. } => printed += 1,
@@ -3269,7 +3324,8 @@ mod tests {
             let made = caller.join().unwrap();
             result.unwrap_or_else(|err| panic!("{err:#}"));
 
-            // However fast events come, the run gets back to its time limit.
+            // The run still stops at its time limit, however fast the events
+            // arrive.
             let (reason, elapsed, lost) = finished(&messages);
             assert_eq!(*reason, StopReason::TimeLimit);
             assert!(
@@ -3297,10 +3353,10 @@ mod tests {
         }
     }
 
-    // Needs root. The estimate `--max-map-memory` is checked against is
-    // never below what the kernel charges for a map, `memlock:` in its
-    // fdinfo: for every kind of map scry makes, with small and large keys
-    // and values, and few and many entries.
+    // Needs root. The kernel never charges more for a map (`memlock:` in its
+    // fdinfo) than our estimate, which is what `--max-map-memory` is checked
+    // against. This covers every kind of map that scry makes, with small and
+    // large keys and values, and few and many entries.
     #[test]
     #[ignore]
     fn estimates_at_least_the_map_memory_the_kernel_charges() {
@@ -3356,11 +3412,13 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    // Needs root. Codegen counts each instruction a jump spans at the most
-    // the kernel may grow it to after verifying it. For statements dense in
-    // what grows, map lookups, helpers and division by a register, finds
-    // the most a filter's jump can span that codegen allows, and loads it:
-    // the kernel refuses it if any instruction grew more than counted.
+    // Needs root. Codegen counts each instruction that a jump spans at the
+    // most slots the kernel may grow it to after verifying. This test uses
+    // statements with many of the instructions that grow: map lookups, other
+    // helpers, and division by a register. For each, it finds the longest jump
+    // over a block with a predicate that codegen allows, and loads it. The
+    // kernel refuses the program if any instruction grew by more than was
+    // counted.
     #[test]
     #[ignore]
     fn the_longest_jumps_codegen_allows_still_load() {
@@ -3382,7 +3440,7 @@ mod tests {
             "$x = $x / (pid | 1); ",
             "$x = $x % (tid | 1) + cpu; ",
         ] {
-            // The most repeats that compile, between `fits` and `too_many`.
+            // The most repeats that compile are between `fits` and `too_many`.
             let (mut fits, mut too_many) = (1, 1);
             while compiles(&script(statement, too_many)).is_ok() {
                 fits = too_many;
@@ -3438,7 +3496,7 @@ mod tests {
     }
 
     // Needs root. Compares every kind of string in the kernel: literals,
-    // variables, `str()` reads, `comm` and `char[16]` arguments.
+    // variables, strings read with `str()`, `comm` and `char[16]` arguments.
     #[test]
     #[ignore]
     fn compares_strings_in_the_kernel() {
@@ -3488,7 +3546,8 @@ mod tests {
         };
         let keys: Vec<&Vec<Value>> = snapshot("@").entries.iter().map(|e| &e.key).collect();
         let expected: Vec<Value> = [1, 1, 0, 0, 1, 1, 0, 1, 0].map(Value::Int).to_vec();
-        // A page not faulted in yet reads as "", so allow that key too.
+        // A page that hasn't been faulted in yet reads as "", so allow that
+        // key too.
         assert!(keys.contains(&&expected), "{keys:?}");
         assert!(
             printfs(&messages)
@@ -3501,8 +3560,8 @@ mod tests {
         assert!(switched > 10, "{switched}");
     }
 
-    // Needs root. Without a time limit, a run with nothing to wait for
-    // stops after BEGIN, and one with an interval runs until exit().
+    // Needs root. Without a time limit, a run with nothing to wait for stops
+    // after BEGIN, and a run with an interval continues until `exit()`.
     #[test]
     #[ignore]
     fn runs_without_a_time_limit() {
@@ -3528,8 +3587,8 @@ mod tests {
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 
-    // Needs root. Reads char[16] and int arguments: when a thread is switched
-    // out, `prev_comm` and `prev_pid` describe the current thread.
+    // Needs root. Reads `char[16]` and `int` arguments. When a thread is
+    // switched out, `prev_comm` and `prev_pid` describe the current thread.
     #[test]
     #[ignore]
     fn reads_char_array_arguments() {
@@ -3547,8 +3606,8 @@ mod tests {
         }
     }
 
-    // Needs root. A kernel `const char *`, read with the kernel helper. IPIs
-    // may not happen during the run, so this only checks what it reads.
+    // Needs root. Reads a `const char *` in kernel memory. There may be no
+    // IPIs during the run, so this only checks the strings it does read.
     #[test]
     #[ignore]
     fn reads_kernel_string_arguments() {
@@ -3572,8 +3631,8 @@ mod tests {
         }
     }
 
-    // Needs root. Aggregates over our own system call numbers. Exact values
-    // vary, but they must agree with each other.
+    // Needs root. Aggregates values from our own system calls. The exact
+    // values vary, but they must agree with each other.
     #[test]
     #[ignore]
     fn aggregates_values_in_the_kernel() {
@@ -3637,9 +3696,8 @@ mod tests {
         assert!(matches!(value("@by_tid"), Aggregate::Max(Value::Int(n)) if n <= max));
     }
 
-    // Needs root. Puts constants in histograms, and checks that the kernel
-    // picks the bucket `hist_bucket` does, and that a histogram of system
-    // call numbers counts every call.
+    // Needs root. For constants, the kernel picks the same histogram bucket as
+    // `hist_bucket`. A histogram of system call numbers counts every call.
     #[test]
     #[ignore]
     fn buckets_histograms_in_the_kernel() {
@@ -3685,7 +3743,7 @@ mod tests {
                 "{text}"
             );
         }
-        // Our threads' histograms together count every call.
+        // The histograms of all our threads together count every call.
         for name in ["@ids", "@by_tid"] {
             let snapshot = snapshots(&messages)
                 .into_iter()
@@ -3713,9 +3771,9 @@ mod tests {
             .collect()
     }
 
-    // Needs root. A kprobe reads a kernel function's arguments, and a
-    // kretprobe its return value: a thread reads 777 bytes at a time from
-    // /dev/zero, so vfs_read sees count == 777 and returns 777.
+    // Needs root. A kprobe reads the arguments of a kernel function, and a
+    // kretprobe its return value. A thread reads 777 bytes at a time from
+    // /dev/zero, so vfs_read is called with a count of 777 and returns 777.
     #[test]
     #[ignore]
     fn reads_kernel_function_arguments() {
@@ -3735,8 +3793,8 @@ mod tests {
                 use std::io::Read;
                 let mut zero = std::fs::File::open("/dev/zero").unwrap();
                 let mut buf = [0u8; 777];
-                // Start once the probes are attached, and stop before the
-                // run does.
+                // Start once the probes are attached, and stop before the run
+                // does.
                 wait_for_attach();
                 let deadline = Instant::now() + Duration::from_millis(200);
                 while Instant::now() < deadline {
@@ -3769,8 +3827,8 @@ mod tests {
         assert_eq!(value("@returns").1, i128::from(reads));
     }
 
-    // Needs root. A struct cast reads the same member as the typed path,
-    // and integer casts mask or extend.
+    // Needs root. A struct cast reads the same member as the typed path does,
+    // and integer casts mask or extend their value.
     #[test]
     #[ignore]
     fn casts_in_the_kernel() {
@@ -3805,8 +3863,9 @@ mod tests {
         );
     }
 
-    // Needs root. Values assigned to maps are shared, read back by a later
-    // probe, and deleted: the manual latency pattern.
+    // Needs root. Values assigned to maps are shared between CPUs, and can be
+    // read by a later probe and then deleted. This is how a script measures
+    // latency by hand.
     #[test]
     #[ignore]
     fn keeps_values_in_maps() {
@@ -3851,7 +3910,8 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(entries("@ok"), [(vec![Value::Int(1)], Aggregate::Count(3))]);
-        // Read in a predicate, in a block that otherwise needs no scratch.
+        // This map is read in a predicate, in a block that needs no scratch
+        // otherwise.
         assert_eq!(entries("@exits"), [(vec![], Aggregate::Count(3))]);
         // Every start was deleted, so the map is empty and not printed.
         assert_eq!(entries("@start"), []);
@@ -3921,7 +3981,8 @@ mod tests {
         assert_eq!(keys("@funcs"), [vec![Value::Str(b"vfs_read".to_vec())]]);
     }
 
-    // Needs root. A profile probe fires on every CPU, and `cpu` says which.
+    // Needs root. A `profile` probe fires on every CPU, and `cpu` gives the
+    // number of the CPU that it is on.
     #[test]
     #[ignore]
     fn samples_every_cpu() {
@@ -3942,7 +4003,7 @@ mod tests {
                 .find(|m| m.name == name)
                 .unwrap_or_else(|| panic!("{messages:?}"))
         };
-        // About 50 a CPU; allow for a slow start.
+        // There should be about 50 for each CPU. Allow for a slow start.
         let samples = map("@samples").entries[0].value.magnitude();
         assert!(
             samples >= 10 * cpus.len() as i128,
@@ -3964,9 +4025,9 @@ mod tests {
         assert_eq!(seen.len(), cpus.len(), "{seen:?}");
     }
 
-    // Needs root. Stacks are recorded in the kernel and named here: the
-    // kernel stack of a read, and the user stack of a uprobe in this
-    // binary.
+    // Needs root. Stacks are recorded in the kernel and their frames are named
+    // here. This checks the kernel stack of a read, and the user stack of a
+    // uprobe in this test binary.
     #[test]
     #[ignore]
     fn names_stack_frames() {
@@ -4003,9 +4064,9 @@ mod tests {
         .unwrap_or_else(|err| panic!("{err:#}"));
         worker.join().unwrap();
         let maps = snapshots(&messages);
-        // Each map's stacks, after checking that every call was counted.
-        // The calls to the uprobe target can come from several places in
-        // the loop once the compiler unrolls it.
+        // Returns the stacks in a map, after checking that every call was
+        // counted. Once the compiler has unrolled the loop, the uprobe target
+        // can be called from several places in it.
         let stacks = |name: &str| -> Vec<Vec<String>> {
             let map = maps
                 .iter()
@@ -4031,9 +4092,9 @@ mod tests {
         }
     }
 
-    // Not a test by itself: `names_stacks_of_processes_that_exit` runs it
-    // in a child process, which calls the uprobe target and then lives a
-    // little longer than one scan for processes.
+    // This isn't a test by itself. `names_stacks_of_processes_that_exit` runs
+    // it in a child process, where it calls the uprobe target and then stays
+    // alive for a little longer than the interval between scans for processes.
     #[test]
     #[ignore]
     fn exiting_process_helper() {
@@ -4045,9 +4106,9 @@ mod tests {
         thread::sleep(PROCESS_SCAN_INTERVAL + Duration::from_millis(500));
     }
 
-    // Needs root. A process whose user stack was recorded, and that exits
-    // before the run ends, still gets its frames named, from the memory map
-    // read while it ran.
+    // Needs root. If a process exits before the run ends, the frames of its
+    // user stacks are still named, from the memory map that was read while it
+    // was running.
     #[test]
     #[ignore]
     fn names_stacks_of_processes_that_exit() {
@@ -4089,10 +4150,10 @@ mod tests {
         );
     }
 
-    // A USDT probe `scry:test` in this test binary, written the way
-    // `sys/sdt.h` writes one: a nop where the probe goes, and a note giving
-    // its address and arguments. The third argument is in memory, through a
-    // pointer in a register.
+    // A USDT probe `scry:test` in this test binary, in the form written by
+    // `sys/sdt.h`: a nop at the location of the probe, and a note with its
+    // address and arguments. The third argument is in memory, at the address
+    // in a register.
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
     fn scry_usdt_site(a: u64, b: i32, c: &i64) {
@@ -4121,7 +4182,7 @@ mod tests {
         }
     }
 
-    // The same probe on aarch64, where sys/sdt.h writes operands as `x0`,
+    // The same probe on aarch64, where `sys/sdt.h` writes operands as `x0`,
     // `w1` and `[x2]`.
     #[cfg(target_arch = "aarch64")]
     #[inline(never)]
@@ -4151,8 +4212,8 @@ mod tests {
         }
     }
 
-    // Needs root. A USDT probe's arguments are read from where its note
-    // says: registers, and memory.
+    // Needs root. The arguments of a USDT probe are read from the places given
+    // in its note, which are registers and memory.
     #[test]
     #[ignore]
     fn reads_usdt_arguments() {
@@ -4191,15 +4252,15 @@ mod tests {
         );
     }
 
-    // A variable a USDT probe names relative to `%rip`, as compilers write
-    // a static one.
+    // A variable that a USDT probe refers to relative to `%rip`, as compilers
+    // do for a static variable.
     #[cfg(target_arch = "x86_64")]
     #[unsafe(no_mangle)]
     #[used]
     static SCRY_USDT_VARIABLE: [i64; 2] = [77, -2];
 
-    // A USDT probe `scry:operands` with arguments in a variable, found
-    // through the file's symbols, and at an indexed address.
+    // A USDT probe `scry:operands`. One argument is in a variable, which is
+    // found through the file's symbols, and one is at an indexed address.
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
     fn scry_usdt_operands(array: &[i32; 4], index: u64) {
@@ -4228,8 +4289,8 @@ mod tests {
         }
     }
 
-    // Needs root. USDT arguments in a variable relative to `%rip`, and at
-    // `disp(%base,%index,scale)`.
+    // Needs root. Reads USDT arguments from a variable relative to `%rip`, and
+    // from `disp(%base,%index,scale)`.
     #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore]
@@ -4269,15 +4330,16 @@ mod tests {
         );
     }
 
-    // A USDT probe `scry:guarded` behind a semaphore, as `sys/sdt.h`
-    // writes one: a u16 in `.probes`, named in the note, which the program
-    // checks before reaching the probe.
+    // The semaphore of a USDT probe `scry:guarded`, in the form written by
+    // `sys/sdt.h`: a u16 in `.probes`, whose address is in the note. The
+    // program checks it before it reaches the probe.
     #[unsafe(link_section = ".probes")]
     #[used]
     static SCRY_SEMAPHORE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
-    // How sys/sdt.h writes a register in a note: `%rdi` on x86_64, `x0` on
-    // aarch64. Rust's x86 asm uses Intel syntax, which leaves out the `%`.
+    // The way that `sys/sdt.h` writes a register in a note: `%rdi` on x86_64,
+    // `x0` on aarch64. Rust's x86 asm uses Intel syntax, which leaves out the
+    // `%`.
     #[cfg(target_arch = "x86_64")]
     macro_rules! usdt_register {
         () => {
@@ -4317,9 +4379,9 @@ mod tests {
         }
     }
 
-    // Needs root. The kernel raises a guarded USDT probe's semaphore while
-    // the probe is attached, so the program reaches the probe, and lowers it
-    // again when the probe detaches.
+    // Needs root. While a guarded USDT probe is attached, the kernel keeps its
+    // semaphore raised, so the program reaches the probe. The kernel lowers it
+    // again when the probe is detached.
     #[test]
     #[ignore]
     fn raises_usdt_semaphores() {
@@ -4367,8 +4429,8 @@ mod tests {
             .iter()
             .map(|e| (e.key.clone(), e.value.magnitude()))
             .collect();
-        // Calls between the probe detaching and the semaphore going down
-        // aren't counted.
+        // Calls made after the probe is detached and before the semaphore is
+        // lowered aren't counted.
         let [(key, count)] = &entries[..] else {
             panic!("{entries:?}")
         };
@@ -4379,7 +4441,7 @@ mod tests {
         );
     }
 
-    // What the uprobe test traces, in this test binary.
+    // The function in this test binary that the uprobe tests trace.
     #[inline(never)]
     #[unsafe(no_mangle)]
     extern "C" fn scry_uprobe_target(n: u64, name: *const u8) -> u64 {
@@ -4387,8 +4449,8 @@ mod tests {
         std::hint::black_box(n) * 2
     }
 
-    // Needs root. A uprobe sees a function's arguments, reading strings
-    // from user memory, and a uretprobe its return value.
+    // Needs root. A uprobe reads a function's arguments, including strings in
+    // user memory, and a uretprobe its return value.
     #[test]
     #[ignore]
     fn traces_user_functions() {
@@ -4436,9 +4498,9 @@ mod tests {
         assert_eq!(entry("@returns"), (vec![Value::Int(42)], 30));
     }
 
-    // Needs root. Probes inside a function, at every place an instruction
-    // starts: the program goes on working, and the registers can be read.
-    // The kernel refuses a kprobe anywhere else itself.
+    // Needs root. Probes inside a function work at the start of every
+    // instruction: the program continues to run correctly, and its registers
+    // can be read. The kernel itself refuses a kprobe at any other address.
     #[test]
     #[ignore]
     fn traces_inside_functions() {
@@ -4490,15 +4552,16 @@ mod tests {
         assert!(maps[0].entries.len() > 1, "inside it too: {maps:?}");
         assert!(maps[0].entries.iter().all(|e| e.key[1] == Value::Int(1)));
 
-        // Every offset in the first bytes of a kernel function: the kernel
-        // takes those that start an instruction, and no others.
+        // Try every offset in the first bytes of a kernel function. The kernel
+        // accepts the ones at the start of an instruction and refuses the
+        // others.
         let mut refused = 0;
         let mut taken = 0;
         for at in 0..12 {
             let script = format!("kprobe:vfs_read+{at} /pid == 1/ {{ @ = count(); }}");
             let source = crate::syntax::span::Source::new("-e", &script).unwrap();
             let parsed = crate::syntax::parser::parse(&source).unwrap();
-            // arm64's are refused before that.
+            // On arm64, the checker refuses these before that.
             let Ok(checked) = crate::types::check(&source, &parsed, &LocalTarget) else {
                 refused += 1;
                 continue;
@@ -4520,8 +4583,8 @@ mod tests {
     #[unsafe(no_mangle)]
     static SCRY_USER_VARIABLE: [u8; 12] = *b"in the file\0";
 
-    // Needs root. The addresses of this program's symbols, wherever it was
-    // loaded, and memory read through them.
+    // Needs root. Finds the addresses of this program's symbols, wherever it
+    // was loaded, and reads memory through them.
     #[test]
     #[ignore]
     fn finds_user_addresses() {
@@ -4623,10 +4686,10 @@ mod tests {
         );
     }
 
-    // Needs root. buf() keeps bytes whole, NULs included, and ntop() shows
-    // addresses from 4- and 16-byte arrays: a tracepoint's fields, and a
-    // kernel struct reached through BTF. The connections go to closed
-    // ports on this machine, so nothing listens.
+    // Needs root. `buf()` keeps every byte, including NULs, and `ntop()` shows
+    // addresses from arrays of 4 and 16 bytes. The arrays come from the fields
+    // of a tracepoint, and from a kernel struct read through BTF. The
+    // connections go to ports on this machine that nothing listens on.
     #[test]
     #[ignore]
     fn shows_bytes_and_addresses() {
@@ -4651,7 +4714,7 @@ mod tests {
             let target: extern "C" fn(u64, *const u8) -> u64 =
                 std::hint::black_box(scry_uprobe_target);
             target(1, b"ab\0cd\x01\xff!".as_ptr());
-            // Port 1: nothing listens there, so each attempt is refused.
+            // Nothing listens on port 1, so each attempt is refused.
             for address in ["127.0.0.1:1", "[::1]:1"] {
                 let _ = std::net::TcpStream::connect(address);
             }
@@ -4675,16 +4738,16 @@ mod tests {
         let text = |s: &str| Value::Str(s.as_bytes().to_vec());
         assert_eq!(keys("@buf"), [Value::Bytes(b"ab\0cd\x01\xff!".to_vec())]);
         assert!(keys("@prefix").contains(&Value::Bytes(vec![127, 0])));
-        // An IPv6 socket's IPv4 field holds zeros.
+        // The IPv4 field of an IPv6 socket is all zeros.
         assert_eq!(keys("@v4"), [text("0.0.0.0"), text("127.0.0.1")]);
-        // An IPv4 socket's IPv6 field holds its address mapped into IPv6.
+        // The IPv6 field of an IPv4 socket has its address mapped into IPv6.
         assert_eq!(keys("@v6"), [text("::1"), text("::ffff:127.0.0.1")]);
         assert_eq!(keys("@btf").len(), 2, "{:?}", keys("@btf"));
         assert!(keys("@btf").contains(&text("::1")));
     }
 
-    // Needs root. fentry sees the arguments, and fexit sees them and the
-    // return value, from the trampoline's slots.
+    // Needs root. fentry reads the arguments, and fexit the arguments and the
+    // return value.
     #[test]
     #[ignore]
     fn reads_trampoline_arguments() {
@@ -4697,9 +4760,9 @@ mod tests {
             &LocalTarget,
             DEFAULT_MAP_ENTRIES,
         );
-        // Loading a trampoline parses the kernel's BTF, which can take
-        // longer than a fixed head start on a slow (emulated) machine, so
-        // read until the run is over.
+        // Loading a trampoline parses the kernel's BTF, which can take longer
+        // than any fixed delay on a slow (emulated) machine. So keep reading
+        // until the run is over.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = thread::spawn({
             let stop = stop.clone();
@@ -4735,9 +4798,9 @@ mod tests {
         assert!(calls.1 > 10 && returns.1 > 10, "{calls:?} {returns:?}");
     }
 
-    // Needs root. Members of kernel structs are read through pointers, with
-    // offsets from BTF: a thread reads a file, and vfs_read's struct file
-    // gives its name (through the dentry) and inode number.
+    // Needs root. Members of kernel structs are read through pointers, at
+    // offsets from BTF. A thread reads a file, and the `struct file` passed to
+    // vfs_read gives its name (through the dentry) and inode number.
     #[test]
     #[ignore]
     fn reads_kernel_struct_members() {
@@ -4789,9 +4852,9 @@ mod tests {
         assert!(entry.value.magnitude() >= 50, "{entry:?}");
     }
 
-    // Needs root. Indexes worked out when the probe runs: a tracepoint's
-    // array, read through the context's address, a BTF array and a BTF
-    // pointer. An index past an array's end reads as 0.
+    // Needs root. Array indexes can be calculated when the probe runs, for an
+    // array in a tracepoint, a BTF array and a BTF pointer. An index past the
+    // end of an array gives 0.
     #[test]
     #[ignore]
     fn indexes_with_values_known_at_run_time() {
@@ -4823,8 +4886,9 @@ mod tests {
                     let mut buf = [0u8; 40];
                     wait_for_attach();
                     for _ in 0..20 {
-                        // lseek(-1, 12345, whence) fails, but the tracepoint
-                        // sees the arguments: whence indexes them.
+                        // `lseek(-1, 12345, whence)` fails, but the tracepoint
+                        // still sees its arguments, and the script uses
+                        // `whence` as the index.
                         for whence in [1u64, 2, 9, u64::MAX] {
                             unsafe { libc::syscall(libc::SYS_lseek, -1i64, 12345u64, whence) };
                         }
@@ -4854,13 +4918,13 @@ mod tests {
             );
         }
         let k = keys("@k");
-        // `char` is signed on some architectures and not others.
+        // `char` is signed on some architectures and unsigned on others.
         let byte = |value: &Value, want: u8| {
             matches!(value, Value::Int(n) if *n == i64::from(want))
                 || matches!(value, Value::Uint(n) if *n == u64::from(want))
         };
-        // comm[3] of "scry-index" is 'y', and the name's third byte 'r'.
-        // comm has 16 bytes, so comm[40] is past its end.
+        // comm[3] of "scry-index" is 'y', and the third byte of the name is
+        // 'r'. comm has 16 bytes, so comm[40] is past its end.
         assert!(
             k.iter().any(|key| key[0] == Value::Uint(3)
                 && byte(&key[1], b'y')
@@ -4980,15 +5044,18 @@ mod tests {
         );
     }
 
-    // Needs root. Loops run as loops in the kernel, bounded by a syscall's
-    // argument, with `break` and `continue`, and one stopped after its most
-    // passes; unrolled loops with `break` and `continue`; and loops in a
-    // userspace block.
+    // Needs root. Runs these kinds of loops:
+    //
+    // - loops in the kernel bounded by the argument of a system call, with
+    //   `break` and `continue`, one of which reaches its limit on passes
+    // - unrolled loops with `break` and `continue`
+    // - loops in a userspace block
     #[test]
     #[ignore = "needs root"]
     fn runs_loops_in_the_kernel() {
         let pid = std::process::id();
-        // Through `bpf_loop` from 5.17, else followed by the verifier.
+        // These use `bpf_loop` since 5.17. Before that, the verifier follows
+        // every pass.
         let callback = LocalTarget.has_bpf_loop();
         let most = if callback { 10_000 } else { 100 };
         let long = if callback {
@@ -5066,7 +5133,7 @@ mod tests {
                 .map(|e| (e.key.clone(), e.value.magnitude()))
                 .collect()
         };
-        // 2 passes; 4, up to the break; and the most.
+        // 2 passes, 4 passes up to the `break`, and the most passes allowed.
         let mut passes = entries("@passes");
         passes.sort();
         assert_eq!(
@@ -5093,7 +5160,7 @@ mod tests {
         let found = entries("@found");
         assert_eq!(found.len(), 3, "{found:?}");
         assert!(found.iter().all(|(_, j)| *j == 1), "{found:?}");
-        // `continue` in a loop run as a loop, and in an unrolled one.
+        // `continue` in a loop that isn't unrolled, and in one that is.
         let mut even = entries("@even");
         even.sort();
         assert_eq!(
@@ -5107,7 +5174,7 @@ mod tests {
         let tail = entries("@tail");
         assert_eq!(tail.len(), 3, "{tail:?}");
         assert!(tail.iter().all(|(_, n)| *n == 2), "{tail:?}");
-        // `return` from an unrolled loop, and from one run as a loop.
+        // `return` from an unrolled loop, and from one that isn't.
         let keys = |map: &str| {
             let mut keys: Vec<_> = entries(map).into_iter().map(|(k, _)| k).collect();
             keys.sort();
@@ -5116,13 +5183,14 @@ mod tests {
         let n = |n: u64| vec![Value::Uint(n)];
         assert_eq!(keys("@unrolled_on"), [n(5), n(50_000)]);
         assert_eq!(keys("@returning"), [n(5), n(50_000)]);
-        // Each pass of `@loop_on`'s block returns before it.
+        // Each pass of the loop in `@loop_on`'s block returns before reaching
+        // it.
         assert!(
             maps.iter()
                 .find(|m| m.name == "@loop_on")
                 .is_none_or(|m| m.entries.is_empty())
         );
-        // The kernel's two loops to 50000, and BEGIN's to nsecs.
+        // Two loops to 50000 in the kernel, and one to `nsecs` in BEGIN.
         let cut = messages.iter().find_map(|m| match m {
             Message::Finished { cut_loops, .. } => Some(*cut_loops),
             _ => None,
@@ -5130,9 +5198,9 @@ mod tests {
         assert_eq!(cut, Some(3));
     }
 
-    // The parent's, thread group leader's and own names and IDs, the CPU
-    // count, and values from helpers, read on a system call from a thread
-    // of the test.
+    // Needs root. Reads the names and IDs of the parent, the thread group
+    // leader and the thread itself, the CPU count, and values that come from
+    // helpers, all during a system call made by one of the test's threads.
     #[test]
     #[ignore = "needs root"]
     fn reads_task_builtins_and_helpers() {
@@ -5223,7 +5291,7 @@ mod tests {
         assert!(ours >= 1000, "counted {ours} syscalls from our own thread");
     }
 
-    // Needs root. Probes do nothing in excluded processes: the syscaller
+    // Needs root. Probes do nothing in excluded processes. The syscaller
     // thread is counted only when its process isn't excluded.
     #[test]
     #[ignore]
@@ -5235,7 +5303,8 @@ mod tests {
         let count_ours = |exclude: &[Process]| {
             let compiled = compile(&checked.script, DEFAULT_MAP_ENTRIES, exclude, None).unwrap();
             let messages = run_briefly(&compiled);
-            // An empty map isn't sent, which is fine: it counted nothing.
+            // An empty map isn't sent, which is fine because it counted
+            // nothing.
             snapshots(&messages)
                 .iter()
                 .flat_map(|snapshot| &snapshot.entries)
@@ -5255,8 +5324,9 @@ mod tests {
         assert_eq!(count_ours(&exclude), 0);
     }
 
-    // Needs root. A pair times two probes matched by a key, keeps values
-    // from the start, runs every handler, and counts what it can't match.
+    // Needs root. A pair measures the time between two probes matched by a
+    // key. It keeps values from the start, runs every handler, and counts what
+    // it can't match.
     #[test]
     #[ignore]
     fn matches_pairs_in_the_kernel() {
@@ -5306,7 +5376,8 @@ mod tests {
             [(vec![Value::Int(1); 6], Aggregate::Count(3))]
         );
         assert_eq!(entries("@handlers"), [(vec![], Aggregate::Count(3))]);
-        // One kept name for the three calls, from the worker thread.
+        // The three calls came from the worker thread, so there is one kept
+        // name.
         let names = entries("@names");
         assert_eq!(names.len(), 1, "{names:?}");
         assert!(
@@ -5314,13 +5385,14 @@ mod tests {
             "{names:?}"
         );
         assert_eq!(names[0].1, Aggregate::Count(3));
-        // print(open(hang)) also reports hang's restarts so far.
+        // `print(open(hang))` also reports how often hang has restarted so
+        // far.
         assert!(
             messages.iter().any(|m| matches!(m, Message::Pair(s)
                 if s.name == "hang" && !s.stopped && s.restarted == 2)),
             "{messages:?}"
         );
-        // The one start still open, with how long ago it was.
+        // The one start that is still open, with how long ago it was.
         let open = entries("open(hang)");
         assert_eq!(open.len(), 1, "{open:?}");
         assert!(
@@ -5353,7 +5425,7 @@ mod tests {
                 too_deep: 0,
             })
         );
-        // Its start's predicate never held, so no start was recorded.
+        // The predicate of its start was never true, so no start was recorded.
         assert!(
             matches!(
                 stats_of("never"),
@@ -5379,9 +5451,9 @@ mod tests {
         );
     }
 
-    // Needs root. On kernels that charge BPF memory to RLIMIT_MEMLOCK (before
-    // 5.11), a run raises a low limit by what it needs, rather than leaving
-    // aya to raise it to unlimited.
+    // Needs root. Kernels before 5.11 charge BPF memory to RLIMIT_MEMLOCK. On
+    // those, a run raises a low limit by the amount it needs, so aya doesn't
+    // have to raise it to unlimited.
     #[test]
     #[ignore]
     fn loads_under_a_low_memlock_limit() {
@@ -5414,7 +5486,7 @@ mod tests {
         result.unwrap_or_else(|err| panic!("{err:#}"));
         let release = crate::approval::this_target().kernel;
         if crate::remote::preflight::kernel_version(&release).is_some_and(|v| v < (5, 11)) {
-            // Raised, but not to unlimited.
+            // The limit was raised, but not to unlimited.
             assert!(after.rlim_cur > low.rlim_cur, "{}", after.rlim_cur);
             assert_ne!(after.rlim_cur, libc::RLIM_INFINITY);
         } else {
@@ -5422,7 +5494,7 @@ mod tests {
         }
     }
 
-    // Needs root. `if`/`else` and `?:` in the kernel and in userspace.
+    // Needs root. `if`/`else` and `?:` work in the kernel and in userspace.
     #[test]
     #[ignore]
     fn branches_in_the_kernel() {
@@ -5496,8 +5568,8 @@ mod tests {
         assert_eq!(entries("@nested"), [(vec![], Aggregate::Count(3))]);
     }
 
-    // Needs root. `-c`: the command waits for the probes, is the only
-    // process traced, and ends the run with its exit status.
+    // Needs root. With `-c`, the command waits until the probes are attached,
+    // is the only process traced, and ends the run with its exit status.
     #[test]
     #[ignore]
     fn traces_a_command_from_its_start() {
@@ -5535,16 +5607,16 @@ mod tests {
         let maps = snapshots(&messages);
         let execs = maps.iter().find(|m| m.name == "@execs").expect("@execs");
         let names: Vec<_> = execs.entries.iter().map(|e| e.key.clone()).collect();
-        // The waiting shell becomes `sh -c CMD`; `true` runs in a child,
-        // which isn't traced.
+        // The waiting shell becomes `sh -c CMD`. `true` runs in a child
+        // process, which isn't traced.
         assert_eq!(names, [vec![Value::Str(b"sh".to_vec())]]);
         let pids = maps.iter().find(|m| m.name == "@pids").expect("@pids");
         assert_eq!(pids.entries.len(), 1, "{pids:?}");
         assert_eq!(pids.entries[0].key, [Value::Uint(command.pid().into())]);
     }
 
-    // Needs root. join() reads an argv array: up to 16 strings, each cut
-    // to 63 bytes and a NUL.
+    // Needs root. `join()` reads an argv array of up to 16 strings, and cuts
+    // each to 63 bytes and a NUL.
     #[test]
     #[ignore]
     fn joins_arguments_in_the_kernel() {
@@ -5623,8 +5695,8 @@ mod tests {
         assert!(events.iter().any(|args| matches!(args, [Value::Str(name), Value::Str(symbol)] if name == b"getppid" && symbol.starts_with(b"scry_uprobe_target+0x0 "))), "{events:?}");
     }
 
-    // Needs root. username, ntop() and strftime() reach userspace as
-    // integers and are shown as text, in maps and printf alike.
+    // Needs root. `username`, `ntop()` and `strftime()` are sent to userspace
+    // as integers and shown as text, in both maps and `printf`.
     #[test]
     #[ignore]
     fn shows_formatted_values() {
@@ -5683,8 +5755,9 @@ mod tests {
         );
     }
 
-    // Needs root. strncmp() compares only its first bytes: within a word,
-    // across words, and past the end of the shorter string.
+    // Needs root. `strncmp()` only compares the given number of bytes, whether
+    // that ends within a word, spans words, or is past the end of the shorter
+    // string.
     #[test]
     #[ignore]
     fn compares_string_prefixes_in_the_kernel() {
@@ -5708,8 +5781,8 @@ mod tests {
         assert_eq!(keys, [expected]);
     }
 
-    // Needs root. A string variable keeps what it was set to when it is set
-    // from itself, or to strings of different lengths on the way.
+    // Needs root. A string variable keeps its value when it is assigned to
+    // itself, and after being assigned strings of different lengths.
     #[test]
     #[ignore]
     fn keeps_string_variables_whole_in_the_kernel() {
@@ -5739,9 +5812,10 @@ mod tests {
         assert_eq!(keys("@byte"), [[Value::Uint(b'y'.into())]]);
     }
 
-    // Needs root. The string functions give in the kernel what Rust's give
-    // here: matches within words and across them, at the start and the very
-    // end, near misses, and strings to find that are longer than the other.
+    // Needs root. The string functions give the same results in the kernel as
+    // Rust's do here. The cases are matches within words and across them, at
+    // the start and at the very end, near misses, and a needle longer than the
+    // haystack.
     #[test]
     #[ignore]
     fn string_functions_match_userspace() {
@@ -5785,7 +5859,8 @@ mod tests {
             .collect();
         let mut ints = Vec::new();
         let mut strings = Vec::new();
-        // A few to a script, which has a limit on what a jump can span.
+        // Put only a few in each script, because of the limit on how far a
+        // jump can go.
         for body in body.chunks(3) {
             let script = format!(
                 r#"tracepoint:raw_syscalls:sys_enter /pid == {pid} && comm == "syscaller"/ {{ {} }}"#,
@@ -5831,9 +5906,9 @@ mod tests {
         }
     }
 
-    // Needs root. The largest string functions the checker allows load, also
-    // in a loop's callback and nested in each other, and `memcmp()` compares
-    // user memory, kernel memory and strings.
+    // Needs root. The largest string functions allowed by the checker still
+    // load, including in a loop's callback and nested in each other.
+    // `memcmp()` compares user memory, kernel memory and strings.
     #[test]
     #[ignore]
     fn string_functions_load_at_their_limits() {
@@ -5849,7 +5924,7 @@ mod tests {
             let mut script = format!(
                 "tracepoint:syscalls:sys_enter_openat {{ if ({expr} > 5) {{ @a = count(); }} }}"
             );
-            // Without `bpf_loop`, the verifier would follow all this code
+            // Without `bpf_loop`, the verifier would follow all of this code
             // again for each pass, which is too much for it.
             if LocalTarget.has_bpf_loop() {
                 script += &format!(
@@ -5875,9 +5950,9 @@ mod tests {
         assert_eq!(keys, [[0, 0, 1, 0, 0, 1, 0].map(Value::Int)]);
     }
 
-    // Needs root. `path()` of a `struct path` pointer and of one inside a
-    // file, of paths of different lengths, and of one that doesn't fit; and
-    // why it can't be used in a function the kernel doesn't allow it in.
+    // Needs root. `path()` works for a pointer to a `struct path` and for one
+    // inside a file, for paths of different lengths, and for one that doesn't
+    // fit. In a function where the kernel doesn't allow it, the error says so.
     #[test]
     #[ignore]
     fn names_paths_in_the_kernel() {
@@ -5943,10 +6018,11 @@ mod tests {
         assert!(!err.to_string().contains("bug in scry"), "{err}");
     }
 
-    // Needs root. `socket_cookie()` of a function's argument, through a
-    // `struct socket`, and of a returned socket, against what the process gets
-    // for its own sockets, including when scry asked first. A failed accept
-    // returns a null socket, which has none.
+    // Needs root. `socket_cookie()` gives the same cookies that the process
+    // gets for its own sockets, for a function's argument, through a
+    // `struct socket`, and for a returned socket. That includes sockets whose
+    // cookie scry asked for first. A failed accept returns a null socket,
+    // which has no cookie.
     #[test]
     #[ignore]
     fn reads_socket_cookies() {
@@ -5989,7 +6065,7 @@ mod tests {
                 let (server, _) = listener.accept().unwrap();
                 listener.set_nonblocking(true).unwrap();
                 listener.accept().unwrap_err();
-                // Only now does anything but scry ask for the cookies.
+                // Until now, only scry has asked for the cookies.
                 client.write_all(b"one").unwrap();
                 let cookies = (cookie(&client), cookie(&server));
                 client.write_all(b"two").unwrap();
@@ -6020,8 +6096,8 @@ mod tests {
         );
     }
 
-    // Needs root. `self->x` keeps a value per thread from one probe to the
-    // next, and isn't printed with the results.
+    // Needs root. `self->x` keeps a value for each thread from one probe to
+    // the next, and isn't printed with the results.
     #[test]
     #[ignore]
     fn keeps_thread_variables() {
@@ -6046,8 +6122,9 @@ mod tests {
         worker.join().unwrap();
         let maps = snapshots(&messages);
         let names: Vec<&str> = maps.iter().map(|m| m.name.as_str()).collect();
-        // The two exit probes run in no set order, so @missing may count
-        // the calls whose start the other one deleted first.
+        // The two exit probes run in no particular order. `@missing` may
+        // therefore count the calls whose start had already been deleted by
+        // the other one.
         assert!(names.iter().all(|n| !n.starts_with("self->")), "{names:?}");
         let ok = maps.iter().find(|m| m.name == "@ok").expect("@ok");
         assert_eq!(ok.entries.len(), 1, "{ok:?}");
@@ -6055,7 +6132,8 @@ mod tests {
         assert_eq!(ok.entries[0].value, Aggregate::Count(3));
     }
 
-    // Needs root. A `__data_loc` string, read from where the record says.
+    // Needs root. Reads a `__data_loc` string, whose position is given in the
+    // record.
     #[test]
     #[ignore]
     fn reads_dynamic_strings_in_the_kernel() {
@@ -6093,13 +6171,13 @@ mod tests {
         );
     }
 
-    // Needs root. lhist() buckets values below, inside and above its range,
-    // signed and unsigned.
+    // Needs root. `lhist()` picks the right bucket for signed and unsigned
+    // values below, inside and above its range.
     #[test]
     #[ignore]
     fn buckets_linear_histograms_in_the_kernel() {
         let pid = std::process::id();
-        // Each value, its lhist(), and the bucket it belongs in.
+        // Each value, its `lhist()`, and the bucket it belongs in.
         let cases: [(&str, &str, u32); 9] = [
             ("5", "0, 100, 10", 1),
             ("10", "0, 100, 10", 2),
@@ -6144,9 +6222,9 @@ mod tests {
         }
     }
 
-    // Needs root. A string key part is as long as its longest use: here a
-    // 16-byte variable goes into a key part of 40 bytes, and a lookup by a
-    // shorter literal still finds its entry.
+    // Needs root. A string in a key takes as much space as its longest use.
+    // Here a 16-byte variable goes into a key part of 40 bytes, and a lookup
+    // with a shorter literal still finds its entry.
     #[test]
     #[ignore]
     fn widens_string_keys_in_the_kernel() {
@@ -6214,7 +6292,7 @@ mod tests {
         );
     }
 
-    // Needs root. has_key() looks in a map in the kernel, and len() counts
+    // Needs root. `has_key()` looks in a map in the kernel, and `len()` counts
     // keys in userspace.
     #[test]
     #[ignore]
@@ -6262,7 +6340,7 @@ mod tests {
             })
             .collect();
         assert_eq!(printed, [&vec![Value::Uint(1), Value::Uint(1)]]);
-        // print(@top, 2) leaves out the smallest.
+        // `print(@top, 2)` leaves out the smallest entry.
         let top = maps.iter().find(|m| m.name == "@top").expect("@top");
         let entries: Vec<_> = top
             .entries
@@ -6278,8 +6356,8 @@ mod tests {
         );
     }
 
-    // Needs root. Nested pairs stack starts for one key, and each end
-    // matches the latest.
+    // Needs root. A nested pair can have several open starts for one key, and
+    // each end matches the latest one.
     #[test]
     #[ignore]
     fn nests_pairs_in_the_kernel() {
@@ -6337,14 +6415,14 @@ mod tests {
             found.sort_by(|a: &(Vec<Value>, Aggregate), b| a.0.cmp(&b.0));
             found
         };
-        // The first 8 starts were kept, with @calls 0 to 7 before each, and
-        // each was matched once. The 9th and 10th were too deep.
+        // The first 8 starts were recorded, when `@calls` was 0 to 7, and each
+        // was matched once. The 9th and 10th were nested too deeply.
         let order: Vec<(Vec<Value>, Aggregate)> = (0..8)
             .map(|n| (vec![Value::Int(n)], Aggregate::Count(1)))
             .collect();
         assert_eq!(entries("@order"), order);
         assert_eq!(entries("@ok"), [(vec![Value::Int(1)], Aggregate::Count(8))]);
-        // Three starts open for one key, each listed.
+        // One key has three open starts, and each is listed.
         let open = entries("open(open)");
         assert_eq!(open.len(), 3, "{open:?}");
         let stats: Vec<&PairStats> = messages
@@ -6370,7 +6448,7 @@ mod tests {
         assert_eq!(open.open, 3, "{open:?}");
     }
 
-    // Needs root. `-p` traces only the process it names.
+    // Needs root. `-p` only traces the given process.
     #[test]
     #[ignore]
     fn traces_only_one_process() {
@@ -6388,9 +6466,9 @@ mod tests {
         assert_eq!(keys, [vec![Value::Uint(ours.into())]]);
     }
 
-    // Needs root. Process IDs looked up in a PID namespace, as in a
-    // container: here the root one, which the lookup works in too, and a
-    // made-up one, which no process is in.
+    // Needs root. Process IDs are compared in a PID namespace, as when scry
+    // runs in a container. This uses the root namespace, for which the lookup
+    // also works, and a made-up one that no process is in.
     #[test]
     #[ignore]
     fn compares_process_ids_in_a_namespace() {
@@ -6434,14 +6512,15 @@ mod tests {
         };
         assert_eq!(pids(&[], Some(ours), root), [ours as u64]);
         assert!(!pids(std::slice::from_ref(&us), None, root).contains(&(ours as u64)));
-        // Outside the namespace, nothing is the process to trace, and
-        // nothing is left out.
+        // For processes outside the namespace, `only` matches nothing and
+        // `exclude` leaves nothing out.
         assert!(pids(&[], Some(ours), elsewhere).is_empty());
         assert!(pids(std::slice::from_ref(&us), None, elsewhere).contains(&(ours as u64)));
     }
 
-    // Needs root. Every operator, builtin and key shape, and two blocks
-    // sharing a map, so the verifier sees all the code we can generate.
+    // Needs root. Covers every operator, builtin and shape of key, and two
+    // blocks that share a map, so that the verifier sees every kind of code
+    // that we generate.
     #[test]
     #[ignore]
     fn every_construct_passes_the_verifier() {
@@ -6468,8 +6547,8 @@ mod tests {
         }
     }
 
-    // Needs root. Computes integer expressions in the kernel, as map keys, and
-    // compares them with the same arithmetic in Rust. This covers signed
+    // Needs root. Calculates integer expressions in the kernel, as map keys,
+    // and compares them with the same arithmetic in Rust. This covers signed
     // comparisons, shifts and the emulated signed division.
     #[test]
     #[ignore]
@@ -6537,8 +6616,8 @@ mod tests {
         assert_eq!(got.len(), cases.len());
     }
 
-    // Needs root. A one-entry map fills at once, and the rest of the events
-    // must show up as failed updates rather than vanish.
+    // Needs root. A map with one entry is full at once. The rest of the events
+    // must be counted as failed updates rather than disappear.
     #[test]
     #[ignore]
     fn counts_updates_that_fail_because_the_map_is_full() {

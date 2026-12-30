@@ -1,9 +1,9 @@
-//! Where a program's symbols are in memory, for `uaddr()`.
+//! Finds the address in memory of a program's symbols, for `uaddr()`.
 //!
-//! A program built to load at a fixed address has its symbols where its
-//! file says. A library or position-independent program is loaded somewhere
-//! else in every process, so its symbols' addresses are only known for one
-//! process, from its memory map.
+//! A program built to load at a fixed address has its symbols at the addresses
+//! given in its file. A library or position-independent program is loaded at a
+//! different address in every process, so the address of one of its symbols is
+//! only known for a particular process, from that process's memory map.
 
 use std::path::Path;
 
@@ -12,8 +12,10 @@ use object::{Object, ObjectKind, ObjectSegment, ObjectSymbol, SymbolKind};
 use crate::runtime::stacks::{FileId, Mapping, parse_mappings};
 use crate::symbols;
 
-/// The address of the function or variable called `symbol` in `binary`, in
-/// `process` if the run is limited to one, or why it can't be given.
+/// Returns the address of the function or variable called `symbol` in
+/// `binary`. `process` is the process the run is limited to, if there is one,
+/// and is needed when `binary` isn't loaded at a fixed address. The error says
+/// why the address isn't known.
 pub fn of_symbol(binary: &Path, symbol: &str, process: Option<u32>) -> Result<u64, String> {
     let data = symbols::read_elf(binary)?;
     let file = object::File::parse(&*data)
@@ -33,7 +35,8 @@ pub fn of_symbol(binary: &Path, symbol: &str, process: Option<u32>) -> Result<u6
     Ok(address.wrapping_add(bias))
 }
 
-// The symbol's address as the file, or its separate debug symbols, has it.
+// Returns the symbol's address as given in the file, or in its separate debug
+// symbols.
 fn in_file(file: &object::File, name: &str) -> Result<u64, String> {
     let mut found = addresses(file, name);
     if found.is_empty()
@@ -73,9 +76,10 @@ fn mappings_of(pid: u32, binary: &Path) -> Result<Vec<Mapping>, String> {
         .into_iter()
         .filter(|m| m.file.is_some())
         .filter(|m| {
-            // On some filesystems, such as btrfs and overlayfs, the map
-            // shows another device than the file does, but the mapping's
-            // own entry, which needs root, leads to the file.
+            // On some filesystems, such as btrfs and overlayfs, the memory map
+            // shows a different device than `stat` does for the file. The
+            // mapping's own entry in `map_files` still leads to the file, but
+            // reading it needs root.
             m.file == Some(file)
                 || std::fs::metadata(format!("/proc/{pid}/map_files/{:x}-{:x}", m.start, m.end))
                     .is_ok_and(|metadata| FileId::of(&metadata) == file)
@@ -83,9 +87,9 @@ fn mappings_of(pid: u32, binary: &Path) -> Result<Vec<Mapping>, String> {
         .collect())
 }
 
-// How far from its addresses in the file a program was loaded: its code's
-// mapping against the segment it maps. Only code is looked at, since a
-// process can also map a file to read it.
+// Returns the difference between where a program was loaded and the addresses
+// in its file, by comparing a mapping of its code with the segment it maps.
+// Only code is used, because a process can also map a file just to read it.
 fn load_bias(file: &object::File, mappings: &[Mapping]) -> Result<u64, &'static str> {
     let segments: Vec<(u64, u64, u64)> = file
         .segments()
@@ -102,8 +106,9 @@ fn load_bias(file: &object::File, mappings: &[Mapping]) -> Result<u64, &'static 
             let (address, offset, _) = segments
                 .iter()
                 .find(|(_, offset, size)| *offset < end && m.offset < offset + size)?;
-            // The address in the file of the mapping's start, which can be
-            // before the segment's, since mappings are whole pages.
+            // The file's address for the start of the mapping. It can be
+            // before the start of the segment, since mappings are made of
+            // whole pages.
             let start = address.wrapping_sub(*offset).wrapping_add(m.offset);
             Some(m.start.wrapping_sub(start))
         })
@@ -147,7 +152,8 @@ mod tests {
             assert!(found.unwrap_err().contains("-p PID"));
         }
         assert_eq!(load_bias(&file, &[]), Err("hasn't loaded"));
-        // Two copies of the code, as two `dlopen` namespaces have.
+        // Two copies of the code, as in a process with two `dlopen`
+        // namespaces.
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
         let mut mappings: Vec<Mapping> = parse_mappings(&maps)
             .into_iter()

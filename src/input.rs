@@ -1,4 +1,4 @@
-//! Reads the script from wherever the user gave it: `-e`, a file, or stdin.
+//! Reads the script from `-e`, a file or stdin.
 
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
@@ -10,11 +10,11 @@ use crate::syntax::span::{MAX_SOURCE_BYTES, Source};
 
 /// Where the script comes from.
 pub enum ScriptInput<'a> {
-    /// The text of `-e`.
+    /// The text given with `-e`.
     Inline(&'a str),
     /// A file path, or `-` for stdin.
     File(&'a Path),
-    /// Neither was given: read stdin, unless it is a terminal.
+    /// Neither was given, so read stdin unless it is a terminal.
     Default,
 }
 
@@ -28,8 +28,8 @@ impl<'a> ScriptInput<'a> {
     }
 }
 
-/// Reads the script into a [`Source`], refusing anything over
-/// [`MAX_SOURCE_BYTES`] without reading the rest of it.
+/// Reads the script into a [`Source`]. If it is larger than
+/// [`MAX_SOURCE_BYTES`], it is refused without reading the rest.
 pub fn read_script(input: ScriptInput<'_>) -> Result<Source> {
     match input {
         ScriptInput::Inline(text) => source("-e", text.to_string()),
@@ -57,7 +57,7 @@ fn read_stdin() -> Result<Source> {
     source("stdin", text)
 }
 
-// Reads at most one byte past the limit, which is enough to tell that the
+// Reads at most one byte past the limit, which is enough to know that the
 // script is too large.
 fn read_capped(reader: impl Read, name: &str) -> Result<String> {
     let mut bytes = Vec::new();

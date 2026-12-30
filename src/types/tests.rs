@@ -14,8 +14,9 @@ struct FakeTarget {
     modules: Vec<(&'static str, &'static crate::btf::Btf)>,
 }
 
-// Two kernel modules, each with a struct of its own (at the same type ID,
-// since both go on from the kernel's types) and a function taking it.
+// Two kernel modules. Each has a struct of its own, and a function that takes
+// a pointer to it. Both structs have the same type ID, because the types of
+// every module continue those of the kernel.
 fn fake_modules(base: &'static crate::btf::Btf) -> Vec<(&'static str, &'static crate::btf::Btf)> {
     let int = 1;
     let file_ptr = base.pointer_to_struct("file").unwrap();
@@ -66,7 +67,7 @@ impl FakeTarget {
     }
 }
 
-// Format files as Linux 6.12 has them, shortened.
+// Shortened versions of the format files in Linux 6.12.
 fn fake_format(name: &str) -> &'static str {
     match name {
         "sys_enter" => {
@@ -304,7 +305,7 @@ fn check_err(text: &str) -> Diagnostic {
 
 const SYS_ENTER: &str = "tracepoint:raw_syscalls:sys_enter";
 
-// The first key of the first update in the first block.
+// Returns the first key of the first update in the first block.
 fn first_key(script: &TypedScript) -> &TypedExpr {
     match &script.blocks[0].stmts[0] {
         TypedStmt::Update { keys, value, .. } => keys.first().or(value.as_ref()).unwrap(),
@@ -335,7 +336,7 @@ fn types_kernel_function_arguments() {
         }
     );
     assert_eq!(key.ty, Type::U64);
-    // Pointers are addresses; `str()` reads kernel memory.
+    // Pointers are addresses, and `str()` reads kernel memory.
     let script = check_ok("kprobe:vfs_read { @[args.file, str(args.buf)] = count(); }");
     let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
         panic!()
@@ -345,7 +346,7 @@ fn types_kernel_function_arguments() {
         keys[1].kind,
         TypedExprKind::ReadStr { user: false, .. }
     ));
-    // Unnamed parameters are numbered.
+    // Parameters without names are numbered.
     check_ok("kprobe:unnamed { @[args.arg0] = count(); }");
 }
 
@@ -437,7 +438,7 @@ fn explains_what_kernel_probes_cant_see() {
     }
 }
 
-// A load of `size` bytes at `ptr + offset`.
+// Returns a load of `size` bytes at `ptr + offset`.
 fn load(ptr: TypedExprKind, offset: u32, size: u32) -> TypedExprKind {
     TypedExprKind::Load {
         ptr: Box::new(TypedExpr {
@@ -451,7 +452,7 @@ fn load(ptr: TypedExprKind, offset: u32, size: u32) -> TypedExprKind {
     }
 }
 
-// Compares expressions without their spans.
+// Formats an expression without its spans, so that two can be compared.
 fn shape(kind: &TypedExprKind) -> String {
     let text = format!("{kind:?}");
     let mut out = String::new();
@@ -475,13 +476,13 @@ fn reads_members_of_kernel_structs() {
         let key = first_key(&script);
         (shape(&key.kind), key.ty)
     };
-    // Through two pointers: the inode, then its number.
+    // This goes through two pointers: to the inode, and then to its number.
     let ino = (shape(&load(load(file.clone(), 24, 8), 64, 8)), Type::U64);
     assert_eq!(key("args.file->f_inode->i_ino"), ino);
     // `.` follows pointers too.
     assert_eq!(key("args.file.f_inode.i_ino"), ino);
-    // An embedded struct adds its offset: f_path at 8, dentry at 8 in it;
-    // then d_name at 32, and len at 4 inside its anonymous union.
+    // An embedded struct adds its offset. f_path is at 8 and dentry is at 8
+    // inside it. d_name is at 32, and len is at 4 inside its anonymous union.
     let dentry = load(file.clone(), 16, 8);
     assert_eq!(
         key("args.file->f_path.dentry->d_name.len"),
@@ -517,7 +518,7 @@ fn reads_members_of_kernel_structs() {
         panic!("{name:?}")
     };
     assert_eq!(shape(&ptr.kind), shape(&load(dentry, 40, 8)));
-    // And of the return value.
+    // `str()` also works on the return value.
     check_ok(
         "kretprobe:get_file { @[retval->f_flags, str(retval->f_path.dentry->d_name.name)] = count(); }",
     );
@@ -531,8 +532,9 @@ fn types_trampoline_arguments_and_return_values() {
         let key = first_key(&script);
         (shape(&key.kind), key.ty)
     };
-    // vfs_read(struct file *file, char *buf, size_t count, loff_t *pos):
-    // each argument has a slot, and the return value follows them.
+    // This is
+    // `vfs_read(struct file *file, char *buf, size_t count, loff_t *pos)`.
+    // Each argument has a slot, and the return value follows them.
     assert_eq!(
         key("fentry:vfs_read { @[args.count] = count(); }"),
         (shape(&load(context.clone(), 16, 8)), Type::U64)
@@ -611,7 +613,7 @@ fn types_user_function_arguments() {
         keys[1].kind,
         TypedExprKind::ReadStr { user: true, .. }
     ));
-    // A wildcard matches each function.
+    // A wildcard attaches to each function that matches.
     let script = check_ok("uretprobe:/bin/fake:read* { @[probe, retval] = count(); }");
     let names: Vec<String> = script.blocks.iter().map(|b| b.attach[0].name()).collect();
     assert_eq!(
@@ -653,18 +655,19 @@ fn checks_a_block_once_per_kind_of_probe() {
 
 #[test]
 fn checks_probe_groups_and_filters_where_they_are_used() {
-    // A filter only some of a group's probes can evaluate is an error
-    // where it is used, naming the probe.
+    // If only some of a group's probes have the fields used by a filter, that
+    // is an error at the place where the filter is used, and the error names
+    // the probe.
     let err = check_err(
         "probeset opens = tracepoint:syscalls:sys_enter_openat, kprobe:vfs_read\nfilter cwd = args.dfd < 0\nopens /cwd/ { @ = count(); }",
     );
     assert_eq!(err.message, "kprobe `vfs_read` has no argument `dfd`");
-    // Used with probes that have the field, it is fine.
+    // The filter works for probes that have the field.
     let script = check_ok(
         "probeset opens = tracepoint:syscalls:sys_enter_openat, kprobe:vfs_read\nfilter cwd = args.dfd < 0\ntracepoint:syscalls:sys_enter_openat /cwd/ { @a = count(); }\nopens /pid != 1/ { @b = count(); }",
     );
     assert_eq!(script.blocks.len(), 3);
-    // Groups on both sides of a pair.
+    // Groups can be used on both sides of a pair.
     let script = check_with(
         "probeset s = kprobe:vfs_read, tracepoint:syscalls:sys_enter_openat\nprobeset e = kretprobe:vfs_read, tracepoint:sched:sched_switch\npair x[tid] = s -> e\nx:end { @ = hist(x.ns); }",
         &FakeTarget::new(),
@@ -700,7 +703,7 @@ fn expands_wildcards_in_user_files() {
         names("uprobe:/bin/*:readline { @ = count(); }"),
         ["uprobe:/bin/fake:readline", "uprobe:/bin/other:readline"]
     );
-    // A file without the function is passed over, as long as one has it.
+    // Files without the function are skipped, as long as one file has it.
     assert_eq!(
         names("uprobe:/bin/*:read_history { @ = count(); }"),
         ["uprobe:/bin/fake:read_history"]
@@ -718,7 +721,8 @@ fn expands_wildcards_in_user_files() {
         err.message,
         "can't use `/sbin/*` for uprobe `uprobe:/sbin/*:write`: no program or library matches `/sbin/*`"
     );
-    // USDT probes too, with one semaphore warning naming how many files.
+    // This also works for USDT probes. There is one semaphore warning, which
+    // says how many files it is about.
     let checked = check_with(
         "usdt:/bin/*:app:guarded { @ = count(); }",
         &FakeTarget::new(),
@@ -752,7 +756,8 @@ fn warns_about_busy_probes() {
     );
     assert!(warned("tracepoint:raw_syscalls:sys_enter /pid == 1/ { @ = count(); }").is_empty());
     assert!(warned("kprobe:vfs_read { @ = count(); }").is_empty());
-    // A pair's start is checked; its end can't have a predicate.
+    // The start of a pair is checked, but not its end, which can't have a
+    // predicate.
     assert_eq!(
         warned("pair x[tid] = tracepoint:raw_syscalls:sys_enter -> tracepoint:sched:sched_switch")
             .len(),
@@ -770,7 +775,7 @@ fn checks_pair_probes() {
         "{}",
         err.message
     );
-    // Overlapping wildcards are caught after expansion.
+    // An overlap between wildcards is found after they are expanded.
     let err = check_err("pair x[tid] = kprobe:vfs_* -> kprobe:vfs_write");
     assert!(
         err.message.contains("`kprobe:vfs_write`"),
@@ -782,7 +787,8 @@ fn checks_pair_probes() {
     let found = warnings("pair x[tid] = kprobe:vfs_* -> kretprobe:vfs_* x:end { @ = count(); }");
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].code, Code::AmbiguousPair);
-    // Naming the function in the key matches each with its own return.
+    // With the function's name in the key, each start is matched with the
+    // return of the same function.
     check_ok(
         "pair x[tid, func] = kprobe:vfs_* -> kretprobe:vfs_* x:end { @[probe] = hist(x.ns); }",
     );
@@ -924,7 +930,7 @@ fn checks_pairs() {
             span: script.pairs[0].span,
         }]
     );
-    // The start where the pair is declared, the end where its last
+    // The start is where the pair is declared, and the end is where its last
     // handler is.
     let kinds: Vec<&str> = script.blocks.iter().map(|b| b.attach[0].kind()).collect();
     assert_eq!(kinds, ["kprobe", "tracepoint", "kretprobe"]);
@@ -932,10 +938,10 @@ fn checks_pairs() {
         panic!("{:?}", script.blocks[2].stmts)
     };
     assert_eq!(handlers.len(), 2);
-    // ns, bytes, then each handler's own $us.
+    // The variables are ns and bytes, and then the $us of each handler.
     assert_eq!(vars, &[0, 1]);
     assert_eq!(script.blocks[2].vars.len(), 4);
-    // Keys on each probe, with strings padded to the longer one.
+    // Each probe has its own key, and strings are padded to the longer one.
     let script = check_ok(
         "pair x = tracepoint:sched:sched_wakeup[args.comm] -> tracepoint:sched:sched_switch[args.next_comm]",
     );
@@ -1126,7 +1132,7 @@ fn reads_named_options() {
         TypedExprKind::Str(s.as_bytes().to_vec())
     });
     assert_eq!(key(&["5"]), [int(7), string("sh"), int(0), int(5), int(1)]);
-    // Options aren't counted among `$1` and on, wherever they are.
+    // Options don't count for `$1` and so on, wherever they are.
     assert_eq!(
         key(&["--pid=0x10", "5", "--name=a=b", "--all"]),
         [int(16), string("a=b"), int(1), int(5), int(1)]
@@ -1236,15 +1242,15 @@ fn puts_script_arguments_in_probe_names() {
             "tracepoint:sched:sched_switch"
         ]
     );
-    // A whole probe, kind and all.
+    // The argument is a whole probe, including its kind.
     let checked = check_params("$1 { }", &["t:raw_syscalls:sys_enter"]);
     assert_eq!(probes(&checked), ["tracepoint:raw_syscalls:sys_enter"]);
 }
 
 #[test]
 fn casts_integers_and_pointers() {
-    // Integer casts are masks and shifts, so the constant evaluator
-    // gives their results.
+    // Integer casts become masks and shifts, so evaluating the constant shows
+    // their results.
     for (text, value) in [
         ("(u8)0x1ff", 0xff),
         ("(u32)-1", 0xffff_ffff),
@@ -1264,7 +1270,7 @@ fn casts_integers_and_pointers() {
     }
     let script = check_ok("tracepoint:raw_syscalls:sys_enter { @[(s8)pid, (u16)pid] = count(); }");
     assert_eq!(script.maps[0].key, [Type::I64, Type::U64]);
-    // A struct cast reads members through BTF.
+    // A struct cast can be used to read members through BTF.
     let script = check_ok("kprobe:vfs_read { @[((struct file *)args.buf)->f_flags] = count(); }");
     assert!(matches!(
         first_key(&script).kind,
@@ -1357,7 +1363,7 @@ fn keeps_strings_in_maps() {
     );
     assert_eq!(script.maps[0].value, MapValue::Str { len: COMM_LEN });
     assert_eq!(script.maps[1].value, MapValue::Str { len: COMM_LEN });
-    // The longest string assigned.
+    // This is the length of the longest string assigned.
     assert_eq!(script.maps[2].value, MapValue::Str { len: 64 });
     assert_eq!(script.maps[2].value.name(), "string[64]");
     for (text, message) in [
@@ -1374,7 +1380,7 @@ fn keeps_strings_in_maps() {
         let err = check_err(&format!("{SYS_ENTER} {{ {text}; }}"));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
-    // trunc() with no count only empties it.
+    // Without a count, `trunc()` only empties the map.
     check_ok(&format!(
         "{SYS_ENTER} {{ @s = comm; trunc(@s); clear(@s); }}"
     ));
@@ -1394,7 +1400,8 @@ fn keeps_tuples() {
          END { $e = @last[1]; printf(\"%s %s\\n\", @last[1], $e.1); }",
     );
     let comm = Type::Str { len: COMM_LEN };
-    // Each element as wide as any assigned: signed, and the longest string.
+    // Each element is wide enough for every value assigned: signed, and with
+    // the length of the longest string.
     let widest = Type::tuple(&[Type::I64, Type::Str { len: 64 }]);
     let Type::Tuple(elements) = widest else {
         unreachable!()
@@ -1407,12 +1414,12 @@ fn keeps_tuples() {
     );
     assert_eq!(script.blocks[0].vars, [24, 72]);
     assert_eq!(script.formats[0].args[0], Type::tuple(&[Type::I64, comm]));
-    // Interned: the same elements make the same type.
+    // Tuple types are interned, so the same elements give the same type.
     assert_eq!(
         Type::tuple(&[Type::I64, comm]),
         Type::tuple(&[Type::I64, comm])
     );
-    // An element of a tuple written out is that element.
+    // An element of a tuple that is written out is the element itself.
     let script = check_ok(&format!("{SYS_ENTER} {{ @x = (1, pid).1; }}"));
     let TypedStmt::Update { value, .. } = &script.blocks[0].stmts[0] else {
         panic!()
@@ -1485,8 +1492,8 @@ fn keeps_tuples() {
 
 #[test]
 fn reads_maps_in_userspace() {
-    // Aggregates read in userspace, a read inside a key, has_key(), and a
-    // string key.
+    // In userspace, aggregates can be read, a key can contain another read,
+    // `has_key()` works, and a key can be a string.
     let script = check_ok(
         "tracepoint:raw_syscalls:sys_enter { @n[comm] = count(); @s[pid] = sum(-1); @a = avg(1); @i[1] = 2; }
          END { $x = @n[\"sh\"] + @s[@i[1]] + @a; if (has_key(@i[1])) { printf(\"%d\\n\", $x); } }",
@@ -1494,7 +1501,8 @@ fn reads_maps_in_userspace() {
     let TypedStmt::Let { value, .. } = &script.blocks[1].stmts[0] else {
         panic!("{:?}", script.blocks[1].stmts)
     };
-    // count() is unsigned, and sum() of a signed value signed, so signed.
+    // count() is unsigned and the sum() of a signed value is signed, so the
+    // result is signed.
     assert_eq!(value.ty, Type::I64);
     let TypedStmt::If { cond, .. } = &script.blocks[1].stmts[1] else {
         panic!("{:?}", script.blocks[1].stmts)
@@ -1516,7 +1524,7 @@ fn checks_time_and_identity_builtins() {
         keys,
         [Type::U64, Type::U64, Type::U64, Type::I64, Type::U64]
     );
-    // Userspace blocks have the time, but nothing about a task.
+    // Userspace blocks can use the time, but nothing about a task.
     check_ok("BEGIN { printf(\"%d %d\\n\", nsecs, elapsed); }");
     assert_eq!(
         check_err("BEGIN { printf(\"%d\\n\", uid); }").code,
@@ -1526,7 +1534,8 @@ fn checks_time_and_identity_builtins() {
         check_err("END { printf(\"%d\\n\", ppid); }").code,
         Code::Unsupported
     );
-    // func is the function's name, as a string, one block per function.
+    // `func` is the name of the function as a string, so there is one block
+    // per function.
     let script = check_ok("kprobe:vfs_read, kprobe:vfs_write { @[func] = count(); }");
     assert_eq!(script.blocks.len(), 2);
     assert_eq!(
@@ -1545,7 +1554,7 @@ fn reads_ppid_and_curtask_members_through_btf() {
     let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
         panic!()
     };
-    // ppid: curtask->real_parent, then ->tgid of that.
+    // ppid is the tgid of curtask->real_parent.
     let TypedExprKind::Load { ptr, size: 4, .. } = &keys[0].kind else {
         panic!("{:?}", keys[0])
     };
@@ -1556,7 +1565,8 @@ fn reads_ppid_and_curtask_members_through_btf() {
     assert!(matches!(keys[1].kind, TypedExprKind::Load { size: 4, .. }));
     assert_eq!(keys[0].ty, Type::I64);
 
-    // The parent's name, and the thread group leader's name and ID.
+    // These are the parent's name, and the name and ID of the thread group
+    // leader.
     let script = check_ok(
         "tracepoint:raw_syscalls:sys_enter { @[pcomm, leader_comm, leader_tid] = count(); }",
     );
@@ -1644,7 +1654,7 @@ fn swaps_bytes_at_the_width_of_the_value() {
     assert_eq!(swapped("bswap((u16)0x0102)"), 0x0201);
     assert_eq!(swapped("bswap((u32)0xaabb0102)"), 0x0201_bbaa);
     assert_eq!(swapped("bswap((u8)0x1234)"), 0x34);
-    // A tracepoint field has the width of its type.
+    // The width of a tracepoint field comes from its type.
     let script = check_ok(&format!("{SYS_ENTER} {{ @[bswap(args.id)] = count(); }}"));
     assert!(
         matches!(
@@ -1673,7 +1683,7 @@ fn works_out_sizes_offsets_and_addresses() {
     assert_eq!(constant("offsetof(struct task_struct, comm)"), 16);
     assert_eq!(constant("offsetof(struct task_struct, group_leader)"), 32);
     assert_eq!(constant("pton(\"10.1.2.3\")"), 0x0302_010a);
-    // `container_of()` goes back from a member to the struct around it.
+    // `container_of()` goes from a member to the struct that contains it.
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ @[container_of((u64)curtask + 16, struct task_struct, comm)->pid] = count(); }}"
     ));
@@ -1718,7 +1728,7 @@ fn reads_helpers_and_the_number_of_cpus() {
             TypedExprKind::Int(4),
         ]
     );
-    // ncpus is a constant, so userspace blocks have it.
+    // ncpus is a constant, so userspace blocks can use it.
     check_ok("BEGIN { printf(\"%d\\n\", ncpus); }");
     assert_eq!(
         check_err("BEGIN { printf(\"%d\\n\", rand); }").code,
@@ -1731,7 +1741,8 @@ fn types_usdt_arguments() {
     let script = check_ok(
         "usdt:fake:app:start { @[args.arg0, args.arg1, args.arg2, args.arg3] = count(); }",
     );
-    // Each site is a block, since its arguments are in other places.
+    // Each site has its own block, because its arguments are in different
+    // places.
     assert_eq!(script.blocks.len(), 2);
     let keys = |block: &TypedBlock| match &block.stmts[0] {
         TypedStmt::Update { keys, .. } => keys.clone(),
@@ -1776,14 +1787,15 @@ fn types_usdt_arguments() {
         script.blocks[0].attach[0].name(),
         "usdt:/bin/fake:app:start"
     );
-    // str() of a pointer in memory reads user memory through it.
+    // `str()` of a pointer that is in memory reads user memory through that
+    // pointer.
     let script = check_ok("usdt:fake:app:other { @[str(args.arg0)] = count(); }");
     let TypedExprKind::ReadStr { ptr, user: true } = &first_key(&script).kind else {
         panic!()
     };
     assert!(matches!(ptr.kind, TypedExprKind::Load { user: true, .. }));
-    // A probe guarded by a semaphore carries the semaphore's file offset,
-    // with a warning that the kernel will raise it.
+    // A probe guarded by a semaphore has the file offset of the semaphore, and
+    // there is a warning that the kernel will raise it.
     let source = Source::new("-e", "usdt:fake:app:guarded { @ = count(); }").unwrap();
     let checked = check(&source, &parse(&source).unwrap(), &FakeTarget::new()).unwrap();
     assert!(matches!(
@@ -1885,7 +1897,8 @@ fn reads_software_and_hardware_events() {
     assert_eq!(names("software:major-faults"), ["software:major-faults:1"]);
     assert_eq!(names("software:cpu"), ["software:cpu-clock:1000000"]);
     assert_eq!(names("h:cycles"), ["hardware:cpu-cycles:1000000"]);
-    // The same event twice is one probe; the two kinds are two programs.
+    // The same event twice is only one probe, but the two kinds need separate
+    // programs.
     assert_eq!(
         names("software:cs, software:context-switches:1000"),
         ["software:context-switches:1000"]
@@ -1944,7 +1957,7 @@ fn reads_software_and_hardware_events() {
         assert_eq!(err.code, code, "{text}: {}", err.message);
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
-    // Firing far more often than usual is worth a warning.
+    // There is a warning if the probe fires far more often than by default.
     let busy = |text: &str| {
         let checked = check_with(text, &FakeTarget::new()).unwrap();
         busy_probe_warnings(&checked.script).len()
@@ -1962,8 +1975,8 @@ fn reads_software_and_hardware_events() {
 
 #[test]
 fn types_raw_tracepoint_arguments() {
-    // Names come from `__traceiter_NAME`, and the tracepoint's own data
-    // isn't one of them.
+    // The names come from `__traceiter_NAME`. The tracepoint's own data isn't
+    // included.
     let script = check_ok(
         "rt:sched_switch { @[args.prev->comm, args.next->pid, args.prev_state] = count(); }",
     );
@@ -1974,14 +1987,15 @@ fn types_raw_tracepoint_arguments() {
     let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
         panic!()
     };
-    // The fourth argument, in the fourth 8 bytes.
+    // The fourth argument is in the fourth group of 8 bytes.
     assert!(
         matches!(&keys[2].kind, TypedExprKind::Load { ptr, offset: 24, size: 4, user: false }
             if ptr.kind == TypedExprKind::Context),
         "{:?}",
         keys[2]
     );
-    // A program for each, whose arguments can be in different places.
+    // Each has its own program, because its arguments can be in different
+    // places.
     let script = check_ok("rawtracepoint:sched_* { @[probe] = count(); }");
     let names: Vec<String> = script.blocks.iter().map(|b| b.attach[0].name()).collect();
     assert_eq!(
@@ -2064,7 +2078,7 @@ fn checks_iterators() {
             offset: 8
         }
     );
-    // The current task is scry, whatever the iterator is at.
+    // The current task is scry, regardless of the iterator's object.
     for expr in [
         "pid",
         "comm",
@@ -2101,7 +2115,7 @@ fn checks_iterators() {
             "iter:task { @[retval] = count(); }",
             "iterators have no return value",
         ),
-        // Only one pointer is followed.
+        // The program can only go through one pointer.
         (
             "iter:task_file { @[path(args.task->group_leader->real_parent->comm)] = count(); }",
             "takes a `struct path`",
@@ -2233,7 +2247,7 @@ fn expands_kernel_function_wildcards() {
         .map(AttachPoint::name)
         .collect();
     assert_eq!(names, ["kprobe:vfs_read", "kprobe:vfs_write"]);
-    // `probe` split the block in two.
+    // The use of `probe` split the block in two.
     assert_eq!(script.blocks.len(), 2);
     assert_eq!(
         first_key(&script).kind,
@@ -2395,7 +2409,7 @@ fn expands_wildcard_probes() {
     let script =
         check_ok("tracepoint:sched:sched_switch, tracepoint:sched:sched_s* { @[comm] = count(); }");
     assert_eq!(attached(&script), ["sched:sched_switch"]);
-    // An argument every match has, at the same place.
+    // This argument is at the same place in every match.
     let script = check_ok("tracepoint:s*:sys_enter_open* { @[args.dfd] = count(); }");
     assert_eq!(attached(&script), ["syscalls:sys_enter_openat"]);
 }
@@ -2433,9 +2447,9 @@ fn names_the_probe_that_fired() {
             (0, "BEGIN".to_string()),
         ]
     );
-    // One map, keyed the same way from every block.
+    // There is one map, and every block uses the same type of key.
     assert_eq!(script.maps.len(), 1);
-    // The predicate's `probe` was replaced too.
+    // `probe` in the predicate was replaced too.
     let Some(predicate) = &script.blocks[2].predicate else {
         panic!()
     };
@@ -2463,7 +2477,7 @@ fn limits_the_probes_a_script_attaches() {
         err.message,
         "the script attaches to 4 probes, over the limit of 3; this matches 3"
     );
-    // It points at the wildcard.
+    // The error points at the wildcard.
     assert_eq!(
         err.span.start as usize,
         text.find("tracepoint:sched").unwrap()
@@ -2480,7 +2494,8 @@ fn reports_wildcards_that_cant_be_expanded() {
     };
     let err = check_with("tracepoint:sched:* { }", &target).unwrap_err();
     assert_eq!(err.code, Code::ProbeUnverified);
-    // An argument some matches lack, or have elsewhere.
+    // Some of the matches don't have this argument, or have it in a different
+    // place.
     let err = check_err("tracepoint:sched:* { @[args.pid] = count(); }");
     assert_eq!(err.code, Code::UnknownName);
     assert!(err.message.contains("sched_switch"), "{}", err.message);
@@ -2543,7 +2558,7 @@ fn types_predicates() {
     );
 }
 
-// The type of the predicate, which is a lone expression.
+// Returns the type of a predicate, which is a single expression.
 fn predicate_type(predicate: &str) -> Type {
     let script = check_ok(&format!("{SYS_ENTER} /{predicate}/ {{ }}"));
     script.blocks[0].predicate.as_ref().unwrap().ty
@@ -2557,16 +2572,16 @@ fn tracks_signedness() {
         ("9223372036854775808", Type::U64),
         ("pid", Type::U64),
         ("pid + tid", Type::U64),
-        // Signed wins when the sides differ.
+        // The result is signed if either side is.
         ("pid + 1", Type::I64),
         ("pid / -2", Type::I64),
         ("-pid", Type::I64),
         ("~pid", Type::U64),
         ("~1", Type::I64),
-        // Shifts follow the left side.
+        // For shifts, only the left side matters.
         ("pid >> 1", Type::U64),
         ("1 << pid", Type::I64),
-        // Comparisons and logic give 0 or 1.
+        // Comparisons and logical operators give 0 or 1.
         ("pid < tid", Type::I64),
         ("!pid", Type::I64),
         ("pid && tid", Type::I64),
@@ -2705,8 +2720,9 @@ fn warns_about_statements_after_exit() {
     assert_eq!(&text[warning.span.range()], "@a = count(); @b = count()");
 }
 
-// The same expressions as the kernel test `computes_integers_in_the_kernel`
-// in runtime.rs, so userspace and the kernel are known to agree.
+// These are the same expressions as in the root test
+// `computes_integers_in_the_kernel` in runtime.rs, which shows that userspace
+// and the kernel give the same results.
 #[test]
 fn evaluates_like_the_kernel() {
     for (expr, expected) in [
@@ -2800,7 +2816,7 @@ fn checks_begin_and_end_blocks() {
     }
 }
 
-// The key types of the first map, for a script with one statement.
+// Returns the key types of the first map, for a script with one statement.
 fn key_types(text: &str) -> Vec<Type> {
     check_ok(text).maps[0].key.clone()
 }
@@ -2811,7 +2827,8 @@ fn types_tracepoint_arguments() {
         key_types("tracepoint:sched:sched_switch { @[args.prev_pid, args.next_comm] = count(); }"),
         [Type::I64, Type::Str { len: 16 }]
     );
-    // A syscall's `int` is signed even though the format says signed:0.
+    // The `int` argument of a system call is signed, even though its format
+    // says signed:0.
     let script = check_ok(
         "tracepoint:syscalls:sys_enter_openat /args.dfd < 0/ { @a[str(args.filename)] = count(); @b[str(args.filename, 8)] = count(); }",
     );
@@ -2929,7 +2946,7 @@ fn checks_aggregates() {
     assert_eq!(
         values,
         [
-            // Signed wins, as for keys.
+            // The result is signed if any use is, as for keys.
             MapValue::Sum { signed: true },
             MapValue::Min { signed: true },
             MapValue::Max { signed: false },
@@ -2988,7 +3005,7 @@ fn checks_scratch_variables() {
         "{OPENAT} {{ $x = pid; $x += 1; $s = str(args.filename); $s = comm; @[$x, $s] = count(); }}"
     ));
     let block = &script.blocks[0];
-    // `$s` keeps room for its longest string.
+    // `$s` has enough space for its longest string.
     assert_eq!(block.vars, [8, 64]);
     assert_eq!(script.maps[0].key, [Type::I64, Type::Str { len: 16 }]);
     let [
@@ -3033,8 +3050,8 @@ fn checks_scratch_variables() {
         assert!(err.message.contains(message), "{body}: {}", err.message);
     }
 
-    // Each block has its own variables, and they are unset in the
-    // predicate, which runs first.
+    // Each block has its own variables. They aren't set yet in the predicate,
+    // which runs first.
     let err = check_err(&format!(
         "{SYS_ENTER} {{ $x = 1; }} {SYS_ENTER} {{ @[$x] = count(); }}"
     ));
@@ -3049,7 +3066,7 @@ fn checks_scratch_variables() {
     assert_eq!(err.code, Code::TooManyVariables);
     assert!(err.message.contains("4352 bytes"), "{}", err.message);
 
-    // Userspace blocks can set integers.
+    // Userspace blocks can assign integers.
     let script = check_ok("BEGIN { $n = 6; $n *= 7; printf(\"%d\\n\", $n); }");
     let [
         TypedStmt::Let { .. },
@@ -3063,7 +3080,7 @@ fn checks_scratch_variables() {
     vars[0] = Value::Int(evaluate(value, &vars) as i64);
     assert_eq!(evaluate(&args[0], &vars), 42);
 
-    // And the bit operators.
+    // The bitwise operators work too.
     let script = check_ok(
         "BEGIN { $n = 6; $n <<= 4; $n >>= 1; $n |= 1; $n &= 0x31; $n ^= 2; printf(\"%d\\n\", $n); }",
     );
@@ -3169,7 +3186,7 @@ fn checks_printa() {
         script.formats[format].args,
         [Type::Str { len: COMM_LEN }, Type::U64, Type::U64]
     );
-    // Without `%@`, the value is last.
+    // Without `%@`, the value comes last.
     let TypedStmt::Printa {
         format,
         value_at: 1,
@@ -3215,17 +3232,17 @@ fn checks_delete() {
     };
     assert_eq!(map.0, 0);
     assert_eq!(keys.len(), 2);
-    // `tid - 1` is signed, so signed wins for the key, as for an update.
+    // `tid - 1` is signed, so the key becomes signed, as for an update.
     assert_eq!(script.maps[0].key[0], Type::I64);
-    // Maps without keys, and histograms, can be deleted from too.
+    // Maps without keys and histograms can also be deleted from.
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ @x = count(); @h[pid] = hist(1); @l = lhist(1, 0, 10, 1); delete(@x); delete(@h[1]); delete(@l); }}"
     ));
     assert!(script.maps.iter().all(|m| m.deleted));
 
-    // A delete can come before the map's first assignment, in the same block
-    // or an earlier one, and its key is unified with the map's like any
-    // other use.
+    // A delete can come before the first assignment to the map, in the same
+    // block or an earlier one. The types of its key are combined with those of
+    // the map, as for any other use.
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ delete(@start[tid - 1]); }} {SYS_ENTER} {{ @start[tid] = nsecs; @n = count(); }}"
     ));
@@ -3298,7 +3315,7 @@ fn checks_interval_probes() {
             Duration::from_millis(10)
         ]
     );
-    // Like BEGIN and END, interval blocks don't describe an event.
+    // Like BEGIN and END, interval blocks have no event to describe.
     let err = check_err("interval:s:1 { printf(\"%d\", pid); }");
     assert!(
         err.message.contains("interval blocks don't have it"),
@@ -3338,7 +3355,7 @@ fn compares_strings() {
         panic!("{lhs:?}")
     };
     assert_eq!(rhs.kind, TypedExprKind::Str(b"bash".to_vec()));
-    // The length counts the NUL.
+    // The length includes the NUL.
     assert_eq!(rhs.ty, Type::Str { len: 5 });
     assert_eq!(script.maps[0].key, [Type::Str { len: 4 }, Type::I64]);
 
@@ -3369,7 +3386,7 @@ fn compares_strings() {
     let err = check_err(&format!("{SYS_ENTER} {{ @[\"{long}\"] = count(); }}"));
     assert!(err.message.contains("257 bytes"), "{}", err.message);
 
-    // Userspace blocks compare literals and variables holding them.
+    // Userspace blocks can compare literals, and variables that hold them.
     let script =
         check_ok("BEGIN { $s = \"abc\"; printf(\"%d %d %s\", $s == \"abc\", $s == \"ab\", $s); }");
     let [TypedStmt::Let { value, .. }, TypedStmt::Printf { args, .. }] =
@@ -3441,11 +3458,11 @@ fn checks_conditionals() {
         script.maps[0].key,
         [Type::I64, Type::Str { len: 16 }, Type::I64]
     );
-    // Set on one side only.
+    // The variable is only set on one side.
     let err = check_err("kprobe:vfs_read { if (pid) { $x = 1; } @[$x] = count(); }");
     assert_eq!(err.code, Code::UnsetVariable);
     assert_eq!(err.message, "`$x` might not be set here");
-    // Unless the other side always exits.
+    // That is fine if the other side always exits.
     check_ok("kprobe:vfs_read { if (pid) { $x = 1; } else { exit(); } @[$x] = count(); }");
     check_ok("kprobe:vfs_read { $x = 0; if (pid) { $x = 1; } @[$x] = count(); }");
     let err = check_err("kprobe:vfs_read { @[pid ? 1 : comm] = count(); }");
@@ -3582,7 +3599,7 @@ fn checks_log_linear_histograms() {
         let err = check_err(&format!("kprobe:vfs_read {{ {text}; }}"));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
-    // 10^18 is the largest power of 10 an i64 holds.
+    // 10^18 is the largest power of 10 that fits in an i64.
     check_ok("kprobe:vfs_read { @ = llhist(pid, 10, 17, 17, 10); }");
 }
 
@@ -3677,12 +3694,13 @@ fn checks_string_functions() {
         let script = check_ok(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
         first_key(&script).clone()
     };
-    // A literal's length is a constant.
+    // The length of a literal is a constant.
     assert_eq!(key("strlen(\"abc\")").kind, TypedExprKind::Int(3));
     assert_eq!(key("strlen(comm)").ty, Type::U64);
     assert_eq!(key("strstr(comm, \"a\")").ty, Type::I64);
     assert_eq!(key("str_concat(comm, \":\")").ty, Type::Str { len: 18 });
-    // Bytes from memory, from a tracepoint's array, and from a string.
+    // The bytes can come from memory, from an array in a tracepoint, and from
+    // a string.
     key("memcmp(args.buf, args.buf, 256)");
     key("memcmp(args.file->f_path.dentry->d_iname, \"abc\", 4)");
     key("memcmp(buf(args.buf, 8), kptr(args.buf), 8)");
@@ -3720,7 +3738,7 @@ fn checks_string_functions() {
         let err = check_err(&format!("kprobe:vfs_read {{ @[{text}] = count(); }}"));
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
-    // Up to the limit.
+    // This is exactly at the limit.
     key("strcontains(str(args.buf, 256), str(args.buf, 64))");
     key("str_concat(str(args.buf, 192), str(args.buf))");
 
@@ -3747,8 +3765,9 @@ fn checks_string_functions() {
     assert!(err.message.contains("can't read"), "{}", err.message);
 }
 
-// An unrolled loop checks each pass, with the length the string has by then.
-// A loop with one body has one length for it, so it can't get longer.
+// In an unrolled loop, each pass is checked with the length that the string
+// has by then. Other loops have a single body, in which the string has one
+// length, so it can't get longer.
 #[test]
 fn refuses_strings_that_grow_in_a_loop() {
     check_ok(
@@ -3850,7 +3869,8 @@ fn checks_socket_cookie() {
     let cookie = |text: &str| {
         let source = Source::new("-e", text).unwrap();
         let checked = check(&source, &parse(&source).unwrap(), &FakeTarget::new()).unwrap();
-        // It isn't only a read, so each use says so, once.
+        // `socket_cookie()` can change a socket, so there is one warning for
+        // each place that uses it.
         let codes: Vec<_> = checked.warnings.iter().map(|w| w.code).collect();
         assert_eq!(codes, [Code::SocketCookie], "{text}");
         let script = checked.script;
@@ -3871,7 +3891,7 @@ fn checks_socket_cookie() {
             "fentry:tcp_push { @[socket_cookie(args.tp)] = count(); }",
             direct(8),
         ),
-        // After the one argument.
+        // This is past the only argument.
         (
             "fexit:inet_csk_accept { @[socket_cookie(retval)] = count(); }",
             direct(8),
@@ -3993,7 +4013,7 @@ fn checks_formatted_values() {
 
 #[test]
 fn unrolls_for_loops() {
-    // Each pass is the body again, with the counter a constant.
+    // Each pass is a copy of the body with the counter as a constant.
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ for $i in 0..3 {{ @[$i] = sum(args.args[$i]); }} }}"
     ));
@@ -4010,12 +4030,13 @@ fn unrolls_for_loops() {
             TypedExprKind::Arg { offset, size: 8 }
         );
     }
-    // Nested, with a variable set in the body, and in a userspace block.
+    // Loops can be nested, set variables in their bodies, and be used in
+    // userspace blocks.
     let script = check_ok(
         "BEGIN { for $i in 1..3 { for $j in 0..$i { $x = $i * 10 + $j; printf(\"%d\\n\", $x); } } }",
     );
     assert_eq!(script.blocks[0].stmts.len(), 6);
-    // An empty range runs nothing.
+    // A loop with an empty range doesn't run at all.
     let script = check_ok("BEGIN { for $i in 3..3 { printf(\"x\"); } }");
     assert!(script.blocks[0].stmts.is_empty());
     for (text, message) in [
@@ -4055,8 +4076,8 @@ fn unrolls_for_loops() {
 
 #[test]
 fn runs_loops_with_bounds_known_at_run_time() {
-    // Bounds that aren't constants make a loop with a counter variable, and
-    // the end in a variable of its own.
+    // If the bounds aren't constants, the loop has a counter variable, and
+    // another variable for its end.
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ $n = args.id; for $i in 0..$n {{ @[$i] = count(); if ($i > 3) {{ break; }} }} @done = count(); }}"
     ));
@@ -4072,7 +4093,7 @@ fn runs_loops_with_bounds_known_at_run_time() {
     };
     assert_eq!(counter.start.kind, TypedExprKind::Int(0));
     assert_eq!(counter.end.kind, TypedExprKind::Var(0));
-    // The literal 0 is signed, and signed wins.
+    // The literal 0 is signed, so the counter is signed too.
     assert!(counter.signed);
     assert_eq!(script.blocks[0].vars, [8, 8, 8]);
     let TypedStmt::Update { keys, .. } = &body[0] else {
@@ -4086,7 +4107,8 @@ fn runs_loops_with_bounds_known_at_run_time() {
 
     assert_eq!(counter.max_passes, 100);
 
-    // Unrolled loops around it or in it take their share of the passes.
+    // Unrolled loops around this one or in it reduce the number of passes that
+    // it can have.
     let script = check_ok(
         "tracepoint:raw_syscalls:sys_enter { for $j in 0..4 { for $i in 0..nsecs { for $k in 0..5 { printf(\"x\"); } } } }",
     );
@@ -4103,7 +4125,8 @@ fn runs_loops_with_bounds_known_at_run_time() {
     assert_eq!(counter.max_passes, 5);
     assert_eq!(body.len(), 5);
 
-    // The body may run no times, so what it sets isn't set after it.
+    // The body may not run at all, so variables that are set in it aren't set
+    // after the loop.
     let err = check_err("BEGIN { for $i in 0..nsecs { $x = 1; } printf(\"%d\", $x); }");
     assert_eq!(err.code, Code::UnsetVariable);
 }
@@ -4124,9 +4147,9 @@ fn runs_long_loops_through_bpf_loop_or_in_userspace() {
             other => panic!("{text}: {other:?}"),
         }
     };
-    // With `bpf_loop`, a probe's loop is a callback of up to 10000 passes,
-    // whatever is unrolled in it, and a constant loop too long to unroll
-    // runs as one.
+    // With `bpf_loop`, a loop in a probe is a callback with up to 10000
+    // passes, whatever is unrolled inside it. A loop with constant bounds that
+    // is too long to unroll also becomes a callback.
     for text in [
         format!("{SYS_ENTER} {{ for $i in 0..args.id {{ @[$i] = count(); }} }}"),
         format!(
@@ -4145,14 +4168,14 @@ fn runs_long_loops_through_bpf_loop_or_in_userspace() {
     )
     .unwrap();
     assert_eq!(checked.script.blocks[0].stmts.len(), 3);
-    // In userspace, loops run long without `bpf_loop`.
+    // In userspace, loops can be long without `bpf_loop`.
     let counter = counter(
         "BEGIN { for $i in 0..5000 { printf(\"x\"); } }",
         &FakeTarget::new(),
     );
     assert!(!counter.callback);
     assert_eq!(counter.max_passes, MAX_LONG_LOOP_PASSES);
-    // But not past the cap, and an inner loop still needs to be unrolled.
+    // There is still a limit, and an inner loop still has to be unrolled.
     for (text, message) in [
         (
             format!("{SYS_ENTER} {{ for $i in 0..10001 {{ }} }}"),
@@ -4172,7 +4195,7 @@ fn runs_long_loops_through_bpf_loop_or_in_userspace() {
         let err = check_with(&text, &with_loop).expect_err(&text);
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
-    // Without it, the note says which kernels run longer loops.
+    // Without `bpf_loop`, the note says which kernels can run longer loops.
     let err = check_err(&format!("{SYS_ENTER} {{ for $i in 0..101 {{ }} }}"));
     assert!(
         err.notes.iter().any(|n| n.contains("5.17")),
@@ -4183,8 +4206,8 @@ fn runs_long_loops_through_bpf_loop_or_in_userspace() {
 
 #[test]
 fn breaks_out_of_loops() {
-    // An unrolled loop with a `break` keeps its passes together, for the
-    // `break` to jump past.
+    // The passes of an unrolled loop with a `break` are kept in one statement,
+    // so that the `break` can jump past them.
     let script =
         check_ok("BEGIN { for $i in 0..3 { if ($i == nsecs) { break; } printf(\"%d\", $i); } }");
     let TypedStmt::Loop {
@@ -4196,11 +4219,12 @@ fn breaks_out_of_loops() {
         panic!("{:?}", script.blocks[0].stmts)
     };
     assert_eq!(body.len(), 6);
-    // Without one, the passes are statements of the block.
+    // Without a `break`, the passes are statements of the block.
     let script = check_ok("BEGIN { for $i in 0..3 { printf(\"%d\", $i); } }");
     assert_eq!(script.blocks[0].stmts.len(), 3);
 
-    // A pass that always breaks is the last, and the loop carries on after.
+    // If a pass always breaks, it is the last one. The code after the loop
+    // still runs.
     let checked = check_with(
         "BEGIN { for $i in 0..3 { printf(\"%d\", $i); break; printf(\"no\"); } printf(\"after\"); }",
         &FakeTarget::new(),
@@ -4223,17 +4247,18 @@ fn breaks_out_of_loops() {
         checked.warnings[0].message
     );
 
-    // A variable set before a `break` might not be set after the loop.
+    // A variable that is set in a loop with a `break` might not be set after
+    // the loop.
     let err = check_err(
         "BEGIN { for $i in 0..3 { if ($i == nsecs) { break; } $x = 1; } printf(\"%d\", $x); }",
     );
     assert_eq!(err.code, Code::UnsetVariable);
-    // But a side of an `if` that breaks doesn't count against one set on
-    // the other side, within the loop.
+    // Within the loop, a variable that is set on one side of an `if` counts as
+    // set if the other side breaks.
     check_ok(
         "BEGIN { for $i in 0..3 { if ($i == nsecs) { break; } else { $x = 1; } printf(\"%d\", $x); } }",
     );
-    // A loop that always exits, with no `break`, still ends the block.
+    // A loop that always exits, and has no `break`, still ends the block.
     let checked = check_with(
         "BEGIN { for $i in 0..nsecs { exit(); } printf(\"x\"); }",
         &FakeTarget::new(),
@@ -4244,8 +4269,8 @@ fn breaks_out_of_loops() {
 
 #[test]
 fn continues_loops() {
-    // Each pass of an unrolled loop with a `continue` is kept apart, for the
-    // `continue` to jump past.
+    // Each pass of an unrolled loop with a `continue` has its own statement,
+    // so that the `continue` can jump past it.
     let script =
         check_ok("BEGIN { for $i in 0..3 { if ($i == nsecs) { continue; } printf(\"%d\", $i); } }");
     let stmts = &script.blocks[0].stmts;
@@ -4256,8 +4281,8 @@ fn continues_loops() {
             .all(|s| matches!(s, TypedStmt::Pass { body, .. } if body.len() == 2)),
         "{stmts:?}"
     );
-    // A pass that always continues doesn't end the loop, and the code after
-    // the `continue` is left out with a warning.
+    // A pass that always continues doesn't end the loop. The code after the
+    // `continue` is left out, with a warning.
     let checked = check_with(
         "BEGIN { for $i in 0..3 { printf(\"%d\", $i); continue; printf(\"no\"); } printf(\"after\"); }",
         &FakeTarget::new(),
@@ -4272,7 +4297,8 @@ fn continues_loops() {
         "{}",
         checked.warnings[0].message
     );
-    // A variable set after a `continue` might not be set after its pass.
+    // A variable that is set after a `continue` might not be set after its
+    // pass.
     let err = check_err(
         "BEGIN { for $i in 0..3 { if ($i == nsecs) { continue; } $x = 1; } printf(\"%d\", $x); }",
     );
@@ -4280,7 +4306,7 @@ fn continues_loops() {
     check_ok(
         "BEGIN { for $i in 0..3 { if ($i == nsecs) { continue; } else { $x = 1; } printf(\"%d\", $x); } }",
     );
-    // `continue` and `break` in a loop that runs as a loop.
+    // `continue` and `break` also work in a loop that isn't unrolled.
     let script = check_ok(
         "BEGIN { for $i in 0..nsecs { if ($i == 2) { continue; } if ($i == 5) { break; } } }",
     );
@@ -4317,19 +4343,19 @@ fn returns_from_blocks() {
         "{}",
         checked.warnings[0].message
     );
-    // A side of an `if` that returns doesn't count against a variable set
-    // on the other.
+    // A variable that is set on one side of an `if` counts as set if the other
+    // side returns.
     check_ok(&format!(
         "{SYS_ENTER} {{ if (pid == 1) {{ return; }} else {{ $x = 1; }} @n[$x] = count(); }}"
     ));
-    // A pass that returns is the last of an unrolled loop.
+    // If a pass returns, it is the last one of an unrolled loop.
     let script = check_ok("BEGIN { for $i in 0..3 { printf(\"%d\", $i); return; } }");
     assert_eq!(script.blocks[0].stmts.len(), 2);
 }
 
 #[test]
 fn indexes_arrays_and_pointers() {
-    // A tracepoint's `unsigned long args[6]`, at offset 16.
+    // The tracepoint has an `unsigned long args[6]` at offset 16.
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ @[args.args[1]] = count(); printf(\"%r\\n\", buf(args.args)); }}"
     ));
@@ -4351,7 +4377,7 @@ fn indexes_arrays_and_pointers() {
             address: false
         }
     );
-    // A BTF array, then through a BTF pointer.
+    // The first is a BTF array, and the second goes through a BTF pointer.
     let script = check_ok(
         "kprobe:vfs_read { @[args.file->f_path.dentry->d_iname[3], args.file->f_path.dentry->d_name.name[2]] = count(); }",
     );
@@ -4380,7 +4406,7 @@ fn indexes_arrays_and_pointers() {
     else {
         panic!("{:?}", keys[1])
     };
-    // The pointer itself: d_name.name, at byte 32 + 8 of the dentry.
+    // This is the pointer d_name.name, at byte 32 + 8 of the dentry.
     assert!(
         matches!(
             ptr.kind,
@@ -4434,8 +4460,9 @@ fn indexes_arrays_and_pointers() {
 #[test]
 fn indexes_with_values_known_at_run_time() {
     use crate::syntax::ast::BinaryOp;
-    // A tracepoint's array is read through the context's address, with the
-    // index checked against its length: `args.args` is 6 `u64`s at 16.
+    // An array in a tracepoint is read through the address of the context, and
+    // the index is compared with its length. `args.args` has 6 `u64`s at
+    // offset 16.
     let script = check_ok(&format!(
         "{SYS_ENTER} {{ $i = args.id; @[args.args[$i]] = count(); }}"
     ));
@@ -4487,7 +4514,8 @@ fn indexes_with_values_known_at_run_time() {
     };
     assert_eq!(context.kind, TypedExprKind::Context);
     assert_eq!(field.kind, TypedExprKind::Int(16));
-    // The index is masked to 8, the power of two above 6, then times 8.
+    // The index is masked to less than 8, which is the next power of two after
+    // 6, and multiplied by 8.
     let TypedExprKind::Binary {
         op: BinaryOp::Mul,
         lhs: masked,
@@ -4502,8 +4530,9 @@ fn indexes_with_values_known_at_run_time() {
         "{masked:?}"
     );
 
-    // A BTF array is checked against its length too, and its element's
-    // address is 0 past the end; a pointer is indexed without a check.
+    // The index of a BTF array is also compared with its length, and the
+    // address of an element past the end is 0. The index of a pointer isn't
+    // checked.
     let script = check_ok(
         "kprobe:vfs_read { $i = args.count; @[args.file->f_path.dentry->d_iname[$i], args.file->f_path.dentry->d_name.name[$i]] = count(); }",
     );
@@ -4540,8 +4569,8 @@ fn indexes_with_values_known_at_run_time() {
     else {
         panic!("{ptr:?}")
     };
-    // The pointer d_name.name, and the index itself, since elements are
-    // bytes.
+    // These are the pointer d_name.name and the index itself, because each
+    // element is one byte.
     assert!(
         matches!(
             lhs.kind,
@@ -4564,7 +4593,8 @@ fn reads_bitfields() {
     let TypedStmt::Update { keys, .. } = &script.blocks[0].stmts[0] else {
         panic!()
     };
-    // f_mode: 3 unsigned bits at bit 320, so byte 40: (byte >> 0) & 7.
+    // f_mode has 3 unsigned bits at bit 320, which is in byte 40: (byte >> 0)
+    // & 7.
     let TypedExprKind::Binary {
         op: BinaryOp::BitAnd,
         lhs,
@@ -4592,8 +4622,9 @@ fn reads_bitfields() {
         }
     ));
     assert_eq!(keys[0].ty, Type::Int { signed: false });
-    // f_sbits: 6 signed bits from bit 323, crossing into byte 41: a 2-byte
-    // load, shifted up to the top and back down arithmetically.
+    // f_sbits has 6 signed bits from bit 323, which continue into byte 41.
+    // This takes a 2-byte load, shifted up to the top and back down
+    // arithmetically.
     let TypedExprKind::Binary {
         op: BinaryOp::Shr,
         lhs,
@@ -4634,8 +4665,8 @@ fn reads_module_functions_types() {
     .unwrap_or_else(|d| panic!("{}", d.message))
     .script;
     assert_eq!(script.blocks.len(), 1);
-    // A wildcard over two modules: their structs share a type ID, so each
-    // probe is checked with its own module's types.
+    // This wildcard matches functions in two modules whose structs have the
+    // same type ID, so each probe is checked with the types of its own module.
     let script = check_with("kprobe:*_conn_in { @[func, args.dir] = count(); }", &target)
         .unwrap_or_else(|d| panic!("{}", d.message))
         .script;
@@ -4643,8 +4674,8 @@ fn reads_module_functions_types() {
     let err = check_with("kprobe:*_conn_in { @[args.ct->count] = count(); }", &target)
         .expect_err("nf_conn has no count");
     assert!(err.message.contains("count"), "{}", err.message);
-    // A trampoline on a module function knows its module, to load it with
-    // the module's BTF.
+    // A trampoline on a module's function has the name of the module, because
+    // it has to be loaded with the module's BTF.
     let script = check_with("fentry:nf_conn_in { @[args.dir] = count(); }", &target)
         .unwrap_or_else(|d| panic!("{}", d.message))
         .script;
@@ -4663,7 +4694,7 @@ fn attaches_inside_functions() {
         points.map(AttachPoint::name).collect()
     };
     // Offsets are shown in hex, however they were written. An offset of 0 is
-    // the function's start, which has arguments.
+    // the start of the function, so the arguments can be read.
     assert_eq!(names("kprobe:vfs_read+32 { }"), ["kprobe:vfs_read+0x20"]);
     assert_eq!(
         names("kprobe:vmlinux:vfs_read+0x20 { }"),
@@ -4677,7 +4708,7 @@ fn attaches_inside_functions() {
         names("uprobe:fake:main+8, uprobe:fake:main+0x8, uprobe:fake:main { @[func] = count(); }"),
         ["uprobe:/bin/fake:main+0x8", "uprobe:/bin/fake:main"]
     );
-    // An address inside a function has that function's name for `func`.
+    // For an address inside a function, `func` is the name of that function.
     let script = check_ok("uprobe:fake:0x401008 { @[func, probe] = count(); }");
     assert!(matches!(
         &script.blocks[0].attach[..],
@@ -4688,7 +4719,7 @@ fn attaches_inside_functions() {
         script.blocks[0].attach[0].name(),
         "uprobe:/bin/fake:0x401008"
     );
-    // Registers can be read there, but not as arguments.
+    // Registers can be read there, but arguments can't.
     let register = if cfg!(target_arch = "x86_64") {
         "rax"
     } else {
@@ -4779,7 +4810,7 @@ fn attaches_inside_functions() {
         assert_eq!(err.code, code, "{text}: {}", err.message);
         assert!(err.message.contains(message), "{text}: {}", err.message);
     }
-    // A size that can't be found out is a warning.
+    // If the size of the function isn't known, there is a warning.
     let checked = check_with("kprobe:vfs_write+4 { }", &FakeTarget::new()).unwrap();
     assert_eq!(checked.warnings[0].code, Code::ProbeUnverified);
 }
@@ -4803,14 +4834,15 @@ fn checks_the_module_a_probe_names() {
         matches!(point, AttachPoint::Function { module: Some(m), function, .. }
             if m == "nf_fake" && function == "nf_conn_in")
     );
-    // A wildcard only matches the module's functions.
+    // A wildcard after the name of a module only matches that module's
+    // functions.
     let script = ok("kprobe:other_mod:* { @[args.ct->count] = count(); }");
     assert_eq!(script.blocks[0].attach.len(), 1);
     assert_eq!(
         script.blocks[0].attach[0].name(),
         "kprobe:other_mod:other_conn_in"
     );
-    // The kernel itself.
+    // `vmlinux` is the kernel itself.
     let script = ok("kprobe:vmlinux:vfs_read { @[args.count] = count(); }");
     assert!(matches!(
         &script.blocks[0].attach[..],
@@ -4981,8 +5013,9 @@ fn checks_join() {
 
 #[test]
 fn knows_every_listed_function() {
-    // Called with one of these argument lists, each is checked, or refused
-    // for its arguments or its place, but never as unknown.
+    // Call each function with these lists of arguments. It is either accepted,
+    // or refused because of its arguments or its place, but never because it
+    // is unknown.
     let args = ["", "1", "@m", "\"%d\\n\", @m", "@m, 2"];
     for name in super::FUNCTIONS.iter().chain(&super::PAIR_FUNCTIONS) {
         let known = args.iter().any(|args| {
@@ -5078,7 +5111,8 @@ fn checks_bounded_prefixes() {
     }
 }
 
-// The reads of `expr`, outer before inner: the byte offset of each.
+// Collects the byte offset of each read in `expr`, starting with the
+// outermost.
 fn load_offsets(expr: &TypedExpr, out: &mut Vec<u32>) {
     match &expr.kind {
         TypedExprKind::Load { ptr, offset, .. } => {
@@ -5095,12 +5129,12 @@ fn load_offsets(expr: &TypedExpr, out: &mut Vec<u32>) {
 
 #[test]
 fn identifies_process_images_from_btf() {
-    // As the kernel has them: start_code is in an anonymous struct.
+    // As in the kernel, start_code is in an anonymous struct.
     let mut b = crate::btf::builder::Builder::new();
     let u64_ = b.int("long long unsigned int", 8, false);
     let ulong = b.int("long unsigned int", 8, false);
-    // Two pointers and the anonymous struct come before mm_struct, then
-    // task_struct.
+    // The types before mm_struct are two pointers and the anonymous struct.
+    // task_struct comes after it.
     let mm = b.next_id() + 3;
     let mm_ptr = b.ptr(mm);
     let task_ptr = b.next_id() + 3;
@@ -5132,7 +5166,8 @@ fn identifies_process_images_from_btf() {
     let image = super::places::image_identity(&target).expect("an identity");
     let mut offsets = Vec::new();
     load_offsets(&image, &mut offsets);
-    // start_boottime of the group leader, then start_code of mm, twice.
+    // These are the start_boottime of the group leader, and then the
+    // start_code of mm, twice.
     assert_eq!(offsets, [40, 24, 16, 8, 16, 8]);
 
     // Without the fields, stacks are named by process ID alone.
@@ -5153,7 +5188,8 @@ fn checks_kernel_symbols() {
         panic!("{:?}", first_key(&script));
     };
     assert_eq!(lhs.kind, TypedExprKind::Int(0xffff_ffff_8240_0000));
-    // Neither describes the traced event, so other blocks have them too.
+    // These don't describe the traced event, so they also work in other
+    // blocks.
     check_ok(r#"BEGIN { printf("%s\n", ksym(kaddr("init_task"))); }"#);
     for (text, code) in [
         (r#"kaddr("nope")"#, Code::ProbeUnverified),
@@ -5181,7 +5217,8 @@ fn checks_errors_signals_and_mac_addresses() {
         ]
     );
     check_ok(r#"BEGIN { printf("%s %s\n", strerror(2), signal_name(9)); }"#);
-    // The start of a longer array, and through a pointer.
+    // These are the first bytes of a longer array, and bytes read through a
+    // pointer.
     for mac in [
         "args.file->f_path.dentry->d_iname",
         "args.file->f_path.dentry->d_name.name",
@@ -5279,7 +5316,7 @@ fn checks_registers() {
             format!(r#"fentry:vfs_read {{ @ = sum(reg("{first}")); }}"#),
             Code::Unsupported,
         ),
-        // One of the block's kinds of probe lacks them.
+        // One of the kinds of probe in this block doesn't have them.
         (
             format!(r#"kprobe:vfs_read, {SYS_ENTER} {{ @ = sum(reg("{first}")); }}"#),
             Code::Unsupported,
@@ -5332,7 +5369,7 @@ fn checks_stack_frames() {
 
 #[test]
 fn refuses_memory_reads_in_userspace_blocks() {
-    // These blocks run in scry, with nothing to read kernel memory with.
+    // These blocks run in scry itself, which can't read kernel memory.
     for text in [
         "print(((struct task_struct *)1)->pid)",
         "print(((struct task_struct *)1)->comm)",
@@ -5351,7 +5388,8 @@ fn refuses_memory_reads_in_userspace_blocks() {
 
 #[test]
 fn chooses_an_address_space() {
-    // Whether each read in the first key is of user memory, innermost last.
+    // Collects whether each read in an expression is of user memory, ending
+    // with the innermost.
     fn spaces(expr: &TypedExpr, found: &mut Vec<bool>) {
         match &expr.kind {
             TypedExprKind::Load { ptr, user, .. } | TypedExprKind::ReadStr { ptr, user } => {
@@ -5373,13 +5411,13 @@ fn chooses_an_address_space() {
         ("kprobe:vfs_read", "buf(uptr(args.buf) + 8, 4)", &[true]),
         ("kprobe:vfs_read", "buf(uptr(args.buf + 8), 4)", &[true]),
         ("kprobe:vfs_read", "macaddr(uptr(args.buf))", &[true]),
-        // The pointer itself is read from the kernel's memory.
+        // The pointer itself is read from kernel memory.
         (
             "kprobe:vfs_read",
             "str(uptr(args.file->f_path.dentry->d_name.name))",
             &[true, false, false],
         ),
-        // Everything reached from a user pointer is in user memory.
+        // Everything that is reached through a user pointer is in user memory.
         (
             "kprobe:vfs_read",
             "((struct file *)uptr(args.buf))->f_inode->i_ino",
@@ -5422,7 +5460,7 @@ fn chooses_an_address_space() {
             "container_of(uptr(args.arg0), struct file, f_inode)->f_flags",
             &[true],
         ),
-        // A cast of a pointer read from user memory.
+        // The pointer was read from user memory, and then cast.
         (
             "kprobe:vfs_read",
             "((struct inode *)uptr(args.file)->f_op)->i_ino",
@@ -5444,7 +5482,7 @@ fn chooses_an_address_space() {
         spaces(first_key(&script), &mut found);
         assert_eq!(found, expected, "{text}");
     }
-    // The address by itself.
+    // The address can also be used by itself.
     let script = check_ok("kprobe:vfs_read { @ = sum(uptr(args.count)); }");
     assert!(matches!(first_key(&script).kind, TypedExprKind::Arg { .. }));
     for (text, code) in [
@@ -5465,7 +5503,7 @@ fn chooses_an_address_space() {
             Code::Unsupported,
         ),
         ("BEGIN { print(str(kptr(1))); }", Code::Unsupported),
-        // A kept user pointer isn't followed as the kernel's.
+        // A handler doesn't treat a kept user pointer as one to kernel memory.
         (
             "pair x[tid] = kprobe:vfs_read with { f = uptr(args.file) } -> kretprobe:vfs_read
              x:end { print(x.f->f_flags); }",
@@ -5486,7 +5524,7 @@ fn checks_user_addresses() {
     };
     let script = check_ok(r#"uprobe:fake:main { @ = sum(uaddr("version")); }"#);
     assert_eq!(first_key(&script).kind, TypedExprKind::Int(0x404010));
-    // It is in the process's memory without being told.
+    // This memory is known to belong to the process, so `uptr()` isn't needed.
     for text in [
         r#"usdt:/bin/fake:app:other { @[str(uaddr("version"))] = count(); }"#,
         r#"uprobe:fake:main { @[str(uaddr("version"))] = count(); }"#,
@@ -5613,7 +5651,7 @@ fn loops_through_maps_in_userspace() {
         panic!("{first:?}")
     };
     assert_eq!((map.0, &keys[..], *value), (0, &[0, 1][..], 2));
-    // Each loop has its own variables, though both call one `$n`.
+    // Each loop has its own variable, although both call it `$n`.
     assert!(matches!(
         second,
         TypedStmt::MapLoop { map: MapId(1), keys, value: 4, .. } if keys[..] == [3]
@@ -5698,7 +5736,7 @@ fn keeps_a_time_series() {
             "tseries(int, 1000000000, 60, min)"
         ]
     );
-    // Its values are divided, unlike a histogram's counts.
+    // The values of a series are divided, unlike the counts of a histogram.
     check_ok("kprobe:vfs_read { @t = tseries(1, 1s, 5); } END { normalize(@t, 2); }");
 }
 
@@ -5733,7 +5771,7 @@ fn errorf_and_warnf_say_where_they_are() {
         .iter()
         .map(|f| f.report.as_ref().map(|r| (r.severity, r.line)))
         .collect();
-    // Probes are checked before BEGIN.
+    // Kernel blocks are checked before BEGIN.
     assert_eq!(
         reports,
         [
@@ -5856,8 +5894,8 @@ fn loops_through_maps_in_probes() {
     let mut target = FakeTarget::new();
     target.bpf_loop = true;
     let check = |text: &str| check_with(text, &target).map(|c| c.script);
-    // The map's key is only known, and only as long as it gets, further
-    // down.
+    // The type of the map's key, and how long its strings can get, is only
+    // known further down.
     let script = check(
         "kprobe:vfs_write {
              for ($name, $ns) in @start { @seen[$name] = $ns; delete(@start[$name]); }
@@ -5908,7 +5946,8 @@ fn loops_through_maps_in_probes() {
         err.message,
         "a loop through a map in a probe needs Linux 5.13 or later"
     );
-    // Each pass makes the strings longer, which makes the maps' longer.
+    // Each pass of the checker makes the strings longer, which makes the
+    // strings in the maps longer.
     let err = check(
         "kprobe:vfs_read { @a[comm] = 1; }
          kprobe:vfs_write {
@@ -5937,7 +5976,7 @@ fn errors_in_macros_name_their_uses() {
         )
     };
     let macros = "macro inner(e) {\n    $t = e + 1; $t\n}\nmacro outer(e) {\n    inner(e) * 2\n}\n";
-    // Used twice, and only the second is wrong.
+    // The macro is used twice, and only the second use is wrong.
     let (line, err) = explained(&format!(
         "{macros}kprobe:vfs_read {{\n@a = outer(pid);\n@b = outer(comm);\n}}"
     ));
@@ -5986,8 +6025,8 @@ kretprobe:vfs_read {
     assert!(script.maps.iter().any(|m| m.display_name() == "@us"));
 }
 
-// Handlers and pairs run in the order they come in, wherever their files
-// put them.
+// Handlers and pairs run in the order in which they are read, regardless of
+// which files they are in.
 #[test]
 fn imported_blocks_run_where_they_are_imported() {
     let mut source = Source::new(

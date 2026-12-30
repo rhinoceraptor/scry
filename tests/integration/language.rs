@@ -1,5 +1,5 @@
-//! The language, run on the VM. Workloads run with `-c`, so only they are
-//! traced and the counts are exact.
+//! Tests of the language, run on the VM. The workloads are started with `-c`,
+//! so nothing else is traced and the counts are exact.
 
 use predicates::str::contains;
 use regex::Regex;
@@ -48,7 +48,7 @@ fn cpid_is_the_commands_process() {
     let cpid: u32 = run.printed[0].trim().parse().expect("a process ID");
     assert!(cpid > 1, "{:?}", run.printed);
     assert_eq!(run.value("@n")["count"], 3, "dd's reads, as cpid");
-    // Without a command there's no cpid.
+    // Without a command there is no `cpid`.
     ctx.on(["check", "-e", script])
         .assert()
         .failure()
@@ -154,8 +154,8 @@ fn delete() {
 #[ignore = "needs a test VM"]
 fn delete_from_keyless_maps_and_histograms() {
     let ctx = setup();
-    // dd reads, then writes, three times; each write deletes what the reads
-    // added, on every CPU.
+    // dd reads and then writes, three times. Each write deletes the entries
+    // added by the reads, on every CPU.
     let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
         @n = count(); @h[1] = hist(args.count); @l = lhist(args.count, 0, 1000, 100); @v = 5; @kept = count();
     }
@@ -175,9 +175,9 @@ fn delete_from_keyless_maps_and_histograms() {
 #[ignore = "needs a test VM"]
 fn print_and_clear_from_probes() {
     let ctx = setup();
-    // Each read prints @n; each write clears @k. Userspace does them as it
-    // reads the ring buffer, so a print may show a later count than when it
-    // was sent.
+    // Each read prints @n, and each write clears @k. Userspace does this when
+    // it reads the ring buffer, so the printed count can be higher than it was
+    // when the print was sent.
     let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ { @n = count(); @k[1] = count(); print(@n); }
     tracepoint:syscalls:sys_enter_write /args.count == 777/ { clear(@k); }";
     let run = ctx.trace(script).command(dd(3)).run();
@@ -186,7 +186,7 @@ fn print_and_clear_from_probes() {
         .messages_of("map")
         .filter(|m| m["name"] == "@n")
         .collect();
-    // Three from the probe, then the results at the end.
+    // The probe prints three times, and the results are printed at the end.
     assert_eq!(prints.len(), 4, "prints of @n: {prints:?}");
     for print in prints {
         let total: u64 = print["entries"]
@@ -208,8 +208,9 @@ fn print_and_clear_from_probes() {
 #[ignore = "needs a test VM"]
 fn zero_and_trunc() {
     let ctx = setup();
-    // dd's syscalls, counted three times over: @all is left alone, END keeps
-    // @top's 2 largest and zeroes @zero, and dd's exit has a probe zero @exit.
+    // This counts dd's system calls in three maps. @all isn't changed. END
+    // keeps the 2 largest entries of @top and zeroes @zero. When dd exits, a
+    // probe zeroes @exit.
     let script = "tracepoint:raw_syscalls:sys_enter { @all[args.id] = count(); @top[args.id] = count(); @zero[args.id] = count(); @exit[args.id] = count(); }
     tracepoint:syscalls:sys_enter_exit_group { zero(@exit); }
     END { trunc(@top, 2); zero(@zero); }";
@@ -245,8 +246,9 @@ fn zero_and_trunc() {
 #[ignore = "needs a test VM"]
 fn normalize() {
     let ctx = setup();
-    // Three reads of 777 bytes: 2331 in all, so 23 hundreds. dd's exit has a
-    // probe normalize @avg, whose average is 777.
+    // There are three reads of 777 bytes, which is 2331 bytes, or 23 when
+    // divided by 100. When dd exits, a probe normalizes @avg, whose average is
+    // 777.
     let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ { @bytes = sum(args.count); @avg[1] = avg(args.count); @raw = sum(args.count); }
     tracepoint:syscalls:sys_enter_exit_group { normalize(@avg, 10); }
     END { normalize(@bytes, 100); }";
@@ -298,8 +300,9 @@ fn printa() {
 #[ignore = "needs a test VM"]
 fn log_linear_histograms() {
     let ctx = setup();
-    // dd's three reads of 777 bytes land in [700, 800), and -777 below the
-    // first power. @wide has 962 buckets, the most the verifier gets here.
+    // dd's three reads of 777 bytes are in the bucket [700, 800), and -777 is
+    // below the first power. @wide has 962 buckets, which is the most that the
+    // verifier has to handle in these tests.
     let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
         @ll = llhist(args.count, 10, 0, 3, 10);
         @neg = llhist(0 - args.count, 10, 0, 3, 10);
@@ -329,8 +332,9 @@ fn log_linear_histograms() {
 #[ignore = "needs a test VM"]
 fn reading_maps_in_end() {
     let ctx = setup();
-    // Aggregates add up every CPU's part, a key can read a map, and each
-    // statement sees the map as it is then.
+    // Reading an aggregate adds up the values from every CPU, a key can
+    // contain a map read, and each statement uses the current contents of the
+    // map.
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
         @n[comm] = count(); @s[args.fd] = sum(args.count); @a = avg(args.count);
         @v[1] = 0; @v[2] = args.fd + 5;
@@ -374,8 +378,8 @@ fn a_map_read_inside_a_reads_key() {
 #[ignore = "needs a test VM"]
 fn strings_in_maps() {
     let ctx = setup();
-    // comm and a user string kept in maps and thread variables, read back in
-    // probes, as keys and in END.
+    // `comm` and a user string are stored in maps and thread variables, and
+    // then read in probes, as keys, and in END.
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ { @who[args.fd] = comm; self->who = comm; @last = comm; @gone[tid] = comm; }
     tracepoint:syscalls:sys_exit_read /self->who == "dd"/ { @back[self->who] = count(); delete(self->who); }
     tracepoint:syscalls:sys_enter_openat /comm == "dd"/ { self->path = str(args.filename); }
@@ -383,7 +387,7 @@ fn strings_in_maps() {
     END { printf("%s %s %d\n", @who[0], @last, has_key(@who[1])); clear(@gone); }"#;
     let run = ctx.trace(script).command(dd(3)).run();
     run.assert_ok();
-    // Empty once cleared, so not printed.
+    // The map is empty after it is cleared, so it isn't printed.
     assert!(run.map("@gone").is_none(), "a map of strings, cleared");
     assert_eq!(run.printed.concat(), "dd dd 0\n", "strings read in END");
     assert_eq!(
@@ -414,8 +418,8 @@ fn strings_in_maps() {
 #[ignore = "needs a test VM"]
 fn probe_groups_and_filters() {
     let ctx = setup();
-    // Kernel functions and a syscall exit, rather than syscall entries, which
-    // some 7.0 kernels run on one CPU only.
+    // Use kernel functions and a syscall exit instead of syscall entries,
+    // which some 7.0 kernels only run on one CPU.
     let script = r#"probeset io = kprobe:vfs_read, kprobe:vfs_write
     probeset io_returns = kretprobe:vfs_read, kretprobe:vfs_write
     filter sized = args.count == 777
@@ -565,12 +569,14 @@ fn paths() {
     run.assert_ok();
     let paths = run.string_keys("@");
     assert!(paths.contains(&"/etc/passwd"), "{paths:?}");
-    // The kernel doesn't allow it in most functions, which isn't a bug.
+    // The kernel doesn't allow `path()` in most functions, and that isn't
+    // reported as a bug in scry.
     let run = ctx
         .trace("fentry:vfs_read { @[path(args.file->f_path)] = count(); }")
         .command("true")
         .run();
-    // One points at the script, and one says where it is allowed.
+    // One error points at the script, and the other says where `path()` is
+    // allowed.
     assert_eq!(run.errors.len(), 2, "{:?}", run.errors);
     for error in &run.errors {
         assert_eq!(error["code"], "verifier-rejected");
@@ -579,8 +585,8 @@ fn paths() {
     }
 }
 
-// `check` and `run` say that it can change a socket, and a cookie taken as a
-// function starts can be kept until it returns.
+// `check` and `run` say that `socket_cookie()` can change a socket. A cookie
+// that is read when a function starts can be kept until it returns.
 #[test]
 #[ignore = "needs a test VM"]
 fn socket_cookies() {
@@ -702,9 +708,9 @@ fn numbers_of_stats() {
 #[ignore = "needs a test VM"]
 fn time_series() {
     let ctx = setup();
-    // The shell waits for each sleep, so it has something to count every 0.3s
-    // for a second and a half. @few keeps only the last two intervals of
-    // 100ms, so its buckets are used again.
+    // The shell waits for each sleep, so there is something to count every
+    // 0.3s for one and a half seconds. @few only keeps the last two intervals
+    // of 100ms, so its buckets are reused.
     let script = r#"tracepoint:syscalls:sys_enter_wait4 {
         @n = count();
         @sum[comm] = tseries(1, 100ms, 100, "sum");
@@ -769,7 +775,7 @@ fn errorf_and_warnf() {
         (&json!("dd read 777"), &json!(2), &json!(["dd", 777]))
     );
 
-    // They count toward the event limit, like printf().
+    // These count toward the event limit, like `printf()`.
     let run = ctx
         .trace(script)
         .command(dd(5))
@@ -843,9 +849,10 @@ fn print_of_the_top_n_and_clear() {
 #[ignore = "needs a test VM"]
 fn for_loops() {
     let ctx = setup();
-    // In a kernel probe, a loop over read()'s and write()'s arguments: fd 0
-    // or 1, the buffer's address, then 777. Other syscalls can have a stale
-    // 777 in args[2], so the number is checked too.
+    // This is a loop in a kernel probe over the arguments of read() and
+    // write(): fd 0 or 1, the address of the buffer, and 777. Other system
+    // calls can have an old 777 left over in args[2], so check the number of
+    // the system call too.
     let script = r#"tracepoint:raw_syscalls:sys_enter /args.args[2] == 777 && (args.id == READ || args.id == WRITE)/ {
         for $i in 0..3 { @arg[$i, args.args[$i] == 777 || args.args[$i] == 0] = count(); }
     }
@@ -862,7 +869,8 @@ fn for_loops() {
         ["10", "20", "21", "30", "31", "32"],
         "nested passes in BEGIN"
     );
-    // dd's writes to fd 1 match too, but never with 0 or 777 for the buffer.
+    // dd's writes to fd 1 also match, but the address of the buffer is never 0
+    // or 777.
     let mut args = run.keys("@arg");
     args.sort_by_key(Value::to_string);
     assert_eq!(
@@ -915,10 +923,10 @@ fn formatted_values() {
 #[ignore = "needs a test VM"]
 fn tuples() {
     let ctx = setup();
-    // A variable widened by a later assignment, a tuple that reads its own
-    // variable, a map of tuples whose string widens, a thread variable
-    // holding one, and reads of them in END, including a key that isn't
-    // there.
+    // This has a variable that is widened by a later assignment, a tuple that
+    // reads the variable it is assigned to, a map of tuples whose string is
+    // widened, and a thread variable that holds a tuple. END reads them,
+    // including a key that isn't there.
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
         $t = (args.fd, comm);
         $t = ($t.0 + 1, $t.1);
@@ -972,11 +980,14 @@ fn tuples() {
 #[ignore = "needs a test VM"]
 fn loops_with_bounds_known_at_run_time_and_break() {
     let ctx = setup();
-    // 777 / 100 = 7 passes, cut to 5 by `break`; 777 passes, cut at the most
-    // allowed, 100, and counted, or all of them through `bpf_loop`; and
-    // comm's length found by a loop with a `break`. In END, a loop over a
-    // value read from a map, and one that runs 3000 passes, which userspace
-    // allows.
+    // The loops in this script are:
+    //
+    // - 777 / 100 = 7 passes, which a `break` reduces to 5
+    // - 777 passes, which all run with `bpf_loop`, and otherwise stop at the
+    //   limit of 100 and are counted
+    // - a loop with a `break` that finds the length of `comm`
+    // - in END, a loop up to a value from a map, and one with 3000 passes,
+    //   which is allowed in userspace
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
         $n = args.count / 100;
         for $i in 0..$n { @passes = count(); if ($i == 4) { break; } }
@@ -1022,8 +1033,9 @@ fn long_loops_through_bpf_loop() {
         let (major, minor) = ctx.vm.kernel;
         skip!("{major}.{minor} has no bpf_loop");
     }
-    // A constant loop too long to unroll; one over read()'s count, with an
-    // unrolled loop, a break and a variable read in it.
+    // One loop has constant bounds, but is too long to unroll. The other goes
+    // up to the count of the read, and has an unrolled loop, a `break` and a
+    // read of a variable in it.
     let script = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
         for $i in 0..1000 { @constant = count(); }
         for $j in 0..args.count {
@@ -1049,7 +1061,7 @@ fn long_loops_through_bpf_loop() {
         "no loop stopped at the most passes"
     );
 
-    // Cut at 10000 passes for a read of 77777 bytes.
+    // For a read of 77777 bytes, the loop stops at 10000 passes.
     let script = "tracepoint:syscalls:sys_enter_read /args.count == 77777/ {
         for $j in 0..args.count { @long = count(); }
     }";
@@ -1065,7 +1077,7 @@ fn long_loops_through_bpf_loop() {
         "loops stopped at the most passes"
     );
 
-    // exit() from a loop.
+    // `exit()` can be called in a loop.
     let script = r#"tracepoint:syscalls:sys_enter_read /args.count == 777/ {
         for $i in 0..args.count { if ($i == 500) { printf("%d\n", $i); exit(); } }
         @after = count();
@@ -1083,7 +1095,8 @@ fn long_loops_through_bpf_loop() {
 #[ignore = "needs a test VM"]
 fn indexes_known_at_run_time() {
     let ctx = setup();
-    // read(0, buf, 777): fd + 2 indexes the count. Past an array's end reads 0.
+    // For read(0, buf, 777), args[fd + 2] is the count. Reading past the end
+    // of an array gives 0.
     let script = "tracepoint:raw_syscalls:sys_enter /args.id == READ && args.args[2] == 777/ {
         $i = args.args[0] + 2;
         @count = max(args.args[$i]);
@@ -1099,7 +1112,7 @@ fn indexes_known_at_run_time() {
         json!({"key": [0], "count": 3}),
         "an index past the end"
     );
-    // 'd' from comm[0], and 0 past its end.
+    // comm[0] is 'd', and reading past the end gives 0.
     assert_eq!(
         *run.value("@comm"),
         json!({"key": [100, 0], "count": 3}),
@@ -1111,15 +1124,16 @@ fn indexes_known_at_run_time() {
 #[ignore = "needs a test VM"]
 fn tracepoint_char_arrays() {
     let ctx = setup();
-    // sleep blocks, so it switches out with its name in prev_comm.
+    // sleep blocks, so it is switched out with its name in prev_comm.
     let script = "tracepoint:sched:sched_switch /args.prev_pid == pid/ {
         $i = (args.prev_pid & 0) + 1;
         @c[args.prev_comm, args.prev_comm[0], args.prev_comm[$i], args.prev_comm[$i + 100]] = count();
     }";
     let run = ctx.trace(script).command("sleep 0.2").run();
     run.assert_ok();
-    // "sleep": 's' and 'l', and 0 past the end. The process can also switch
-    // out before it execs, under its earlier name.
+    // These are 's' and 'l' from "sleep", and 0 past the end. The process can
+    // also be switched out before it calls exec, when it still has its earlier
+    // name.
     let keys: Vec<Value> = run
         .keys("@c")
         .into_iter()
@@ -1136,7 +1150,8 @@ fn tracepoint_char_arrays() {
 #[ignore = "needs a test VM"]
 fn delete_above_the_first_assignment() {
     let ctx = setup();
-    // dd reads, then writes: each write deletes what its read kept.
+    // dd reads and then writes. Each write deletes the entry added by its
+    // read.
     let script = "tracepoint:syscalls:sys_enter_write /args.count == 777/ { delete(@pending[tid]); @deleted = count(); }
     tracepoint:syscalls:sys_enter_read /args.count == 777/ { @pending[tid] = args.count; }";
     let run = ctx.trace(script).command(dd(3)).run();
@@ -1172,8 +1187,8 @@ tracepoint:syscalls:sys_enter_read /args.count == 777/ { // to the end of the li
 #[ignore = "needs a test VM"]
 fn operators() {
     let ctx = setup();
-    // The same operations in a kernel probe and in BEGIN, which scry
-    // evaluates itself: 777 is 0x309.
+    // This runs the same operations in a kernel probe and in BEGIN, which scry
+    // evaluates itself. 777 is 0x309.
     let ops = "~N, !N, !0, (0 - N) >> 4, N >> 4, N & 0xf, N | 0x1000, N ^ 0x309, N << 2, 0 - N < 1, 0xffffffffffffffff > N, N > 700 && N < 1000, N < 700 || N > 1000, N != 777";
     let format = r#""%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n""#;
     let kernel = ops.replace('N', "args.count");
@@ -1203,7 +1218,8 @@ fn print_of_values() {
 #[ignore = "needs a test VM"]
 fn enums_by_name_and_buffers_in_hex() {
     let ctx = setup();
-    // `sleep` asks for a relative time, so the mode is HRTIMER_MODE_REL, 1.
+    // `sleep` asks for a relative time, so the mode is HRTIMER_MODE_REL, which
+    // is 1.
     let script = r#"kprobe:hrtimer_nanosleep /comm == "sleep"/ {
         printf("%s %d %rh %rx\n", args.mode, args.mode, buf(curtask->comm, 2), buf(curtask->comm, 2));
         print(args.mode);
@@ -1263,7 +1279,7 @@ fn str_with_a_length_and_buf_of_arrays() {
     );
     let run = ctx.trace(&script).command(dd(1)).run();
     run.assert_ok();
-    // Six 8-byte arguments: the count is the third.
+    // There are six 8-byte arguments, and the count is the third.
     let hex = run.value("@args")["key"][0]["hex"].as_str().unwrap();
     assert_eq!(hex.len(), 96, "the whole array: {hex}");
     assert_eq!(
@@ -1370,7 +1386,8 @@ fn cgroup_ids_and_paths() {
 #[ignore = "needs a test VM"]
 fn stack_frame_limits_and_styles() {
     let ctx = setup();
-    // Each block's stacks follow a full one in the same scratch space.
+    // The stacks in each block come after a full one in the same scratch
+    // space.
     let script = r#"kprobe:vfs_read /comm == "cat"/ {
         @full[kstack] = count();
         @two[kstack(2)] = count();
@@ -1406,8 +1423,8 @@ fn stack_frame_limits_and_styles() {
         assert!(perf[0].starts_with(&raw[0]), "{raw:?} {perf:?}");
         let user = frames("@user");
         assert_eq!(user.len(), 1);
-        // `cat` is gone before its memory map is read, unless the kernel
-        // recorded which file each frame was in.
+        // `cat` exits before its memory map can be read, so its frames can
+        // only be named if the kernel recorded which file each one was in.
         let shown = if flags.is_empty() {
             " [unknown] ("
         } else {
@@ -1477,7 +1494,7 @@ fn user_addresses() {
     assert_eq!(refused["code"], "probe-unverified");
     let message = refused["message"].as_str().unwrap();
     assert!(message.contains("-p PID"), "{message}");
-    // A process of its own, reading twice a second.
+    // This is a separate process that reads twice a second.
     let pid = ctx.vm.out(
         "nohup sh -c 'while :; do read -r x < /etc/hostname; sleep 0.2; done' > /dev/null 2>&1 & echo $!",
     );
@@ -1496,7 +1513,8 @@ fn user_addresses() {
 #[ignore = "needs a test VM"]
 fn declared_maps_that_evict() {
     let ctx = setup();
-    // 777 distinct counts and keys on one thread, and as many deletes.
+    // This makes 777 distinct counts and keys on one thread, and as many
+    // deletes.
     let script = |entries: u32| {
         format!(
             "let @last = lruhash({entries}); let @n = percpulruhash({entries});
@@ -1517,7 +1535,8 @@ fn declared_maps_that_evict() {
         let left = small.entries(name).len();
         assert!((1..=20).contains(&left), "{name} holds {left} of 20");
     }
-    // With room for every key, all are there and nothing is flagged.
+    // If there is room for every key, all of them are there and the map isn't
+    // marked.
     let large = ctx.trace(&script(5000)).command(dd(3000)).run();
     large.assert_ok();
     for name in ["@last", "@n", "@text"] {
@@ -1550,7 +1569,7 @@ fn declared_maps_that_evict() {
 #[ignore = "needs a test VM"]
 fn maps_that_evict_after_trunc_and_clear() {
     let ctx = setup();
-    // Keys removed on purpose aren't evictions.
+    // Keys that were removed on purpose don't count as evictions.
     let run = ctx
         .trace(
             "let @cut = percpulruhash(5000); let @cleared = lruhash(5000);
@@ -1589,7 +1608,7 @@ fn declared_sizes_override_map_entries() {
         .success()
         .stdout(contains("@small[uint] = count(), percpuhash(8)"))
         .stdout(contains("hash(2000)"));
-    // The size still counts against the memory limit.
+    // The declared size still counts toward the memory limit.
     let run = ctx
         .trace("let @a = hash(16000000); kprobe:vfs_read { @a[tid] = 1; }")
         .run();
@@ -1646,8 +1665,8 @@ fn map_loops_go_from_smallest_to_largest() {
         .command(dd(6))
         .run();
     run.assert_ok();
-    // Sums of 1 + 4, 2 + 5 and 3 + 6, by the remainders 1, 2 and 0, as they
-    // are without `normalize()`.
+    // The sums are 1 + 4, 2 + 5 and 3 + 6, for the remainders 1, 2 and 0. They
+    // aren't changed by `normalize()`.
     assert_eq!(run.printed, ["2: 7\n"]);
 }
 
@@ -1655,8 +1674,9 @@ fn map_loops_go_from_smallest_to_largest() {
 #[ignore = "needs a test VM"]
 fn loops_through_maps_in_probes() {
     let ctx = setup();
-    // Each read adds an entry to each map, and each write goes through them:
-    // integers, strings and tuples, with keys of one and two parts.
+    // Each read adds an entry to each map, and each write loops through the
+    // maps. They have integers, strings and tuples as values, and keys with
+    // one and two parts.
     let run = ctx
         .trace(
             r#"let @lru = lruhash(100);
@@ -1739,7 +1759,7 @@ fn macros_expand_where_they_are_used() {
     run.assert_ok();
     assert_eq!(run.printed, ["a dd 48\n", "b dd 2334\n"]);
 
-    // The example in docs/language.md.
+    // This is the example in docs/language.md.
     let run = ctx
         .trace(
             r#"macro time($since, unit, @into) {

@@ -1,10 +1,10 @@
-//! Integration tests against a Lima test VM: the language, probe kinds and
-//! commands, run on the VM, and remote mode, run from this machine over SSH
-//! the way a user would. After each test, the VM is checked for anything
-//! scry left behind.
+//! Integration tests against a Lima test VM. The tests of the language, probe
+//! kinds and commands run scry on the VM. The tests of remote mode run it on
+//! this machine, and reach the VM over SSH as a user would. After each test,
+//! the VM is checked for anything that scry left behind.
 //!
-//! They need a running VM, so they are `#[ignore]`d. `just itest` builds a
-//! static scry and runs them; see README.md.
+//! The tests need a running VM, so they are `#[ignore]`d. `just itest` builds
+//! a static scry and runs them. See README.md.
 
 mod commands;
 mod kills;

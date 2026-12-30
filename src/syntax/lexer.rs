@@ -1,14 +1,14 @@
 //! Splits a script into tokens.
 //!
-//! The parser drives the lexer and picks what to read next: [`Lexer::next_token`]
-//! for ordinary tokens, and [`Lexer::probe_spec`] where a probe can start.
-//! Probe names such as `kprobe:vfs_*` don't follow the expression rules, and
-//! splitting the two this way means the lexer needs no modes.
+//! The parser decides what to read next: [`Lexer::next_token`] for ordinary
+//! tokens, and [`Lexer::probe_spec`] where a probe can start. Probe names such
+//! as `kprobe:vfs_*` don't follow the rules for expressions. Because the
+//! parser always knows which of the two to expect, the lexer needs no modes.
 
 use super::diagnostic::{Code, Diagnostic};
 use super::span::{Source, Span};
 
-/// The kinds of token, with any value they carry.
+/// The kinds of token, with their values if they have any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Ident(String),
@@ -18,7 +18,7 @@ pub enum TokenKind {
     Var(String),
     Int(u64),
     Str(String),
-    /// A whole probe such as `tracepoint:raw_syscalls:sys_enter`, as returned by
+    /// A whole probe such as `tracepoint:raw_syscalls:sys_enter`, from
     /// [`Lexer::probe_spec`]. The parser splits it at the colons.
     Probe(String),
 
@@ -76,8 +76,8 @@ pub enum TokenKind {
 
 impl TokenKind {
     /// Describes the token for an error message, as in "expected `;`, found
-    /// `}`". Only tokens made of ASCII letters, digits and symbols are quoted
-    /// back, so a message never echoes arbitrary text from the script.
+    /// `}`". Only tokens made of ASCII letters, digits and symbols are quoted,
+    /// so a message never repeats arbitrary text from the script.
     pub fn describe(&self) -> String {
         match self {
             TokenKind::Ident(name) => format!("`{name}`"),
@@ -169,7 +169,7 @@ impl<'a> Lexer<'a> {
         Lexer::in_file(source, 0)
     }
 
-    /// Reads the source's file number `file`, which it must have.
+    /// Reads file number `file` of the source, which must exist.
     pub fn in_file(source: &'a Source, file: u16) -> Lexer<'a> {
         Lexer {
             text: source.file_text(Span::in_file(file, 0, 0)),
@@ -299,9 +299,10 @@ impl<'a> Lexer<'a> {
             }
             self.pos += 1;
         }
-        // User probes name a file, so their names can have `/` in them, but
-        // only before the last part: `uprobe:/bin/bash:readline`. A `/`
-        // after a space still starts a predicate.
+        // User probes contain the path of a file, so they can have `/` in
+        // them, but only before the last part, as in
+        // `uprobe:/bin/bash:readline`. A `/` after a space still starts a
+        // predicate.
         let kind = &self.text[start..self.pos];
         if let Some(kind) = kind.strip_suffix(':')
             && USER_PROBES.contains(&super::ast::probe_kind(kind))
@@ -323,22 +324,23 @@ impl<'a> Lexer<'a> {
         Ok(self.token(TokenKind::Probe(spec), start))
     }
 
-    /// Whether the next character after whitespace and comments is `c`,
-    /// without reading a token: for what may follow a probe.
-    /// Goes back to `pos`, the start of a token already read, so it can be
-    /// read again, perhaps as a probe.
+    /// Goes back to `pos`, which is the start of a token that was already
+    /// read. The token can then be read again, possibly as a probe.
     pub fn rewind(&mut self, pos: usize) {
         debug_assert!(pos <= self.pos);
         self.pos = pos;
     }
 
+    /// Whether the next character after whitespace and comments is `c`. This
+    /// doesn't read a token, so it can be used where a probe may follow.
     pub fn next_is(&mut self, c: u8) -> Result<bool, Diagnostic> {
         self.skip_trivia()?;
         Ok(self.peek() == Some(c))
     }
 
-    /// Skips whitespace and comments, plus a `#!` line at the very start of the
-    /// script so it can be run as an executable file.
+    /// Skips whitespace and comments. At the very start of the script, this
+    /// also skips a `#!` line, so that a script can be run as an executable
+    /// file.
     fn skip_trivia(&mut self) -> Result<(), Diagnostic> {
         if self.pos == 0 && self.text.starts_with("#!") {
             self.skip_line();
@@ -373,8 +375,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// Reads a decimal or `0x` hex integer. `_` may separate digits, as in
-    /// `1_000_000`. A decimal one may end in a unit of time, `ns`, `us`,
-    /// `ms`, `s`, `m`, `h` or `d`, and is then that many nanoseconds.
+    /// `1_000_000`. A decimal integer may end in a unit of time (`ns`, `us`,
+    /// `ms`, `s`, `m`, `h` or `d`), in which case the value is in nanoseconds.
     fn integer(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
         let radix = if self.text[start..].starts_with("0x") || self.text[start..].starts_with("0X")
@@ -396,7 +398,7 @@ impl<'a> Lexer<'a> {
             .filter(|&c| c != '_')
             .collect();
 
-        // A letter straight after the digits is a unit of time or an error,
+        // A letter directly after the digits is a unit of time or an error,
         // never a separate token.
         let suffix_start = self.pos;
         while self.peek().is_some_and(is_ident_continue) {
@@ -442,8 +444,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Reads a double-quoted string and processes its escapes. Strings can't
-    /// span lines, so a missing quote is reported on the line where it's missing.
+    /// Reads a double-quoted string and converts its escapes. Strings can't
+    /// span lines, so a missing quote is reported on the line where it is
+    /// missing.
     fn string(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
         self.pos += 1;
@@ -471,8 +474,8 @@ impl<'a> Lexer<'a> {
                         'r' => '\r',
                         '\\' => '\\',
                         '"' => '"',
-                        // `\x41`, one or two hex digits, and `\101` or
-                        // `\0`, one to three octal digits.
+                        // `\x41` has one or two hex digits. `\101` and `\0`
+                        // have one to three octal digits.
                         'x' => self.numeric_escape(escape_start, 16, 2)?,
                         '0'..='7' => {
                             self.pos -= 1;
@@ -496,8 +499,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    // The character of a `\x` or octal escape, whose up to `most` digits
-    // in `radix` start here.
+    // Reads the digits of a `\x` or octal escape, at most `most` of them in
+    // base `radix`, and returns the character.
     fn numeric_escape(
         &mut self,
         escape_start: usize,
@@ -513,7 +516,8 @@ impl<'a> Lexer<'a> {
         let span = self.span(escape_start, self.pos);
         let value = u32::from_str_radix(&self.text[digits_start..self.pos], radix);
         match value {
-            // Strings hold text, so a byte past ASCII has no character.
+            // Strings contain text, and a byte past ASCII isn't a character by
+            // itself.
             Ok(value) if value < 0x80 => Ok(char::from(value as u8)),
             Ok(_) => Err(Diagnostic::new(
                 Code::InvalidEscape,
@@ -584,14 +588,14 @@ fn is_ident_continue(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
-/// Characters allowed in a probe: identifiers plus `:` between parts, `*` and
-/// `?` for wildcards, `.` for names like `foo.isra.0`, and `+`/`-` for offsets
-/// like `+0x10`.
-// Probes whose second part is a file's path.
+// The kinds of probe whose second part is the path of a file.
 const USER_PROBES: [&str; 3] = ["uprobe", "uretprobe", "usdt"];
 
 const ESCAPES: &str = r#"the escapes are \n, \t, \r, \\, \", \xHH with up to two hex digits, and \OOO with up to three octal digits"#;
 
+/// Whether a character is allowed in a probe. These are the characters of
+/// identifiers, `:` between parts, `*` and `?` for wildcards, `.` for names
+/// like `foo.isra.0`, and `+` and `-` for offsets like `+0x10`.
 pub(crate) fn is_probe_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.' | b'*' | b'?' | b'+' | b'-')
 }
@@ -741,7 +745,7 @@ mod tests {
         let err = lex_err(r#""a\xg""#);
         assert_eq!(err.code, Code::InvalidEscape);
         assert_eq!(err.span, Span::new(2, 4));
-        // Past ASCII, which a string can't hold as one byte.
+        // This is past ASCII, so a string can't hold it as one byte.
         assert_eq!(lex_err(r#""\x80""#).code, Code::InvalidEscape);
         assert_eq!(lex_err(r#""\377""#).code, Code::InvalidEscape);
     }
@@ -798,7 +802,8 @@ mod tests {
                 Eof => return specs,
                 other => panic!("probe_spec returned {other:?}"),
             }
-            // Step over what separates probes, the way the parser will.
+            // Step over the characters that separate probes, as the parser
+            // does.
             let next = lexer.next_token().unwrap();
             if next.kind != Comma {
                 return specs;

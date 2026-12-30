@@ -10,17 +10,18 @@ const LOW_BITS: u64 = 0x7f7f_7f7f_7f7f_7f7f;
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 const ONES: u64 = 0x0101_0101_0101_0101;
 
-// Where a search keeps things in its area, when it only learns the string to
-// find as the probe runs: the string to look in, with as many zero bytes
-// after it as the other one is long, then the other, then a mask for each
-// of its words.
+// Layout of the area used by a search whose needle is only known when the
+// probe runs. First comes the haystack, followed by as many zero bytes as the
+// needle is long. Then comes the needle, and then a mask for each word of the
+// needle.
 const NEEDLE: i16 = 2 * MAX_STR_LEN as i16;
 const MASKS: i16 = 3 * MAX_STR_LEN as i16;
 
-/// The area a search like that takes.
+/// The size of the area used by a search whose needle is only known when the
+/// probe runs.
 pub(super) const SEARCH_AREA: u32 = 4 * MAX_STR_LEN as u32;
 
-/// Whether a search only learns the string to find as the probe runs.
+/// Whether `expr` is a search whose needle is only known when the probe runs.
 pub(super) fn finds_variable(expr: &TypedExpr) -> bool {
     matches!(&expr.kind, TypedExprKind::StrSearch { needle, .. }
         if !matches!(needle.kind, TypedExprKind::Str(_)))
@@ -34,8 +35,8 @@ fn str_len(expr: &TypedExpr) -> u32 {
 }
 
 impl Lower<'_> {
-    // Where `expr`'s string is in scratch: a variable's own place, or
-    // `area`, which it is copied to.
+    // Returns where the string `expr` is in scratch. A variable is already
+    // there. Anything else is copied to `area`.
     fn string_in_scratch(&mut self, expr: &TypedExpr, area: i16) -> Result<i16, Diagnostic> {
         if let TypedExprKind::Var(var) = expr.kind {
             return Ok(self.vars[var]);
@@ -59,10 +60,12 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Counts the bytes before the first NUL of the string at `off`, which
-    // has `size` bytes of space, into r0. Branches would leave the verifier
-    // a known length on each path, and it would follow the rest of the
-    // program once for every one.
+    // Counts the bytes before the first NUL of the string at `off`, which has
+    // `size` bytes of space, into r0.
+    //
+    // This uses arithmetic rather than branches. With branches, the verifier
+    // would know the length on each path, and would check the rest of the
+    // program once for every possible length.
     fn count_bytes(&mut self, off: i16, size: u32) {
         let (word, set) = (Reg::R1, Reg::R2);
         let (low_bits, high_bits, ones) = (Reg::R3, Reg::R4, Reg::R5);
@@ -73,8 +76,8 @@ impl Lower<'_> {
         for at in (0..size as i16).step_by(8) {
             self.load_u64(word, Reg::R7, off + at);
             self.mark_set_bytes(set, word, low_bits, high_bits);
-            // A 1 for each byte that isn't 0. Multiplying adds them all up
-            // in the top byte.
+            // Leave a 1 in each byte that isn't 0. The multiplication then
+            // adds them all up in the top byte.
             self.alu(AluOp::Rsh, set, Operand::Imm(7));
             self.alu(AluOp::Mul, set, Operand::Reg(ones));
             self.alu(AluOp::Rsh, set, Operand::Imm(56));
@@ -83,8 +86,8 @@ impl Lower<'_> {
     }
 
     // Sets `set` to the top bit of each byte of `word` that isn't 0. Adding
-    // 0x7f to a byte's low 7 bits carries into its top bit unless they are
-    // all 0, and never into the next byte.
+    // 0x7f to the low 7 bits of a byte carries into its top bit unless they
+    // are all 0, and never carries into the next byte.
     fn mark_set_bytes(&mut self, set: Reg, word: Reg, low_bits: Reg, high_bits: Reg) {
         self.mov(set, Operand::Reg(word));
         self.alu(AluOp::And, set, Operand::Reg(low_bits));
@@ -93,8 +96,8 @@ impl Lower<'_> {
         self.alu(AluOp::And, set, Operand::Reg(high_bits));
     }
 
-    // Writes `str_concat(lhs, rhs)` at `off` in scratch, in space the caller
-    // zeroed that is at least as long as both strings' types together.
+    // Writes `str_concat(lhs, rhs)` at `off` in scratch. The caller has zeroed
+    // the space, which is at least as long as both strings' types together.
     pub(super) fn concat(
         &mut self,
         lhs: &TypedExpr,
@@ -108,7 +111,8 @@ impl Lower<'_> {
         self.compare_level -= 1;
         self.b.set_span(span);
         self.count_bytes(off, lhs.ty.size());
-        // It is never longer than its type, but the verifier can't tell.
+        // The length never exceeds the size of the type, but the verifier
+        // can't tell.
         let done = self.b.label();
         self.b
             .jump_if(JmpOp::Gt, Reg::R0, Operand::Imm(str_len(lhs) as i32), done);
@@ -123,11 +127,13 @@ impl Lower<'_> {
         Ok(())
     }
 
-    // Writes the path of the `struct path` `inside` bytes into what the
-    // argument at `slot` in the context points to, or if `through`, what the
-    // pointer that far into it does, at `off` in scratch. The pointers are
-    // loaded directly, not through a helper, so that the verifier knows
-    // their types.
+    // Writes a path at `off` in scratch.
+    //
+    // The `struct path` is `inside` bytes into the struct that the context's
+    // argument at `slot` points to. If `through` is given, one more pointer is
+    // followed first: the one `through` bytes into the argument's struct. The
+    // pointers are loaded directly rather than through a helper, so that the
+    // verifier knows their types.
     pub(super) fn path(
         &mut self,
         slot: u32,
@@ -144,8 +150,8 @@ impl Lower<'_> {
             src: Reg::R6,
             off: slot as i16,
         });
-        // An iterator's arguments can be null as far as the verifier knows,
-        // and so can what they point to, such as a mapping's file.
+        // The verifier assumes that an iterator's arguments can be null, and
+        // so can the pointers in them, such as a mapping's file.
         if self.iterator {
             self.b.jump_if(JmpOp::Eq, Reg::R1, Operand::Imm(0), failed);
         }
@@ -160,9 +166,9 @@ impl Lower<'_> {
         self.alu(AluOp::Add, Reg::R2, Operand::Imm(off.into()));
         self.mov(Reg::R3, Operand::Imm(len as i32));
         self.b.emit(Insn::Call(BpfHelperFunction::DPath));
-        // The kernel builds the path at the end of the space and then moves
-        // it to the start, so there is some of it left past the NUL, and
-        // anywhere if it didn't fit.
+        // The kernel builds the path at the end of the space and then moves it
+        // to the start. This leaves parts of it after the NUL, or anywhere in
+        // the space if it didn't fit.
         self.b.jump_if(JmpOp::Sle, Reg::R0, Operand::Imm(0), failed);
         self.truncate_at_nul(off, len);
         self.b.jump(done);
@@ -171,10 +177,12 @@ impl Lower<'_> {
         self.b.bind(done);
     }
 
-    // Looks for `needle` in `haystack`, into r0: where it first is or -1 if
-    // `index`, else 1 or 0. Compares a word, or as much of one as `needle`
-    // fills, at each place it could start, and the rest only if that
-    // matched.
+    // Looks for `needle` in `haystack` and leaves the result in r0. With
+    // `index`, that is the position of the first match, or -1. Otherwise it is
+    // 1 if there is a match and 0 if not.
+    //
+    // At each position, this compares the first word (or as much of it as
+    // `needle` fills), and compares the rest only if that matched.
     pub(super) fn search(
         &mut self,
         haystack: &TypedExpr,
@@ -199,8 +207,8 @@ impl Lower<'_> {
             _ => {}
         }
         let area = self.enter_string_area();
-        // The first word to find goes in r1, and in r2 a mask of the bytes
-        // of it that count.
+        // Put the first word of the needle in r1, and a mask of the bytes that
+        // matter in it in r2.
         let (at, places, rest) = match literal {
             Some(bytes) => {
                 let at = self.string_in_scratch(haystack, area)?;
@@ -233,7 +241,7 @@ impl Lower<'_> {
 
         let (found, missing, done) = (self.b.label(), self.b.label(), self.b.label());
         for place in 0..places as i16 {
-            // Past its end, the string's words are 0.
+            // Past the end of the string, its words are 0.
             if place > 0 && place % 8 == 0 {
                 self.load_u64(Reg::R3, Reg::R7, at + place);
                 self.b.jump_if(JmpOp::Eq, Reg::R3, Operand::Imm(0), missing);
@@ -259,16 +267,16 @@ impl Lower<'_> {
         }
         self.b.bind(done);
         if index {
-            // Kept in scratch for a moment, so the verifier forgets which
-            // place it was, and doesn't follow the rest of the program once
-            // for each.
+            // Store the position in scratch and load it back, so that the
+            // verifier forgets its value. Otherwise it would check the rest of
+            // the program once for each position.
             self.store_u64(Reg::R7, area, Reg::R0);
             self.load_u64(Reg::R0, Reg::R7, area);
         }
         Ok(())
     }
 
-    // Compares the words after the first, with the string to look in at
+    // Compares the words of the needle after the first with the haystack at
     // `at`.
     fn compare_rest(&mut self, rest: &Rest, at: i16, found: Label, next: Label) {
         match rest {
@@ -298,8 +306,8 @@ impl Lower<'_> {
         }
     }
 
-    // For each of the `words` words at `from`, writes one at `to` with 0xff
-    // for each byte that isn't 0.
+    // Reads `words` words at `from` and writes a mask for each at `to`, with
+    // 0xff for every byte that isn't 0.
     fn mask_words(&mut self, from: i16, to: i16, words: i16) {
         self.load_const(Reg::R3, LOW_BITS);
         self.load_const(Reg::R4, HIGH_BITS);
@@ -317,8 +325,8 @@ impl Lower<'_> {
     }
 }
 
-// The words to find after the first, each with its mask: known now, or
-// where they are in scratch.
+// The words of the needle after the first, each with its mask. They are either
+// constants or somewhere in scratch.
 enum Rest {
     Known(Vec<(u64, u64)>),
     InScratch(Vec<(i16, i16)>),

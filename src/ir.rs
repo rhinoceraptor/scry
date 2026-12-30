@@ -1,17 +1,17 @@
-//! The IR between the typed tree and bytecode: BPF instructions with symbolic
-//! jump targets, and a source span on every instruction.
+//! The IR between the typed tree and bytecode: BPF instructions that jump to
+//! symbolic labels, each with a source span.
 //!
-//! Codegen emits into a [`Builder`] without counting instructions, then
-//! [`Builder::finish`] turns labels into jump offsets. The spans let errors
-//! about a finished program, including the kernel verifier's, point back at
+//! Codegen emits instructions into a [`Builder`] without having to count them,
+//! and [`Builder::finish`] turns the labels into jump offsets. The spans let
+//! errors about a finished program, including the kernel verifier's, point at
 //! the script.
 
 use crate::codegen::insn::{Insn, JmpOp, Operand, Reg};
 use crate::syntax::diagnostic::{Code, Diagnostic};
 use crate::syntax::span::Span;
 
-/// A jump target, created by [`Builder::label`] and placed by
-/// [`Builder::bind`].
+/// A jump target. [`Builder::label`] creates one and [`Builder::bind`] places
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Label(usize);
 
@@ -33,7 +33,7 @@ pub struct Builder {
     span: Span,
 }
 
-/// A finished program: its instructions, and the span each came from.
+/// A finished program: its instructions and their spans.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lowered {
     pub insns: Vec<Insn>,
@@ -88,16 +88,18 @@ impl Builder {
         self.ops.push((Op::Jump { cond, target }, self.span));
     }
 
-    /// Resolves labels to jump offsets. Fails if a jump is too far for the
-    /// 16-bit offset field once the kernel may have grown the instructions
-    /// it spans, as [`Insn::most_patched_slots`] counts them.
+    /// Resolves labels to jump offsets. Fails if a jump may be too far for the
+    /// 16-bit offset field after the kernel has grown the instructions it
+    /// spans, as counted by [`Insn::most_patched_slots`].
     ///
     /// # Panics
     ///
-    /// Panics if a label was never bound or bound twice. That's a codegen bug.
+    /// Panics if a label was never bound, or bound twice. Either is a bug in
+    /// codegen.
     pub fn finish(self) -> Result<Lowered, Diagnostic> {
-        // First pass: find the slot each label points to, and the same
-        // counting each instruction at its most patched size.
+        // First pass: find the slot that each label points to, and also which
+        // slot that would be if every instruction before it had grown to its
+        // largest size.
         let mut targets = vec![None; self.labels];
         let mut slot = 0;
         let mut patched = 0;
@@ -118,8 +120,8 @@ impl Builder {
             }
         }
 
-        // Second pass: emit, with each offset counted from the slot after the
-        // jump.
+        // Second pass: emit the instructions. Each offset is counted from the
+        // slot after the jump.
         let mut insns = Vec::new();
         let mut spans = Vec::new();
         let mut slot = 0;
@@ -239,8 +241,8 @@ mod tests {
         assert_eq!(err.span, Span::new(3, 4));
     }
 
-    // 2,000 helper calls take 2,000 slots, but the kernel may grow each to
-    // 16, which is too far for a jump across them.
+    // 2,000 helper calls take 2,000 slots, but the kernel may grow each to 16,
+    // which is too far for a jump across them.
     #[test]
     fn counts_jumps_at_the_size_the_kernel_may_grow_them_to() {
         let jump_over = |calls: usize| {

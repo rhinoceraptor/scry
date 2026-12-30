@@ -1,19 +1,21 @@
-//! Proptest strategies for whole scripts, for the codegen property tests
-//! and for the root test that loads generated scripts into a real kernel.
+//! Proptest strategies that generate whole scripts, for the codegen property
+//! tests and for the root test that loads generated scripts into a real
+//! kernel.
 //!
-//! The scripts use one set of probes and what each can read, given as
-//! [`Fields`]: [`FAKE`] for `FakeKernel`, or [`KERNEL`] for a real kernel.
+//! A script uses the probes listed in a [`Fields`], which also says what each
+//! of them can read: [`FAKE`] for `FakeKernel`, or [`KERNEL`] for a real
+//! kernel.
 
 use proptest::prelude::*;
 
-/// Probes a block can attach to, and the block that gives every map its type.
+/// The probes that a block can attach to.
 pub struct Fields {
     pub probes: &'static [Probe],
     /// The probe of the block that gives every map its type.
     pub prelude: &'static str,
 }
 
-/// One or more probes of a block, and what they can read besides the
+/// One or more probes for a block, and what they can read besides the
 /// builtins.
 #[derive(Clone, Copy)]
 pub struct Probe {
@@ -24,9 +26,9 @@ pub struct Probe {
     pub strings: &'static [&'static str],
 }
 
-// `vfs_read` and `vfs_write`'s arguments, as fake BTF and Linux have them:
-// struct members through pointers, nested structs, the members of an
-// anonymous union, and a pointer indexed by a variable.
+// The arguments of `vfs_read` and `vfs_write`, as both the fake BTF and Linux
+// have them: struct members through pointers, nested structs, the members of
+// an anonymous union, and a pointer indexed by a variable.
 const VFS_INTS: &[&str] = &[
     "args.count",
     "args.file->f_flags",
@@ -74,8 +76,8 @@ const KPROBES: [Probe; 5] = [
 const FAKE_INTS: &[&str] = &["args.a", "args.b", "args.c", "args.big"];
 const FAKE_STRINGS: &[&str] = &["str(args.path)", "args.name"];
 
-/// `FakeKernel`'s tracepoints, with integers of several widths and signs,
-/// and its BTF's `vfs_read` and `vfs_write`.
+/// The tracepoints of `FakeKernel`, with integers of several widths and signs,
+/// and `vfs_read` and `vfs_write` from its BTF.
 pub const FAKE: Fields = Fields {
     probes: &[
         Probe {
@@ -120,13 +122,14 @@ pub const KERNEL: Fields = Fields {
     prelude: "tracepoint:syscalls:sys_enter_close",
 };
 
-/// A script of one to three blocks on `fields`' probes, with branches,
-/// loops, maps and `printf`, after a block that gives every map its type,
-/// and perhaps an `END` or `interval` block.
+/// Generates a script of one to three blocks on the probes in `fields`, with
+/// branches, loops, maps and `printf`. They follow a block that gives every
+/// map its type, and there may also be an `END` or `interval` block.
 pub fn script(fields: &'static Fields) -> impl Strategy<Value = String> {
     let block = (0..fields.probes.len()).prop_flat_map(move |i| {
         let probe = &fields.probes[i];
-        // A filter runs before the block sets any variable.
+        // Predicates can't use variables, because a predicate runs before the
+        // block sets any.
         let filter = prop_oneof![
             Just(String::new()),
             int_expr(probe)
@@ -153,10 +156,9 @@ pub fn script(fields: &'static Fields) -> impl Strategy<Value = String> {
         .prop_map(move |(blocks, end)| format!("{prelude}\n{}\n{end}", blocks.join("\n")))
 }
 
-// Integer expressions over `probe`'s fields, the builtins and the current
-// task's struct, with the odd integer
-// at the edge of its type. Each map keeps one type, as `script`'s first
-// block sets it.
+// Generates integer expressions over the fields of `probe`, the builtins and
+// the current task's struct, with an occasional integer at the edge of its
+// type. Each map keeps one type, set by the first block of `script`.
 fn int_expr(probe: &'static Probe) -> impl Strategy<Value = String> {
     let mut leaves = vec![
         "0",
@@ -268,10 +270,10 @@ fn statement(probe: &'static Probe) -> impl Strategy<Value = String> {
     })
 }
 
-// A `for` loop around `block`. Constant bounds of up to 100 passes are
-// unrolled; longer ones, and bounds that aren't constants, run as loops,
-// through `bpf_loop` on a target that has it. The body may leave early, and
-// uses its counter.
+// Generates a `for` loop around `block`. Loops with constant bounds and up to
+// 100 passes are unrolled. Longer ones, and those with bounds that aren't
+// constants, run as loops, through `bpf_loop` if the target has it. The body
+// uses the counter and may leave early.
 fn for_loop(
     probe: &'static Probe,
     block: impl Strategy<Value = String>,
@@ -295,9 +297,9 @@ fn for_loop(
     )
 }
 
-// A loop through a map's entries around `block`, which may delete the entry
-// it is at and leave early. `block` may change the map itself, which is
-// refused.
+// Generates a loop through a map's entries around `block`. The body may delete
+// the current entry and leave early. `block` may also change the map itself,
+// which the checker refuses.
 fn map_loop(
     probe: &'static Probe,
     block: impl Strategy<Value = String>,
@@ -313,8 +315,8 @@ fn map_loop(
     })
 }
 
-/// The variables [`arithmetic`] reads, and the cast each is given when set,
-/// so they hold signed and unsigned values of several widths.
+/// The variables read by [`arithmetic`], and the cast applied when each is
+/// set, so that they hold signed and unsigned values of several widths.
 pub const ARITHMETIC_VARS: [(&str, &str); 4] = [
     ("$a", "(s64)"),
     ("$b", "(u64)"),
@@ -322,10 +324,10 @@ pub const ARITHMETIC_VARS: [(&str, &str); 4] = [
     ("$d", "(u16)"),
 ];
 
-/// Integer expressions over [`ARITHMETIC_VARS`] and constants, with every
-/// operator and cast, and constants at the edges of their types: for
-/// comparing the kernel's arithmetic with what `types::evaluate` gives in
-/// userspace.
+/// Generates integer expressions over [`ARITHMETIC_VARS`] and constants,
+/// including constants at the edges of their types, with every operator and
+/// cast. They are used to compare the kernel's arithmetic with that of
+/// `types::evaluate` in userspace.
 pub fn arithmetic() -> impl Strategy<Value = String> {
     let leaf = prop::sample::select(vec![
         "$a",
@@ -357,7 +359,7 @@ pub fn arithmetic() -> impl Strategy<Value = String> {
             "-", "!", "~", "(u8)", "(u16)", "(u32)", "(u64)", "(s8)", "(s16)", "(s32)", "(s64)",
             "bswap",
         ]);
-        // `bswap()` of each width a cast gives it.
+        // `bswap()` with each width that a cast can give it.
         let swap = prop::sample::select(vec!["(u16)", "(s16)", "(u32)", "(s32)", "(u8)"]);
         prop_oneof![
             3 => (int.clone(), binary, int.clone()).prop_map(|(a, op, b)| format!("({a} {op} {b})")),
@@ -369,7 +371,8 @@ pub fn arithmetic() -> impl Strategy<Value = String> {
     })
 }
 
-/// Values for [`ARITHMETIC_VARS`]: the edges of each width, or anything.
+/// Generates values for [`ARITHMETIC_VARS`], from the edges of each width or
+/// at random.
 pub fn arithmetic_input() -> impl Strategy<Value = u64> {
     prop_oneof![
         prop::sample::select(vec![

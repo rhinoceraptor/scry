@@ -1,11 +1,13 @@
-//! Kernel symbols, from `/proc/kallsyms`: naming addresses for `kstack` and
-//! `ksym()`, and finding a symbol's address for `kaddr()`.
+//! Kernel symbols from `/proc/kallsyms`. They are used to name the addresses
+//! in `kstack` and `ksym()`, and to find the address of a symbol for
+//! `kaddr()`.
 
 use std::io::{self, BufRead};
 
 const KALLSYMS: &str = "/proc/kallsyms";
 
-/// A line of kallsyms: `ADDRESS KIND NAME`, then `[MODULE]` for a module's.
+/// A line of kallsyms: `ADDRESS KIND NAME`, followed by `[MODULE]` for a
+/// symbol of a module.
 struct Line<'a> {
     address: u64,
     kind: &'a str,
@@ -28,19 +30,19 @@ impl Line<'_> {
         matches!(self.kind, "t" | "T" | "w" | "W")
     }
 
-    // Absolute symbols aren't places in memory. Older kernels list per-CPU
-    // variables as these, with offsets in place of addresses.
+    // Absolute symbols aren't places in memory. In older kernels they include
+    // per-CPU variables, which have offsets rather than addresses.
     fn is_absolute(&self) -> bool {
         matches!(self.kind, "a" | "A")
     }
 }
 
-/// Which symbols a [`KernelSymbols`] has.
+/// Which symbols a [`KernelSymbols`] includes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Include {
     /// Only functions, for the frames of a stack.
     Functions,
-    /// Variables too, for any address.
+    /// Functions and variables, for any address.
     All,
 }
 
@@ -60,7 +62,7 @@ impl KernelSymbols {
         let mut symbols: Vec<(u64, String)> = text
             .lines()
             .filter_map(parse_line)
-            // Addresses are all zero without the privilege to see them.
+            // Without the privilege to see them, all addresses are zero.
             .filter(|line| line.address != 0 && !line.is_absolute())
             .filter(|line| include == Include::All || line.is_function())
             .map(|line| match line.module {
@@ -72,8 +74,8 @@ impl KernelSymbols {
         KernelSymbols { symbols }
     }
 
-    // The last symbol at or before `address`, how far past it `address` is,
-    // and the symbol's module, in brackets.
+    // Returns the last symbol at or before `address`, how far past it
+    // `address` is, and its module in brackets.
     fn find(&self, address: u64) -> Option<(&str, u64, Option<&str>)> {
         let at = self.symbols.partition_point(|(a, _)| *a <= address);
         let (start, name) = &self.symbols[at.checked_sub(1)?];
@@ -84,7 +86,7 @@ impl KernelSymbols {
         Some((name, address - start, module))
     }
 
-    /// A stack frame: always with an offset, as in `vfs_read+0x0`.
+    /// Formats a stack frame. It always has an offset, as in `vfs_read+0x0`.
     pub fn frame(&self, ip: u64) -> String {
         match self.find(ip) {
             Some((name, offset, Some(module))) => format!("{name}+{offset:#x} {module}"),
@@ -93,7 +95,7 @@ impl KernelSymbols {
         }
     }
 
-    /// A stack frame as `perf script` prints it, as in
+    /// Formats a stack frame like `perf script`, as in
     /// `ffffffff81001010 vfs_read+0x10 ([kernel.kallsyms])`.
     pub fn perf_frame(&self, ip: u64) -> String {
         let (name, module) = match self.find(ip) {
@@ -103,8 +105,8 @@ impl KernelSymbols {
         perf_frame(ip, name.as_deref(), module.or(Some("[kernel.kallsyms]")))
     }
 
-    /// An address for `ksym()`: a symbol's own address shows as its name
-    /// alone.
+    /// Formats an address for `ksym()`. The address of a symbol itself shows
+    /// only its name.
     pub fn name(&self, address: u64) -> String {
         match self.find(address) {
             Some((name, 0, Some(module))) => format!("{name} {module}"),
@@ -114,9 +116,9 @@ impl KernelSymbols {
     }
 }
 
-/// A frame in the format of `perf script`: the address, all 16 digits of it
-/// so that it can't be taken for a name, then the function and offset, and
-/// the file or module.
+/// Formats a frame like `perf script`: the address, then the function and
+/// offset, then the file or module. The address always has 16 digits, so that
+/// it can't be mistaken for a name.
 pub fn perf_frame(ip: u64, name: Option<&str>, file: Option<&str>) -> String {
     let unknown = "[unknown]";
     format!(
@@ -126,16 +128,17 @@ pub fn perf_frame(ip: u64, name: Option<&str>, file: Option<&str>) -> String {
     )
 }
 
-/// The address of the kernel symbol called `name`, or why there isn't one
-/// to give.
+/// Returns the address of the kernel symbol called `name`. The error says why
+/// it isn't known.
 pub fn address_of(name: &str) -> Result<u64, String> {
     let file =
         std::fs::File::open(KALLSYMS).map_err(|err| format!("can't read {KALLSYMS}: {err}"))?;
     find_address(io::BufReader::new(file), name)
 }
 
-/// How many bytes the kernel function called `name` takes, up to the next
-/// symbol, in `module` if one is given.
+/// Returns the size in bytes of the kernel function called `name`, measured up
+/// to the next symbol. If `module` is given, the function must be in that
+/// module.
 pub fn function_size(module: Option<&str>, name: &str) -> Result<u64, String> {
     let text =
         std::fs::read_to_string(KALLSYMS).map_err(|err| format!("can't read {KALLSYMS}: {err}"))?;
@@ -175,7 +178,7 @@ fn find_size(kallsyms: &str, module: Option<&str>, name: &str) -> Result<u64, St
         .ok_or_else(|| format!("`{name}` is the kernel's last symbol"))
 }
 
-// Why every address in kallsyms is zero.
+// The reason why every address in kallsyms is zero.
 const HIDDEN: &str = "the kernel hides its symbols' addresses (run as root, and see the kernel.kptr_restrict sysctl)";
 
 fn find_address(kallsyms: impl BufRead, name: &str) -> Result<u64, String> {

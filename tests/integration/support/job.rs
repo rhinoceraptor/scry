@@ -1,4 +1,4 @@
-//! Local processes run in the background, for remote tests that signal or
+//! Local processes that run in the background, for remote tests that signal or
 //! kill a run partway through.
 
 use std::fs::{self, File};
@@ -9,18 +9,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// A local process with its stdout and stderr going to one file. It is
-/// killed if dropped before it finishes.
+/// A local process whose stdout and stderr go to the same file. If this is
+/// dropped before the process finishes, the process is killed.
 pub struct Job {
     child: Child,
     log: PathBuf,
 }
 
-/// How a job ended.
+/// The result of a job that has finished.
 #[derive(Debug)]
 pub struct Finished {
     pub status: ExitStatus,
-    /// stdout and stderr, interleaved.
+    /// Everything written to stdout and stderr, in the order it was written.
     pub output: String,
 }
 
@@ -64,7 +64,7 @@ impl Finished {
 }
 
 impl Job {
-    /// Starts a command in the background, with stdin closed.
+    /// Starts a command in the background with its stdin closed.
     pub fn start(mut command: Command) -> Job {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -91,7 +91,8 @@ impl Job {
         send_signal(self.id(), signal);
     }
 
-    /// The process ID of the job's child called `name`, such as its ssh.
+    /// Returns the process ID of the job's child called `name`, such as its
+    /// ssh.
     pub fn child(&self, name: &str) -> u32 {
         let pgrep = assert_cmd::Command::new("pgrep")
             .args(["-P", &self.id().to_string(), "-x", name])
@@ -103,12 +104,12 @@ impl Job {
             .unwrap_or_else(|| panic!("the job has no child called {name}"))
     }
 
-    /// The job's output so far.
+    /// Returns what the job has written so far.
     pub fn output(&self) -> String {
         fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// Waits until the job's output says `text`, such as "Attached".
+    /// Waits until the output of the job contains `text`, such as "Attached".
     #[track_caller]
     pub fn wait_for(&self, text: &str) {
         let timeout = Duration::from_secs(60);
@@ -159,7 +160,7 @@ pub fn send_signal(pid: u32, signal: libc::c_int) {
     );
 }
 
-/// Waits for a child, killing it if it takes longer than `timeout`. Gives
+/// Waits for a child, and kills it if it takes longer than `timeout`. Returns
 /// `None` if it had to be killed.
 pub fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + timeout;
@@ -176,9 +177,9 @@ pub fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitSta
     }
 }
 
-/// Runs a command in a terminal of its own, through `script`, typing each
-/// of `typed` after `delay`, and gives everything the terminal showed.
-/// The command is killed if it runs longer than `timeout`.
+/// Runs a command in a separate terminal, using `script`. Types each of
+/// `typed` after `delay`, and returns everything that the terminal showed. If
+/// the command runs longer than `timeout`, it is killed.
 pub fn run_in_terminal(
     command: &[String],
     typed: &[u8],
@@ -198,7 +199,7 @@ pub fn run_in_terminal(
         .expect("script runs");
     thread::sleep(delay);
     let mut stdin = child.stdin.take().expect("script's stdin");
-    // The command may have exited already, as when it fails early.
+    // The command may already have exited, for example if it failed early.
     let _ = stdin.write_all(typed);
     drop(stdin);
     let status = wait_with_timeout(&mut child, timeout);

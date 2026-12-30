@@ -1,9 +1,11 @@
-//! `macro name($x, e, @m) { ... }`: what the parser keeps of a macro, and
-//! the copy of its body that each use becomes.
+//! Macros, declared as `macro name($x, e, @m) { ... }`. This has what the
+//! parser remembers about a macro, and turns a copy of its body into the code
+//! for each use.
 //!
-//! Expansion works on the syntax tree, so the type checker only sees what a
-//! macro stands for. Each use gives the spans it copies a number, which
-//! leads from an error in the copy back to where the macro was used.
+//! Macros are expanded in the syntax tree, so the type checker only sees the
+//! resulting code. Each use of a macro has a number, which is stored in the
+//! spans of its copy. An error in the copy can then be traced back to the
+//! place where the macro was used.
 
 use std::collections::HashMap;
 
@@ -15,29 +17,29 @@ use super::span::{Source, Span};
 pub struct Macro {
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
-    /// The last expression, if no `;` follows it: what a use stands for in
-    /// an expression.
+    /// The last expression, if it isn't followed by `;`. This is the value of
+    /// the macro when it is used in an expression.
     pub value: Option<Expr>,
-    /// How many syntax tree nodes the body and value have.
+    /// The number of syntax tree nodes in the body and the value.
     pub size: usize,
-    /// How many levels of blocks the body has inside it.
+    /// How deeply blocks are nested in the body.
     pub nesting: usize,
     pub span: Span,
 }
 
-/// A macro's parameter, by how it is written.
+/// A parameter of a macro. The way that it is written decides what it accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Param {
-    /// `$x`: the caller's variable, which the macro can set.
+    /// `$x`: a variable of the caller, which the macro can set.
     Var(String),
-    /// `x`: an expression, evaluated each time the macro mentions it.
+    /// `x`: an expression, which is evaluated each time the macro uses it.
     Expr(String),
     /// `@m`: a map.
     Map(String),
 }
 
 impl Param {
-    /// The parameter as written.
+    /// The parameter as written in the script.
     pub fn shown(&self) -> String {
         match self {
             Param::Var(name) => format!("${name}"),
@@ -59,16 +61,18 @@ impl Param {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacroUse {
     pub name: String,
-    /// The use, which may itself be in another macro's copy.
+    /// The span of the use, which may itself be in the copy of another macro.
     pub span: Span,
-    /// The name in the macro's declaration.
+    /// The span of the name in the macro's declaration.
     pub declared: Span,
 }
 
-/// Adds where the macro was used to an error in its text, and where it is
-/// declared to one about the use as a whole.
+/// Adds notes to an error that involves a macro. An error inside the macro's
+/// text gets the place where the macro was used, and an error about the use as
+/// a whole gets the place where it is declared.
 pub fn explain(uses: &[MacroUse], source: &Source, mut diagnostic: Diagnostic) -> Diagnostic {
-    /// A chain of macros can be as long as the script.
+    /// Macros can use other macros, and such a chain can be as long as the
+    /// script.
     const MOST_SHOWN: usize = 8;
     let mut span = diagnostic.span;
     if let Some(used) = uses.iter().find(|u| u.span == diagnostic.span) {
@@ -95,32 +99,32 @@ pub fn explain(uses: &[MacroUse], source: &Source, mut diagnostic: Diagnostic) -
     diagnostic
 }
 
-/// The argument for each parameter of a use.
+/// The arguments of one use, by the names of the parameters.
 #[derive(Default)]
 pub struct Args {
     pub vars: HashMap<String, String>,
-    /// With each expression's size.
+    /// Each expression has its size with it.
     pub exprs: HashMap<String, (Expr, usize)>,
     pub maps: HashMap<String, Option<String>>,
 }
 
-/// Turns a copy of a macro's body into what one use of it does.
+/// Turns a copy of a macro's body into the code for one use.
 pub struct Expansion<'a> {
     pub args: Args,
     /// The number of this use.
     pub number: u32,
     pub uses: &'a mut Vec<MacroUse>,
-    /// The numbers uses inside the body have in this copy.
+    /// The new number, in this copy, of each macro use inside the body.
     pub inner: HashMap<u32, u32>,
-    /// Names given to the macro's own variables in this copy.
+    /// The new name, in this copy, of each of the macro's own variables.
     pub locals: HashMap<String, String>,
-    /// How many variables all copies have named so far.
+    /// How many variables have been given names in all copies so far.
     pub named: &'a mut usize,
     /// How many nodes the arguments may still add.
     pub room: usize,
 }
 
-/// The arguments added more nodes than there was room for.
+/// The arguments added more nodes than allowed.
 #[derive(Debug)]
 pub struct TooLarge;
 
@@ -223,8 +227,8 @@ impl Expansion<'_> {
         }
     }
 
-    // A variable is the caller's if it is a parameter, and otherwise the
-    // copy's own: `#` can't be in a name, so it can't clash.
+    // A variable that isn't a parameter belongs to this copy, so it gets a new
+    // name. A name in a script can't contain `#`, so the new name can't clash.
     fn var(&mut self, name: &mut String) {
         if is_script_arg(name) {
             return;
@@ -241,8 +245,9 @@ impl Expansion<'_> {
         name.clone_from(own);
     }
 
-    // Marks a span as this copy's. One already marked is from a macro this
-    // one uses, whose use is copied too.
+    // Marks a span as belonging to this copy. A span that is already marked
+    // comes from a macro used inside this one, and that use has a new number
+    // in this copy.
     fn span(&mut self, span: &mut Span) {
         span.expansion = self.copied(span.expansion);
     }
@@ -263,13 +268,14 @@ impl Expansion<'_> {
     }
 }
 
-/// Whether `$name` is a script argument, such as `$1`, or `$#`.
+/// Whether `$name` is a script argument, such as `$1`, or `$#`, the number of
+/// arguments.
 pub fn is_script_arg(name: &str) -> bool {
     name == "#" || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A variable's name as the script has it, without what sets a macro's own
-/// variables apart.
+/// Returns a variable's name as written in the script, without the part added
+/// to a macro's own variables.
 pub fn shown_var(name: &str) -> &str {
     match name.find('#') {
         // `$#`, the number of script arguments.
@@ -278,8 +284,8 @@ pub fn shown_var(name: &str) -> &str {
     }
 }
 
-/// How many nodes a list of statements has, and how many levels of blocks
-/// it has inside it.
+/// Returns how many nodes a list of statements has, and how deeply blocks are
+/// nested in it.
 pub fn measure(stmts: &[Stmt]) -> (usize, usize) {
     let (mut size, mut nesting) = (0, 0);
     for stmt in stmts {
@@ -293,8 +299,8 @@ pub fn measure(stmts: &[Stmt]) -> (usize, usize) {
     (size, nesting)
 }
 
-/// Every expression in `stmts`, blocks included, without those inside
-/// other expressions.
+/// Returns every expression in `stmts`, including those in nested blocks.
+/// Expressions inside other expressions aren't listed separately.
 pub fn all_exprs(stmts: &[Stmt]) -> Vec<&Expr> {
     let mut all = Vec::new();
     for stmt in stmts {
@@ -332,7 +338,7 @@ fn stmt_exprs(stmt: &Stmt) -> Vec<&Expr> {
     }
 }
 
-/// How many nodes an expression has, without recursing.
+/// Returns how many nodes an expression has. This doesn't recurse.
 pub fn expr_size(expr: &Expr) -> usize {
     let mut size = 0;
     let mut stack = vec![expr];
@@ -343,7 +349,7 @@ pub fn expr_size(expr: &Expr) -> usize {
     size
 }
 
-/// The expressions directly inside one.
+/// Returns the direct subexpressions of an expression.
 pub fn children(expr: &Expr) -> Vec<&Expr> {
     match &expr.kind {
         ExprKind::Int(_)

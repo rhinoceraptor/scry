@@ -1,10 +1,10 @@
-//! Events the kernel or the CPU counts, for `software:EVENT` and
-//! `hardware:EVENT` probes: the block runs once for every so many of them,
-//! on each CPU.
+//! Events counted by the kernel or the CPU, for `software:EVENT` and
+//! `hardware:EVENT` probes. The block runs each time that a certain number of
+//! them have happened on a CPU.
 
 use super::*;
 
-/// Who counts an event.
+/// What counts an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     /// The kernel.
@@ -35,7 +35,7 @@ impl EventKind {
         }
     }
 
-    /// The events it counts.
+    /// The events of this kind.
     pub fn events(self) -> &'static [Event] {
         match self {
             EventKind::Software => SOFTWARE,
@@ -44,19 +44,19 @@ impl EventKind {
     }
 }
 
-/// An event that is counted.
+/// An event that can be counted.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Event {
-    /// Its name, as `perf list` has it.
+    /// The name of the event, as in `perf list`.
     pub name: &'static str,
-    /// Another name for it.
+    /// Another name for the event.
     pub alias: Option<&'static str>,
-    /// The kernel's number for it, among events of its type.
+    /// The kernel's number for the event, among those of the same type.
     pub id: u64,
-    /// How many of them make the probe fire, unless the script says.
+    /// How many events make the probe fire, unless the script gives a number.
     pub period: u64,
-    /// Whether it counts nanoseconds on a CPU, rather than things that
-    /// happen, so its period has the bounds of a profile probe's.
+    /// Whether this counts nanoseconds on a CPU rather than things that
+    /// happen. Its period then has the same limits as that of a profile probe.
     pub clock: bool,
 }
 
@@ -80,8 +80,8 @@ const fn clock(name: &'static str, alias: Option<&'static str>, id: u64) -> Even
     }
 }
 
-// Numbers from `enum perf_sw_ids`. Events that are rare, or that a script
-// wants every one of, fire the probe each time.
+// The numbers are from `enum perf_sw_ids`. For events that are rare, or that a
+// script usually wants to see every one of, the probe fires each time.
 const SOFTWARE: &[Event] = &[
     clock("cpu-clock", Some("cpu"), 0),
     clock("task-clock", None, 1),
@@ -95,7 +95,7 @@ const SOFTWARE: &[Event] = &[
     event("cgroup-switches", None, 11, 1000),
 ];
 
-// Numbers from `enum perf_hw_id`.
+// The numbers are from `enum perf_hw_id`.
 const HARDWARE: &[Event] = &[
     event("cpu-cycles", Some("cycles"), 0, 1_000_000),
     event("instructions", None, 1, 1_000_000),
@@ -119,24 +119,25 @@ const HARDWARE: &[Event] = &[
     event("ref-cycles", None, 9, 1_000_000),
 ];
 
-/// The shortest period of a clock, in nanoseconds: [`MAX_PROFILE_HZ`].
+/// The shortest period of a clock in nanoseconds, from [`MAX_PROFILE_HZ`].
 const MIN_CLOCK_PERIOD: u64 = 1_000_000_000 / MAX_PROFILE_HZ;
-/// The longest, an hour, as for a profile probe.
+/// The longest period of a clock, which is an hour, as for a profile probe.
 const MAX_CLOCK_PERIOD: u64 = 3_600_000_000_000;
 
-/// A period this many times shorter than an event's usual one is worth a
-/// warning.
+/// There is a warning if a period is this many times shorter than the event's
+/// default.
 const BUSY_FACTOR: u64 = 10;
 
 impl Event {
-    /// Whether a probe firing once every `period` events could slow the
-    /// host down.
+    /// Whether a probe that fires every `period` events could slow down the
+    /// host.
     pub fn is_busy(&self, period: u64) -> bool {
         !self.clock && period <= self.period / BUSY_FACTOR
     }
 }
 
-/// The event and period of `software:EVENT[:N]` or `hardware:EVENT[:N]`.
+/// Parses `software:EVENT[:N]` or `hardware:EVENT[:N]` into the event and its
+/// period.
 pub(super) fn parse(
     kind: EventKind,
     probe: &ast::Probe,
@@ -183,7 +184,7 @@ pub(super) fn parse(
             event.name
         )));
     }
-    // The kernel keeps a period in 63 bits.
+    // The kernel stores a period in 63 bits.
     if period == 0 || i64::try_from(period).is_err() {
         return Err(invalid(format!(
             "a probe can't fire once every {period} events"

@@ -5,9 +5,9 @@
 ///
 /// - `CATEGORY:NAME` with `*` and `?` wildcards, such as
 ///   `syscalls:sys_enter_open*`. A leading `tracepoint:` is allowed.
-/// - A pattern without `:` matches the name alone or `CATEGORY:NAME`, so
-///   `sys_enter_open*` works too.
-/// - A plain word, without wildcards, matches anywhere: `openat`.
+/// - A pattern without `:`, such as `sys_enter_open*`, matches either the name
+///   or the whole `CATEGORY:NAME`.
+/// - A plain word without wildcards, such as `openat`, matches anywhere in it.
 #[derive(Debug)]
 pub struct Pattern {
     glob: String,
@@ -31,15 +31,15 @@ impl Pattern {
     }
 }
 
-/// Whether `text` matches `glob`, where `*` matches any run of characters
-/// and `?` any one byte.
+/// Whether `text` matches `glob`, where `*` matches any number of characters
+/// and `?` matches any single byte.
 pub fn glob(glob: &str, text: &str) -> bool {
     glob_match(glob.as_bytes(), text.as_bytes())
 }
 
-// Whether `text` matches `glob`, where `*` matches any run of bytes and `?`
-// any one byte. Backtracks to the last `*` only, so it takes linear space
-// and at worst quadratic time.
+// Whether `text` matches `glob`, where `*` matches any number of bytes and `?`
+// matches any single byte. This only backtracks to the last `*`, so it takes
+// linear space and at most quadratic time.
 fn glob_match(glob: &[u8], text: &[u8]) -> bool {
     let (mut g, mut t) = (0, 0);
     let mut star: Option<(usize, usize)> = None;

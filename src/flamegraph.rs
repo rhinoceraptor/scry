@@ -1,32 +1,34 @@
-//! `scry flamegraph`: the script it runs, and an SVG drawn from the folded
-//! stacks the run prints (see `output::folded`).
+//! `scry flamegraph`: the script that it runs, and the SVG that it draws from
+//! the folded stacks printed by the run (see `output::folded`).
 //!
-//! The drawing is ours rather than a port of `flamegraph.pl`: the root at
-//! the bottom, each frame a box as wide as its share of the samples, with
-//! its callers' boxes below it and its callees' above. Siblings are in
-//! name order, so the same profile always draws the same way. A tooltip
-//! names each box with its count, and clicking one zooms in on it with a
-//! little JavaScript. Without JavaScript, the boxes and names still show.
+//! The drawing is our own design rather than a port of `flamegraph.pl`. The
+//! root is at the bottom. Each frame is a box as wide as its share of the
+//! samples, with its caller below it and its callees above. Siblings are in
+//! name order, so the same profile is always drawn the same way. Each box has
+//! a tooltip with its name and count, and clicking it zooms in using a little
+//! JavaScript. The boxes and names still show without JavaScript.
 //!
-//! Every name is traced text. It goes into the SVG only as escaped text or
-//! an escaped attribute, and the script only ever sets `textContent`.
+//! Every name is traced text and therefore untrusted. Names only go into the
+//! SVG as escaped text or escaped attributes, and the JavaScript only sets
+//! them through `textContent`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
-/// The most samples a second, as `profile:hz` allows.
+/// The most samples per second, which is also the limit of `profile:hz`.
 pub const MAX_HZ: u32 = 1000;
 
-/// A script that samples every CPU `hz` times a second and counts each
-/// process's user and kernel stacks, so that folded output reads from the
-/// process down through its code into the kernel. The idle task, which is
-/// process 0, is left out: its stacks would only show CPUs waiting.
+/// Returns a script that samples every CPU `hz` times a second and counts the
+/// user and kernel stacks of each process. The parts of the key are in an
+/// order that makes the folded output go from the process through its own code
+/// into the kernel. The idle task, which is process 0, is left out because its
+/// stacks would only show idle CPUs.
 pub fn script(hz: u32) -> String {
     format!("profile:hz:{hz} /pid != 0/ {{ @[comm, ustack, kstack] = count(); }}\n")
 }
 
-/// What a flame graph was drawn from.
+/// What a flame graph shows.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Drawn {
     pub stacks: usize,
@@ -40,7 +42,7 @@ const MARGIN: f64 = 10.0;
 const BOX_HEIGHT: f64 = 16.0;
 // Room above the boxes for the title, subtitle and the zoom reset.
 const HEADER: f64 = 64.0;
-// Boxes narrower than this are left out, with everything above them.
+// Boxes narrower than this are left out, along with everything above them.
 const MIN_BOX_WIDTH: f64 = 0.1;
 // About how wide a character of the 12px monospace font is.
 const CHAR_WIDTH: f64 = 7.3;
@@ -58,9 +60,9 @@ impl Node {
 }
 
 /// Draws folded stacks, one `stack count` per line, as an SVG on `out`.
-/// `subtitle` says what was sampled. Returns `None`, writing nothing, when
-/// there are no samples to draw. Lines that don't end in a count are
-/// skipped.
+/// `subtitle` says what was sampled. Lines that don't end in a count are
+/// skipped. Returns `None`, without writing anything, if there are no samples
+/// to draw.
 pub fn svg(folded: &str, subtitle: &str, mut out: impl Write) -> io::Result<Option<Drawn>> {
     let mut root = Node::default();
     let mut stacks = 0;
@@ -103,8 +105,9 @@ struct Drawing {
 }
 
 impl Drawing {
-    // Draws `node`, whose samples start at `start` among all of them, as a
-    // box at `depth` above the bottom, then its children above it.
+    // Draws `node` as a box at `depth` above the bottom, followed by its
+    // children above it. `start` is how many samples come before it, from left
+    // to right.
     fn draw(&mut self, name: &str, node: &Node, start: u64, depth: usize) {
         let span = WIDTH - 2.0 * MARGIN;
         let width = node.samples as f64 / self.total * span;
@@ -169,10 +172,10 @@ text {{ font-family: monospace; font-size: 12px; fill: #000; }}
     }
 }
 
-// Click a box to make it fill the width, with what it called above it and
-// its callers, dimmed, below. Click "Reset zoom" to see everything again.
-// Names are only ever set as textContent. `zoom_script()` fills in the layout's
-// constants.
+// Clicking a box makes it fill the width, with its callees above it and its
+// callers dimmed below. Clicking "Reset zoom" shows everything again. Names
+// are only ever set through `textContent`. `zoom_script()` fills in the
+// constants of the layout.
 const SCRIPT: &str = r##"(function () {
   var MARGIN = @MARGIN, SPAN = @SPAN, MIN = @MIN, CHAR = @CHAR;
   var total = +document.documentElement.getAttribute("data-total");
@@ -221,8 +224,8 @@ fn zoom_script() -> String {
         .replace("@CHAR", &CHAR_WIDTH.to_string())
 }
 
-// As much of `name` as fits in a box `width` pixels wide, ending in `..`
-// when cut short, or nothing when not even three characters fit.
+// Returns as much of `name` as fits in a box `width` pixels wide. A shortened
+// name ends in `..`. Returns an empty string if not even three characters fit.
 fn label(name: &str, width: f64) -> String {
     let fits = ((width - 6.0) / CHAR_WIDTH).floor();
     if fits < 3.0 {
@@ -237,8 +240,8 @@ fn label(name: &str, width: f64) -> String {
     cut
 }
 
-// A warm colour that depends only on the name, so a function keeps its
-// colour from one flame graph to the next.
+// Returns a warm colour that only depends on the name, so that a function has
+// the same colour in every flame graph.
 fn color(name: &str) -> String {
     // FNV-1a.
     let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
@@ -301,8 +304,8 @@ mod tests {
     #[test]
     fn lays_boxes_out_by_share_and_name() {
         let (_, svg) = draw("b;y 1\na;x 2\na 1\n");
-        // Five levels' worth of height: the header, `all`, two levels of
-        // frames and the bottom margin.
+        // The height of five levels: the header, `all`, two levels of frames
+        // and the bottom margin.
         assert!(svg.contains(r#"height="122""#), "{svg}");
         // `a` comes before `b` and takes three of the four samples.
         let a = box_named(&svg, "a");
@@ -313,7 +316,7 @@ mod tests {
             b.contains(r#"data-start="3""#) && b.contains(r#"x="895.00""#),
             "{b}"
         );
-        // `x` sits on `a`, a level up.
+        // `x` is one level above `a`.
         assert!(box_named(&svg, "x").contains(r#"x="10.00" y="64.0" width="590.00""#));
     }
 
@@ -360,8 +363,8 @@ mod tests {
         assert_eq!(label("ééééé", 36.0), "éé..");
     }
 
-    // Traced names are untrusted, and an SVG opened in a browser runs
-    // scripts, so names must stay text.
+    // Traced names are untrusted. A browser runs any scripts in an SVG that it
+    // opens, so names must stay plain text.
     #[test]
     fn escapes_traced_names() {
         let (_, svg) = draw("<script>alert(1)</script>;a\"b&c' 1\n");

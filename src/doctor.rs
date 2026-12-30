@@ -1,7 +1,9 @@
-//! `scry doctor`: whether this host can be traced, and what might get in
-//! the way. The `bpf` check creates two tiny maps and closes them at once,
-//! and the `syscall-entry` check attaches a probe on `sys_enter_openat` for
-//! a moment, filtered to a thread of our own.
+//! `scry doctor`: checks whether this host can be traced, and what might get
+//! in the way.
+//!
+//! Two of the checks do something in the kernel. The `bpf` check creates two
+//! tiny maps and closes them at once. The `syscall-entry` check briefly
+//! attaches a probe to `sys_enter_openat`, filtered to one of our own threads.
 
 use std::fs;
 use std::io;
@@ -11,7 +13,7 @@ use crate::protocol::{CheckStatus, DoctorCheck};
 use crate::remote::preflight::kernel_version;
 use crate::types::target::{TRACEFS_EVENTS, describe};
 
-/// The oldest kernel we support: 5.8 brings the ring buffer, `CAP_BPF` and
+/// The oldest kernel we support. 5.8 added the ring buffer, `CAP_BPF` and
 /// `CAP_PERFMON`.
 const MIN_KERNEL: (u32, u32) = (5, 8);
 
@@ -41,7 +43,8 @@ fn check(name: &str, status: CheckStatus, detail: impl Into<String>) -> DoctorCh
     }
 }
 
-/// The running kernel's release, as `uname -r` gives it, or empty.
+/// The release of the running kernel, as shown by `uname -r`, or an empty
+/// string if it isn't known.
 pub fn kernel_release() -> String {
     // SAFETY: uname fills in the struct, which is plain arrays.
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
@@ -128,7 +131,7 @@ fn privileges() -> DoctorCheck {
     }
 }
 
-// The effective capability set, from /proc/self/status.
+// The effective capabilities of this process, from `/proc/self/status`.
 fn effective_capabilities() -> Option<u64> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find_map(|l| l.strip_prefix("CapEff:"))?;
@@ -166,9 +169,9 @@ fn btf() -> DoctorCheck {
     }
 }
 
-// fentry and fexit need BPF trampolines, which came to x86_64 in 5.5 and
-// to arm64 in 6.0. This goes by the version rather than loading a
-// program to find out.
+// Whether fentry and fexit work. They need BPF trampolines, which were added
+// in 5.5 on x86_64 and 6.0 on arm64. This only looks at the kernel version,
+// rather than loading a program to find out.
 fn trampolines(arch: &str, version: Option<(u32, u32)>) -> DoctorCheck {
     let since = match arch {
         "x86_64" => (5, 5),
@@ -206,7 +209,7 @@ fn lockdown() -> DoctorCheck {
     let Ok(text) = fs::read_to_string("/sys/kernel/security/lockdown") else {
         return check("lockdown", CheckStatus::Ok, "not enabled in this kernel");
     };
-    // The file lists the modes with the current one in brackets.
+    // The file lists all the modes, with the current one in brackets.
     let mode = text
         .split_whitespace()
         .find_map(|word| word.strip_prefix('[')?.strip_suffix(']'))

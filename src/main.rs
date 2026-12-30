@@ -354,7 +354,7 @@ fn flamegraph(args: &FlamegraphArgs) -> ExitCode {
     let path = (path != Path::new("-")).then_some(path);
     let existed = path.as_ref().is_some_and(|path| path.exists());
     let result = draw_flamegraph(args, path.as_deref());
-    // A graph of the hosts that didn't fail is kept.
+    // Keep the graph of the hosts that didn't fail.
     let keep = match &result {
         Ok(true) => true,
         Ok(false) => (path.as_ref()).is_some_and(|p| p.metadata().is_ok_and(|m| m.len() > 0)),
@@ -378,10 +378,10 @@ fn flamegraph(args: &FlamegraphArgs) -> ExitCode {
     }
 }
 
-// Runs the flame graph script and writes what it drew to `path`, or to
-// stdout without one. The file is opened before the run, so the run isn't
-// wasted on a path that can't be written, but it is only emptied once
-// there is something to write.
+// Runs the flame graph script and draws the result to `path`, or to stdout if
+// it is `None`. The file is opened before the run, so that a path that can't
+// be written fails right away. It is only truncated once there is something to
+// write.
 fn draw_flamegraph(args: &FlamegraphArgs, path: Option<&Path>) -> Result<bool> {
     let file = match path {
         Some(path) => Some(
@@ -471,7 +471,7 @@ fn agent(remove: Option<&std::path::Path>) -> ExitCode {
     }
 }
 
-// What the command line asks for.
+// The command to run, as given on the command line.
 struct Invocation<'a> {
     action: Action,
     script: Option<&'a ScriptArgs>,
@@ -510,8 +510,8 @@ impl Invocation<'_> {
     }
 }
 
-// Runs the request here or through agents, and writes the replies in
-// `format`. Returns whether it succeeded, on every host if there are several.
+// Runs the request here or through agents, and writes the replies in `format`.
+// Returns whether it succeeded. With several hosts, that means on all of them.
 fn execute(
     invocation: &Invocation,
     format: Format,
@@ -583,7 +583,7 @@ fn execute(
     Ok(presenter.succeeded)
 }
 
-// Refuses what can't be meant for several hosts.
+// Refuses options that only make sense for a single host.
 fn check_hosts(hosts: &[String], request: &Request) -> Result<()> {
     if let Some((_, host)) = (hosts.iter().enumerate()).find(|(i, host)| hosts[..*i].contains(host))
     {
@@ -600,8 +600,8 @@ fn check_hosts(hosts: &[String], request: &Request) -> Result<()> {
     Ok(())
 }
 
-// Runs the request on every host at once. A host that fails is reported and
-// the others go on.
+// Runs the request on every host at once. If a host fails, this reports it and
+// continues with the others.
 fn execute_on_hosts(
     request: &Request,
     source: &Source,
@@ -612,7 +612,7 @@ fn execute_on_hosts(
 ) -> Result<bool> {
     let labels = hosts::labels(&remote.host);
     let (out, status) = (RefCell::new(out), RefCell::new(status));
-    // JSON and folded lines name the host themselves.
+    // JSON and folded lines include the name of the host themselves.
     let mut writers: Vec<_> = labels
         .iter()
         .map(|label| {
@@ -678,8 +678,8 @@ fn execute_on_hosts(
     Ok(failed.is_empty())
 }
 
-// Records the start of a run in the run log. A log that can't be written
-// gets a notice, but doesn't stop the run.
+// Records the start of a run in the run log. If the log can't be written, this
+// shows a notice and the run continues.
 fn start_log(
     request: &Request,
     host: Option<&str>,
@@ -720,8 +720,8 @@ fn start_log(
     }
 }
 
-// Sends the request to wherever it runs: an agent, a remote host over SSH,
-// or this process.
+// Runs the request through an agent, on a remote host over SSH, or in this
+// process.
 fn deliver(
     request: &Request,
     host: Option<&str>,
@@ -752,8 +752,8 @@ fn deliver(
     Ok(())
 }
 
-// Says that an agent is about to be started on a host, and what that
-// does there.
+// Tells the user that an agent is about to be started on a host, and what it
+// will do there.
 fn connected(
     output: &mut Output,
     action: &Action,
@@ -777,16 +777,17 @@ fn connected(
     notices.iter().try_for_each(|notice| output.notice(notice))
 }
 
-// Turns replies into output, against the local copy of the script.
+// Turns replies into output, using the local copy of the script.
 struct Presenter<'a> {
     output: Output<'a>,
     source: &'a Source,
     succeeded: bool,
-    // The first failure to write. Writing stops after it, but the run goes
-    // on, so the probes are detached the normal way.
+    // The first error from writing output. Nothing more is written after it,
+    // but the run continues, so that the probes are detached in the normal
+    // way.
     output_error: Option<io::Error>,
-    // For the run log: why the run stopped, or the code and message it
-    // failed with.
+    // For the run log: why the run stopped, or the code and message of its
+    // failure.
     stop: Option<StopReason>,
     failure: Option<(String, String)>,
 }
@@ -803,14 +804,14 @@ impl<'a> Presenter<'a> {
         }
     }
 
-    // Writes something, unless writing has already failed.
+    // Writes some output, unless an earlier write has failed.
     fn write(&mut self, write: impl FnOnce(&mut Output<'a>) -> io::Result<()>) {
         if self.output_error.is_none() {
             self.output_error = write(&mut self.output).err();
         }
     }
 
-    // Records how a run ended in the run log, if it has an entry there.
+    // Records the end of a run in the run log, if its start was recorded.
     fn finish_log(&mut self, log: Option<RunLog>, result: &Result<()>) -> io::Result<()> {
         let Some(log) = log else {
             return Ok(());
@@ -1008,8 +1009,8 @@ mod tests {
                 prop_assert_eq!(parse_duration(&format!("{n}{unit}")), Ok(expected));
             }
 
-            // How a limit is shown adds up to the limit: `1h30m` is `1h` and
-            // `30m`, each of which parses.
+            // A duration as shown to the user adds up to the original: `1h30m`
+            // is `1h` and `30m`, and each of those parses.
             #[test]
             fn shows_times_that_parse_back(millis in 1u64..1 << 40) {
                 let duration = Duration::from_millis(millis);

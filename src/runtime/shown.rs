@@ -1,7 +1,8 @@
-//! Shows [`Type::Formatted`] values as text: user IDs as names, IPv4
-//! addresses in dotted form, times as `strftime()` formats them, kernel
-//! enums' values as their names, kernel addresses as symbols, and so on. This happens on the traced host, so names
-//! come from its `/etc/passwd`, times from its clock and time zone.
+//! Converts [`Type::Formatted`] values to text. For example, user IDs become
+//! names, IPv4 addresses are written in dotted form, times are formatted by
+//! `strftime()`, the values of kernel enums become their names, and kernel
+//! addresses become symbols. This happens on the traced host, so user names
+//! come from its `/etc/passwd`, and times from its clock and time zone.
 //!
 //! [`Type::Formatted`]: crate::types::Type::Formatted
 
@@ -15,10 +16,10 @@ use crate::protocol::Value;
 use crate::timefmt::{self, Moment};
 use crate::types::{EnumNames, Formatted};
 
-/// The most of `/etc/passwd` read to find user names.
+/// How much of `/etc/passwd` is read at most.
 const MAX_PASSWD_BYTES: u64 = 4 << 20;
 
-/// The most cgroup paths kept.
+/// The most cgroup paths to keep.
 const MAX_CGROUPS: usize = 10_000;
 
 #[derive(Debug, Default)]
@@ -26,17 +27,18 @@ pub struct Shown {
     pub(super) symbols: super::stacks::UserSymbols,
     time_formats: Vec<String>,
     enums: Vec<EnumNames>,
-    /// Added to a `CLOCK_MONOTONIC` time, such as `nsecs`, gives nanoseconds
-    /// since the Unix epoch.
+    /// The difference between nanoseconds since the Unix epoch and a
+    /// `CLOCK_MONOTONIC` time, such as `nsecs`.
     wall_offset: i128,
     /// User names by ID, read the first time one is needed.
     users: OnceCell<HashMap<u32, Vec<u8>>>,
     /// The kernel's symbols, read the first time one is needed.
     kernel: OnceCell<KernelSymbols>,
-    /// The cgroup hierarchy, if there is one, opened when first needed.
+    /// The cgroup hierarchy, opened the first time it is needed. `None` if
+    /// there isn't one.
     cgroups: OnceCell<Option<Cgroups>>,
-    /// Paths found by cgroup ID, which outlive the cgroups. The kernel
-    /// doesn't use an ID again.
+    /// The paths of cgroups by ID, which are kept even after a cgroup is gone.
+    /// The kernel doesn't reuse the IDs.
     cgroup_paths: RefCell<HashMap<u64, Vec<u8>>>,
 }
 
@@ -55,8 +57,8 @@ impl Shown {
         }
     }
 
-    /// A `CLOCK_MONOTONIC` time as nanoseconds since the Unix epoch, and as
-    /// local time to the millisecond.
+    /// Converts a `CLOCK_MONOTONIC` time to nanoseconds since the Unix epoch,
+    /// and to local time with milliseconds.
     pub fn wall_time(&self, monotonic: u64) -> (u64, String) {
         let wall = i128::from(monotonic) + self.wall_offset;
         let text = match Moment::local(wall) {
@@ -70,8 +72,8 @@ impl Shown {
         (u64::try_from(wall).unwrap_or(0), text)
     }
 
-    /// `value` as text. A user with no name, or a time libc can't break
-    /// down, shows as the number.
+    /// Converts `value` to text. The ID of a user with no name, or a time that
+    /// libc can't convert, is shown as a number.
     pub fn show(&self, how: Formatted, value: u64) -> Value {
         let text = match how {
             Formatted::Syscall => crate::arch::syscall_name(value)
@@ -85,8 +87,8 @@ impl Shown {
                 }
             }
             Formatted::Ipv4 => {
-                // In network byte order, so the first byte in memory is the
-                // first part of the address.
+                // The value is in network byte order, so its first byte in
+                // memory is the first part of the address.
                 let [a, b, c, d] = (value as u32).to_le_bytes();
                 format!("{a}.{b}.{c}.{d}")
             }
@@ -112,8 +114,8 @@ impl Shown {
                 Some(path) => return Value::Str(path),
                 None => value.to_string(),
             },
-            // A value the enum doesn't name, such as flags combined, shows
-            // as the number.
+            // A value that has no name in the enum, such as a combination of
+            // flags, is shown as a number.
             Formatted::Enum { names } => {
                 let names = self.enums.get(names as usize).map_or(&[][..], |n| &n[..]);
                 match names.iter().find(|(v, _)| *v == value) {
@@ -148,8 +150,8 @@ fn read_users() -> HashMap<u32, Vec<u8>> {
     parse_passwd(&text)
 }
 
-// `name:password:uid:...` lines. The first name for an ID wins, as for
-// getpwuid.
+// Parses lines of the form `name:password:uid:...`. If several lines have the
+// same ID, the first name is used, as in getpwuid.
 fn parse_passwd(text: &[u8]) -> HashMap<u32, Vec<u8>> {
     let mut users = HashMap::new();
     for line in text.split(|&b| b == b'\n') {
@@ -177,9 +179,9 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
-/// An IPv4 (4 bytes), IPv6 (16 bytes) or MAC (6 bytes) address, in network
-/// byte order as the kernel keeps it, as text: `ntop()` of an array, or
-/// `macaddr()`.
+/// Formats an address for `ntop()` of an array or `macaddr()`. It is IPv4 (4
+/// bytes), IPv6 (16 bytes) or MAC (6 bytes), in network byte order as in the
+/// kernel.
 pub fn address(bytes: &[u8]) -> String {
     match *bytes {
         [a, b, c, d] => std::net::Ipv4Addr::new(a, b, c, d).to_string(),
@@ -208,7 +210,7 @@ mod tests {
     #[test]
     fn shows_addresses_and_unknown_users() {
         let shown = Shown::default();
-        // 10.1.2.3 as a __be32 read on a little-endian machine.
+        // 10.1.2.3 as a `__be32` that was read on a little-endian machine.
         let address = u32::from_le_bytes([10, 1, 2, 3]);
         assert_eq!(
             shown.show(Formatted::Ipv4, address.into()),
@@ -294,8 +296,8 @@ mod tests {
         use super::*;
 
         proptest! {
-            // Each uid names the first user listed with it, and lines that
-            // aren't `name:password:uid:...` are skipped.
+            // Each uid gets the first name listed with it. Lines that aren't
+            // in the form `name:password:uid:...` are skipped.
             #[test]
             fn reads_passwd(lines in prop::collection::vec(
                 prop_oneof![

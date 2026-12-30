@@ -1,6 +1,7 @@
-//! Each kind of probe, run on the VM: tracepoints with wildcards, kernel
-//! functions (kprobe, kretprobe, fentry, fexit), user functions, profiling,
-//! stacks and pairs. Also checks every example script against the VM.
+//! Tests of each kind of probe, run on the VM: tracepoints with wildcards,
+//! kernel functions (kprobe, kretprobe, fentry, fexit), user functions,
+//! profiling, stacks and pairs. Every example script is also checked on the
+//! VM.
 
 use std::fs;
 use std::path::Path;
@@ -11,12 +12,12 @@ use serde_json::{Value, json};
 
 use crate::support::{Ctx, Job, Trace, VM_BIN, dd, quote, setup, skip};
 
-/// A shell loop that keeps a CPU busy for a while, in the traced process
-/// itself: dash runs builtins without forking.
+/// A shell loop that keeps a CPU busy for a while. It runs in the traced
+/// process itself, because dash runs builtins without forking.
 const BUSY: &str = "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done";
 
-/// Every frame of every stack in a map's keys, where the stack is the first
-/// part of the key.
+/// Returns every frame of every stack in a map's keys. The stack must be the
+/// first part of the key.
 fn frames(run: &Trace, map: &str) -> Vec<String> {
     stack_frames(run.entries(map).iter().map(|e| &e["key"][0]))
 }
@@ -94,8 +95,8 @@ fn bpf_programs() {
     if !ctx.same_arch {
         skip!("the program this traces runs over SSH");
     }
-    // A run of scry's own to trace. Its loop through a map makes its program
-    // carry BTF, and is a function of its own.
+    // Another run of scry, for this one to trace. It has a loop through a map,
+    // so its program has BTF, and the body of the loop is a separate function.
     let traced = "tracepoint:syscalls:sys_enter_read /args.count == 777/ {
         @m[1] = 1; @m[2] = 1;
         for ($k, $v) in @m { @loops = count(); }
@@ -129,7 +130,8 @@ fn bpf_programs() {
         runs["key"],
         json!([format!("{program}:scry_program"), "scry_program"])
     );
-    // The traced program runs for every read, and dd reads its libraries too.
+    // The traced program runs for every read, which includes dd reading its
+    // libraries.
     assert!(runs["count"].as_u64() >= Some(3), "{runs}");
     assert_eq!(run.value("@loops")["count"], 3 * 2);
     assert!(run.value("@took")["max"].as_u64() > Some(0));
@@ -160,8 +162,8 @@ fn kernel_module_functions() {
     if !succeeds(&format!(
         "sudo grep -q 'virtio_queue_rq.*\\[virtio_blk\\]' {functions}"
     )) {
-        // Ubuntu builds virtio_blk into the kernel. tcp_diag is a module
-        // there, with BTF, and `ss -t` calls it for IPv4 and IPv6.
+        // Ubuntu builds virtio_blk into the kernel, but tcp_diag is a module
+        // with BTF. `ss -t` calls it for IPv4 and IPv6.
         if !succeeds("test -e /sys/kernel/btf/tcp_diag") {
             skip!("neither virtio_blk nor tcp_diag is a module with BTF on this VM");
         }
@@ -189,7 +191,7 @@ fn tcp_diag(ctx: &Ctx) {
         [json!(["tcp_diag_dump", 2]), json!(["tcp_diag_dump", 10])],
         "calls by address family"
     );
-    // The same, naming the module. The kernel attaches to that module's.
+    // Do the same with the name of the module in the probe.
     let run = ctx
         .trace("kprobe:tcp_diag:*_diag_dump { @[probe, args.r->sdiag_family] = count(); }")
         .command("ss -t")
@@ -216,9 +218,9 @@ fn tcp_diag(ctx: &Ctx) {
         .assert()
         .success()
         .stdout(contains("fentry:tcp_diag:tcp_diag_dump"));
-    // Trampolines, loaded with the module's BTF, and a loop whose bounds
-    // come from an argument, which is a bpf_loop callback where the kernel
-    // has it.
+    // These are trampolines that are loaded with the module's BTF. The bounds
+    // of the loop come from an argument, so it is a `bpf_loop` callback if the
+    // kernel has that helper.
     let script = "fentry:tcp_diag:tcp_diag_dump { @[args.r->sdiag_family] = count(); for $i in 0..args.r->sdiag_family { @passes = count(); } }
         fexit:tcp_diag_dump { @exits = count(); }";
     let run = ctx.trace(script).command("ss -t").run();
@@ -228,7 +230,8 @@ fn tcp_diag(ctx: &Ctx) {
         [json!([2]), json!([10])],
         "fentry: calls by address family"
     );
-    // A pass per call for each of its family's number.
+    // For each call, the loop has as many passes as the number of its address
+    // family.
     let passes: u64 = run
         .entries("@")
         .iter()
@@ -238,9 +241,9 @@ fn tcp_diag(ctx: &Ctx) {
     assert_eq!(run.count("@exits"), run.count("@"), "fexit: returns");
 }
 
-/// Traces the whole VM while dd writes to disk, skipping the page cache, so
-/// the writes reach the virtio_blk module at once. Its requests may come
-/// from another process, so this traces more than dd.
+/// Traces the whole VM while dd writes to disk. The writes skip the page
+/// cache, so they reach the virtio_blk module at once. Its requests may come
+/// from another process, so this can't trace only dd.
 fn trace_disk_writes(ctx: &Ctx, script: &str) -> Trace {
     let file = "/var/tmp/scry-module-test";
     let code = format!(
@@ -251,8 +254,8 @@ fn trace_disk_writes(ctx: &Ctx, script: &str) -> Trace {
 }
 
 fn virtio_blk_without_btf(ctx: &Ctx) {
-    // Without the module's BTF it is still traced by name, but its
-    // arguments' types are unknown.
+    // Without the module's BTF, the function can still be traced by name, but
+    // the types of its arguments aren't known.
     let run = trace_disk_writes(ctx, "kprobe:virtio_queue_rq { @ = count(); }");
     run.assert_ok();
     assert!(run.count("@") > 0, "calls were counted");
@@ -267,9 +270,9 @@ fn virtio_blk_without_btf(ctx: &Ctx) {
 }
 
 fn virtio_blk(ctx: &Ctx) {
-    // The driver's own struct, through a cast, with its module's types.
-    // Recent kernels send batches through virtio_queue_rqs, and a flush
-    // through virtio_queue_rq.
+    // This casts to the driver's own struct, using the module's types. Recent
+    // kernels send batches through virtio_queue_rqs, and a flush through
+    // virtio_queue_rq.
     let run = trace_disk_writes(
         ctx,
         "kprobe:virtio_queue_rq* { @[func] = count(); }
@@ -300,12 +303,12 @@ fn virtio_blk(ctx: &Ctx) {
 #[ignore = "needs a test VM"]
 fn array_and_pointer_indexes() {
     let ctx = setup();
-    // dd reads 777 bytes from fd 0 and writes them to fd 1, 3 times:
-    // read(fd, buf, count) has count in args[2]. A syscall with fewer
-    // arguments has a stale register there, so the syscall's number is
-    // checked too.
+    // dd reads 777 bytes from fd 0 and writes them to fd 1, 3 times. The count
+    // of read(fd, buf, count) is in args[2]. A system call with fewer
+    // arguments has an old register value there, so also check the number of
+    // the system call.
     let read = ctx.vm.read_syscall();
-    // The dentry's inline name became a union in 6.14.
+    // The inline name in the dentry has been in a union since 6.14.
     let has_iname = ctx
         .on([
             "check",
@@ -339,8 +342,8 @@ fn array_and_pointer_indexes() {
         [json!([0, 3]), json!([1, 3])],
         "reads from fd 0 and writes to fd 1"
     );
-    // /dev/zero: 'z' from the dentry's inline name, 'e' through its name
-    // pointer.
+    // For /dev/zero, 'z' is read from the inline name in the dentry, and 'e'
+    // through the pointer to the name.
     assert_eq!(
         run.keys("@name"),
         [json!([122, 101])],
@@ -352,11 +355,11 @@ fn array_and_pointer_indexes() {
 #[ignore = "needs a test VM"]
 fn bitfields_in_kernel_structs() {
     let ctx = setup();
-    // A TCP socket with SO_RCVBUF set connects to a closed port.
-    // sk_kern_sock is a 1-bit field, 0 for a user's socket. sk_userlocks is
-    // 4 bits on 5.10 (a whole byte later), where SO_RCVBUF sets
-    // SOCK_RCVBUF_LOCK, 2. Newer kernels add SOCK_CONNECT_BIND, 16, so only
-    // the low 4 bits are compared.
+    // A TCP socket with SO_RCVBUF set connects to a closed port. sk_kern_sock
+    // is a 1-bit field, which is 0 for a user's socket. sk_userlocks has 4
+    // bits on 5.10 and a whole byte on later kernels. SO_RCVBUF sets
+    // SOCK_RCVBUF_LOCK in it, which is 2. Newer kernels also set
+    // SOCK_CONNECT_BIND, which is 16, so only the low 4 bits are compared.
     let python = "import socket
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
@@ -405,8 +408,8 @@ fn uprobe_and_uretprobe_on_libc() {
 #[ignore = "needs a test VM"]
 fn probes_inside_functions() {
     let ctx = setup();
-    // Where the first instruction after vfs_read's start is depends on the
-    // kernel, so take the first offset it accepts.
+    // The position of the second instruction of vfs_read depends on the
+    // kernel, so use the first offset that the kernel accepts.
     let traced = (1..16).find_map(|at| {
         let script =
             format!("kprobe:vfs_read+{at} {{ @[func, probe] = count(); }} kprobe:vfs_read {{ @calls = count(); }}");
@@ -421,7 +424,8 @@ fn probes_inside_functions() {
     );
     assert!(entries[0]["count"].as_u64().unwrap() >= 3, "{entries:?}");
 
-    // malloc by its address in the file, which has to be the same probe.
+    // Probe malloc by its address in the file, which must give the same
+    // results.
     let libc = ctx.vm.out("readlink -f /lib/*-linux-gnu/libc.so.6");
     let libc = libc.trim();
     let symbols = ctx.vm.out(&format!(
@@ -441,8 +445,8 @@ fn probes_inside_functions() {
 #[ignore = "needs a test VM"]
 fn uprobes_on_libraries_the_dynamic_linkers_cache_names() {
     let ctx = setup();
-    // A copy of libz in a directory only ld.so.conf.d names, which the cache
-    // then gives for libz.so.1.
+    // This directory with a copy of libz is only listed in ld.so.conf.d. The
+    // dynamic linker's cache then has it as libz.so.1.
     let dir = "/opt/scry-test-lib";
     let libz = ctx.vm.out("readlink -f /lib/*-linux-gnu/libz.so.1");
     let libz = libz.trim();
@@ -502,7 +506,7 @@ fn flamegraph_folds_a_commands_stacks() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let stdout = String::from_utf8(output.stdout).unwrap();
-    // Only the busy shell, named first, then its frames and a count.
+    // The only output is for the busy shell: its name, its frames and a count.
     let line = Regex::new(r"^sh(;[^;]+)* [1-9][0-9]*$").unwrap();
     assert!(!stdout.is_empty(), "no samples: {stderr}");
     assert!(stdout.lines().all(|l| line.is_match(l)), "{stdout}");
@@ -531,7 +535,8 @@ fn flamegraph_without_samples_leaves_no_file() {
     let ctx = setup();
     let path = "/tmp/scry-test-empty.svg";
     ctx.vm.will_undo(&format!("rm -f {path}"));
-    // At 1 Hz the first sample comes a second in, after the command is gone.
+    // At 1 Hz, the first sample would be after a second, when the command has
+    // already exited.
     ctx.on([
         "flamegraph",
         "--hz",
@@ -577,8 +582,8 @@ fn kernel_stacks() {
 #[ignore = "needs a test VM"]
 fn user_stacks() {
     let ctx = setup();
-    // Frames are named from the process's memory map, read once a second,
-    // so the process has to live that long.
+    // Frames are named from the memory map of the process, which is read once
+    // a second, so the process has to run for at least that long.
     let run = ctx
         .trace("uprobe:libc:malloc { @[ustack] = count(); }")
         .command("sleep 1.5")
@@ -596,8 +601,8 @@ fn user_stacks() {
 #[ignore = "needs a test VM"]
 fn user_stacks_of_short_lived_processes_by_build_id() {
     let ctx = setup();
-    // ls is gone long before its memory map would be read, so only build IDs
-    // can name its frames.
+    // ls exits long before its memory map would be read, so its frames can
+    // only be named through build IDs.
     let script = "uprobe:libc:malloc { @[ustack] = count(); }";
     let run = ctx.trace(script).command("ls /").run();
     run.assert_ok();
@@ -626,9 +631,10 @@ fn user_stacks_of_short_lived_processes_by_build_id() {
 #[ignore = "needs a test VM"]
 fn user_stacks_from_before_an_exec() {
     let ctx = setup();
-    // The shell opens /dev/null for 1.5s, long enough for its memory map to
-    // be read, then becomes sleep, which outlives the run. Its stacks must be
-    // named from the shell's map, not sleep's.
+    // The shell opens /dev/null for 1.5s, which is long enough for its memory
+    // map to be read. It then becomes sleep, which is still running when the
+    // run ends. The stacks must be named from the memory map of the shell
+    // rather than that of sleep.
     let workload = "for i in 1 2 3 4 5 6; do echo > /dev/null; sleep 0.25; done; exec sleep 10";
     let run = ctx
         .trace(r#"tracepoint:syscalls:sys_enter_openat /comm == "sh"/ { @[ustack] = count(); }"#)
@@ -654,9 +660,9 @@ fn user_stacks_from_before_an_exec() {
 #[ignore = "needs a test VM"]
 fn user_stacks_of_different_programs_at_one_path() {
     let ctx = setup();
-    // bash and python3, each bind-mounted at the same path in a mount
-    // namespace of its own, as two containers might have them. Each one's
-    // frames must be named from its own file.
+    // Copies of bash and python3 are bind-mounted at the same path in separate
+    // mount namespaces, as could happen with two containers. The frames of
+    // each must be named from its own file.
     let dir = "/opt/scry-test-samepath";
     let app = format!("{dir}/bin/app");
     ctx.vm.will_undo(&format!("pkill -f {dir}; rm -rf {dir}"));
@@ -701,8 +707,8 @@ fn user_stacks_of_different_programs_at_one_path() {
         )
     };
     let (bash_frames, python_frames) = (frames_of(bash), frames_of(python));
-    // Without frame pointers, as in Ubuntu before 24.04, the walk doesn't get
-    // past malloc into the programs' own code.
+    // Ubuntu before 24.04 builds without frame pointers, so the stack walk
+    // doesn't get past malloc into the code of the programs.
     let walked = |frames: &[String]| frames.iter().any(|f| f.ends_with("bin/app)"));
     if !walked(&bash_frames) || !walked(&python_frames) {
         skip!("bash and python3 here aren't built with frame pointers");
@@ -781,8 +787,8 @@ fn pairs_across_tracepoints_and_open() {
 #[ignore = "needs a test VM"]
 fn nested_pairs() {
     let ctx = setup();
-    // The shell waits for each child in turn: wait4 doesn't nest, but a
-    // nested pair must still match each start with its end.
+    // The shell waits for each child in turn. wait4 doesn't nest, but a nested
+    // pair must still match each start with its end.
     let script = "pair nested w[tid] = tracepoint:syscalls:sys_enter_wait4 -> tracepoint:syscalls:sys_exit_wait4
     w:end { @n = count(); }
     tracepoint:syscalls:sys_exit_wait4 { @exits = count(); }";
@@ -800,7 +806,8 @@ fn nested_pairs() {
 #[ignore = "needs a test VM"]
 fn pair_starts_read_from_other_probes() {
     let ctx = setup();
-    // vfs_read runs inside each of dd's reads, while the pairs are open.
+    // vfs_read runs inside each of dd's reads, while the pairs have open
+    // starts.
     let script = r#"pair r[tid] = tracepoint:syscalls:sys_enter_read /args.count == 777/ with { fd = args.fd, who = comm } -> tracepoint:syscalls:sys_exit_read
     pair nested n[tid] = tracepoint:syscalls:sys_enter_read /args.count == 777/ with { bytes = args.count } -> tracepoint:syscalls:sys_exit_read
     r:end { @ended = count(); }
@@ -832,8 +839,8 @@ fn pair_starts_read_from_other_probes() {
 #[ignore = "needs a test VM"]
 fn usdt() {
     let ctx = setup();
-    // Ubuntu's libc declares USDT probes. mallopt() passes its arguments to
-    // libc:memory_mallopt: a signed int and an int.
+    // Ubuntu's libc has USDT probes. mallopt() passes its arguments, a signed
+    // int and an int, to libc:memory_mallopt.
     let found = ctx
         .on(["probes", "usdt:libc:memory_mallopt"])
         .output()
@@ -857,9 +864,9 @@ fn usdt() {
     );
     assert!(run.count("@any") >= 1, "a probe matching a wildcard fired");
 
-    // memory_mallopt_trim_threshold's second argument is `8@mp_(%rip)`: a
-    // static variable, which only libc's debug symbols name. Without them it
-    // is refused, saying so.
+    // The second argument of memory_mallopt_trim_threshold is `8@mp_(%rip)`, a
+    // static variable whose name is only in libc's debug symbols. Without
+    // those, the probe is refused with an error that explains this.
     let script = "usdt:libc:memory_mallopt_trim_threshold { @[args.arg1] = count(); }";
     let run = ctx.trace(script).command(&python).run();
     if run.output.status.success() {
@@ -882,7 +889,8 @@ fn usdt() {
 #[ignore = "needs a test VM"]
 fn raw_tracepoints() {
     let ctx = setup();
-    // The same exits through both kinds, with the task the raw one gets.
+    // This traces the same exits with both kinds of tracepoint. The raw one
+    // also gets the task.
     let script =
         "rawtracepoint:sched_process_exit { @raw[args.p->comm, args.p->tgid == pid] = count(); }
         tracepoint:sched:sched_process_exit { @cooked[args.comm] = count(); }";
@@ -916,7 +924,7 @@ fn raw_tracepoints_in_modules() {
     } else {
         skip!("this VM has no bridge module with BTF");
     }
-    // The kernel does the work in the process that asks for it.
+    // The kernel does this work in the process that reads the iterator.
     let run = ctx
         .trace("rawtracepoint:br_fdb_add { @[args.dev->name] = count(); }")
         .command("bridge fdb add 02:00:00:00:00:01 dev scry-dummy master static")
@@ -934,8 +942,8 @@ fn raw_tracepoints_in_modules() {
 #[ignore = "needs a test VM"]
 fn iterates_tasks() {
     let ctx = setup();
-    // It runs once, after BEGIN, and the run ends by itself. The tasks are
-    // compared with /proc, which others may start or leave meanwhile.
+    // The block runs once, after BEGIN, and then the run ends by itself.
+    // Compare the tasks with /proc. Others may start or exit in the meantime.
     let listed: i64 = ctx
         .vm
         .out("ls -d /proc/[0-9]*/task/* | wc -l")
@@ -956,7 +964,8 @@ fn iterates_tasks() {
         run.entries("@init"),
         [json!({"key": ["systemd", 1], "count": 1})]
     );
-    // Many times the events the ring buffer holds, and none lost.
+    // There are many times more events than fit in the ring buffer, and none
+    // are lost.
     let run = ctx
         .trace(
             "iter:task { @n = count(); for $i in 0..100 {
@@ -980,7 +989,7 @@ fn iterates_tasks() {
 #[ignore = "needs a test VM"]
 fn iterates_files_and_mappings() {
     let ctx = setup();
-    // Of process 1 only. Its open files are links in /proc.
+    // This is limited to process 1, whose open files are links in /proc.
     let run = ctx
         .trace("iter:task_file { @[args.task->tgid, path(args.file->f_path, 96)] = count(); }")
         .args(["-p", "1"])
@@ -1013,8 +1022,8 @@ fn iterates_files_and_mappings() {
 #[ignore = "needs a test VM"]
 fn software_events() {
     let ctx = setup();
-    // Each cat faults in a few dozen pages at least, and each dd's sleep
-    // switches away.
+    // Each cat causes at least a few dozen page faults, and the sleep of each
+    // dd causes a context switch.
     let script = r#"software:page-faults:1 { @faults = count(); }
         software:faults:10 { @tenth = count(); }
         software:context-switches:1 { @switches = count(); }
@@ -1031,7 +1040,8 @@ fn software_events() {
         "the shell waited for each sleep"
     );
     assert!(run.count("@clock") > 0, "the clock sampled the busy shell");
-    // Every tenth fault on each CPU, whichever process had the others.
+    // This is every tenth fault on each CPU, regardless of which processes
+    // caused the others.
     assert!(run.count("@tenth") <= faults, "a tenth of {faults}");
     assert_eq!(
         run.started()["probes"][0],
@@ -1052,7 +1062,7 @@ fn hardware_events() {
         .trace("hardware:cycles { @ = count(); }")
         .command(BUSY)
         .run();
-    // Most VMs have no counters, and then the run says so.
+    // Most VMs have no hardware counters, and then the run says so.
     if !run.output.status.success() {
         let stdout = run.stdout().to_string();
         assert!(
@@ -1080,7 +1090,7 @@ fn profile_and_interval_spellings() {
 #[ignore = "needs a test VM"]
 fn ntop_of_ipv4_and_ipv6_addresses() {
     let ctx = setup();
-    // TCP connections to closed ports on 127.0.0.1 and ::1.
+    // These are TCP connections to closed ports on 127.0.0.1 and ::1.
     let python = "import socket
 for family, address in [(socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')]:
     try:
@@ -1110,8 +1120,8 @@ for family, address in [(socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')]
 #[ignore = "needs a test VM"]
 fn pairs_with_a_key_on_each_side_and_several_handlers() {
     let ctx = setup();
-    // Each of dd's reads of 777 bytes ends at its write of them, matched by
-    // the byte count on each side.
+    // Each of dd's reads of 777 bytes ends when it writes them. The start and
+    // end are matched by the byte count on each side.
     let script = "pair rw = tracepoint:syscalls:sys_enter_read[args.count] /args.count == 777/ with { fd = args.fd } -> tracepoint:syscalls:sys_enter_write[args.count]
     rw:end { @all = count(); }
     rw:end /rw.fd == 0 && args.fd == 1/ { @from_stdin = count(); }
@@ -1149,9 +1159,10 @@ fn pairs_keep_pointers_to_follow() {
 #[ignore = "needs a test VM"]
 fn pairs_count_restarts_and_unmatched_ends() {
     let ctx = setup();
-    // Three reads start the pair and only exit_group ends it: two restarts.
-    // Every read's exit ends the other pair, which only 777-byte reads
-    // start, so the loader's reads are unmatched.
+    // Three reads start the first pair and only exit_group ends it, so there
+    // are two restarts. The second pair is ended by the exit of every read,
+    // but only reads of 777 bytes start it, so the loader's reads are
+    // unmatched.
     let script = "pair once[tid] = tracepoint:syscalls:sys_enter_read /args.count == 777/ -> tracepoint:syscalls:sys_enter_exit_group
     once:end { @ended = count(); }
     pair each[tid] = tracepoint:syscalls:sys_enter_read /args.count == 777/ -> tracepoint:syscalls:sys_exit_read

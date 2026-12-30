@@ -1,46 +1,47 @@
-//! Tracepoint arguments, read from the `format` file tracefs has for each
-//! tracepoint, such as:
+//! Tracepoint arguments. They are read from the `format` file that tracefs has
+//! for each tracepoint, which has lines such as:
 //!
 //! ```text
 //! field:char prev_comm[16];   offset:8;   size:16;    signed:0;
 //! field:pid_t prev_pid;       offset:24;  size:4;     signed:1;
 //! ```
 //!
-//! Each line gives a field's C type and name, and where it sits in the record
-//! a tracepoint program gets as its context.
+//! Each line has the C type and name of a field, and its position in the
+//! record that a tracepoint program gets as its context.
 
 /// One field of a tracepoint's record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     pub name: String,
-    /// The C type, as the format file writes it.
+    /// The C type, as written in the format file.
     pub c_type: String,
     pub offset: u32,
     pub kind: FieldKind,
-    /// The type in the kernel's BTF, for a kernel function's arguments, so
-    /// members of what it points to can be read.
+    /// The type in the kernel's BTF, for an argument of a kernel function.
+    /// This lets a script read the members of what it points to.
     pub btf_type: Option<u32>,
-    /// Where the value is.
+    /// The location of the value.
     pub source: FieldSource,
 }
 
-/// Where a [`Field`]'s value is, relative to its `offset`.
+/// The location of a [`Field`]'s value, relative to its `offset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldSource {
     /// Loaded from the context at `offset`.
     Context,
-    /// Read from memory at `offset` past the context, rather than loaded
-    /// from it: a trampoline's arguments.
+    /// Read from memory at `offset` from the context, instead of being loaded
+    /// from the context directly. This is used for the arguments of a
+    /// trampoline.
     Slot,
-    /// In user memory at `base + index * scale + disp`, where `base` and
-    /// `index` are offsets of registers in the context, either of which
-    /// may be missing: a USDT argument.
+    /// In user memory at `base + index * scale + disp`, for a USDT argument.
+    /// `base` and `index` are the offsets of registers in the context, and
+    /// either can be missing.
     UserMemory {
         base: Option<u32>,
         index: Option<(u32, u8)>,
         disp: i32,
     },
-    /// A constant: a USDT argument the compiler knew.
+    /// A constant, for a USDT argument whose value the compiler knew.
     Constant(i64),
 }
 
@@ -48,30 +49,32 @@ pub enum FieldSource {
 pub enum FieldKind {
     /// An integer of 1, 2, 4 or 8 bytes.
     Int { size: u32, signed: bool },
-    /// A pointer. Its value is an address, typed as an unsigned integer.
+    /// A pointer. The value is an address, which is an unsigned integer in
+    /// scripts.
     Pointer,
     /// A fixed-size `char` array, read as a string.
     CharArray { len: u32 },
-    /// A fixed-size array of `len` integers of `elem` bytes: indexed, or
-    /// copied whole by `buf()`.
+    /// A fixed-size array of `len` integers of `elem` bytes. It can be
+    /// indexed, or copied by `buf()`.
     Array { len: u32, elem: u32, signed: bool },
-    /// A `__data_loc char[]`: a string stored later in the record.
+    /// A `__data_loc char[]`, which is a string that is stored later in the
+    /// record.
     DataLoc,
-    /// A field we can't read yet. The text says why.
+    /// A field that we can't read yet, with the reason.
     Unsupported(&'static str),
 }
 
-/// Parses the fields of a tracepoint's format file, leaving out the
-/// `common_` fields every tracepoint shares. Lines that don't look like
-/// fields are skipped.
+/// Parses the fields of a tracepoint's format file, without the `common_`
+/// fields that every tracepoint has. Lines that don't look like fields are
+/// skipped.
 ///
-/// `syscalls` tracepoints store every argument as the raw 8-byte register,
-/// and their format files mark them all `signed:0`. The kernel itself only
-/// looks at the declared type's width, so for these the width and
-/// signedness come from the declared type: an `int dfd` holding `AT_FDCWD`
-/// reads as -100 whether or not the caller sign-extended it. Both
-/// architectures we support are little-endian, so the narrower value sits at
-/// the same offset.
+/// `syscalls` tracepoints store every argument as an 8-byte register, and
+/// their format files say `signed:0` for all of them. The kernel itself only
+/// uses as many bytes as the declared type has. For these tracepoints, we
+/// therefore take the width and signedness from the declared type. This way,
+/// an `int dfd` with the value `AT_FDCWD` reads as -100, whether or not the
+/// caller sign-extended it. Both of our architectures are little-endian, so
+/// the narrower value is at the same offset.
 pub fn parse_format(text: &str, category: &str) -> Vec<Field> {
     text.lines()
         .filter_map(|line| parse_field(line, category == "syscalls"))
@@ -158,9 +161,9 @@ fn parse_field(line: &str, syscall: bool) -> Option<Field> {
     })
 }
 
-// The width in bytes of a C integer type from a syscall's declaration, for
-// the types whose width is the same on x86_64 and aarch64. Others are read
-// as the full 8-byte register.
+// Returns the size in bytes of a C integer type in the declaration of a system
+// call, if the size is the same on x86_64 and aarch64. Arguments of other
+// types are read as the full 8-byte register.
 fn syscall_type_width(c_type: &str) -> Option<u32> {
     let width = match c_type.trim_start_matches("const ") {
         "char" | "signed char" | "unsigned char" | "u8" | "__u8" => 1,
@@ -175,11 +178,11 @@ fn syscall_type_width(c_type: &str) -> Option<u32> {
     Some(width)
 }
 
-// Whether a C integer type from a syscall's declaration is signed. Plain C
-// integer types are signed unless they say `unsigned`. Of the typedefs that
-// appear in syscall arguments, these are unsigned; the rest (`pid_t`,
-// `off_t`, `loff_t`, `key_serial_t`, `timer_t`, `clockid_t`, `mqd_t`,
-// `rwf_t`, ...) are signed.
+// Whether a C integer type in the declaration of a system call is signed.
+// Plain C integer types are signed unless they say `unsigned`. The typedefs
+// listed here are the unsigned ones that appear in system calls. The others
+// (`pid_t`, `off_t`, `loff_t`, `key_serial_t`, `timer_t`, `clockid_t`,
+// `mqd_t`, `rwf_t`, ...) are signed.
 fn is_signed_type(c_type: &str) -> bool {
     const UNSIGNED: [&str; 12] = [
         "size_t",
@@ -280,9 +283,10 @@ print fmt: \"prev_comm=%s prev_pid=%d\", REC->prev_comm, REC->prev_pid
                 ("mode".to_string(), 40, int(2, false)),
             ]
         );
-        // Elsewhere, the format file's own size and flag are used.
+        // For other categories, the size and sign flag in the format file are
+        // used.
         assert_eq!(parse_format(OPENAT, "other")[1].kind, int(8, false));
-        // Types of unknown width are read as the whole register.
+        // A type of unknown size is read as the whole register.
         let odd = "\tfield:__kernel_old_time_t t;\toffset:16;\tsize:8;\tsigned:0;";
         assert_eq!(parse_format(odd, "syscalls")[0].kind, int(8, true));
     }

@@ -1,10 +1,10 @@
 //! Turns protocol messages and diagnostics into text for people or JSON for
 //! programs.
 //!
-//! Everything traced is untrusted: a process can name itself anything,
+//! All traced data is untrusted: a process can choose any name for itself,
 //! including terminal escape codes or text aimed at whoever reads the output.
-//! Human output escapes such characters. JSON output keeps traced values in
-//! their own fields, where JSON's own escaping applies.
+//! Text output escapes such characters. In JSON output, traced values have
+//! fields of their own, with JSON's own escaping.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -24,22 +24,22 @@ use crate::syntax::span::Source;
 mod folded;
 pub mod hosts;
 
-/// The version of the JSON output. Bump it on any change a consumer would
-/// misread. Every JSON line carries it.
+/// The version of the JSON output, which is included in every line. Change it
+/// whenever a consumer of the old format would misread the new one.
 pub const SCHEMA: u32 = 1;
 
-/// Human output prints at most this many entries per map: the ones with the
-/// largest counts.
+/// Text output prints at most this many entries per map, choosing the ones
+/// with the largest counts.
 pub const MAX_PRINTED_ENTRIES: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-    /// Results on `out`, status and errors on `status`.
+    /// Results as text on `out`. Status and errors go to `status`.
     Human,
-    /// One JSON object per line, all on `out`.
+    /// One JSON object per line, with everything on `out`.
     Json,
     /// Maps of counts and sums as folded stacks on `out`, for flame graphs.
-    /// Everything else as `Human`, but on `status`.
+    /// Everything else is as in `Human`, but goes to `status`.
     Folded,
 }
 
@@ -47,16 +47,18 @@ pub struct Output<'a> {
     format: Format,
     out: &'a mut dyn Write,
     status: &'a mut dyn Write,
-    // From `Message::Started`, to format `printf` events and explain limits.
+    // The formats from `Message::Started`, used to format `printf` events.
     formats: Vec<Option<format::Format>>,
     max_events: u64,
-    // The maps the script declares sizes for.
+    // The maps whose sizes are declared in the script.
     declared: HashSet<String>,
-    // `Message::Warning`s, said again after the results they affect.
+    // The `Message::Warning`s received, which are repeated after the results
+    // that they affect.
     warnings: Vec<String>,
-    // Folded lines start with the map's name when several maps print them.
+    // Whether folded lines start with the name of the map, because several
+    // maps print them.
     folded_roots: bool,
-    // The host the output is from, when a run has several.
+    // The host that the output is from, if the run has several.
     host: Option<String>,
 }
 
@@ -75,8 +77,8 @@ impl<'a> Output<'a> {
         }
     }
 
-    /// Output from one of several hosts, which JSON lines name as `host`
-    /// and folded lines start with. Text is told apart by
+    /// Marks the output as coming from one of several hosts. JSON lines get a
+    /// `host` field, and folded lines start with the host. For text, use
     /// [`hosts::HostWriter`].
     pub fn for_host(self, host: &str) -> Output<'a> {
         Output {
@@ -85,7 +87,7 @@ impl<'a> Output<'a> {
         }
     }
 
-    /// Ends the output, writing out anything held back.
+    /// Finishes the output by writing anything that was held back.
     pub fn finish(&mut self) -> io::Result<()> {
         self.out.flush()?;
         self.status.flush()
@@ -117,7 +119,7 @@ impl<'a> Output<'a> {
         }
     }
 
-    // A `printf` event as text, or `None` if its format is unknown.
+    // Formats a `printf` event, or returns `None` if its format is unknown.
     fn render_printf(&self, format: u32, args: &[Value]) -> Option<String> {
         let format = self.formats.get(format as usize)?.as_ref()?;
         Some(format.render(args))
@@ -144,8 +146,8 @@ impl<'a> Output<'a> {
         }
     }
 
-    /// Reports an error that isn't about a place in the script. `code` must
-    /// be stable, like a diagnostic code.
+    /// Reports an error that isn't about a place in the script. `code` must be
+    /// stable, like the code of a diagnostic.
     pub fn error(&mut self, code: &str, message: &str) -> io::Result<()> {
         match self.format {
             Format::Human | Format::Folded => writeln!(self.status, "error: {message}"),
@@ -169,8 +171,8 @@ impl<'a> Output<'a> {
         }
     }
 
-    /// Lists the probes `scry probes` found. Names on `out`, one per line,
-    /// with each argument indented below when they were asked for.
+    /// Lists the probes found by `scry probes`. Names go to `out`, one per
+    /// line, with each argument indented below if arguments were requested.
     pub fn probes(&mut self, probes: &[ProbeInfo]) -> io::Result<()> {
         if self.format == Format::Json {
             for probe in probes {
@@ -246,7 +248,7 @@ impl<'a> Output<'a> {
         }
     }
 
-    /// Reports what `check` found for the script called `source`.
+    /// Reports the plan made by `check` for the script called `source`.
     pub fn check_report(&mut self, source: &str, report: &Plan) -> io::Result<()> {
         if self.format == Format::Json {
             return self.json_line(json!({
@@ -353,8 +355,9 @@ impl<'a> Output<'a> {
         writeln!(self.out, "nothing was loaded or attached")
     }
 
-    // Where `Human` puts results: printf text, pair counts and maps. Folded
-    // output keeps `out` for folded lines alone.
+    // Where `Human` output puts results, which are the text of `printf`, the
+    // counts of pairs, and maps. Folded output only puts folded lines on
+    // `out`, so this is `status` instead.
     fn results(&mut self) -> &mut dyn Write {
         match self.format {
             Format::Folded => &mut *self.status,
@@ -376,7 +379,7 @@ impl<'a> Output<'a> {
                 {
                     writeln!(self.status, "Tracing only process {pid}.")?;
                 }
-                // Iterators go through every process.
+                // Iterators include every process, so they don't exclude any.
                 let excludes = probes.iter().any(|p| !p.starts_with("iter:"));
                 if !excluded.is_empty() && excludes {
                     let list: Vec<String> = excluded
@@ -435,7 +438,8 @@ impl<'a> Output<'a> {
                 } else {
                     "ended without a start"
                 };
-                // Mid-run, the open starts are listed just above.
+                // During the run, the open starts have just been listed above
+                // this.
                 let open = if stats.stopped { stats.open } else { 0 };
                 for (count, what) in [
                     (stats.unmatched, unmatched),
@@ -543,7 +547,7 @@ impl<'a> Output<'a> {
         }
     }
 
-    // How to make room in a map that was full.
+    // Returns advice on how to make room in a map that was full.
     fn how_to_raise(&self, map: &str) -> &'static str {
         if self.declared.contains(map) {
             "raise the size the script declares for it"
@@ -557,8 +561,8 @@ impl<'a> Output<'a> {
         if entries.is_empty() {
             writeln!(self.results(), "{}: (empty)", snapshot.name)?;
         }
-        // Largest values last, where they stay on screen. Ties are ordered by
-        // key so the output is stable.
+        // Put the largest values last, where they stay visible on the screen.
+        // Ties are ordered by key so that the output is stable.
         entries.sort_by(|a, b| {
             (a.value.magnitude().cmp(&b.value.magnitude())).then_with(|| a.key.cmp(&b.key))
         });
@@ -575,9 +579,9 @@ impl<'a> Output<'a> {
         }
         for (printed, entry) in entries[hidden..].iter().enumerate() {
             let name = entry_name(&snapshot.name, entry);
-            // A blank line between histograms or series keeps each key's
-            // lines apart.
-            // The blank line after the map follows the last one.
+            // A blank line between histograms or series keeps the lines of
+            // each key together. The last one is followed by the blank line
+            // that ends the map.
             let drawn = matches!(
                 entry.value,
                 Aggregate::Hist(_)
@@ -649,8 +653,9 @@ impl<'a> Output<'a> {
         writeln!(self.results())
     }
 
-    // Maps that fold go on `out`, and everything else that `Human` would put
-    // there goes on `status`, so `out` holds only folded lines.
+    // Writes a message for folded output. Maps that can be folded go to `out`.
+    // Everything else that `Human` would write there goes to `status`, so that
+    // `out` only has folded lines.
     fn folded_message(&mut self, message: &Message) -> io::Result<()> {
         let Message::Map(snapshot) = message else {
             return self.human_message(message);
@@ -669,7 +674,8 @@ impl<'a> Output<'a> {
                 None => unfolded += 1,
             }
         }
-        // Largest first, then by stack so the output is stable.
+        // Order by count, largest first, and then by stack so that the output
+        // is stable.
         let mut stacks: Vec<(String, u64)> = stacks.into_iter().collect();
         stacks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for (stack, count) in stacks {
@@ -701,7 +707,7 @@ impl<'a> Output<'a> {
     }
 
     fn json_line(&mut self, mut value: Json) -> io::Result<()> {
-        // Put the schema first in every object, so a reader sees it early.
+        // Put the schema first in every object, so that readers see it early.
         let mut object = serde_json::Map::new();
         object.insert("schema".to_string(), json!(SCHEMA));
         if let Some(host) = &self.host {
@@ -740,15 +746,17 @@ impl Output<'_> {
                     .collect::<Vec<_>>(),
                 "only_pid": only,
             }),
-            // The text is there for convenience. The traced values are also in
-            // their own fields, so a reader never has to parse them out of it.
+            // The text is included for convenience. The traced values also
+            // have their own fields, so readers never have to parse them out
+            // of the text.
             Message::Printf { format, args } => json!({
                 "type": "printf",
                 "format": format,
                 "text": self.render_printf(*format, args),
                 "args": args.iter().map(json_value).collect::<Vec<_>>(),
             }),
-            // Not `error` or `warning`, which are scry's own.
+            // This isn't called `error` or `warning`, because those are for
+            // scry's own messages.
             Message::Report {
                 report,
                 format,
@@ -794,12 +802,13 @@ impl Output<'_> {
                     "entries": entries.iter().map(|e| json_entry(e)).collect::<Vec<_>>(),
                     "failed_updates": snapshot.failed_updates,
                 });
-                // Only after normalize(), so other maps' objects stay as
-                // they were.
+                // This is only added after `normalize()`, so that the JSON of
+                // other maps doesn't change.
                 if let Some(by) = snapshot.divided_by {
                     map["divided_by"] = json!(by);
                 }
-                // The same, for maps that evict entries.
+                // This is only added for maps that evicted entries, for the
+                // same reason.
                 if snapshot.evicted {
                     map["may_have_evicted"] = json!(true);
                 }
@@ -832,8 +841,9 @@ impl Output<'_> {
     }
 }
 
-// `read[uint] = kprobe:vfs_read -> kretprobe:vfs_read, keeps fd, 2
-// handlers`, with long probe lists cut short.
+// Describes a pair, such as
+// `read[uint] = kprobe:vfs_read -> kretprobe:vfs_read, keeps fd, 2 handlers`.
+// Long lists of probes are shortened.
 fn describe_pair(pair: &PairMeta) -> String {
     let probes = |names: &[String]| match names {
         [] => "nothing".to_string(),
@@ -870,8 +880,8 @@ fn json_map_meta(map: &MapMeta) -> Json {
     })
 }
 
-// An entry's key, and its value under the aggregate's name: `"count": 3`,
-// `"sum": -4`, or `"avg": 2, "count": 5`.
+// Returns the key of an entry, and its value under the name of the aggregate:
+// `"count": 3`, `"sum": -4`, or `"avg": 2, "count": 5`.
 fn json_entry(entry: &MapEntry) -> Json {
     let key = entry.key.iter().map(json_value).collect::<Vec<_>>();
     match &entry.value {
@@ -939,11 +949,12 @@ fn json_int(n: i128) -> Json {
     }
 }
 
-/// How wide the bars of a histogram are at their longest.
+/// The length of the longest bar in a histogram.
 const BAR_WIDTH: u64 = 40;
 
-/// Draws a histogram, one line per bucket from the first with a count to the
-/// last, with empty buckets in between drawn too so the scale stays even.
+/// Draws a histogram with one line per bucket, from the first to the last one
+/// that has a count. Empty buckets between those are drawn too, so that the
+/// scale stays even.
 fn histogram(buckets: &[Bucket], bucket_label: impl Fn(u32) -> String) -> String {
     let (Some(first), Some(last)) = (buckets.first(), buckets.last()) else {
         return String::new();
@@ -956,7 +967,7 @@ fn histogram(buckets: &[Bucket], bucket_label: impl Fn(u32) -> String) -> String
             .find(|b| b.index == index)
             .map_or(0, |b| b.count);
         let label = bucket_label(index);
-        // Round up, so a bucket with any count shows at least one mark.
+        // Round up, so that every bucket with a count shows at least one mark.
         let marks = (u128::from(count) * u128::from(BAR_WIDTH)).div_ceil(u128::from(largest));
         let bar = "@".repeat(marks as usize);
         text.push_str(&format!(
@@ -967,9 +978,10 @@ fn histogram(buckets: &[Bucket], bucket_label: impl Fn(u32) -> String) -> String
     text
 }
 
-/// Draws a time series, one line per interval that has a value, with bars
-/// scaled to the value furthest from 0 and drawn with `-` below it. A line
-/// says how many intervals had no value where some didn't.
+/// Draws a time series with one line per interval that has a value. The bars
+/// are scaled to the value furthest from 0, and drawn with `-` for negative
+/// values. Where intervals without a value were left out, a line says how
+/// many.
 fn series(interval: u64, points: &[Point]) -> String {
     let number = |point: &Point| match point.value {
         Value::Int(n) => i128::from(n),
@@ -1005,8 +1017,9 @@ fn series(interval: u64, points: &[Point]) -> String {
     text
 }
 
-// `(..., 0)` below the smallest value, `[0, 10)` and so on, then `[100, ...)`
-// from the largest, for a bucket with this smallest and largest value.
+// Returns the label for a bucket with this smallest and largest value:
+// `(..., 0)` for the bucket below the smallest bound, `[0, 10)` and so on, and
+// `[100, ...)` for the bucket from the largest bound up.
 fn range_label(range: (Option<i128>, Option<i128>)) -> String {
     match range {
         (None, Some(high)) => format!("(..., {})", high + 1),
@@ -1017,8 +1030,9 @@ fn range_label(range: (Option<i128>, Option<i128>)) -> String {
     }
 }
 
-// `(..., 0)` for negative values, `[0]`, `[1]`, then `[2, 4)`, `[1K, 2K)` and
-// so on, in powers of 1024.
+// Returns the label for a power-of-two bucket: `(..., 0)` for negative values,
+// `[0]`, `[1]`, then `[2, 4)`, `[1K, 2K)` and so on, with suffixes for powers
+// of 1024.
 fn bucket_label(index: u32) -> String {
     match index {
         0 => "(..., 0)".to_string(),
@@ -1028,14 +1042,14 @@ fn bucket_label(index: u32) -> String {
     }
 }
 
-// 2^p with a K, M, G, T, P or E suffix, such as `4`, `1K` or `16E`.
+// Formats 2^p with a K, M, G, T, P or E suffix, such as `4`, `1K` or `16E`.
 fn power_of_two(p: u32) -> String {
     const SUFFIXES: [&str; 7] = ["", "K", "M", "G", "T", "P", "E"];
     format!("{}{}", 1u64 << (p % 10), SUFFIXES[(p / 10) as usize])
 }
 
-/// Why a run stopped, as JSON names it: the reason, and the signal if it
-/// was one.
+/// Returns the JSON name for why a run stopped, and the name of the signal if
+/// it was stopped by one.
 pub fn json_stop_reason(reason: &StopReason) -> (&'static str, Option<&str>) {
     match reason {
         StopReason::TimeLimit => ("time_limit", None),
@@ -1048,7 +1062,7 @@ pub fn json_stop_reason(reason: &StopReason) -> (&'static str, Option<&str>) {
     }
 }
 
-/// Limits as JSON shows them.
+/// Returns limits as JSON.
 pub fn json_limits(limits: &Limits) -> Json {
     json!({
         "duration_ms": limits.duration.map(|d| d.as_millis() as u64),
@@ -1059,7 +1073,8 @@ pub fn json_limits(limits: &Limits) -> Json {
     })
 }
 
-// Strings become JSON strings. Bytes that aren't valid UTF-8 become U+FFFD.
+// Returns a value as JSON. Strings become JSON strings, with U+FFFD for bytes
+// that aren't valid UTF-8.
 fn json_value(value: &Value) -> Json {
     match value {
         Value::Int(n) => json!(n),
@@ -1086,7 +1101,7 @@ fn describe_map(map: &MapMeta) -> String {
     }
 }
 
-// An integer value as text. Strings don't appear as map values.
+// Formats an integer value. Strings don't appear as map values.
 fn value_text(value: &Value) -> String {
     match value {
         Value::Int(n) => n.to_string(),
@@ -1100,7 +1115,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// One part of a key as text. A stack is a frame per line, indented.
+// Formats one part of a key. A stack has one indented line per frame.
 fn key_text(value: &Value) -> String {
     match value {
         Value::Int(n) => n.to_string(),
@@ -1122,7 +1137,8 @@ fn key_text(value: &Value) -> String {
     }
 }
 
-// `@name[key, key]`, or just `@name` for a map with no key.
+// Formats the name of an entry: `@name[key, key]`, or just `@name` for a map
+// with no key.
 fn entry_name(map: &str, entry: &MapEntry) -> String {
     if entry.key.is_empty() {
         return map.to_string();
@@ -1131,9 +1147,9 @@ fn entry_name(map: &str, entry: &MapEntry) -> String {
     format!("{map}[{}]", parts.join(", "))
 }
 
-/// Escapes the control and invisible characters in text such as an error
-/// message or a `printf` format, but keeps newlines, tabs and backslashes,
-/// which such text uses as it is. For text that came from another host.
+/// Escapes the control characters and invisible characters in text that came
+/// from another host, such as an error message or a `printf` format. Newlines,
+/// tabs and backslashes are kept, because such text uses them normally.
 pub fn escape_text(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
@@ -1176,9 +1192,9 @@ pub fn escape(bytes: &[u8]) -> String {
     out
 }
 
-// Characters that change how surrounding text is displayed without showing
-// themselves: zero-width characters, bidirectional overrides and isolates,
-// and the byte order mark.
+// Whether a character is invisible but changes how the text around it is
+// displayed. These are zero-width characters, bidirectional overrides and
+// isolates, and the byte order mark.
 fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
@@ -1204,8 +1220,8 @@ fn format_elapsed(elapsed: Duration) -> String {
     format!("{:.1}s", elapsed.as_secs_f64())
 }
 
-// An age in the largest unit that keeps it readable: `850us`, `12.3ms`,
-// `4.0s`, `2m30s`.
+// Formats an age in the largest unit that keeps it readable: `850us`,
+// `12.3ms`, `4.0s`, `2m30s`.
 fn format_age(ns: u64) -> String {
     match ns {
         0..1_000_000 => format!("{}us", ns / 1_000),
@@ -1882,9 +1898,9 @@ mod tests {
                 "[1000, ...)"
             ]
         );
-        // A power's buckets are a quarter of the next power wide here, and
-        // those below the power itself are left out: from 2 to 4, two
-        // buckets 1 wide, then from 4 to 8, two buckets 2 wide.
+        // The buckets here are a quarter of the next power wide, and the ones
+        // below the power itself are left out. From 2 to 4 there are two
+        // buckets 1 wide, and from 4 to 8 two buckets 2 wide.
         let narrow = LogLinear {
             factor: 2,
             low: 1,
@@ -1892,7 +1908,8 @@ mod tests {
             steps: 4,
         };
         assert_eq!(narrow.bounds(), [2, 3, 4, 6, 8]);
-        // Shapes the checker refuses give no bounds rather than panicking.
+        // Shapes that the checker refuses give no bounds, rather than
+        // panicking.
         for (factor, steps) in [(1, 1), (10, 0), (10, 1000)] {
             let odd = LogLinear {
                 factor,
@@ -2040,7 +2057,7 @@ mod tests {
             output.message(&snapshot).unwrap();
             String::from_utf8(out).unwrap()
         };
-        // The host is one frame, whatever it is called.
+        // The host is a single frame, whatever its name.
         assert_eq!(render(Format::Folded, vec![map("@a")]), "web:1;sh 3\n");
         assert_eq!(
             render(Format::Folded, vec![map("@a"), map("@b")]),
@@ -2066,8 +2083,8 @@ mod props {
 
     use super::{escape, escape_text, format_age, is_invisible};
 
-    // Undoes `escape`, to show that it loses nothing: two different byte
-    // strings never print the same.
+    // Reverses `escape`, to show that it doesn't lose anything: two different
+    // byte strings never print the same.
     fn unescape(text: &str) -> Vec<u8> {
         let mut out = Vec::new();
         let mut chars = text.chars();

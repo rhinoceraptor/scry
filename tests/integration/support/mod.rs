@@ -1,5 +1,6 @@
-//! What every test shares: the VM, the binaries, and a fixture that runs
-//! tests one at a time and checks after each that scry left nothing behind.
+//! What all tests share: the VM, the binaries, and a fixture that runs the
+//! tests one at a time and checks after each one that scry left nothing
+//! behind.
 
 mod job;
 mod lima;
@@ -20,15 +21,16 @@ pub use job::{Finished, Job, run_in_terminal, send_signal};
 pub use lima::{Vm, quote};
 pub use trace::Trace;
 
-/// Where the VM's copy of scry is.
+/// The path of scry on the VM.
 pub const VM_BIN: &str = "/tmp/scry";
 
-/// Where scry on the VM writes its coverage profiles, when the tests run
-/// under `cargo llvm-cov` (`just itest-coverage`), which collects them.
+/// The directory where scry on the VM writes its coverage profiles when the
+/// tests are run under `cargo llvm-cov` (`just itest-coverage`), which
+/// collects them.
 const VM_PROFILES: &str = "/var/tmp/scry-coverage";
 
-/// Skips the rest of a test, for a reason such as a kernel without the
-/// feature. It writes straight to stderr, so the test harness doesn't
+/// Skips the rest of a test for the given reason, such as a kernel that lacks
+/// a feature. This writes directly to stderr, so that the test harness doesn't
 /// capture it.
 macro_rules! skip {
     ($($reason:tt)*) => {{
@@ -39,34 +41,34 @@ macro_rules! skip {
 }
 pub(crate) use skip;
 
-/// A workload of `n` reads of 777 bytes from /dev/zero: an unusual size, easy
-/// to pick out.
+/// Returns a workload that reads 777 bytes from /dev/zero `n` times. The
+/// unusual size makes the reads easy to recognize.
 pub fn dd(n: u32) -> String {
     format!("dd if=/dev/zero of=/dev/null bs=777 count={n} status=none")
 }
 
-/// What every test shares.
+/// What all tests share.
 #[derive(Debug)]
 pub struct Ctx {
     pub vm: Vm,
-    /// The static scry for this machine, for runs over SSH.
+    /// The path of the static scry for this machine, for runs over SSH.
     pub bin: PathBuf,
-    /// Whether `bin` can run on the VM, which runs over SSH need: scry sends
-    /// itself to the host.
+    /// Whether `bin` can run on the VM. This is needed for runs over SSH,
+    /// because scry sends itself to the host.
     pub same_arch: bool,
-    /// `XDG_STATE_HOME` for local runs, to keep them out of the user's own
-    /// run log.
+    /// The `XDG_STATE_HOME` for local runs, which keeps them out of the user's
+    /// own run log.
     pub state_home: PathBuf,
-    /// Whether scry is built to collect coverage, and should write its
-    /// profiles on the VM to `VM_PROFILES`.
+    /// Whether scry was built to collect coverage. If so, it should write its
+    /// profiles to `VM_PROFILES` on the VM.
     coverage: bool,
 }
 
 static CTX: LazyLock<Ctx> = LazyLock::new(Ctx::new);
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// Starts a test: waits for any other to finish, since they share the VM,
-/// and gives the context. The VM is checked when the fixture is dropped.
+/// Starts a test. The tests share the VM, so this waits for any other test to
+/// finish. The VM is checked when the fixture is dropped.
 pub fn setup() -> Fixture {
     let lock = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let ctx = &*CTX;
@@ -76,8 +78,8 @@ pub fn setup() -> Fixture {
     Fixture { ctx, _lock: lock }
 }
 
-/// A running test. When it is dropped, it undoes the test's changes to the
-/// VM, and fails the test if scry left anything behind there.
+/// A running test. When this is dropped, it undoes the changes that the test
+/// made to the VM, and fails the test if scry left anything behind there.
 pub struct Fixture {
     ctx: &'static Ctx,
     _lock: MutexGuard<'static, ()>,
@@ -95,7 +97,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let wait = Duration::from_secs(10);
         if thread::panicking() {
-            // Put the VM right for the next test, but don't panic again.
+            // Clean up the VM for the next test, but don't panic again.
             let _ = self.vm.try_undo();
             self.vm.settle(wait);
             return;
@@ -111,8 +113,8 @@ impl Drop for Fixture {
 }
 
 impl Ctx {
-    /// Finds the VM named by `SCRY_VM` (default `ubuntu-26`), copies scry
-    /// into it, and checks that it is clean.
+    /// Finds the VM named by `SCRY_VM` (`ubuntu-26` by default), copies scry
+    /// to it, and checks that it is clean.
     fn new() -> Ctx {
         let name = std::env::var("SCRY_VM").unwrap_or_else(|_| "ubuntu-26".into());
         let vm = Vm::find(&name);
@@ -142,8 +144,8 @@ impl Ctx {
         );
         let state_home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("state");
         fs::create_dir_all(&state_home).expect("a state directory");
-        // cargo llvm-cov sets this for the tests, and scry on this machine
-        // inherits it.
+        // cargo llvm-cov sets this for the tests, and scry inherits it when it
+        // runs on this machine.
         let coverage = std::env::var_os("LLVM_PROFILE_FILE").is_some();
         if coverage {
             assert!(
@@ -165,11 +167,11 @@ impl Ctx {
         }
     }
 
-    /// Has every scry on the VM write its coverage profile to `VM_PROFILES`
-    /// until the end of the test. sudo, and SSH logins such as root's, set
-    /// the environment from /etc/environment, so this reaches runs over SSH
-    /// as well as those started with `on`. `%m` merges the profiles of every
-    /// process into one file.
+    /// Makes every scry on the VM write its coverage profile to `VM_PROFILES`
+    /// until the end of the test. sudo and SSH logins such as root's read the
+    /// environment from /etc/environment, so this affects runs over SSH as
+    /// well as those started with `on`. `%m` merges the profiles of all
+    /// processes into one file.
     fn profile_on_vm(&self) {
         self.vm
             .will_undo("sed -i '/^LLVM_PROFILE_FILE=/d' /etc/environment");
@@ -178,7 +180,8 @@ impl Ctx {
         ));
     }
 
-    /// scry on the VM, as root: `ctx.on(["check", "-e", script])`.
+    /// Returns a command that runs scry on the VM as root, as in
+    /// `ctx.on(["check", "-e", script])`.
     pub fn on<I, S>(&self, args: I) -> Command
     where
         I: IntoIterator<Item = S>,
@@ -189,7 +192,7 @@ impl Ctx {
         self.vm.command(command)
     }
 
-    /// `scry check --json` on the VM, giving its plan.
+    /// Runs `scry check --json` on the VM and returns its plan.
     #[track_caller]
     pub fn check_json<I, S>(&self, args: I) -> Value
     where
@@ -205,7 +208,7 @@ impl Ctx {
             .expect("a check message")
     }
 
-    /// A script to run on the VM with `--json`. See [`TraceBuilder`].
+    /// Prepares to run a script on the VM with `--json`. See [`TraceBuilder`].
     pub fn trace(&self, script: &str) -> TraceBuilder<'_> {
         TraceBuilder {
             ctx: self,
@@ -216,23 +219,26 @@ impl Ctx {
         }
     }
 
-    /// scry on this machine, with the run log in `state_home`.
+    /// Returns a command that runs scry on this machine, with the run log in
+    /// `state_home`.
     pub fn local(&self) -> std::process::Command {
         let mut command = std::process::Command::new(&self.bin);
         command.env("XDG_STATE_HOME", &self.state_home);
         command
     }
 
-    /// scry on this machine against the VM over SSH. `subcommand` is `run`,
-    /// `check`, `doctor` or `probes`; the SSH options go right after it,
-    /// since what follows a script is its arguments.
+    /// Returns a command that runs scry on this machine against the VM over
+    /// SSH. `subcommand` is `run`, `check`, `doctor` or `probes`. The SSH
+    /// options go directly after it, because everything after a script is an
+    /// argument of the script.
     pub fn remote(&self, subcommand: &str) -> Command {
         let mut command = self.local();
         command.arg(subcommand).args(self.ssh_args("ssh"));
         Command::from_std(command)
     }
 
-    /// `--ssh-command` and `--host` for the VM, with `ssh` as the command.
+    /// Returns `--ssh-command` and `--host` arguments for the VM, with `ssh`
+    /// as the command.
     pub fn ssh_args(&self, ssh: &str) -> [String; 4] {
         [
             "--ssh-command".into(),
@@ -243,7 +249,7 @@ impl Ctx {
     }
 }
 
-/// A `scry run --json` on the VM, waiting for options.
+/// A `scry run --json` on the VM, to which options can be added.
 pub struct TraceBuilder<'a> {
     ctx: &'a Ctx,
     script: String,
@@ -253,13 +259,13 @@ pub struct TraceBuilder<'a> {
 }
 
 impl TraceBuilder<'_> {
-    /// Runs this with `-c`, tracing only it.
+    /// Runs this command with `-c`, so that it is the only process traced.
     pub fn command(mut self, command: impl Into<String>) -> Self {
         self.command = Some(command.into());
         self
     }
 
-    /// More flags, such as `--max-events 3`.
+    /// Adds flags, such as `--max-events 3`.
     pub fn flags<I, S>(mut self, flags: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -269,7 +275,7 @@ impl TraceBuilder<'_> {
         self
     }
 
-    /// The script's arguments.
+    /// Adds arguments for the script.
     pub fn args<I, S>(mut self, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -291,7 +297,7 @@ impl TraceBuilder<'_> {
     }
 }
 
-/// Every JSON object in a command's output, one a line.
+/// Parses the output of a command that writes one JSON object per line.
 pub fn json_lines(output: &[u8]) -> Vec<Value> {
     String::from_utf8_lossy(output)
         .lines()
@@ -300,7 +306,7 @@ pub fn json_lines(output: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-/// Checks that a binary is statically linked, since it is copied to the VM
+/// Checks that a binary is statically linked, because it is copied to the VM
 /// or sent to it over SSH.
 fn assert_static(path: &Path) {
     let data = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));

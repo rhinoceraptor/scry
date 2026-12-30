@@ -1,5 +1,5 @@
-//! The script's named arguments: `--NAME=VALUE` after `--`, read with
-//! `getopt("NAME", default)`.
+//! The script's named arguments, which are given as `--NAME=VALUE` after `--`
+//! and read with `getopt("NAME", default)`.
 
 use super::*;
 
@@ -7,20 +7,21 @@ use super::*;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Named {
     name: String,
-    /// `None` for `--NAME` alone.
+    /// `None` if only `--NAME` was given.
     value: Option<String>,
 }
 
-/// The script's arguments, split by how it reads them.
+/// The script's arguments, split into positional and named ones.
 #[derive(Debug)]
 pub(super) struct Arguments {
-    /// `$1` and on.
+    /// The arguments for `$1`, `$2` and so on.
     pub positional: Vec<String>,
-    /// For `getopt()`.
+    /// The arguments for `getopt()`.
     pub named: Vec<Named>,
 }
 
-/// Splits `params` into options, which start with `--`, and the rest.
+/// Splits `params` into options, which start with `--`, and the other
+/// arguments.
 pub(super) fn split(script: &ast::Script, params: &[String]) -> Result<Arguments, Diagnostic> {
     let mut positional = Vec::new();
     let mut named: Vec<Named> = Vec::new();
@@ -48,12 +49,13 @@ pub(super) fn split(script: &ast::Script, params: &[String]) -> Result<Arguments
     Ok(Arguments { positional, named })
 }
 
-// Where to point for an error about the command line.
+// Where in the script to report an error about the command line.
 fn script_start(script: &ast::Script) -> Span {
     script.probes.first().map_or(Span::new(0, 0), |b| b.span)
 }
 
-// `--NAME` for a message. The name can be anything the user typed.
+// Formats `--NAME` for a message. The name can be anything that the user
+// typed.
 fn shown(name: &str) -> String {
     format!("`--{}`", name.escape_debug())
 }
@@ -67,9 +69,10 @@ fn is_option_name(name: &str) -> bool {
 }
 
 impl Checker<'_> {
-    // `getopt("NAME", default)`: the value of `--NAME=VALUE`, of the
-    // default's type, or the default without one. `getopt("NAME")` is 1 if
-    // `--NAME` is given, else 0. All are constants.
+    // Checks `getopt("NAME", default)`, which is the value of `--NAME=VALUE`,
+    // converted to the type of the default, or the default if the option isn't
+    // given. `getopt("NAME")` is 1 if `--NAME` is given, and 0 if not. All of
+    // these are constants.
     #[inline(never)]
     pub(super) fn getopt(
         &mut self,
@@ -117,8 +120,8 @@ impl Checker<'_> {
             return Ok((TypedExprKind::Int(set), Type::I64));
         };
 
-        // Checked even when it isn't used, since its type says what the
-        // option's value has to be.
+        // Check the default even if it isn't used, because the value of the
+        // option must have the same type.
         let typed = self.expr(default)?;
         let wants_string = matches!(typed.kind, TypedExprKind::Str(_));
         if !wants_string && !(typed.ty.is_int() && is_constant(&typed)) {
@@ -164,8 +167,9 @@ impl Checker<'_> {
         Ok((TypedExprKind::Int(value as u64), Type::I64))
     }
 
-    // Refuses options the script never asks for. A mistyped filter such as
-    // `--pdi=5` would otherwise trace every process.
+    // Refuses options that the script never asks for. Otherwise, a typo such
+    // as `--pdi=5` for a script that selects a process would trace every
+    // process.
     pub(super) fn check_options(&self, script: &ast::Script) -> Result<(), Diagnostic> {
         let Some(unknown) = self.named.iter().find(|n| !self.options.contains(&n.name)) else {
             return Ok(());

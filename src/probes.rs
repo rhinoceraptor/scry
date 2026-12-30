@@ -1,4 +1,4 @@
-//! Searching the probes a host has, for `scry probes`.
+//! Searches the probes of a host, for `scry probes`.
 
 use crate::protocol::{ProbeArg, ProbeInfo};
 use crate::types::FunctionProbe;
@@ -8,22 +8,30 @@ use crate::types::pattern::{Pattern, glob};
 use crate::types::target::{BPF, KERNEL, LocalTarget, Lookup, Target};
 use crate::types::tracepoint::{Field, FieldKind, parse_format};
 
-/// The most probes one search returns, as a bound on the reply.
+/// The most probes that one search returns, which limits the size of the
+/// reply.
 pub const MAX_PROBES: usize = 20_000;
 
-/// Finds the probes matching `pattern` (all of them without one), in name
-/// order, with their arguments if `with_args`. See [`Pattern`] for
-/// tracepoints. A leading `kprobe:`, `kretprobe:`, `fentry:` or `fexit:`
-/// searches kernel functions only, of one module with `kprobe:MODULE:`, and
-/// `tracepoint:` tracepoints only.
-/// `rawtracepoint:` searches tracepoints by name alone, `software:` and
-/// `hardware:` list the events the kernel and the CPU count, and `iter:` the
-/// iterators.
-/// Without any of these, tracepoints come first, then kernel functions as
+/// Finds the probes that match `pattern`, or all probes without one, in name
+/// order. With `with_args`, each has its arguments. See [`Pattern`] for how
+/// tracepoints are matched.
+///
+/// A kind before the first `:` limits the search:
+///
+/// - `kprobe:`, `kretprobe:`, `fentry:` and `fexit:` only search kernel
+///   functions. `kprobe:MODULE:` only searches those of one module.
+/// - `tracepoint:` only searches tracepoints.
+/// - `rawtracepoint:` searches tracepoints by name, without a category.
+/// - `software:` and `hardware:` list the events counted by the kernel and the
+///   CPU.
+/// - `iter:` lists the iterators.
+/// - `uprobe:`, `uretprobe:` and `usdt:` search a program or library.
+///
+/// Without a kind, tracepoints come first and then kernel functions, listed as
 /// kprobes. A kind with wildcards, such as `k*probe:`, searches every kind
-/// it matches (see `by_kinds`).
+/// that it matches (see `by_kinds`).
 pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
-    // A short kind, as in `k:vfs_*`, searches as its full name.
+    // Replace a short kind with its full name, as in `k:vfs_*`.
     let text = match pattern.unwrap_or("").split_once(':') {
         Some((kind, rest)) => format!("{}:{rest}", crate::syntax::ast::probe_kind(kind)),
         None => pattern.unwrap_or("").to_string(),
@@ -63,7 +71,7 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
     }
     match kind {
         Some(Some(kind)) => kernel_functions(rest, kind, true, with_args, &mut found)?,
-        // Without BTF there are just tracepoints.
+        // Without BTF, only tracepoints can be listed.
         None => {
             let _ = kernel_functions(rest, FunctionProbe::Kprobe, false, with_args, &mut found);
         }
@@ -72,8 +80,8 @@ pub fn search(pattern: Option<&str>, with_args: bool) -> Result<Vec<ProbeInfo>, 
     Ok(found)
 }
 
-// `rawtracepoint:PATTERN`: tracepoints by name, with what the kernel passes
-// them.
+// `rawtracepoint:PATTERN`: finds tracepoints by name, with the arguments that
+// the kernel passes to them.
 fn raw_tracepoints(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     let pattern = if text.contains(['*', '?']) {
         text.to_string()
@@ -112,7 +120,7 @@ fn raw_tracepoints(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String
     Ok(found)
 }
 
-// `iter:PATTERN`: the iterators this kernel has.
+// `iter:PATTERN`: finds the iterators that this kernel has.
 fn iterators(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     let pattern = if text.contains(['*', '?']) {
         text.to_string()
@@ -136,8 +144,8 @@ fn iterators(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     Ok(found)
 }
 
-// `software:PATTERN` or `hardware:PATTERN`: the events, each with the period
-// it has by default. Whether this machine has a hardware counter for one
+// `software:PATTERN` or `hardware:PATTERN`: finds events, each shown with its
+// default period. Whether this machine has a hardware counter for an event
 // isn't known until a probe is attached.
 fn counted_events(kind: EventKind, text: &str) -> Vec<ProbeInfo> {
     let pattern = if text.contains(['*', '?']) {
@@ -156,10 +164,9 @@ fn counted_events(kind: EventKind, text: &str) -> Vec<ProbeInfo> {
         .collect()
 }
 
-/// The kinds of probe that a pattern's part before its first `:` can match
-/// with wildcards. Raw tracepoints, iterators, and software and hardware events
-/// aren't among them, so that `r*:*`, `i*:*`, `s*:*` and `h*:*` still mean
-/// the tracepoint categories.
+/// The kinds of probe that can be matched with wildcards. Raw tracepoints,
+/// iterators, and software and hardware events aren't included, so that
+/// `r*:*`, `i*:*`, `s*:*` and `h*:*` still match tracepoint categories.
 const KINDS: [&str; 8] = [
     "tracepoint",
     "kprobe",
@@ -171,12 +178,14 @@ const KINDS: [&str; 8] = [
     "usdt",
 ];
 
-// Searches each kind that the part before the first `:` matches, when it
-// has wildcards and matches a kind: `k*probe:vfs_read` is `kprobe:vfs_read`
-// and `kretprobe:vfs_read`. One that matches no kind, such as `s?hed:*`, is
-// a tracepoint category, so this returns `None`. A kind whose search fails,
-// as `uprobe` does for `*:vfs_read` with no program `vfs_read`, is left out,
-// unless every one fails.
+// Searches every kind that matches the part of `text` before the first `:`, if
+// that part has wildcards. For example, `k*probe:vfs_read` searches both
+// `kprobe:vfs_read` and `kretprobe:vfs_read`.
+//
+// Returns `None` if it matches no kind, as with `s?hed:*`, which is a
+// tracepoint category. Kinds whose search fails are left out unless all of
+// them fail. For example, `uprobe` fails for `*:vfs_read` because there is no
+// program called `vfs_read`.
 fn by_kinds(text: &str, with_args: bool) -> Option<Result<Vec<ProbeInfo>, String>> {
     let (kind, rest) = text.split_once(':')?;
     if !kind.contains(['*', '?']) {
@@ -239,9 +248,9 @@ fn tracepoints(
     Ok(())
 }
 
-// A pattern with `:` names a module, as in `kprobe:nf_conntrack:*`, but
-// only after a kind (`module_ok`): without one, `sched:*` is a tracepoint's
-// category.
+// Finds kernel functions. If `module_ok` is set, a pattern with a `:` starts
+// with a module, as in `kprobe:nf_conntrack:*`. That is only allowed after a
+// kind, because `sched:*` on its own is a tracepoint category.
 fn kernel_functions(
     text: &str,
     kind: FunctionProbe,
@@ -308,8 +317,8 @@ fn kernel_functions(
     Ok(())
 }
 
-// `fentry:bpf:PATTERN` or `fentry:bpf:ID:PATTERN`: the functions of loaded BPF
-// programs.
+// `fentry:bpf:PATTERN` or `fentry:bpf:ID:PATTERN`: finds the functions of
+// loaded BPF programs.
 fn bpf_functions(
     text: &str,
     kind: FunctionProbe,
@@ -343,8 +352,9 @@ fn bpf_functions(
     Ok(())
 }
 
-// The files a user probe names, with their symbols: one, or every ELF file
-// an absolute path with wildcards matches.
+// Returns the files named by a user probe, with their symbols. That is a
+// single file, unless the name is an absolute path with wildcards, which gives
+// every ELF file that it matches.
 fn user_files(
     binary: &str,
 ) -> Result<Vec<(std::path::PathBuf, crate::symbols::SymbolTable)>, String> {
@@ -364,7 +374,7 @@ fn user_files(
         .collect()
 }
 
-// `uprobe:BINARY:PATTERN`: the functions of a program or library.
+// `uprobe:BINARY:PATTERN`: finds the functions of a program or library.
 fn user_functions(kind: &str, text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     let (binary, pattern) = text.rsplit_once(':').unwrap_or((text, "*"));
     let pattern = if pattern.contains(['*', '?']) {
@@ -401,9 +411,9 @@ fn user_functions(kind: &str, text: &str, with_args: bool) -> Result<Vec<ProbeIn
         .collect())
 }
 
-// `usdt:BINARY` or `usdt:BINARY:PATTERN`, matching `PROVIDER:NAME`: the
-// USDT probes of a program or library, once each however many sites they
-// have. Arguments are shown as the first site has them.
+// `usdt:BINARY` or `usdt:BINARY:PATTERN`, which matches `PROVIDER:NAME`: finds
+// the USDT probes of a program or library. A probe with several sites is
+// listed once, with the arguments of its first site.
 fn usdt_probes(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
     let (binary, pattern) = match text.split_once(':') {
         Some((binary, pattern)) => (binary, pattern),
@@ -442,7 +452,7 @@ fn usdt_probes(text: &str, with_args: bool) -> Result<Vec<ProbeInfo>, String> {
         .collect())
 }
 
-// A tracepoint's arguments as a script sees them.
+// Describes a tracepoint's arguments as they appear in a script.
 fn describe_args(format: &str, category: &str) -> Vec<ProbeArg> {
     parse_format(format, category)
         .iter()
@@ -452,7 +462,8 @@ fn describe_args(format: &str, category: &str) -> Vec<ProbeArg> {
 
 fn describe_field(field: &Field) -> ProbeArg {
     ProbeArg {
-        // The tracepoint parser keeps an array's length apart from its type.
+        // The tracepoint parser stores the length of an array separately from
+        // its type.
         c_type: match field.kind {
             FieldKind::CharArray { len } if field.btf_type.is_none() => {
                 format!("{}[{len}]", field.c_type)
@@ -484,7 +495,7 @@ mod tests {
         assert_eq!(matching_kinds("f*"), ["fentry", "fexit"]);
         assert_eq!(matching_kinds("u*"), ["uprobe", "uretprobe", "usdt"]);
         assert_eq!(matching_kinds("*").len(), KINDS.len());
-        // A tracepoint category, not a kind.
+        // This is a tracepoint category, not a kind.
         assert!(matching_kinds("s?hed").is_empty());
         assert!(by_kinds("s?hed:*", false).is_none());
         assert!(by_kinds("kprobe:vfs_*", false).is_none());

@@ -1,20 +1,20 @@
-//! `printf` format strings: parsing, and formatting values with them.
+//! Parses `printf` format strings, and formats values with them.
 //!
-//! The type checker parses a script's formats to check its arguments, and
-//! `output` parses them again to format the values the kernel sends. Both go
-//! through [`parse`], so they can't disagree about what a format means.
+//! The type checker parses a script's formats to check the arguments, and
+//! `output` parses them again to format the values sent by the kernel. Both
+//! use [`parse`], so they always agree about what a format means.
 //!
-//! The syntax is a subset of C's: `%[flags][width][.precision][length]conv`,
-//! with the flags `-`, `0`, `+`, space and `#`, and the conversions `d`, `i`,
-//! `u`, `x`, `X`, `o`, `p`, `s` and `c`, plus `%%`, and `r`, `rx` and `rh` for
-//! bytes. Every integer is 64 bits, so the
-//! length modifiers `l`, `ll`, `z`, `h` and `hh` are accepted and ignored.
+//! The syntax is a subset of C's: `%[flags][width][.precision][length]conv`.
+//! The flags are `-`, `0`, `+`, space and `#`. The conversions are `d`, `i`,
+//! `u`, `x`, `X`, `o`, `p`, `s`, `c` and `%%`, with the addition of `r`, `rx`
+//! and `rh` for bytes. Every integer is 64 bits, so the length modifiers `l`,
+//! `ll`, `z`, `h` and `hh` are accepted and ignored.
 
 use crate::output::escape;
 use crate::protocol::Value;
 
-/// The widest field and the longest precision allowed, which bounds how much
-/// text one conversion can produce.
+/// The largest field width and precision allowed. This limits how much text
+/// one conversion can produce.
 pub const MAX_WIDTH: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +94,8 @@ impl Raw {
     }
 }
 
-/// Bytes as `%r` shows them: printable ASCII as it is (with `\\` for a
-/// backslash), anything else as `\xNN`.
+/// Formats bytes for `%r`: printable ASCII is unchanged except that a
+/// backslash becomes `\\`, and anything else becomes `\xNN`.
 pub fn escape_raw(bytes: &[u8]) -> String {
     let mut out = String::new();
     for &byte in bytes {
@@ -124,10 +124,12 @@ impl Format {
         })
     }
 
-    /// Formats `args` with this format. Strings are escaped, so traced
-    /// values can't put control characters in the output. An argument of the
-    /// wrong kind, or a missing one, prints as `?`: the type checker rules
-    /// both out, so that would only come from a confused peer.
+    /// Formats `args` with this format. Strings are escaped, so traced values
+    /// can't put control characters in the output.
+    ///
+    /// An argument that is missing or of the wrong kind prints as `?`. The
+    /// type checker rules out both, so this only happens if a remote agent
+    /// sends something unexpected.
     pub fn render(&self, args: &[Value]) -> String {
         let mut out = String::new();
         let mut args = args.iter();
@@ -144,8 +146,8 @@ impl Format {
     }
 }
 
-/// A tuple as text, such as `(1, bash)`: integers in decimal and strings
-/// escaped, as `%d` and `%s` show them.
+/// Formats a tuple, such as `(1, bash)`. Integers are in decimal and strings
+/// are escaped, like with `%d` and `%s`.
 pub fn tuple_text(items: &[Value]) -> String {
     let items: Vec<String> = items
         .iter()
@@ -170,7 +172,7 @@ impl Conversion {
             };
             return self.pad("", &raw.text(shown), false, out);
         }
-        // C reinterprets the bits when the signedness differs, and so do we.
+        // Like C, reinterpret the bits if the signedness differs.
         let bits = match value {
             Value::Int(n) => *n as u64,
             Value::Uint(n) => *n,
@@ -184,7 +186,8 @@ impl Conversion {
             Value::Tuple(items) if self.kind == Kind::Str => {
                 return self.pad("", &tuple_text(items), false, out);
             }
-            // printf never gets a stack: the checker keeps them to map keys.
+            // These don't match the conversion. A stack never gets here,
+            // because the checker only allows stacks in map keys.
             Value::Str(_) | Value::Stack { .. } | Value::Bytes(_) | Value::Tuple(_) => {
                 return out.push('?');
             }
@@ -228,8 +231,8 @@ impl Conversion {
         self.pad(sign, &digits, self.zero, out);
     }
 
-    // Writes `prefix` and `body`, padded to the width. Zero padding goes
-    // between the two, so a sign stays in front.
+    // Writes `prefix` and `body`, padded to the width. Zeros for padding go
+    // between the two, so that a sign stays in front.
     fn pad(&self, prefix: &str, body: &str, zero: bool, out: &mut String) {
         let len = prefix.chars().count() + body.chars().count();
         let fill = self.width.saturating_sub(len);
@@ -249,8 +252,8 @@ impl Conversion {
     }
 }
 
-/// A problem with a format string. `offset` is the byte offset of the `%`
-/// that starts the bad conversion.
+/// A problem with a format string. `offset` is the byte offset of the `%` of
+/// the bad conversion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatError {
     pub offset: usize,
@@ -329,7 +332,7 @@ pub fn parse(text: &str) -> Result<Format, FormatError> {
             'o' => Kind::Octal,
             'p' => Kind::Pointer,
             's' => Kind::Str,
-            // `%rx` and `%rh` take the letter after `r`, so `%r` can't be
+            // `%rx` and `%rh` include the letter after `r`, so `%r` can't be
             // followed by a literal `x` or `h`.
             'r' => match chars.peek().map(|&(_, c)| c) {
                 Some('x') => {
@@ -498,8 +501,8 @@ mod props {
     use super::*;
     use crate::protocol::strategies::value;
 
-    // Formats made of the pieces `parse` knows, plus stray `%`s and other
-    // text, so that most parse and some don't.
+    // Formats made of pieces that `parse` knows, stray `%`s and other text, so
+    // that most of them parse and some don't.
     fn format_text() -> impl Strategy<Value = String> {
         let piece = prop_oneof![
             "[a-z %\\\\\n]{0,4}",
@@ -510,8 +513,9 @@ mod props {
     }
 
     proptest! {
-        // A format from a confused peer, with any arguments, still renders,
-        // and puts no control characters but the format's own in the output.
+        // A format with arguments that don't match it still renders, and the
+        // only control characters in the output are those of the format
+        // itself.
         #[test]
         fn renders_any_arguments(
             text in format_text(),
@@ -539,9 +543,9 @@ mod props {
             prop_assert_eq!(format.render(&[]), text);
         }
 
-        // Integer conversions agree with Rust's formatting, which follows C
-        // here: the sign before zero padding, `0x` only with `#` and only
-        // for nonzero values.
+        // Integer conversions agree with Rust's formatting, which works like
+        // C's here: the sign goes before any zero padding, and `0x` is only
+        // added with `#`, and only to nonzero values.
         #[test]
         fn integers_print_like_c(n in any::<i64>(), width in 0usize..24) {
             let render = |format: &str, value: Value| parse(format).unwrap().render(&[value]);
@@ -560,7 +564,7 @@ mod props {
         }
 
         // `%s` with a precision shows at most that many bytes of the string,
-        // before escaping.
+        // counted before escaping.
         #[test]
         fn precision_cuts_strings(bytes in prop::collection::vec(any::<u8>(), 0..32), precision in 0usize..40) {
             let shown = parse(&format!("%.{precision}s")).unwrap().render(&[Value::Str(bytes.clone())]);
@@ -571,8 +575,8 @@ mod props {
         fn raw_is_printable_ascii(bytes in prop::collection::vec(any::<u8>(), 0..64)) {
             let shown = escape_raw(&bytes);
             prop_assert!(shown.bytes().all(|b| (0x20..=0x7e).contains(&b)), "{shown:?}");
-            // Each byte is itself, `\\` or `\xNN`, so the length says how many
-            // were escaped.
+            // Each byte becomes itself, `\\` or `\xNN`, so the length shows
+            // how many were escaped.
             let escaped = bytes.iter().filter(|&&b| !(0x20..=0x7e).contains(&b)).count();
             let backslashes = bytes.iter().filter(|&&b| b == b'\\').count();
             prop_assert_eq!(shown.len(), bytes.len() + 3 * escaped + backslashes);
