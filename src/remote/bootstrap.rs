@@ -1,18 +1,19 @@
-//! Starting the agent on a host from this binary, streamed over SSH.
+//! Starts the agent on a host from this binary, which is sent over SSH.
 //!
-//! The remote command first prints [`READY`] on stdout, once it runs as
-//! root, and only then is the binary sent. Until then, sudo may be reading a
+//! The remote command first prints [`READY`] on stdout, once it runs as root,
+//! and the binary is only sent after that. Before then, sudo may be reading a
 //! password from the same stream (see [`sudo`](super::sudo)). The command
-//! reads exactly the binary's size and execs it as `scry agent`, whose stdin
-//! is then the rest of the stream. The local side sends nothing more until
-//! the agent's hello, so nothing can be read by mistake.
+//! reads exactly as many bytes as the binary has, and then runs it as
+//! `scry agent`, whose stdin is the rest of the stream. The local side sends
+//! nothing more until it receives the agent's hello, so the command can't read
+//! anything meant for the agent.
 //!
-//! - With Python, the binary goes in a memfd and runs from memory. If the
-//!   exec fails anyway, as when a security module forbids it, Python writes
-//!   it to a file instead and says so.
-//! - Otherwise `sh` writes it to a file in a private directory.
+//! - With Python, the binary goes in a memfd and runs from memory. If that
+//!   fails, for example because a security module forbids it, Python writes
+//!   the binary to a file instead and reports why.
+//! - Without Python, `sh` writes it to a file in a private directory.
 //!
-//! The agent deletes a file copy of itself as soon as it starts.
+//! The agent deletes its own file, if there is one, as soon as it starts.
 
 use std::io::{BufRead, Read};
 
@@ -21,11 +22,12 @@ use anyhow::{Context, Result, bail};
 use super::preflight::{Become, Delivery, Plan, is_plain_path};
 use crate::output::escape_text;
 
-/// The line the bootstrap prints before it reads the binary.
+/// The line that the bootstrap prints before it reads the binary.
 pub const READY: &str = "scry-ready";
 
-/// Runs from a memfd. Arguments: size, memfd flags, fallback directory or
-/// `-`. Passed in single quotes, so it must not contain `'` or `\`.
+/// Runs the binary from a memfd. The arguments are its size, the memfd flags,
+/// and a directory to fall back to or `-`. The script is passed in single
+/// quotes, so it must not contain `'` or `\`.
 const PYTHON: &str = r#"
 import os, sys, tempfile
 size, flags, fallback = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
@@ -68,7 +70,8 @@ sys.stderr.write("notice: running from memory failed (" + reason + "), so the ag
 os.execv(path, ["scry", "agent", "--remove", path])
 "#;
 
-/// Runs from a file. Arguments: size, parent directory.
+/// Runs the binary from a file. The arguments are its size and the parent
+/// directory.
 const SH: &str = r#"
 set -e
 echo scry-ready
@@ -83,7 +86,8 @@ chmod 700 "$d/scry"
 exec "$d/scry" agent --remove "$d/scry"
 "#;
 
-/// The remote command that starts an agent from `size` bytes on stdin.
+/// Returns the remote command that starts an agent from a binary of `size`
+/// bytes on stdin.
 pub fn command(plan: &Plan, size: usize) -> String {
     let sudo = match plan.become_root {
         Become::AlreadyRoot => String::new(),
@@ -105,7 +109,7 @@ pub fn command(plan: &Plan, size: usize) -> String {
     }
 }
 
-/// Waits for the bootstrap's [`READY`] line on its stdout.
+/// Waits for the bootstrap to print [`READY`] on its stdout.
 pub fn wait_ready(stdout: &mut impl BufRead) -> Result<()> {
     let mut line = Vec::new();
     stdout
@@ -129,8 +133,8 @@ pub fn preflight_command() -> String {
     format!("sh -c '{}'", super::preflight::SCRIPT)
 }
 
-/// Reads this binary to send it, after checking that it can run elsewhere:
-/// a dynamically linked build would need the same libraries on the host.
+/// Reads this binary in order to send it. A dynamically linked build is
+/// refused, because it would need the same libraries on the host.
 pub fn this_binary() -> Result<Vec<u8>> {
     let binary = std::fs::read("/proc/self/exe").context("reading this binary failed")?;
     if has_interpreter(&binary) {
@@ -141,9 +145,9 @@ pub fn this_binary() -> Result<Vec<u8>> {
     Ok(binary)
 }
 
-// Whether a 64-bit little-endian ELF file asks for a dynamic loader (has a
-// PT_INTERP program header). Both supported architectures are 64-bit
-// little-endian.
+// Whether a 64-bit little-endian ELF file asks for a dynamic loader, which it
+// does if it has a PT_INTERP program header. Both supported architectures are
+// 64-bit and little-endian.
 fn has_interpreter(elf: &[u8]) -> bool {
     const PT_INTERP: u32 = 3;
     let u16_at = |at: usize| {
@@ -240,8 +244,8 @@ mod tests {
 
     #[test]
     fn finds_the_dynamic_loader() {
-        // This test binary is dynamic outside the static build, and static
-        // in it; either way the answer must match its program headers.
+        // This test binary is only static in the static build. In either case,
+        // the answer must match its program headers.
         let binary = std::fs::read("/proc/self/exe").unwrap();
         let dynamic = std::fs::read_to_string("/proc/self/maps")
             .unwrap()

@@ -1,8 +1,8 @@
-//! Building `ssh` commands.
+//! Builds `ssh` commands.
 //!
-//! We run the system `ssh`, so the user's config, keys, jump hosts and
-//! `ProxyCommand` tunnels all work. `--ssh-command` replaces `ssh` with
-//! shell code, for wrappers such as `gcloud compute ssh VM --`.
+//! We run the system's `ssh`, so the user's config, keys, jump hosts and
+//! `ProxyCommand` tunnels all work. `--ssh-command` replaces `ssh` with shell
+//! code, for wrappers such as `gcloud compute ssh VM --`.
 
 use std::fs;
 use std::io;
@@ -16,17 +16,18 @@ use anyhow::{Context, Result, bail};
 const CONNECT_TIMEOUT_SECS: u32 = 15;
 
 /// How often `ssh` checks that the host still answers when nothing else is
-/// sent. Three missed answers in a row end the connection.
+/// being sent. The connection ends after three missed answers in a row.
 const SERVER_ALIVE_SECS: u32 = 15;
 
-/// How long a master connection we started stays up after its last session,
-/// so follow-up queries skip the login.
+/// How long a master connection that we started stays open after its last
+/// session, so that further commands don't have to log in again.
 const CONTROL_PERSIST: &str = "10m";
 
-/// Reads a `--host` value: `ssh://[USER@]HOST[:PORT]`, or a name to pass to
-/// ssh as it is. Returns what to pass to ssh. That is `USER@HOST` for a URL
-/// where it says the same, so that messages are short and a host given both
-/// ways is recognized as one.
+/// Parses a `--host` value, which is either `ssh://[USER@]HOST[:PORT]` or a
+/// name to pass to ssh unchanged. Returns the destination to pass to ssh.
+///
+/// A URL becomes `USER@HOST` if that means the same. This makes messages
+/// shorter, and lets us notice when a host is given in both forms.
 pub fn parse_destination(value: &str) -> Result<String, String> {
     let Some(rest) = value.strip_prefix("ssh://") else {
         if value.contains("://") {
@@ -44,13 +45,15 @@ pub fn parse_destination(value: &str) -> Result<String, String> {
     };
     match user {
         Some("") => return Err("the user is empty".to_string()),
-        // It would be in the process list and the run log.
+        // A password in the URL would be visible in the process list and the
+        // run log.
         Some(user) if user.contains(':') => {
             return Err("a password can't be given here; ssh asks for it".to_string());
         }
         _ => {}
     }
-    // An IPv6 address is in brackets, to tell its colons from the port's.
+    // An IPv6 address is in brackets, which separate its colons from the
+    // port's.
     let (host, after) = match address.strip_prefix('[') {
         Some(address) => address.split_once(']').ok_or("the [ has no ]")?,
         None => address.split_at(address.find(':').unwrap_or(address.len())),
@@ -64,7 +67,7 @@ pub fn parse_destination(value: &str) -> Result<String, String> {
             return Err("the port must be a number from 1 to 65535".to_string());
         }
     }
-    // ssh takes a port, or a user with %XX escapes, only in a URL.
+    // ssh only accepts a port, or a user with %XX escapes, in a URL.
     if !after.is_empty() || user.is_some_and(|user| user.contains('%')) {
         return Ok(format!("ssh://{rest}"));
     }
@@ -77,24 +80,24 @@ pub fn parse_destination(value: &str) -> Result<String, String> {
 /// How to reach one host.
 #[derive(Debug, Clone)]
 pub struct Ssh {
-    /// Shell code that runs ssh or a wrapper. `ssh` unless `--ssh-command`
-    /// was given.
+    /// Shell code that runs ssh or a wrapper. This is `ssh` unless
+    /// `--ssh-command` is given.
     command: String,
-    /// Passed after the options, if given. A wrapper may name the host
-    /// itself.
+    /// The host to pass after the options. It can be left out for a wrapper
+    /// that names the host itself.
     host: Option<String>,
     /// Options for plain ssh: no PTY, a connect timeout, and our own
-    /// ControlMaster unless the user configured one.
+    /// ControlMaster unless the user has configured one.
     options: Vec<String>,
 }
 
 impl Ssh {
-    /// Prepares to reach `host` with `ssh_command` (default `ssh`). For plain
-    /// ssh this asks `ssh -G` whether the user has a ControlMaster set up,
-    /// and if not, prepares our own in a private directory.
+    /// Prepares to connect to `host` using `ssh_command` (`ssh` by default).
+    /// For plain ssh, this runs `ssh -G` to check whether the user has set up
+    /// a ControlMaster. If not, it prepares our own in a private directory.
     pub fn new(host: Option<&str>, ssh_command: Option<&str>) -> Result<Ssh> {
         if let Some(host) = host {
-            // A host that looks like an option would be read as one.
+            // ssh would treat a host that starts with `-` as an option.
             if host.is_empty() || host.starts_with('-') {
                 bail!("{host:?} isn't a host name");
             }
@@ -110,12 +113,12 @@ impl Ssh {
         };
         if ssh.is_plain_ssh() {
             ssh.options = vec![
-                // Never a PTY: it could corrupt the binary data.
+                // Never use a PTY, which could corrupt the binary data.
                 "-T".to_string(),
                 "-o".to_string(),
                 format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
-                // Notice a dead connection rather than wait on it forever.
-                // (The agent notices from its side through pings.)
+                // End a dead connection rather than waiting for it forever.
+                // The agent detects this on its side through pings.
                 "-o".to_string(),
                 format!("ServerAliveInterval={SERVER_ALIVE_SECS}"),
                 "-o".to_string(),
@@ -136,8 +139,8 @@ impl Ssh {
         Ok(ssh)
     }
 
-    /// The same, but failing where ssh would ask something on the terminal.
-    /// `None` for a wrapper, whose options we don't know.
+    /// Returns a copy that fails instead of asking anything on the terminal.
+    /// This is `None` for a wrapper, because we don't know its options.
     pub fn without_questions(&self) -> Option<Ssh> {
         self.is_plain_ssh().then(|| {
             let mut ssh = self.clone();
@@ -147,17 +150,17 @@ impl Ssh {
         })
     }
 
-    /// What to call the target in messages.
+    /// The name of the host in messages.
     pub fn target(&self) -> &str {
         self.host.as_deref().unwrap_or(&self.command)
     }
 
-    /// A command that runs `remote` on the host. `remote` is parsed by the
-    /// remote user's login shell.
+    /// Returns a command that runs `remote` on the host. `remote` is parsed by
+    /// the login shell of the remote user.
     pub fn command(&self, remote: &str) -> Command {
         let mut command = Command::new("/bin/sh");
-        // The user's command is shell code, and our arguments follow it as
-        // "$@", so they need no quoting.
+        // The user's command is shell code. Our arguments are passed to it as
+        // "$@", so they don't need quoting.
         command
             .arg("-c")
             .arg(format!("{} \"$@\"", self.command))
@@ -168,14 +171,15 @@ impl Ssh {
         command
     }
 
-    // Whether the command's first word is `ssh`, so we know its options.
+    // Whether the first word of the command is `ssh`, which means that we know
+    // its options.
     fn is_plain_ssh(&self) -> bool {
         let first = self.command.split_whitespace().next().unwrap_or("");
         first.rsplit('/').next() == Some("ssh")
     }
 
-    // Asks `ssh -G` whether the user's config already sets up a
-    // ControlMaster for this host. It reads the config without connecting.
+    // Checks whether the user's config already sets up a ControlMaster for
+    // this host. `ssh -G` reads the config without connecting.
     fn has_control_master(&self) -> Result<bool> {
         let mut command = Command::new("/bin/sh");
         command
@@ -188,7 +192,7 @@ impl Ssh {
             .stderr(Stdio::null());
         let output = command.output().context("running ssh -G failed")?;
         if !output.status.success() {
-            // An old ssh without -G: use our own master.
+            // This is an old ssh without `-G`, so use our own master.
             return Ok(false);
         }
         Ok(control_master_configured(&String::from_utf8_lossy(
@@ -197,7 +201,7 @@ impl Ssh {
     }
 }
 
-// Whether `ssh -G` output turns ControlMaster on.
+// Whether ControlMaster is enabled according to the output of `ssh -G`.
 fn control_master_configured(config: &str) -> bool {
     config.lines().any(|line| {
         let mut words = line.split_whitespace();
@@ -205,10 +209,10 @@ fn control_master_configured(config: &str) -> bool {
     })
 }
 
-// A directory for our ControlMaster sockets that only this user can use:
-// $XDG_RUNTIME_DIR/scry, or /tmp/scry-UID. A socket there lets anyone
-// who can open it run commands on the host, so refuse a directory someone
-// else owns or can enter.
+// Returns a directory for our ControlMaster sockets that only this user can
+// access: `$XDG_RUNTIME_DIR/scry` or `/tmp/scry-UID`. Anyone who can open a
+// socket in it can run commands on the host, so a directory that someone else
+// owns or can enter is refused.
 fn control_dir() -> Result<PathBuf> {
     // SAFETY: getuid can't fail and takes no pointers.
     let uid = unsafe { libc::getuid() };
@@ -281,11 +285,11 @@ mod tests {
             ("ssh://jack@web1", "jack@web1"),
             ("ssh://web1/", "web1"),
             ("ssh://jack@[::1]", "jack@::1"),
-            // Only a URL can say these.
+            // These can only be expressed in a URL.
             ("ssh://jack@web1:2222", "ssh://jack@web1:2222"),
             ("ssh://jack@[::1]:2222/", "ssh://jack@[::1]:2222"),
             ("ssh://a%40b@web1", "ssh://a%40b@web1"),
-            // Not a URL: ssh reads it.
+            // This isn't a URL, so ssh interprets it.
             ("jack@web1", "jack@web1"),
         ] {
             assert_eq!(parse_destination(value).as_deref(), Ok(destination));

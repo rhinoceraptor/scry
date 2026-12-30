@@ -1,22 +1,24 @@
 //! Both ends of the agent protocol.
 //!
-//! The agent sends a [`Hello`] first, so the local side can stop early if the
-//! two binaries don't match. The local side answers with its own [`Hello`],
-//! then the [`Request`]. The agent then sends [`Reply`]s until
-//! [`Reply::Done`] or [`Reply::Failed`].
+//! The agent sends a [`Hello`] first, so that the local side can stop early if
+//! the two binaries don't match. The local side answers with its own
+//! [`Hello`], followed by the [`Request`]. The agent then sends [`Reply`]s
+//! until [`Reply::Done`] or [`Reply::Failed`].
 //!
 //! While the request runs, the local side can send [`Control::Stop`], which
-//! stops the run as Ctrl-C would. If its stream ends instead, the local side
-//! is gone (killed, or the connection dropped), and the agent stops the run
-//! at once, so the probes are detached. Both reach the runtime as signals
-//! to the thread running the request, which waits for them anyway.
+//! stops the run like Ctrl-C would. If the stream from the local side ends
+//! instead, then the local side was killed or the connection was lost. The
+//! agent then stops the run at once, so that the probes are detached. Both are
+//! passed on to the runtime by sending a signal to the thread that runs the
+//! request, because that thread already waits for signals.
 //!
-//! A connection can also go quiet without closing, when a laptop sleeps or
-//! a network drops packets, and sshd may never notice. So the local side
-//! sends [`Control::Ping`] every [`PING_INTERVAL`], and the agent stops the
-//! run if it hears nothing for [`LINK_TIMEOUT`]. If it is still running
-//! `LINK_GRACE` after that, stuck sending results nobody receives, it
-//! exits, which detaches everything just as `kill -9` would.
+//! A connection can also go quiet without closing, for example when a laptop
+//! sleeps or a network drops packets, and sshd may never notice. To detect
+//! this, the local side sends [`Control::Ping`] every [`PING_INTERVAL`], and
+//! the agent stops the run if it receives nothing for [`LINK_TIMEOUT`]. If the
+//! run still hasn't ended `LINK_GRACE` after that, because it is stuck sending
+//! results that nobody receives, the agent exits. The kernel then detaches
+//! everything, just as it does after `kill -9`.
 
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
@@ -41,9 +43,10 @@ use crate::session;
 use super::Bootstrap;
 use super::sudo::{self, Answerer};
 
-/// Sets the agent up before it serves: names the process `scry`, so it is
-/// recognizable however it was started (a memfd runs with a number for a
-/// name), and deletes `remove`, the temp file it was started from, if any.
+/// Prepares the agent before it serves a request. This sets the name of the
+/// process to `scry`, because a program started from a memfd is otherwise
+/// named after a number. It also deletes `remove`, the temp file that the
+/// agent was started from, if there is one.
 pub fn start(remove: Option<&Path>) -> Result<()> {
     // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
     unsafe { libc::prctl(libc::PR_SET_NAME, c"scry".as_ptr()) };
@@ -65,15 +68,17 @@ pub fn start(remove: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Serves one request as the agent: reads it from `input`, runs it here, and
-/// writes the replies to `output`.
+/// Serves one request as the agent. It is read from `input` and run on this
+/// machine, and the replies are written to `output`.
 pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send) -> Result<()> {
-    // Keep the stop signals blocked throughout, so one that arrives outside
-    // the runtime's wait is held for it rather than killing us halfway.
+    // Block the stop signals for the whole request. A signal that arrives
+    // while the runtime isn't waiting for one then stays pending, rather than
+    // killing us halfway through.
     let signals = StopSignals::block().context("blocking signals failed")?;
     let result = serve_blocked(input, output, &signals);
-    // Swallow any signal still pending, so it doesn't fire once the mask is
-    // restored. (The watcher no longer sends any by now.)
+    // Discard any signal that is still pending, so that it doesn't take effect
+    // when the mask is restored. The watcher doesn't send any more signals by
+    // now.
     while let Ok(Some(_)) = signals.wait(Duration::ZERO) {}
     result
 }
@@ -110,8 +115,8 @@ fn serve_blocked(
     link.heard();
     watch(input, Arc::clone(&link));
     if request.command.is_some() {
-        // The local side refuses this too; a command would run as root on
-        // the traced host.
+        // The local side refuses this too. On the traced host, the command
+        // would run as root.
         write_frame(
             &mut output,
             &Reply::Failed {
@@ -125,9 +130,10 @@ fn serve_blocked(
         return Ok(());
     }
 
-    // Replies go through a bounded queue to a writer thread, so a slow
-    // connection can't hold up the run: when the queue is full, printf
-    // and similar events are dropped and counted. Everything else waits for room.
+    // Replies go through a bounded queue to a writer thread, so that a slow
+    // connection can't hold up the run. When the queue is full, `printf` and
+    // similar events are dropped and counted. All other replies wait until
+    // there is room.
     let (queue, replies) = mpsc::sync_channel::<Reply>(REPLY_QUEUE);
     let written = thread::scope(|scope| {
         let writer = scope.spawn(move || write_replies(replies, output));
@@ -152,9 +158,10 @@ fn serve_blocked(
                 }
                 _ => {}
             }
-            // An error means the writer has stopped, and it reports why. The
-            // run goes on, so the probes are detached the normal way. (The
-            // watcher also notices that the local side is gone.)
+            // An error means that the writer has stopped, and it reports the
+            // reason itself. The run continues until the watcher notices that
+            // the local side is gone, so the probes are detached in the normal
+            // way.
             let _ = queue.send(reply);
         });
         drop(queue);
@@ -164,11 +171,12 @@ fn serve_blocked(
     written.context("sending a reply failed")
 }
 
-/// How many replies can wait for a slow connection before printf events are
+/// How many replies can be waiting to be sent before `printf` events are
 /// dropped.
 const REPLY_QUEUE: usize = 1024;
 
-// Writes replies until the queue closes, flushing whenever it runs empty.
+// Writes replies until the queue closes. The output is flushed whenever the
+// queue is empty.
 fn write_replies(replies: mpsc::Receiver<Reply>, mut output: impl Write) -> std::io::Result<()> {
     loop {
         let reply = match replies.try_recv() {
@@ -186,20 +194,23 @@ fn write_replies(replies: mpsc::Receiver<Reply>, mut output: impl Write) -> std:
     }
 }
 
-/// How long an agent that lost its link may keep running, sending its
-/// results in case the link comes back, before it exits.
+/// How long an agent that lost its connection may keep running before it
+/// exits. During this time it tries to send its results, in case the
+/// connection comes back.
 const LINK_GRACE: Duration = Duration::from_secs(10);
 
-// What the agent knows about the local side: when it was last heard from,
-// and the thread to signal when it asks to stop (SIGINT) or is gone
-// (SIGHUP). Once finished, no more signals are sent: the flag is checked
-// and the signal sent under its lock, so after setting it the caller can
-// clear any that are pending.
+// What the agent knows about the local side: when it last heard from it, and
+// which thread to signal if it asks to stop (SIGINT) or is gone (SIGHUP).
+//
+// No signals are sent once the run is marked as finished. The flag is checked
+// and the signal is sent while holding the flag's lock, so after setting it,
+// the caller can discard any pending signals and be sure that no more will
+// come.
 struct Link {
     runner: Thread,
     finished: Mutex<bool>,
     heard: Mutex<Instant>,
-    // Set before the run is stopped for losing the local side.
+    // Set before stopping the run because the local side is gone.
     lost: AtomicBool,
 }
 
@@ -250,12 +261,12 @@ impl Link {
     }
 }
 
-// Reads the rest of `input` on another thread, noting each frame on `link`
-// and passing on requests to stop.
+// Starts a thread that reads the rest of `input`. It notes on `link` when each
+// frame arrived, and passes on requests to stop.
 fn watch(mut input: impl Read + Send + 'static, link: Arc<Link>) {
     thread::spawn(move || {
-        // Signal masks are inherited, so the stop signals are blocked here
-        // too, and a stray one can't be taken by this thread instead.
+        // Threads inherit the signal mask, so the stop signals are blocked
+        // here too, and this thread can't receive one by accident.
         loop {
             match read_frame::<Control>(&mut input) {
                 Ok(Some(control)) => {
@@ -264,16 +275,16 @@ fn watch(mut input: impl Read + Send + 'static, link: Arc<Link>) {
                         link.signal(libc::SIGINT);
                     }
                 }
-                // The stream ended or broke: the local side is gone.
+                // The stream ended or failed, so the local side is gone.
                 Ok(None) | Err(_) => break link.lose(),
             }
         }
     });
 }
 
-// Stops the run when nothing has been heard for `timeout`, and calls
-// `give_up` if it still hasn't finished `grace` later. Returns once the run
-// has finished.
+// Stops the run if nothing is received for `timeout`, and calls `give_up` if
+// the run still hasn't finished `grace` later. Returns when the run has
+// finished.
 fn monitor(link: &Link, timeout: Duration, grace: Duration, give_up: impl FnOnce()) {
     let tick = (timeout / 10).min(Duration::from_secs(1));
     while !link.is_finished() {
@@ -300,13 +311,15 @@ fn monitor(link: &Link, timeout: Duration, grace: Duration, give_up: impl FnOnce
     }
 }
 
-/// Starts an agent with `command` and sends it `request`, and passes each
-/// reply to `on_reply`. With `bootstrap`, the command is a bootstrap: once
-/// it is ready, answering sudo's password prompt meanwhile if asked to, it
-/// is sent the binary first.
+/// Starts an agent with `command`, sends it `request`, and passes each reply
+/// to `on_reply`.
 ///
-/// The first Ctrl-C (or SIGTERM or SIGHUP) asks the agent to stop and send
-/// its results; a second one exits without waiting.
+/// With `bootstrap`, the command starts a bootstrap rather than the agent
+/// itself. This waits until the bootstrap is ready, answering sudo's password
+/// prompt if asked to, and then sends it the binary.
+///
+/// The first Ctrl-C (or SIGTERM or SIGHUP) asks the agent to stop and send its
+/// results. A second one exits without waiting.
 pub fn call(
     command: Command,
     bootstrap: Option<Bootstrap>,
@@ -324,26 +337,28 @@ pub fn call(
     result
 }
 
-/// The local side of one agent, from starting its command to its end:
-/// [`spawn`](Agent::spawn), [`wait_ready`](Agent::wait_ready),
-/// [`converse`](Agent::converse), then always [`close`](Agent::close).
+/// The local side of one agent. The steps are [`spawn`](Agent::spawn),
+/// [`wait_ready`](Agent::wait_ready) and [`converse`](Agent::converse), and
+/// then always [`close`](Agent::close).
 ///
-/// The agent's command runs in its own process group, so a Ctrl-C in this
-/// terminal reaches only us.
+/// The agent's command runs in its own process group, so that Ctrl-C in this
+/// terminal only reaches us.
 pub struct Agent {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     bootstrap: Option<Bootstrap>,
-    /// Put before each line of its stderr.
+    /// The label put before each line of the agent's stderr.
     label: String,
 }
 
 impl Agent {
-    /// Starts `command`. Call this before blocking signals, since the mask is
-    /// inherited across exec. Block them before the other steps, which start
-    /// threads: threads inherit the mask too, and one without them blocked
-    /// would take them.
+    /// Starts `command`.
+    ///
+    /// Call this before blocking signals, because the command would inherit
+    /// the mask. Block them before the other steps, because those start
+    /// threads, which must inherit the mask: a thread that doesn't block the
+    /// signals could receive them.
     pub fn spawn(
         mut command: Command,
         bootstrap: Option<Bootstrap>,
@@ -365,13 +380,15 @@ impl Agent {
         })
     }
 
-    /// Whether getting ready may ask for a password on the terminal.
+    /// Whether [`wait_ready`](Agent::wait_ready) may ask for a password on the
+    /// terminal.
     pub fn asks_for_password(&self) -> bool {
         self.bootstrap.as_ref().is_some_and(|b| b.sudo_password)
     }
 
-    /// Starts passing on its stderr, and waits until its bootstrap, if it has
-    /// one, can take the binary. Asks for sudo's password if it wants one.
+    /// Starts copying the agent's stderr to ours. If there is a bootstrap,
+    /// this waits until it is ready for the binary, and asks for sudo's
+    /// password if sudo wants one.
     pub fn wait_ready(&mut self) -> Result<()> {
         let stderr = self.child.stderr.take().expect("this is called once");
         let label = self.label.clone();
@@ -388,8 +405,8 @@ impl Agent {
             .context("preparing to answer sudo failed")?;
         relay_stderr(stderr, Some(answerer), label);
         let ready = super::bootstrap::wait_ready(&mut self.stdout);
-        // This also closes the answerer's copy of stdin, which must happen
-        // for the agent to see the end of its input.
+        // This also closes the answerer's copy of stdin. The agent only sees
+        // the end of its input once all copies are closed.
         handle.finish();
         match handle.failure() {
             Some(failure) => Err(failure.into()),
@@ -397,10 +414,12 @@ impl Agent {
         }
     }
 
-    /// Sends the binary, if there is a bootstrap to take it, and `request`,
-    /// and passes on the replies until the last. Asks the agent to stop once
-    /// `stop` is set. Text in the replies has its control characters escaped,
-    /// since the agent's host may not be trustworthy.
+    /// Sends the binary, if there is a bootstrap to receive it, and then
+    /// `request`. Passes on the replies until the last one, and asks the agent
+    /// to stop once `stop` is set.
+    ///
+    /// Control characters in the text of the replies are escaped, because the
+    /// agent's host may not be trustworthy.
     pub fn converse(
         &mut self,
         request: &Request,
@@ -409,8 +428,8 @@ impl Agent {
     ) -> Result<()> {
         let mut input = self.stdin.take().expect("this is called once");
         if let Some(bootstrap) = &self.bootstrap {
-            // The agent doesn't talk until it has started, so if this
-            // fails, reading its hello reports why.
+            // The agent doesn't send anything until it has started, so if this
+            // fails, the reason is reported when reading its hello.
             let _ = input
                 .write_all(&bootstrap.binary)
                 .and_then(|()| input.flush());
@@ -425,8 +444,9 @@ impl Agent {
         write_frame(&mut input, &Hello::ours())?;
         write_frame(&mut input, request)?;
         input.flush()?;
-        // From here this owns the agent's stdin. Dropping it closes that,
-        // which tells the agent we're gone, if it is still running.
+        // From here on, this owns the agent's stdin. Dropping it closes the
+        // stdin, which tells the agent that we are gone, if it is still
+        // running.
         let _keeper = LinkKeeper::start(input, stop.clone());
         loop {
             let Some(mut reply) = read_frame::<Reply>(&mut self.stdout)? else {
@@ -442,14 +462,15 @@ impl Agent {
     }
 
     /// Closes the agent's input, if it is still open, and waits for its
-    /// command to end. Adds how that ended to an error in `result`.
+    /// command to end. If `result` is an error, this adds how the command
+    /// ended.
     pub fn close(mut self, result: Result<()>) -> Result<()> {
         drop(self.stdin.take());
         let status = self.child.wait().context("waiting for the agent failed")?;
         result.with_context(|| format!("the agent failed ({status})"))
     }
 
-    /// Ends the agent's command without starting the agent.
+    /// Stops the agent's command before the agent has started.
     pub fn abandon(mut self) {
         // SAFETY: kill takes no pointers. The group was made for the child,
         // which hasn't been waited for, so its ID is still in use.
@@ -459,8 +480,9 @@ impl Agent {
     }
 }
 
-/// Keeps the stop signals blocked on this thread, and discards any still
-/// pending when dropped, so none fires once the mask is restored.
+/// Keeps the stop signals blocked on this thread. When dropped, it discards
+/// any that are still pending, so that they don't take effect when the mask is
+/// restored.
 pub struct BlockedSignals(StopSignals);
 
 impl BlockedSignals {
@@ -490,12 +512,12 @@ impl StopRequest {
     }
 }
 
-/// How often the threads below look at their flags.
+/// How often the threads below check their flags.
 const TICK: Duration = Duration::from_millis(100);
 
-/// Waits for stop signals on its own thread, for every agent of a run. The
-/// first sets the [`StopRequest`]. The second exits: the agents stop when
-/// their input closes.
+/// Waits for stop signals on its own thread, on behalf of all the agents of a
+/// run. The first signal sets the [`StopRequest`]. The second one exits, and
+/// the agents then stop because their input is closed.
 pub struct StopWatcher {
     request: StopRequest,
     done: Arc<AtomicBool>,
@@ -503,15 +525,15 @@ pub struct StopWatcher {
 }
 
 impl StopWatcher {
-    /// The stop signals must be blocked on the calling thread. `stopping` is
-    /// printed on the first signal.
+    /// Starts the thread. The stop signals must already be blocked on the
+    /// calling thread. `stopping` is printed when the first signal arrives.
     pub fn start(stopping: &'static str) -> StopWatcher {
         let request = StopRequest::default();
         let done = Arc::new(AtomicBool::new(false));
         let (requested, flag) = (request.clone(), Arc::clone(&done));
         let thread = thread::spawn(move || {
-            // The mask is inherited from the spawning thread, so this only
-            // gets a handle to wait with.
+            // The new thread has already inherited the mask, so this only
+            // creates a handle to wait with.
             let Ok(signals) = StopSignals::block() else {
                 return;
             };
@@ -549,7 +571,7 @@ impl Drop for StopWatcher {
     }
 }
 
-// Pings an agent on its own thread while it runs, and passes on a request to
+// Sends pings to an agent from its own thread, and passes on a request to
 // stop. Dropping it closes the agent's stdin.
 struct LinkKeeper {
     done: Arc<AtomicBool>,
@@ -561,8 +583,8 @@ impl LinkKeeper {
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
         let thread = thread::spawn(move || {
-            // Errors are left to the thread reading the replies, which sees
-            // the agent's output end.
+            // Ignore errors here. The thread that reads the replies will see
+            // that the agent's output has ended.
             let mut send = |control| write_frame(&mut agent, &control).and_then(|()| agent.flush());
             let mut asked = false;
             let mut pinged = Instant::now();
@@ -594,10 +616,12 @@ impl Drop for LinkKeeper {
     }
 }
 
-// Copies the agent's stderr (and ssh's) to ours a line at a time, with
-// control characters escaped: the host may not be trustworthy. With an
-// answerer, it also answers sudo's password prompt, which ends no line.
-// `label` goes before each line.
+// Copies the stderr of the agent and of ssh to ours, one line at a time, with
+// `label` before each line. Control characters are escaped because the host
+// may not be trustworthy.
+//
+// With an answerer, this also answers sudo's password prompt, which doesn't
+// end its line.
 fn relay_stderr(
     stderr: impl Read + AsRawFd + Send + 'static,
     mut answerer: Option<Answerer>,
@@ -644,7 +668,8 @@ fn relay_stderr(
     });
 }
 
-// Whether `fd` has something to read within `timeout`.
+// Waits up to `timeout` for `fd` to have something to read, and returns
+// whether it does.
 fn readable(fd: i32, timeout: Duration) -> bool {
     let mut poll = libc::pollfd {
         fd,
@@ -656,17 +681,17 @@ fn readable(fd: i32, timeout: Duration) -> bool {
     unsafe { libc::poll(&mut poll, 1, millis) != 0 }
 }
 
-// Writes to stderr without taking its lock, which the main thread holds
-// while it prints. Best effort: a short or failed write loses only this.
+// Writes to stderr without taking its lock, which the main thread holds while
+// it prints. If the write fails or is cut short, only this text is lost.
 fn notice(text: &[u8]) {
     // SAFETY: the pointer and length describe `text`, and fd 2 is only
     // written to, never closed.
     let _ = unsafe { libc::write(libc::STDERR_FILENO, text.as_ptr().cast(), text.len()) };
 }
 
-// Escapes control characters in the text of a reply from another host.
-// Traced values are escaped when they are printed, so only the text that is
-// printed as it is needs this.
+// Escapes control characters in the text of a reply from another host. Traced
+// values are escaped when they are printed, so this only covers text that is
+// printed unchanged.
 fn clean(reply: &mut Reply) {
     let text = |s: &mut String| *s = escape_text(s);
     let names = |maps: &mut Vec<crate::protocol::MapMeta>| {
@@ -767,7 +792,7 @@ mod tests {
         }
     }
 
-    // Runs `serve` on an in-memory conversation and returns its replies.
+    // Runs `serve` with an in-memory conversation and returns its replies.
     fn serve_replies(request: &Request) -> Vec<Reply> {
         let mut input = Vec::new();
         write_frame(&mut input, &Hello::ours()).unwrap();
@@ -833,7 +858,7 @@ mod tests {
     fn stops_when_the_local_side_goes_quiet() {
         use crate::runtime::signals::StopSignals;
 
-        // A stand-in for the run: waits for a stop signal, then either
+        // Stands in for the run. It waits for a stop signal, and then either
         // finishes or, to test the grace period, hangs.
         let run = |finish: bool| {
             let (tx, rx) = mpsc::channel();
@@ -846,7 +871,8 @@ mod tests {
             (Arc::new(Link::new(rx.recv().unwrap())), runner)
         };
 
-        // Heard from in time: nothing happens until the run finishes.
+        // The local side is heard from in time, so nothing happens until the
+        // run finishes.
         let (link, runner) = run(true);
         let pinger = {
             let link = Arc::clone(&link);
@@ -868,8 +894,8 @@ mod tests {
         pinger.join().unwrap();
         assert_eq!(runner.join().unwrap().0, Some(libc::SIGINT));
 
-        // Quiet: the run is stopped with SIGHUP, and finishing in time
-        // means no giving up.
+        // The connection is quiet, so the run is stopped with SIGHUP. It
+        // finishes in time, so `give_up` isn't called.
         let (link, runner) = run(true);
         let finisher = {
             let link = Arc::clone(&link);
@@ -887,7 +913,8 @@ mod tests {
         );
         assert_eq!(finisher.join().unwrap().0, Some(libc::SIGHUP));
 
-        // Quiet, and the run never finishes: give up after the grace.
+        // The connection is quiet and the run never finishes, so `give_up` is
+        // called after the grace period.
         let (link, runner) = run(false);
         let started = Instant::now();
         let mut gave_up = false;
