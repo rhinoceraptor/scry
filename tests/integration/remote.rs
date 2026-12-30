@@ -68,6 +68,20 @@ fn ssh_args_as(ctx: &Ctx, user: &str) -> [String; 4] {
     ]
 }
 
+/// An ssh config that reaches the VM by two names, `one` and `two`, and in
+/// which `gone` refuses connections. Runs on several hosts are tested with
+/// these, since only one VM runs at a time.
+fn two_names(ctx: &Ctx) -> String {
+    let lima = fs::read_to_string(&ctx.vm.ssh_config).expect("Lima's ssh config");
+    let names = lima.replace(&format!("Host {}\n", ctx.vm.host), "Host one two gone\n");
+    assert_ne!(names, lima, "the config names {}", ctx.vm.host);
+    let path = ctx.state_home.join("two-names.config");
+    // ssh uses the first value it finds for each option.
+    let gone = "Host gone\n  Port 1\n  ControlPath none\n";
+    fs::write(&path, format!("{gone}{names}")).unwrap();
+    format!("ssh -F {}", path.display())
+}
+
 /// Adds a user who logs in with the Lima key, but whose sudo wants a
 /// password.
 fn add_sudo_user(ctx: &Ctx) {
@@ -91,13 +105,17 @@ fn add_sudo_user(ctx: &Ctx) {
 /// Runs a script as the sudo user in a terminal of its own, typing `typed`
 /// a few seconds in, when sudo should be asking.
 fn run_typing(ctx: &Ctx, typed: &str) -> Finished {
+    run_typing_with(ctx, &ssh_args_as(ctx, SUDO_USER), typed)
+}
+
+fn run_typing_with(ctx: &Ctx, ssh_args: &[String], typed: &str) -> Finished {
     let mut command = vec![
         ctx.bin.display().to_string(),
         "run".into(),
         "--duration".into(),
         "1s".into(),
     ];
-    command.extend(ssh_args_as(ctx, SUDO_USER));
+    command.extend_from_slice(ssh_args);
     command.extend(["-e".into(), SCRIPT.into()]);
     run_in_terminal(
         &command,
@@ -567,4 +585,136 @@ fn sends_imported_files_with_the_script() {
         .map(|l| l["text"].as_str().unwrap())
         .collect();
     assert_eq!(printed, ["hello lib\n", "hello main\n"], "{output:?}");
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn several_hosts_at_once() {
+    let ctx = setup();
+    require_same_arch!(ctx);
+    let log: PathBuf = ctx.state_home.join("scry/runs.jsonl");
+    let _ = fs::remove_file(&log);
+    let output = ctx
+        .local()
+        .args(["run", "--json", "--duration", "2s", "--ssh-command"])
+        .arg(two_names(&ctx))
+        .args(["--host", "one", "--host", "two", "-e", SCRIPT])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let lines = json_lines(&output.stdout);
+    for host in ["one", "two"] {
+        let of_host = lines.iter().filter(|l| l["host"] == host);
+        let types: Vec<&str> = of_host.map(|l| l["type"].as_str().unwrap()).collect();
+        // The warning is that sched_switch is busy.
+        let expected = ["notice", "warning", "started", "map", "finished"];
+        assert_eq!(types, expected, "{host}");
+    }
+    assert!(lines.iter().all(|l| l["host"].is_string()), "{lines:?}");
+    // They ran at the same time: both started before either finished.
+    let at = |kind: &str| lines.iter().position(|l| l["type"] == kind).unwrap();
+    let started = lines.iter().rposition(|l| l["type"] == "started").unwrap();
+    assert!(started < at("finished"), "{lines:?}");
+    // Each host has its own start and end in the run log.
+    let log = json_lines(&fs::read(&log).unwrap());
+    for host in ["one", "two"] {
+        let start = log.iter().find(|l| l["host"] == host).unwrap();
+        let ends = |l: &&serde_json::Value| l["id"] == start["id"] && l["event"] == "end";
+        assert_eq!(log.iter().find(ends).unwrap()["outcome"], "finished");
+    }
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn a_failed_host_leaves_the_others_running() {
+    let ctx = setup();
+    require_same_arch!(ctx);
+    let mut command = ctx.local();
+    command
+        .args(["run", "--duration", "1s", "--ssh-command"])
+        .arg(two_names(&ctx))
+        .args(["--host", "gone", "--host", "one", "-e", SCRIPT]);
+    command
+        .assert()
+        .failure()
+        .stdout(contains("one  | @[").and(contains("gone").not()))
+        .stderr(
+            contains("gone | error: checking gone failed")
+                .and(contains("one  | Stopped after 1.0s"))
+                .and(contains("notice: failed on 1 of 2 hosts: gone")),
+        );
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn draws_the_hosts_that_worked() {
+    let ctx = setup();
+    require_same_arch!(ctx);
+    // Something to sample, gone by itself shortly after the run.
+    ctx.vm
+        .sh("nohup timeout 8 sh -c 'while :; do :; done' > /dev/null 2>&1 &");
+    let mut command = ctx.local();
+    command
+        .args(["flamegraph", "--folded", "--duration", "2s"])
+        .arg("--ssh-command")
+        .arg(two_names(&ctx))
+        .args(["--host", "one", "--host", "two", "--host", "gone"]);
+    command
+        .assert()
+        .failure()
+        .stdout(predicates::str::is_match("(?m)^one;.* [0-9]+$").unwrap())
+        .stdout(predicates::str::is_match("(?m)^two;.* [0-9]+$").unwrap())
+        .stderr(contains("failed on 1 of 3 hosts: gone"));
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn ctrl_c_stops_every_host() {
+    let ctx = setup();
+    require_same_arch!(ctx);
+    let mut command = ctx.local();
+    command
+        .args(["run", "--ssh-command", &two_names(&ctx)])
+        .args(["--host", "one", "--host", "two", "-e", SCRIPT]);
+    let job = Job::start(command);
+    job.wait_for("one | Attached");
+    job.wait_for("two | Attached");
+    job.signal(libc::SIGINT);
+    let result = job.finish();
+    result.assert_success();
+    result.assert_says("Stopping the remote runs");
+    let stopped = Regex::new(r"(one|two) \| Stopped after .* \(Ctrl-C\)").unwrap();
+    assert_eq!(stopped.find_iter(&result.output).count(), 2);
+}
+
+#[test]
+#[ignore = "needs a test VM"]
+fn asks_for_each_hosts_sudo_password() {
+    let ctx = setup();
+    require_same_arch!(ctx);
+    add_sudo_user(&ctx);
+    let ssh = format!("{} -o ControlPath=none", two_names(&ctx));
+    let user_at = |name: &str| format!("{SUDO_USER}@{name}");
+    let args = [
+        "--ssh-command".into(),
+        ssh,
+        "--host".into(),
+        user_at("one"),
+        "--host".into(),
+        user_at("two"),
+    ];
+    let both = run_typing_with(&ctx, &args, &format!("{SUDO_PASSWORD}\n{SUDO_PASSWORD}\n"));
+    let cancelled = run_typing_with(&ctx, &args, "\x03");
+    ctx.vm.undo();
+    both.assert_success();
+    for name in ["one", "two"] {
+        both.assert_says(&format!("sudo password for {}: ", user_at(name)));
+        both.assert_says(&format!("{} | Stopped after 1.0s", user_at(name)));
+    }
+    both.assert_lacks(SUDO_PASSWORD);
+    // Ctrl-C at the first prompt is for every host.
+    cancelled.assert_failure();
+    cancelled.assert_says("failed on 2 of 2 hosts");
+    cancelled.assert_lacks(&format!("sudo password for {}", user_at("two")));
+    cancelled.assert_lacks("Attached");
 }

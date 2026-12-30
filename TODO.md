@@ -19,7 +19,9 @@ Left out on purpose: `system`, `signal`, `override` and `write_user` (observe on
 ## Remote and hosts
 
 - [ ] Handle large map snapshots and verbose probe listings without exceeding the [4 MiB frame limit](src/protocol/wire.rs). The [agent](src/remote/agent.rs) writes a whole reply per frame. Bound queued bytes as well as reply count and cover slow readers.
-- [ ] Several hosts at once.
+- [ ] [Several hosts](docs/remote.md#several-hosts): add up maps across hosts (counts, sums and histograms at least), since each host's are printed apart now.
+- [ ] Several hosts: `check` and `--approved` for a whole set of hosts, which are refused together now.
+- [ ] Several hosts: read the list from a file, and start tracing on every host at the same moment rather than as each one is ready.
 - [ ] Sending to a different architecture (would need both builds, perhaps embedded or fetched).
 - [ ] Kubernetes nodes, and hosts without `sshd`.
 - [ ] Shortcuts such as `gcp://`.

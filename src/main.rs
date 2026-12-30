@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,8 +11,10 @@ use clap::{Args, Parser, Subcommand};
 
 use scry::codegen::lower::DEFAULT_MAP_ENTRIES;
 use scry::input::{ScriptInput, read_script};
+use scry::output::hosts::{self, HostWriter};
 use scry::output::{Format, Output, escape_text};
 use scry::protocol::{Action, Import, Limits, Message, Reply, Request, StopReason};
+use scry::remote::many::{self, Event};
 use scry::runlog::{self, Outcome, RunLog, RunStart};
 use scry::runtime::{DEFAULT_MAX_EVENTS, DEFAULT_MAX_PROBES};
 use scry::syntax::on_script_stack;
@@ -161,9 +164,11 @@ struct DoctorArgs {
 #[derive(Args)]
 struct RemoteArgs {
     /// Run on this host over SSH: anything `ssh` accepts, such as user@web1
-    /// or a name from ~/.ssh/config
+    /// or a name from ~/.ssh/config. Give it again for each further host to
+    /// run on all of them at once, with each one's output marked. Limits
+    /// such as --max-events are for each host
     #[arg(long, value_name = "HOST")]
-    host: Option<String>,
+    host: Vec<String>,
     /// Reach the host with this shell command instead of `ssh`, such as
     /// 'gcloud compute ssh web1 --'. The remote command is added at the end
     #[arg(long, value_name = "COMMAND")]
@@ -178,6 +183,18 @@ struct RemoteArgs {
     #[arg(long, value_name = "COMMAND", hide = true,
           conflicts_with_all = ["host", "ssh_command"])]
     agent_command: Option<String>,
+}
+
+impl RemoteArgs {
+    // How to reach `host`, one of `self.host`, or the one `ssh_command`
+    // names.
+    fn options(&self, host: Option<&str>) -> remote::Options {
+        remote::Options {
+            host: host.map(str::to_string),
+            ssh_command: self.ssh_command.clone(),
+            force_temp_file: self.temp_file,
+        }
+    }
 }
 
 /// Where to read the script from. With neither -e nor a file, it is read from
@@ -310,14 +327,14 @@ fn main() -> ExitCode {
         Command::Flamegraph(args) => return flamegraph(args),
     };
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
-    let mut output = Output::new(format, &mut stdout, &mut stderr);
-    match execute(&invocation, &mut output) {
+    match execute(&invocation, format, &mut stdout, &mut stderr) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
             // If even the error can't be written, there's nowhere left to
             // report it.
-            let _ = output.error("error", &format!("{err:#}"));
+            let _ =
+                Output::new(format, &mut stdout, &mut stderr).error("error", &format!("{err:#}"));
             ExitCode::FAILURE
         }
     }
@@ -336,7 +353,13 @@ fn flamegraph(args: &FlamegraphArgs) -> ExitCode {
     let path = (path != Path::new("-")).then_some(path);
     let existed = path.as_ref().is_some_and(|path| path.exists());
     let result = draw_flamegraph(args, path.as_deref());
-    if !matches!(result, Ok(true))
+    // A graph of the hosts that didn't fail is kept.
+    let keep = match &result {
+        Ok(true) => true,
+        Ok(false) => (path.as_ref()).is_some_and(|p| p.metadata().is_ok_and(|m| m.len() > 0)),
+        Err(_) => false,
+    };
+    if !keep
         && !existed
         && let Some(path) = &path
     {
@@ -377,10 +400,9 @@ fn draw_flamegraph(args: &FlamegraphArgs, path: Option<&Path>) -> Result<bool> {
     let invocation = Invocation::traced(Action::Run, &script, &args.limits, &args.target);
     let mut folded = Vec::new();
     let mut status = io::stderr().lock();
-    if !execute(
-        &invocation,
-        &mut Output::new(Format::Folded, &mut folded, &mut status),
-    )? {
+    let succeeded = execute(&invocation, Format::Folded, &mut folded, &mut status)?;
+    // With several hosts, draw the ones that worked.
+    if !succeeded && (args.target.remote.host.len() < 2 || folded.is_empty()) {
         return Ok(false);
     }
     let folded = String::from_utf8_lossy(&folded);
@@ -400,7 +422,7 @@ fn draw_flamegraph(args: &FlamegraphArgs, path: Option<&Path>) -> Result<bool> {
         if folded.is_empty() {
             status.notice("no samples were recorded")?;
         }
-        return Ok(true);
+        return Ok(succeeded);
     }
     let Some(drawn) = scry::flamegraph::svg(&folded, &subtitle(args), &mut out)? else {
         bail!("no samples were recorded, so there is no flame graph to draw");
@@ -412,7 +434,7 @@ fn draw_flamegraph(args: &FlamegraphArgs, path: Option<&Path>) -> Result<bool> {
         drawn.samples,
         drawn.stacks
     ))?;
-    Ok(true)
+    Ok(succeeded)
 }
 
 // What a flame graph sampled, such as `99 Hz, process 412, on web1`.
@@ -425,8 +447,8 @@ fn subtitle(args: &FlamegraphArgs) -> String {
     if let Some(command) = &target.command {
         parts.push(format!("command {command}"));
     }
-    if let Some(host) = &target.remote.host {
-        parts.push(format!("on {host}"));
+    if !target.remote.host.is_empty() {
+        parts.push(format!("on {}", target.remote.host.join(", ")));
     }
     parts.join(", ")
 }
@@ -487,9 +509,15 @@ impl Invocation<'_> {
     }
 }
 
-// Runs the request here or through an agent, and presents the replies.
-// Returns whether it succeeded.
-fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
+// Runs the request here or through agents, and writes the replies in
+// `format`. Returns whether it succeeded, on every host if there are several.
+fn execute(
+    invocation: &Invocation,
+    format: Format,
+    out: &mut dyn Write,
+    status: &mut dyn Write,
+) -> Result<bool> {
+    let mut output = Output::new(format, out, status);
     let source = match invocation.script {
         Some(script) => {
             let mut source = read_script(script.input())?;
@@ -528,39 +556,25 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
         command: invocation.command.clone(),
         approved: invocation.approved.clone(),
     };
-    let mut presenter = Presenter {
-        output,
-        source: &source,
-        succeeded: false,
-        output_error: None,
-        stop: None,
-        failure: None,
-    };
     let remote = invocation.remote;
     let is_remote =
-        remote.host.is_some() || remote.ssh_command.is_some() || remote.agent_command.is_some();
+        !remote.host.is_empty() || remote.ssh_command.is_some() || remote.agent_command.is_some();
     ensure!(
         !(is_remote && request.command.is_some()),
         "`-c` runs a command on this machine only; on a traced host, start it there and trace it with `-p PID`"
     );
+    if remote.host.len() > 1 {
+        check_hosts(&remote.host, &request)?;
+        return execute_on_hosts(&request, &source, remote, format, out, status);
+    }
+    let host = remote.host.first().map(String::as_str);
+    let mut presenter = Presenter::new(output, &source);
     let log = match action {
-        Action::Run => start_log(&request, remote, presenter.output)?,
+        Action::Run => start_log(&request, host, remote, &mut presenter.output)?,
         _ => None,
     };
-    let result = deliver(&request, remote, &mut presenter);
-    if let Some(log) = log {
-        let outcome = match (&result, presenter.failure.take(), presenter.stop.take()) {
-            (Err(err), _, _) => Outcome::Error(format!("{err:#}")),
-            (Ok(()), Some((code, message)), _) => Outcome::Failed { code, message },
-            (Ok(()), None, Some(reason)) => Outcome::Finished(reason),
-            (Ok(()), None, None) => Outcome::Error("the run ended without saying why".to_string()),
-        };
-        if let Err(err) = log.finish(&outcome) {
-            presenter
-                .output
-                .notice(&format!("couldn't finish the run log entry: {err}"))?;
-        }
-    }
+    let result = deliver(&request, host, remote, &mut presenter);
+    presenter.finish_log(log, &result)?;
     result?;
     if let Some(err) = presenter.output_error {
         return Err(anyhow::Error::new(err).context("writing the results failed"));
@@ -568,10 +582,106 @@ fn execute(invocation: &Invocation, output: &mut Output) -> Result<bool> {
     Ok(presenter.succeeded)
 }
 
+// Refuses what can't be meant for several hosts.
+fn check_hosts(hosts: &[String], request: &Request) -> Result<()> {
+    if let Some((_, host)) = (hosts.iter().enumerate()).find(|(i, host)| hosts[..*i].contains(host))
+    {
+        bail!("--host {} is given twice", escape_text(host));
+    }
+    ensure!(
+        request.approved.is_none(),
+        "--approved takes the hash of a plan for one host, so it can't be used with several"
+    );
+    ensure!(
+        request.pid.is_none(),
+        "`-p` names a process on one host, so it can't be used with several"
+    );
+    Ok(())
+}
+
+// Runs the request on every host at once. A host that fails is reported and
+// the others go on.
+fn execute_on_hosts(
+    request: &Request,
+    source: &Source,
+    remote: &RemoteArgs,
+    format: Format,
+    out: &mut dyn Write,
+    status: &mut dyn Write,
+) -> Result<bool> {
+    let labels = hosts::labels(&remote.host);
+    let (out, status) = (RefCell::new(out), RefCell::new(status));
+    // JSON and folded lines name the host themselves.
+    let mut writers: Vec<_> = labels
+        .iter()
+        .map(|label| {
+            let label = |labeled: bool| labeled.then(|| label.clone());
+            (
+                HostWriter::new(&out, label(format == Format::Human)),
+                HostWriter::new(&status, label(format != Format::Json)),
+            )
+        })
+        .collect();
+    let mut runs = Vec::new();
+    for (host, (out, status)) in remote.host.iter().zip(&mut writers) {
+        let mut output = Output::new(format, out, status).for_host(host);
+        let log = match request.action {
+            Action::Run => start_log(request, Some(host), remote, &mut output)?,
+            _ => None,
+        };
+        runs.push((Presenter::new(output, source), log));
+    }
+    let targets: Vec<many::Host> = (remote.host.iter().zip(labels))
+        .map(|(host, label)| many::Host {
+            options: remote.options(Some(host)),
+            label,
+        })
+        .collect();
+    many::call(&targets, request, &mut |index, event| {
+        let (presenter, log) = &mut runs[index];
+        match event {
+            Event::Connected { target, notices } => {
+                presenter.write(|output| connected(output, &request.action, &target, &notices));
+            }
+            Event::Reply(reply) => presenter.reply(*reply),
+            Event::Ended(result) => {
+                let logged = presenter.finish_log(log.take(), &result);
+                presenter.write(|output| {
+                    logged?;
+                    if let Err(err) = result {
+                        output.error("error", &format!("{err:#}"))?;
+                    }
+                    output.finish()
+                });
+            }
+        }
+    })?;
+    let mut failed = Vec::new();
+    for ((presenter, _), host) in runs.into_iter().zip(&remote.host) {
+        if let Some(err) = presenter.output_error {
+            return Err(anyhow::Error::new(err).context("writing the results failed"));
+        }
+        if !presenter.succeeded {
+            failed.push(escape_text(host));
+        }
+    }
+    if !failed.is_empty() {
+        let (mut out, mut status) = (HostWriter::new(&out, None), HostWriter::new(&status, None));
+        Output::new(format, &mut out, &mut status).notice(&format!(
+            "failed on {} of {} hosts: {}",
+            failed.len(),
+            remote.host.len(),
+            failed.join(", ")
+        ))?;
+    }
+    Ok(failed.is_empty())
+}
+
 // Records the start of a run in the run log. A log that can't be written
 // gets a notice, but doesn't stop the run.
 fn start_log(
     request: &Request,
+    host: Option<&str>,
     remote: &RemoteArgs,
     output: &mut Output,
 ) -> Result<Option<RunLog>> {
@@ -579,8 +689,8 @@ fn start_log(
         output.notice("not logging this run: neither XDG_STATE_HOME nor HOME is set")?;
         return Ok(None);
     };
-    let host = match (&remote.host, &remote.ssh_command, &remote.agent_command) {
-        (Some(host), _, _) => host.clone(),
+    let host = match (host, &remote.ssh_command, &remote.agent_command) {
+        (Some(host), _, _) => host.to_string(),
         (None, Some(command), _) => format!("ssh command: {command}"),
         (None, None, Some(command)) => format!("agent command: {command}"),
         (None, None, None) => "local".to_string(),
@@ -611,34 +721,24 @@ fn start_log(
 
 // Sends the request to wherever it runs: an agent, a remote host over SSH,
 // or this process.
-fn deliver(request: &Request, remote: &RemoteArgs, presenter: &mut Presenter) -> Result<()> {
-    let action = request.action.clone();
+fn deliver(
+    request: &Request,
+    host: Option<&str>,
+    remote: &RemoteArgs,
+    presenter: &mut Presenter,
+) -> Result<()> {
     if let Some(command) = &remote.agent_command {
         let mut shell = std::process::Command::new("/bin/sh");
         shell.arg("-c").arg(command);
         remote::agent::call(shell, None, request, &mut |reply| presenter.reply(reply))?;
-    } else if remote.host.is_some() || remote.ssh_command.is_some() {
-        let connection = remote::connect(&remote::Options {
-            host: remote.host.clone(),
-            ssh_command: remote.ssh_command.clone(),
-            force_temp_file: remote.temp_file,
-        })?;
-        let target = escape_text(&connection.target);
-        presenter.output.notice(&match action {
-            Action::Run => format!("running on {target}"),
-            Action::Check => format!(
-                "checking on {target}: this binary is sent there to compile against its kernel, but nothing is loaded or attached"
-            ),
-            Action::Probes { .. } => format!(
-                "searching on {target}: this binary is sent there to read its probes, but nothing is loaded or attached"
-            ),
-            Action::Doctor => format!(
-                "checking {target}: this binary is sent there to look, and attaches one test probe for a moment, which traces only itself"
-            ),
-        })?;
-        for notice in &connection.notices {
-            presenter.output.notice(notice)?;
-        }
+    } else if host.is_some() || remote.ssh_command.is_some() {
+        let connection = remote::connect(&remote.options(host))?;
+        connected(
+            &mut presenter.output,
+            &request.action,
+            &connection.target,
+            &connection.notices,
+        )?;
         remote::agent::call(
             connection.command,
             Some(connection.bootstrap),
@@ -651,9 +751,34 @@ fn deliver(request: &Request, remote: &RemoteArgs, presenter: &mut Presenter) ->
     Ok(())
 }
 
+// Says that an agent is about to be started on a host, and what that
+// does there.
+fn connected(
+    output: &mut Output,
+    action: &Action,
+    target: &str,
+    notices: &[String],
+) -> io::Result<()> {
+    let target = escape_text(target);
+    let started = match action {
+        Action::Run => format!("running on {target}"),
+        Action::Check => format!(
+            "checking on {target}: this binary is sent there to compile against its kernel, but nothing is loaded or attached"
+        ),
+        Action::Probes { .. } => format!(
+            "searching on {target}: this binary is sent there to read its probes, but nothing is loaded or attached"
+        ),
+        Action::Doctor => format!(
+            "checking {target}: this binary is sent there to look, and attaches one test probe for a moment, which traces only itself"
+        ),
+    };
+    output.notice(&started)?;
+    notices.iter().try_for_each(|notice| output.notice(notice))
+}
+
 // Turns replies into output, against the local copy of the script.
-struct Presenter<'a, 'o> {
-    output: &'a mut Output<'o>,
+struct Presenter<'a> {
+    output: Output<'a>,
     source: &'a Source,
     succeeded: bool,
     // The first failure to write. Writing stops after it, but the run goes
@@ -665,7 +790,44 @@ struct Presenter<'a, 'o> {
     failure: Option<(String, String)>,
 }
 
-impl Presenter<'_, '_> {
+impl<'a> Presenter<'a> {
+    fn new(output: Output<'a>, source: &'a Source) -> Presenter<'a> {
+        Presenter {
+            output,
+            source,
+            succeeded: false,
+            output_error: None,
+            stop: None,
+            failure: None,
+        }
+    }
+
+    // Writes something, unless writing has already failed.
+    fn write(&mut self, write: impl FnOnce(&mut Output<'a>) -> io::Result<()>) {
+        if self.output_error.is_none() {
+            self.output_error = write(&mut self.output).err();
+        }
+    }
+
+    // Records how a run ended in the run log, if it has an entry there.
+    fn finish_log(&mut self, log: Option<RunLog>, result: &Result<()>) -> io::Result<()> {
+        let Some(log) = log else {
+            return Ok(());
+        };
+        let outcome = match (result, self.failure.take(), self.stop.take()) {
+            (Err(err), _, _) => Outcome::Error(format!("{err:#}")),
+            (Ok(()), Some((code, message)), _) => Outcome::Failed { code, message },
+            (Ok(()), None, Some(reason)) => Outcome::Finished(reason),
+            (Ok(()), None, None) => Outcome::Error("the run ended without saying why".to_string()),
+        };
+        match log.finish(&outcome) {
+            Ok(()) => Ok(()),
+            Err(err) => self
+                .output
+                .notice(&format!("couldn't finish the run log entry: {err}")),
+        }
+    }
+
     fn reply(&mut self, reply: Reply) {
         match &reply {
             Reply::Message(Message::Finished { reason, .. }) => self.stop = Some(reason.clone()),
@@ -796,6 +958,30 @@ mod tests {
         assert_eq!(args.limits.max_map_memory, DEFAULT_MAX_MAP_MEMORY);
         assert_eq!(args.limits.map_entries, DEFAULT_MAP_ENTRIES);
         assert_eq!(args.limits.max_events, DEFAULT_MAX_EVENTS);
+    }
+
+    #[test]
+    fn refuses_what_several_hosts_cant_share() {
+        let refusal = |args: &[&str]| {
+            let args = [&["scry", "run", "-e", "BEGIN { exit(); }"], args].concat();
+            let Command::Run(args) = Cli::try_parse_from(args).unwrap().command else {
+                unreachable!()
+            };
+            let invocation = Invocation {
+                approved: args.approved.clone(),
+                ..Invocation::script(Action::Run, &args.common)
+            };
+            let (mut out, mut status) = (Vec::new(), Vec::new());
+            let result = execute(&invocation, Format::Human, &mut out, &mut status);
+            result.unwrap_err().to_string()
+        };
+        let twice = refusal(&["--host", "a", "--host", "b", "--host", "a"]);
+        assert_eq!(twice, "--host a is given twice");
+        let hosts = ["--host", "a", "--host", "b"];
+        let approved = refusal(&[&hosts[..], &["--approved", "0123"]].concat());
+        assert!(approved.contains("one host"), "{approved}");
+        let pid = refusal(&[&hosts[..], &["-p", "1"]].concat());
+        assert!(pid.contains("one host"), "{pid}");
     }
 
     #[test]

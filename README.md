@@ -170,6 +170,9 @@ scry flamegraph --host web1 --folded > web1.folded
   wants one).
 - For remote runs, the same architecture on both ends.
 
+Repeat `--host` to trace [several hosts at once](docs/remote.md#several-hosts),
+with each line of output marked with its host.
+
 ## Safety
 
 - Observe only, scry can't change what the system does

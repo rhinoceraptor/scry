@@ -64,6 +64,47 @@ If your ssh config sets a fixed `ControlPath` with no user in it, a run as
 `root@web1` may reuse a connection that is logged in as someone else. Put
 `%C` or `%r` in your `ControlPath`, or pass `-o ControlPath=none`.
 
+## Several hosts
+
+Give `--host` again for each further host, and `run`, `check`, `probes`,
+`doctor` and `flamegraph` work on all of them at once. In most shells,
+`--host={web1,web2,web3}` is short for that.
+
+```
+scry run --host={web1,web10} --duration 10s -e 'tracepoint:sched:sched_switch /comm == "nginx"/ { @ = count(); }'
+```
+
+```
+web1  | @: 412
+web10 | @: 398
+```
+
+- Every line of text starts with its host. A `printf` that doesn't end its
+  line shows once the host's next one does. Each line of `--json` has a
+  `host` field, and folded stacks and flame graphs have the host as their
+  first frame. Maps aren't added up across hosts.
+- Each host has its own agent, limits and entry in the run log. So
+  `--max-events 1000` on three hosts can print 3000 events, and `exit()`
+  stops only the host it ran on.
+- A host that fails is reported, and the others go on. scry then exits with
+  a failure and names the hosts that failed. A flame graph is still drawn
+  from the rest.
+- Ctrl-C stops the run on every host and prints the results. A second one
+  leaves at once.
+- Hosts are checked eight at a time, and tracing starts once all have been
+  checked. An unreachable host can hold this up for 15 seconds. Tracing
+  starts on each host as soon as its agent is ready, so not at quite the same
+  moment.
+- Anything `ssh` or sudo asks is asked for one host at a time, before
+  tracing starts anywhere. ssh first tries every host without asking
+  (`BatchMode=yes`), then again those that wanted an answer. Ctrl-C at a sudo
+  prompt cancels every host. With an `--ssh-command` that isn't plain `ssh`,
+  hosts are checked one at a time.
+- A login that has to be typed is reused for the run through ssh's
+  `ControlMaster`. With that turned off, use a key or an ssh agent.
+- `--approved` and `-p` are refused, since a plan hash and a process ID each
+  belong to one host.
+
 ## The steps on the host
 
 ### 1. Preflight

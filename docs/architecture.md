@@ -47,10 +47,10 @@ Paths are relative to [src](../src/).
 | `format`, `timefmt` | `printf` format parsing (checker and output share it); our own strftime subset |
 | `runtime.rs`, `runtime/` | Load, attach, run loop, limits; `maps` (reading and decoding), `stacks` (symbolization), `raw` (maps with values of varying size, through `bpf(2)`), `shown` (values shown as text), `command` (`-c`), `signals`, `memlock`, `syscall_entry` (per-CPU check), `trampoline` (module BTF), `refcount` (USDT). Emits messages, never prints |
 | `protocol/` | Versioned messages; `wire`: postcard frames for remote mode |
-| `output` | Human text, JSON Lines or folded stacks (`folded`) from messages; escapes traced text |
+| `output` | Human text, JSON Lines or folded stacks (`folded`) from messages; escapes traced text; keeps several hosts apart (`hosts`) |
 | `flamegraph` | The `flamegraph` command's script, and the SVG it draws from folded stacks |
 | `session` | Runs one `Request` (run, check, probes, doctor) for both local runs and the agent |
-| `remote/` | `ssh` (command line, ControlMaster), `preflight`, `bootstrap` (memfd or temp file), `agent` (both ends of the link) |
+| `remote/` | `ssh` (command line, ControlMaster), `preflight`, `bootstrap` (memfd or temp file), `agent` (both ends of the link), `many` (several hosts at once) |
 | `imports` | Finds and reads the files a script imports |
 | `approval`, `runlog` | Plan hash for `--approved`; the local run log |
 | `probes`, `doctor` | The `probes` and `doctor` commands |
@@ -141,4 +141,5 @@ approval and host requirements.
 - Keep the process recognizable. Report the reason for a temporary file fallback. Honor `--temp-file` and never change the host's memfd policy.
 - [Wire framing](../src/protocol/wire.rs) uses a little-endian `u32` length and postcard payload capped at 4 MiB. Exchange `Hello`, send one `Request`, and end the replies with `Done` or `Failed`. Escape agent text and clamp diagnostic spans to the local script.
 - Stopping: the local side blocks stop signals before starting any thread, then forwards the first as `Control::Stop` and gives up on the second. It sends `Control::Ping` every 5s. The agent stops after 30s without hearing anything (`StopReason::Disconnected`), and `_exit`s 10s later if still stuck.
+- [Several hosts](remote.md#several-hosts) (`remote/many.rs`): one agent and one thread per host, and one `Output` per host on the main thread, so formats, limits and warnings never mix. A host that fails doesn't stop the others, since in an incident some hosts are often down. Only one thing can use the terminal, so preflights run with `BatchMode=yes` and are repeated one at a time only for those that wanted to ask; sudo passwords are asked for before any agent starts. At most 8 preflights run at once, below sshd's default `MaxStartups` on a shared jump host. Every local ssh is started before the stop signals are blocked, since it would inherit the mask. One `StopWatcher` takes the signals, because each signal reaches only one waiting thread, and sets a flag that every agent's `LinkKeeper` passes on.
 - Slow links: replies go through a bounded queue (1024) to a writer thread. Printf events are dropped when it is full and counted; other replies wait.
