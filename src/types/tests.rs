@@ -5033,6 +5033,41 @@ fn checks_join() {
 }
 
 #[test]
+fn says_which_functions_give_no_value() {
+    for name in super::STATEMENTS {
+        let err = check_err(&format!("{SYS_ENTER} {{ @m = count(); $x = {name}(@m); }}"));
+        assert_eq!(
+            err.message,
+            format!("`{name}()` gives no value, so it must be a statement of its own")
+        );
+    }
+}
+
+#[test]
+fn lists_every_builtin_for_an_unknown_name() {
+    let err = check_err("BEGIN { $x = nothing; }");
+    assert_eq!(err.code, Code::UnknownName);
+    for name in [
+        "pid", "username", "cpid", "ppid", "ncpus", "retval", "curtask",
+    ] {
+        assert!(
+            err.notes[0].split([' ', ',']).any(|n| n == name),
+            "{name}: {}",
+            err.notes[0]
+        );
+    }
+}
+
+// A statement with the wrong arguments gets an error about those.
+#[test]
+fn explains_the_arguments_of_map_statements() {
+    for name in ["printa", "zero", "trunc", "normalize"] {
+        let err = check_err(&format!("BEGIN {{ {name}(); }}"));
+        assert!(!err.message.contains("gives no value"), "{}", err.message);
+    }
+}
+
+#[test]
 fn knows_every_listed_function() {
     // Call each function with these lists of arguments. It is either accepted,
     // or refused because of its arguments or its place, but never because it

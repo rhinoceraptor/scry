@@ -53,8 +53,8 @@ Cleanups that keep behavior the same unless they are listed as fixes or message 
 
 ### Messages
 
-- [ ] Say that `printa()`, `zero()`, `trunc()` and `normalize()` give no value, rather than that they are unknown functions.
-- [ ] Generate the list of builtins in the "unknown name" note from the tables. It lacks `username` and `cpid`.
+- [x] Say that `printa()`, `zero()`, `trunc()` and `normalize()` give no value, rather than that they are unknown functions.
+- [x] Generate the list of builtins in the "unknown name" note from the tables. It lacked `username` and `cpid`.
 
 ### Types
 
@@ -63,7 +63,7 @@ Cleanups that keep behavior the same unless they are listed as fixes or message 
 - [ ] Tell kinds of probes apart with an enum in `path()` and `socket_cookie()`, not by the start of a label.
 - [ ] Save, restore and merge the state of variables around loops and `if`s with one type.
 - [ ] Move function calls out of `Checker::expr` into a method of their own, which isn't inlined.
-- [ ] Remove `LATER_BUILTINS`, which is empty.
+- [x] Remove `LATER_BUILTINS`, which was empty.
 
 ### Codegen
 

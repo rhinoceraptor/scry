@@ -1500,15 +1500,24 @@ pub(crate) const TASK_BUILTINS: [(&str, &[&str]); 4] = [
     ("leader_tid", &["group_leader", "pid"]),
 ];
 
+// The builtins that the checker handles by name, because they have no
+// `Builtin` or their type depends on the probe.
+const OTHER_BUILTINS: [&str; 3] = ["ncpus", "retval", "curtask"];
+
+// Returns the name of every builtin, for messages.
+fn builtin_names() -> Vec<&'static str> {
+    BUILTINS
+        .iter()
+        .map(|(name, ..)| *name)
+        .chain(TASK_BUILTINS.iter().map(|(name, _)| *name))
+        .chain(OTHER_BUILTINS)
+        .collect()
+}
+
 /// Whether a bare name has a meaning in the language, as a builtin or another
 /// name known to the checker. Probe groups and filters can't use such a name.
 pub fn is_builtin_name(name: &str) -> bool {
-    BUILTINS.iter().any(|(n, ..)| *n == name)
-        || matches!(
-            name,
-            "args" | "retval" | "curtask" | "ncpus" | "BEGIN" | "END" | "true" | "false"
-        )
-        || TASK_BUILTINS.iter().any(|(n, _)| *n == name)
+    builtin_names().contains(&name) || matches!(name, "args" | "BEGIN" | "END" | "true" | "false")
 }
 
 /// Every function that a script can call.
@@ -1581,12 +1590,19 @@ pub const FUNCTIONS: [&str; 60] = [
 /// Functions that only appear inside `print()`: `print(open(PAIR))`.
 pub const PAIR_FUNCTIONS: [&str; 1] = ["open"];
 
-// Names that we plan to support. The error for these is "isn't supported yet"
-// rather than "unknown".
-const LATER_BUILTINS: [&str; 0] = [];
 // Functions that are statements by themselves and have no value.
-const STATEMENTS: [&str; 7] = [
-    "printf", "errorf", "warnf", "print", "clear", "delete", "exit",
+const STATEMENTS: [&str; 11] = [
+    "printf",
+    "errorf",
+    "warnf",
+    "print",
+    "printa",
+    "clear",
+    "zero",
+    "trunc",
+    "normalize",
+    "delete",
+    "exit",
 ];
 
 /// How many bytes `str()` reads by default, followed by the most it can read.
@@ -6060,18 +6076,12 @@ impl Checker<'_> {
             }
             ExprKind::Ident(name) => {
                 let Some(&(_, builtin, ty)) = BUILTINS.iter().find(|(n, ..)| n == name) else {
-                    if LATER_BUILTINS.contains(&name.as_str()) {
-                        return Err(unsupported(
-                            expr.span,
-                            format!("`{name}` isn't supported yet"),
-                        ));
-                    }
                     return Err(Diagnostic::new(
                         Code::UnknownName,
                         expr.span,
                         format!("unknown name `{name}`"),
                     )
-                    .with_note("the builtins are pid, tid, ppid, uid, gid, comm, pcomm, leader_comm, leader_tid, cpu, ncpus, numaid, cgroup, nsecs, elapsed, jiffies, rand, probe, func, retval, curtask, kstack and ustack"));
+                    .with_note(format!("the builtins are {}", builtin_names().join(", "))));
                 };
                 // The runtime sets the time in userspace blocks when it runs
                 // them.
