@@ -73,21 +73,9 @@ pub fn start(remove: Option<&Path>) -> Result<()> {
 pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send) -> Result<()> {
     // Block the stop signals for the whole request. A signal that arrives
     // while the runtime isn't waiting for one then stays pending, rather than
-    // killing us halfway through.
-    let signals = StopSignals::block().context("blocking signals failed")?;
-    let result = serve_blocked(input, output, &signals);
-    // Discard any signal that is still pending, so that it doesn't take effect
-    // when the mask is restored. The watcher doesn't send any more signals by
-    // now.
-    while let Ok(Some(_)) = signals.wait(Duration::ZERO) {}
-    result
-}
-
-fn serve_blocked(
-    input: impl Read + Send + 'static,
-    output: impl Write + Send,
-    _signals: &StopSignals,
-) -> Result<()> {
+    // killing us halfway through. Any that are still pending at the end are
+    // discarded.
+    let _signals = BlockedSignals::block()?;
     let link = Arc::new(Link::new(Thread::current()));
     {
         let link = Arc::clone(&link);
@@ -447,7 +435,7 @@ impl Agent {
         // From here on, this owns the agent's stdin. Dropping it closes the
         // stdin, which tells the agent that we are gone, if it is still
         // running.
-        let _keeper = LinkKeeper::start(input, stop.clone());
+        let _keeper = keep_link(input, stop.clone());
         loop {
             let Some(mut reply) = read_frame::<Reply>(&mut self.stdout)? else {
                 bail!("the agent exited before it finished");
@@ -513,16 +501,44 @@ impl StopRequest {
     }
 }
 
-/// How often the threads below check their flags.
+// How often the threads below check whether they should stop.
 const TICK: Duration = Duration::from_millis(100);
+
+// A thread that is told to stop when this is dropped, which then waits for it
+// to end.
+struct Worker {
+    done: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    // Runs `work` on a new thread. It must return soon after the flag that it
+    // is given becomes true.
+    fn start(work: impl FnOnce(&AtomicBool) + Send + 'static) -> Worker {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        Worker {
+            done,
+            thread: Some(thread::spawn(move || work(&flag))),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// Waits for stop signals on its own thread, on behalf of all the agents of a
 /// run. The first signal sets the [`StopRequest`]. The second one exits, and
 /// the agents then stop because their input is closed.
 pub struct StopWatcher {
     request: StopRequest,
-    done: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    _thread: Worker,
 }
 
 impl StopWatcher {
@@ -530,15 +546,14 @@ impl StopWatcher {
     /// calling thread. `stopping` is printed when the first signal arrives.
     pub fn start(stopping: &'static str) -> StopWatcher {
         let request = StopRequest::default();
-        let done = Arc::new(AtomicBool::new(false));
-        let (requested, flag) = (request.clone(), Arc::clone(&done));
-        let thread = thread::spawn(move || {
+        let requested = request.clone();
+        let thread = Worker::start(move |done| {
             // The new thread has already inherited the mask, so this only
             // creates a handle to wait with.
             let Ok(signals) = StopSignals::block() else {
                 return;
             };
-            while !flag.load(Ordering::SeqCst) {
+            while !done.load(Ordering::SeqCst) {
                 match signals.wait(TICK) {
                     Ok(Some(signal)) if !requested.is_set() => {
                         crate::runtime::signals::end_echoed_line(signal);
@@ -553,8 +568,7 @@ impl StopWatcher {
         });
         StopWatcher {
             request,
-            done,
-            thread: Some(thread),
+            _thread: thread,
         }
     }
 
@@ -563,58 +577,27 @@ impl StopWatcher {
     }
 }
 
-impl Drop for StopWatcher {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-// Sends pings to an agent from its own thread, and passes on a request to
-// stop. Dropping it closes the agent's stdin.
-struct LinkKeeper {
-    done: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl LinkKeeper {
-    fn start(mut agent: impl Write + Send + 'static, stop: StopRequest) -> LinkKeeper {
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&done);
-        let thread = thread::spawn(move || {
-            // Ignore errors here. The thread that reads the replies will see
-            // that the agent's output has ended.
-            let mut send = |control| write_frame(&mut agent, &control).and_then(|()| agent.flush());
-            let mut asked = false;
-            let mut pinged = Instant::now();
-            while !flag.load(Ordering::SeqCst) {
-                if pinged.elapsed() >= PING_INTERVAL {
-                    pinged = Instant::now();
-                    let _ = send(Control::Ping);
-                }
-                if !asked && stop.is_set() {
-                    asked = true;
-                    let _ = send(Control::Stop);
-                }
-                thread::sleep(TICK);
+// Starts a thread that sends pings to an agent, and passes on a request to
+// stop. Dropping the thread closes the agent's stdin.
+fn keep_link(mut agent: impl Write + Send + 'static, stop: StopRequest) -> Worker {
+    Worker::start(move |done| {
+        // Ignore errors here. The thread that reads the replies will see that
+        // the agent's output has ended.
+        let mut send = |control| write_frame(&mut agent, &control).and_then(|()| agent.flush());
+        let mut asked = false;
+        let mut pinged = Instant::now();
+        while !done.load(Ordering::SeqCst) {
+            if pinged.elapsed() >= PING_INTERVAL {
+                pinged = Instant::now();
+                let _ = send(Control::Ping);
             }
-        });
-        LinkKeeper {
-            done,
-            thread: Some(thread),
+            if !asked && stop.is_set() {
+                asked = true;
+                let _ = send(Control::Stop);
+            }
+            thread::sleep(TICK);
         }
-    }
-}
-
-impl Drop for LinkKeeper {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+    })
 }
 
 // Copies the stderr of the agent and of ssh to ours, one line at a time, with
