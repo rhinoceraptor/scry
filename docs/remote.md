@@ -112,12 +112,19 @@ user@web10 | @: 398
 ### 1. Preflight
 
 One short `sh` script runs as your SSH user, without sudo. It prints
-`key=value` lines: the architecture, kernel release, user ID, whether BTF is
-there, whether sudo is there and works without a password, whether Python 3.8+ is there, the
-`vm.memfd_noexec` setting, and the first temporary directory where a file can
-be run (it tries `$TMPDIR`, `/tmp`, `/var/tmp` and `/dev/shm`, since some are
-mounted `noexec`). To test a directory it creates a `scry-check.XXXXXX`
-directory there, runs an empty script in it and removes it.
+`key=value` lines with:
+
+- the architecture, kernel release and user ID
+- whether BTF is available
+- whether sudo is installed, and whether it works without a password
+- whether Python 3.8 or later is installed
+- the `vm.memfd_noexec` setting
+- the first temporary directory in which a file can be run
+
+For the last one it tries `$TMPDIR`, `/tmp`, `/var/tmp` and `/dev/shm`,
+because some of them may be mounted `noexec`. To test a directory, it creates
+a `scry-check.XXXXXX` directory there, runs an empty script in it, and removes
+it.
 
 From that, scry refuses a host with another architecture, an older
 kernel, or no way to become root, and chooses how to start the copy.
@@ -136,25 +143,26 @@ on your terminal:
 Nothing is shown as you type. Ctrl-C cancels. A wrong password is asked
 again, as sudo itself allows, usually three times.
 
-- The password goes to sudo only, over the SSH connection. scry sends it
-  only when sudo asks, and only before the copy starts: the copy first
-  prints a line as root, which can only happen once sudo is done, and
-  scry sends the binary only after that line, so nothing else can be read
-  as the password, and nothing that asks later gets it.
+- The password only goes to sudo, over the SSH connection. scry only sends it
+  when sudo asks, and only before the copy starts. The copy first prints a
+  line as root, which is only possible once sudo is done, and scry sends the
+  binary after that line. Nothing else can therefore be read as the password,
+  and nothing that asks later gets it.
 - It isn't stored, logged, put in the environment or on a command line,
   and the memory holding it is cleared once it has been sent.
 - scry answers only sudo's password prompt. If the host asks anything else
   while sudo starts, such as for a one-time code, scry stops and says what
   was asked.
-- sudo asks every run: it remembers a password per terminal or parent
-  process, and each run starts afresh. Allow sudo without a password, or log in as root with a
-  key, to skip the prompt.
+- sudo asks on every run, because it remembers a password per terminal or
+  parent process, and each run has new ones. To avoid the prompt, allow sudo
+  without a password, or log in as root with a key.
 
 ### 2. Sending the binary
 
 scry starts one more remote command and writes its own binary to it. That
-command runs under `sudo -n` (or `sudo -S`, as above) unless you logged in as root. The whole
-bootstrap runs under sudo, because sudo closes inherited file descriptors.
+command runs under `sudo -n` (or `sudo -S`, as above), unless you logged in as
+root. The whole bootstrap runs under sudo, because sudo closes inherited file
+descriptors.
 
 From memory, when Python 3.8+ is there and `vm.memfd_noexec` isn't 2:
 
@@ -181,9 +189,10 @@ downloaded.
 
 ### 3. The agent
 
-The copy, the agent, speaks a small framed protocol over the SSH session's
-stdin and stdout: versions are checked, then it receives one request (the
-script, its name and the limits) and sends back replies.
+The copy is called the agent. It uses a small framed protocol over the stdin
+and stdout of the SSH session. Both sides first check that their versions
+match. The agent then receives one request (the script, its name and the
+limits) and sends back replies.
 
 - It compiles the script on the host, against that host's own kernel types.
 - It loads and attaches the probes through `bpf(2)`. Nothing is pinned, so
@@ -196,10 +205,11 @@ script, its name and the limits) and sends back replies.
   Otherwise a busy probe would mostly show scry's own output. The run says
   which processes it left out. `--include-self` traces them too.
 
-`check`, `probes` and `doctor` send the agent the same way, but `check` and
-`probes` load and attach nothing. `doctor` attaches one probe for a moment,
-on `syscalls:sys_enter_openat`, filtered to a thread of its own, to test the
-kernel (see "Tracepoint arguments" in `language.md`). scry says so when it starts.
+`check`, `probes` and `doctor` send the agent in the same way, but `check` and
+`probes` load and attach nothing. `doctor` attaches one probe for a moment to
+test the kernel. The probe is on `syscalls:sys_enter_openat`, and only matches
+a thread of scry's own (see "Tracepoint arguments" in `language.md`). scry
+says so when it starts.
 
 ## How a run ends
 
@@ -239,11 +249,12 @@ scry doesn't hide. Expect these traces of a run on the host:
 
 ## What your machine records
 
-Each `run` adds two lines to a local log,
-`$XDG_STATE_HOME/scry/runs.jsonl` (or `~/.local/state/scry/runs.jsonl`):
-one when it starts (time, user, host, script, imported files, limits) and one when it ends
-(the outcome). The log is readable by you only, and never holds trace output.
-SSH tunnels may not keep such a record themselves.
+Each `run` adds two lines to a local log, `$XDG_STATE_HOME/scry/runs.jsonl`
+(or `~/.local/state/scry/runs.jsonl`). The first is written when the run
+starts, with the time, user, host, script, imported files and limits. The
+second is written when it ends, with the outcome. Only you can read the log,
+and it never has trace output. SSH tunnels may not keep such a record
+themselves.
 
 ## Plans and approval
 

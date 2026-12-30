@@ -14,36 +14,37 @@ it covers less so far. This page describes what works today. `scry check`
 compiles a script without running it, and points at anything that isn't
 supported yet.
 
-Comments are `// to the end of the line` and `/* blocks */`. A first line
-starting with `#!` is ignored, so scripts can be made executable.
+Comments are written as `// to the end of the line` or `/* blocks */`. If the
+first line starts with `#!`, it is ignored, so scripts can be made executable.
 
 ## Probes
 
 | Probe | Fires |
 |---|---|
 | `tracepoint:CATEGORY:NAME` | When the kernel passes that tracepoint. `scry probes` lists them |
-| `rawtracepoint:NAME` | The same, with the arguments the kernel passes the tracepoint: see [Raw tracepoints](#raw-tracepoints) |
+| `rawtracepoint:NAME` | The same, but with the arguments that the kernel passes to the tracepoint: see [Raw tracepoints](#raw-tracepoints) |
 | `kprobe:FUNCTION` | When a kernel function is called. `kprobe:MODULE:FUNCTION` names its [module](#kernel-functions), here and in the next two |
 | `kretprobe:FUNCTION` | When a kernel function returns |
-| `fentry:FUNCTION`, `fexit:FUNCTION` | The same, through a BPF trampoline: cheaper, and `fexit` sees the arguments as well as the return value |
+| `fentry:FUNCTION`, `fexit:FUNCTION` | The same as `kprobe` and `kretprobe`, but through a BPF trampoline. This is cheaper, and `fexit` can read the arguments as well as the return value |
 | `fentry:bpf:NAME`, `fexit:bpf:NAME` | When a BPF program that is loaded already runs or returns: see [BPF programs](#bpf-programs) |
 | `uprobe:FILE:FUNCTION` | When a function in a program or library is called |
 | `uretprobe:FILE:FUNCTION` | When it returns |
 | `kprobe:FUNCTION+OFFSET`, `uprobe:FILE:FUNCTION+OFFSET`, `uprobe:FILE:0xADDRESS` | When the code there runs: see [Inside functions](#inside-functions) |
 | `usdt:FILE:PROVIDER:NAME` | When a program passes a USDT probe it declares. `usdt:FILE:NAME` matches any provider |
 | `profile:hz:N` | N times a second on every CPU, at most 1000. Also `profile:ms:N`, `profile:us:N`, `profile:s:N` and `profile:99hz` |
-| `software:EVENT:N` | Once for every N of an event the kernel counts, such as `page-faults`, on each CPU: see [Counted events](#counted-events) |
-| `hardware:EVENT:N` | The same, for events the CPU counts, such as `cache-misses` |
-| `iter:task`, `iter:task_file`, `iter:task_vma` | Once for each thread, open file or memory mapping there is, when the run starts: see [Iterators](#iterators) |
+| `software:EVENT:N` | Once for every N times that an event counted by the kernel happens on a CPU, such as `page-faults`: see [Counted events](#counted-events) |
+| `hardware:EVENT:N` | The same, for events counted by the CPU, such as `cache-misses` |
+| `iter:task`, `iter:task_file`, `iter:task_vma` | Once for each thread, open file or memory mapping that exists when the run starts: see [Iterators](#iterators) |
 | `NAME:end` | When pair `NAME` ends: see [Pairs](#pairs) |
 | `BEGIN` | Once, before the other probes start |
 | `END` | Once, after they stop |
 | `interval:s:N`, `interval:ms:N` | Every N seconds or milliseconds, from 10ms to 24 hours. Also written `interval:5s` |
 
-Each kind has a short name, which `check` shows in full: `k` (kprobe), `kr`
-(kretprobe), `f` (fentry), `fr` (fexit), `t` (tracepoint), `rt`
+Each kind also has a short name, as in `k:vfs_read`. They are `k` (kprobe),
+`kr` (kretprobe), `f` (fentry), `fr` (fexit), `t` (tracepoint), `rt`
 (rawtracepoint), `u` (uprobe), `ur` (uretprobe), `U` (usdt), `p` (profile),
-`s` (software), `h` (hardware), `it` (iter) and `i` (interval), as in `k:vfs_read`. `scry probes` takes them too.
+`s` (software), `h` (hardware), `it` (iter) and `i` (interval). `check` shows
+the full names, and `scry probes` accepts the short ones too.
 
 A block can name several probes, separated by commas:
 
@@ -53,19 +54,19 @@ tracepoint:sched:sched_process_fork, tracepoint:sched:sched_process_exit {
 }
 ```
 
-A tracepoint can use the wildcards `*` and `?` in its category or name:
-`tracepoint:syscalls:sys_enter_open*` attaches to every match, and so can a
-kernel function, user function or USDT probe: `kprobe:vfs_*`,
-`uprobe:/usr/bin/bash:read*`. A script may attach to 100 probes unless
-`--max-probes` allows more.
+A tracepoint can have the wildcards `*` and `?` in its category or name.
+`tracepoint:syscalls:sys_enter_open*` attaches to every match. Kernel
+functions, user functions and USDT probes can have wildcards too, as in
+`kprobe:vfs_*` and `uprobe:/usr/bin/bash:read*`. A script can attach to at
+most 100 probes, unless `--max-probes` allows more.
 
 A block can mix kinds of probes, as in `kprobe:vfs_read,
 tracepoint:syscalls:sys_enter_read`. Its predicate and actions are checked
 against each probe, so `args.fd` works only if every probe has an `fd`.
 
-`BEGIN`, `END` and `interval` blocks run in scry itself rather than in
-the kernel, so they can't read anything about a traced event: no `pid`,
-`comm` or `args` there.
+`BEGIN`, `END` and `interval` blocks run in scry itself rather than in the
+kernel. They can't read anything about a traced event, such as `pid`, `comm`
+or `args`.
 
 ## Predicates
 
@@ -105,24 +106,27 @@ tracepoint:raw_syscalls:sys_enter /args.id == 0/ {
 }
 ```
 
-`START` and `END` are evaluated once, before the first pass, and `$i`
-can't be set. The kernel's verifier must see that every loop ends. On
-Linux 5.17 and later, and in `BEGIN`, `END` and `interval` blocks, a loop
-runs a body at most 10,000 times. On older kernels the verifier follows
-each pass, so loops, nested ones multiplied, run a body at most 100 times:
+`START` and `END` are evaluated once, before the first pass, and `$i` can't be
+set. The kernel's verifier must be able to tell that every loop ends. On Linux
+5.17 and later, and in `BEGIN`, `END` and `interval` blocks, a loop runs its
+body at most 10,000 times. On older kernels, the verifier follows each pass,
+so a body can only run 100 times. For nested loops, their passes are
+multiplied. How a loop runs depends on its bounds:
 
-- When `START` and `END` are constants, such as numbers or script
-  arguments, and the loop has at most 100 passes, counting the loops
-  around it, each pass is generated as code of its own, with `$i` a
-  constant in it. On older kernels a longer one is refused.
-- Otherwise the loop runs as a loop, and `$i` is a variable. On 5.17 and
-  later the kernel's `bpf_loop` runs it, and the verifier checks its body
-  once. It stops after 10,000 passes, or on older kernels after 100, or
-  fewer when constant loops around it or inside it repeat too: inside
-  `for $j in 0..4`, a loop runs at most 25 passes. A loop stopped before
-  its end is counted, and the count is printed when the run stops
-  (`cut_loops` in JSON). A loop can't be inside another that runs as a
-  loop, unless it can be generated pass by pass.
+- If `START` and `END` are constants, such as numbers or script arguments,
+  each pass gets its own code, in which `$i` is a constant. This works for up
+  to 100 passes, including the passes of the loops around it. On older
+  kernels, a longer loop with constant bounds is refused.
+- Otherwise it runs as a real loop, and `$i` is a variable. On 5.17 and later,
+  the kernel's `bpf_loop` runs it, and the verifier checks its body once.
+  - It stops after 10,000 passes, or after 100 on older kernels. On older
+    kernels, the limit is lower if there are loops with constant bounds around
+    it or inside it. For example, a loop inside `for $j in 0..4` has at most
+    25 passes.
+  - If a loop is stopped before its end, this is counted, and the count is
+    printed when the run stops (`cut_loops` in JSON).
+  - A real loop can't be inside another one. A loop inside it must have
+    constant bounds and few enough passes to get code for each.
 
 Each pass runs in the probe, every time the probe fires, so a long loop on
 a busy probe slows the traced system down.
@@ -147,18 +151,22 @@ tracepoint:raw_syscalls:sys_enter /args.id == 0/ {
 }
 ```
 
-`break` leaves the innermost loop, and `continue` goes on to its next
-pass. `return` leaves the block, or in a pair's `NAME:end` block, that
-block only. A variable set in a loop can't be read after it if the loop has a
-`break`, or if its bounds aren't constants, since it might run no passes.
-One set after a `continue` can't be read after the pass it is set in. The verifier can still give up on a loop with
-a long body, especially one that compares many strings: scry then says so,
-and a shorter loop or a simpler body helps.
+`break` leaves the innermost loop, and `continue` starts its next pass.
+`return` leaves the block. In a pair's `NAME:end` block, it only leaves that
+block.
 
-A block with no predicate on a probe that fires very often, such as
-`raw_syscalls:sys_enter`, `sched:sched_switch` or `kprobe:kfree`, gets a
-`busy-probe` warning: it runs on every event across the host. A predicate,
-`-p PID` or a narrower probe fixes it.
+A variable that is set in a loop can't be read after it if the loop has a
+`break` or its bounds aren't constants, because the loop might not have run at
+all. A variable that is set after a `continue` can't be read after that pass.
+
+The verifier can still refuse a loop with a long body, especially one that
+compares many strings. scry then says so. A shorter loop or a simpler body
+helps.
+
+A block without a predicate gets a `busy-probe` warning if its probe fires
+very often, such as `raw_syscalls:sys_enter`, `sched:sched_switch` or
+`kprobe:kfree`. Such a block runs on every event on the host. To avoid this,
+add a predicate, use `-p PID`, or choose a narrower probe.
 
 ## Probe groups and filters
 
@@ -190,10 +198,11 @@ read:end /pg/ { @us = hist(read.ns / 1000); }
   either.
 - A group is only a list: it can't have a predicate of its own. Use a
   filter in each block instead.
-- Groups, filters, [macros](#macros) and pairs share one set of names, which can't be a
-  builtin's such as `comm`. Each must be declared above where it is used.
+- Groups, filters, [macros](#macros) and pairs share one set of names. These
+  can't be the names of builtins, such as `comm`. Each must be declared above
+  where it is used.
 
-`check` shows the probes each group stood for.
+`check` shows the probes that each group was replaced with.
 
 ## Macros
 
@@ -213,7 +222,7 @@ tracepoint:syscalls:sys_exit_read {
 }
 ```
 
-How a parameter is written says what it takes:
+The way a parameter is written says what it accepts:
 
 | Parameter | Takes |
 |---|---|
@@ -221,15 +230,15 @@ How a parameter is written says what it takes:
 | `x` | An expression, evaluated each time the macro mentions it |
 | `@x` | A map, without a key |
 
-- A macro's value is its last expression, if no `;` follows it, as in
-  `macro next($n) { $n += 1; $n }`. Used as a statement, the value is
-  dropped, unless it is a call such as `printf(...)`, which runs.
-- What a macro does before giving its value runs before the statement that
-  uses it. So one that does more than give a value can't be in a predicate,
-  after `&&` or `||`, or in the branches of `?:`, where it might not be
-  wanted.
-- Other variables in a macro are its own, new for each use, and can't clash
-  with the block's. Maps that aren't parameters are the script's.
+- The value of a macro is its last expression, if no `;` follows it, as in
+  `macro next($n) { $n += 1; $n }`. If the macro is used as a statement, its
+  value is ignored. A call such as `printf(...)` still runs.
+- The other statements of a macro run before the statement that uses it. A
+  macro that has any can't be used in a predicate, after `&&` or `||`, or in
+  the branches of `?:`, because they would run even if the value isn't needed.
+- Other variables in a macro belong to the macro. They are new for each use,
+  and can't clash with those of the block. Maps that aren't parameters are the
+  script's maps.
 - `break` and `continue` only work for loops inside the macro, and a macro
   can't `return`.
 - Each use copies the macro, so it is checked against the probes of the
@@ -285,7 +294,7 @@ Tuples keep several of them together.
 |---|---|
 | `pid` | The process ID (thread group ID) of the task that hit the probe |
 | `tid` | Its thread ID |
-| `pid(curr_ns)`, `tid(curr_ns)` | The same IDs as scry's own PID namespace sees them, as inside a container scry runs in, or 0 for a task outside it. `pid(init)` and `tid(init)` are `pid` and `tid` |
+| `pid(curr_ns)`, `tid(curr_ns)` | The same IDs in scry's own PID namespace, such as that of a container that scry runs in. They are 0 for a task outside it. `pid(init)` and `tid(init)` are the same as `pid` and `tid` |
 | `ppid` | Its parent's process ID |
 | `pcomm` | Its parent's name |
 | `leader_tid`, `leader_comm` | The thread ID and name of its thread group's leader, the process's first thread |
@@ -301,38 +310,43 @@ Tuples keep several of them together.
 | `retval` | The return value, in `kretprobe`, `fexit` and `uretprobe` blocks |
 | `cpu` | The CPU the probe fired on |
 | `numaid` | The NUMA node of that CPU |
-| `ncpus` | How many CPUs the host could have, counting those offline: a constant, so `BEGIN`, `END` and `interval` blocks have it too |
+| `ncpus` | How many CPUs the host could have, including those that are offline. This is a constant, so `BEGIN`, `END` and `interval` blocks can use it too |
 | `jiffies` | The kernel's clock ticks since boot. Linux 5.10 and later |
-| `cpid` | The process ID of the command `run -c` started, in every block. A script that uses it needs `-c` |
+| `cpid` | The process ID of the command started by `run -c`. It works in every block. A script that uses it needs `-c` |
 | `rand` | A pseudo-random number from 0 to 2^32 - 1, not for anything secret |
 | `kstack` | The kernel stack, as a map key. `kstack(8)`, `kstack(perf)` and `kstack(raw)` keep fewer frames or show them differently; see [Stacks](#stacks) |
 | `ustack` | The user stack, as a map key, with the same forms |
 
-`run -p PID` (and `check -p PID`) traces only one process: every kernel
-probe returns at once for any other, before doing anything else. It is
-cheaper than a `/pid == N/` predicate and can't be forgotten in one block.
+`run -p PID` and `check -p PID` trace only one process. For any other process,
+every kernel probe returns before it does anything else. This is cheaper than
+a `/pid == N/` predicate, and can't be forgotten in one of the blocks.
 
-`run -c CMD` starts `CMD` and traces only that process, the same way. The command waits until the probes are attached and `BEGIN` has
-run, and the run stops when it exits, showing its exit status. If the run
-stops first, the command gets SIGTERM, then SIGKILL a second later; if scry
-itself is killed, the kernel kills the command with SIGKILL. A plain
-command such as `-c 'tar xf big.tar'` runs directly, so the traced process
-is `tar`. One that uses shell syntax (quotes, `$`, globs, redirections,
-`;`, `|`, `&&` or a leading `X=1`) runs under `sh -c`, and then the traced
-process is that shell: the programs it starts are its children, which
-aren't traced. `-c` works on this machine only, not with `--host`.
+`run -c CMD` starts `CMD` and traces only that process, in the same way. The
+command waits until the probes are attached and `BEGIN` has run. When it
+exits, the run stops and shows its exit status. If the run stops first, the
+command gets SIGTERM, and SIGKILL a second later. If scry itself is killed,
+the kernel kills the command with SIGKILL. `-c` only works on this machine,
+not with `--host`.
 
-`pid`, `tid` and `ppid` are as the kernel's initial PID namespace sees
-them, which differs from the IDs inside a container. `ppid`, `pcomm`,
-`leader_tid`, `leader_comm` and `curtask` need the kernel's BTF. When scry itself runs in a container, `-p` takes
-an ID as the container sees it, and only processes in the container's
-PID namespace can match it (not those of a container nested in it);
-`-c` and leaving out scry's own processes work the same way. So does `cpid`,
-which is then the ID inside the container, unlike `pid`.
+A plain command such as `-c 'tar xf big.tar'` runs directly, so the traced
+process is `tar`. A command with shell syntax (quotes, `$`, globs,
+redirections, `;`, `|`, `&&` or a leading `X=1`) runs under `sh -c`. The
+traced process is then that shell. The programs that it starts are its
+children, which aren't traced.
 
-`BEGIN`, `END` and `interval` blocks run in scry itself, not for a
-traced task, so of the builtins they have only `probe`, `nsecs` and
-`elapsed`.
+`pid`, `tid` and `ppid` are the IDs in the kernel's initial PID namespace,
+which differ from those inside a container. `ppid`, `pcomm`, `leader_tid`,
+`leader_comm` and `curtask` need the kernel's BTF.
+
+If scry itself runs in a container, `-p` takes the ID that the process has in
+that container. It only matches processes in the container's own PID
+namespace, and not those of a container nested in it. `-c` and leaving out
+scry's own processes work in the same way. `cpid` is then also the ID inside
+the container, unlike `pid`.
+
+`BEGIN`, `END` and `interval` blocks run in scry itself and not for a traced
+task. They can only use a few of the builtins: `probe`, `nsecs`, `elapsed`,
+`ncpus` and `cpid`.
 
 ### Tracepoint arguments
 
@@ -362,10 +376,10 @@ kprobes, and `sys_exit_*` tracepoints still see every call.
 
 ### Raw tracepoints
 
-A tracepoint's `args` are fields of a record the kernel makes for it, which
-leaves things out. `rawtracepoint:NAME` sees what the kernel passes the
-tracepoint instead, often pointers to its own structs, and costs less, since
-no record is made:
+The `args` of a tracepoint are the fields of a record that the kernel makes
+for it, which leaves some things out. `rawtracepoint:NAME` instead gets the
+arguments that the kernel passes to the tracepoint, which are often pointers
+to its own structs. It also costs less, because no record is made:
 
 ```
 rawtracepoint:sched_switch /args.prev->pid != 0/ {
@@ -489,10 +503,11 @@ as below.
 
 ### User and kernel memory
 
-scry takes a pointer to be the kernel's or the process's by where it came
-from. `uptr(p)` says that `p` is an address in the process's memory, and
-`kptr(p)` that it is the kernel's, for `str()`, `buf()`, `macaddr()`,
-`join()` and `->`. `p` can be any integer or pointer.
+scry decides from where a pointer came whether it points to the kernel's
+memory or the process's. You can also say which it is. `uptr(p)` says that `p`
+is an address in the process's memory, and `kptr(p)` that it is one in the
+kernel's. This works for `str()`, `buf()`, `macaddr()`, `join()` and `->`, and
+`p` can be any integer or pointer.
 
 ```
 kprobe:do_sys_openat2 { @[str(uptr(args.filename))] = count(); }
@@ -501,20 +516,20 @@ tracepoint:syscalls:sys_enter_clock_nanosleep {
 }
 ```
 
-A pointer read out of user memory is taken to be a user pointer too, so
-`uptr(p)->a->b` reads the process's memory at each step. The structs are
-still the kernel's, so this is for ones it shares with programs. Reading
-the wrong kind of memory gives zeros or an empty string.
+A pointer that is read from user memory is assumed to be a user pointer too,
+so `uptr(p)->a->b` reads the process's memory at each step. The structs are
+still the kernel's, so this only works for those that it shares with programs.
+Reading the wrong kind of memory gives zeros or an empty string.
 
 ### User programs
 
-`uprobe` and `uretprobe` name a file and a function. The file is an
-absolute path, a program found in `PATH` (`bash`), or a library found in
-the dynamic linker's cache, `/etc/ld.so.cache`, or else in the usual
-library directories (`libc`). A full library name such as `libssl.so.3`
-matches only that name, so another installed ABI cannot take its place. Functions come from the file's
-symbol tables, so a stripped program offers only the functions it exports;
-`scry probes 'uprobe:bash:*'` lists them.
+`uprobe` and `uretprobe` name a file and a function. The file can be an
+absolute path, a program in `PATH` (`bash`), or a library (`libc`). Libraries
+are looked up in the dynamic linker's cache, `/etc/ld.so.cache`, and then in
+the usual library directories. A full library name such as `libssl.so.3`
+matches only that name, so another installed ABI can't take its place.
+Functions come from the symbol tables of the file, so a stripped program only
+has the functions that it exports. `scry probes 'uprobe:bash:*'` lists them.
 
 An absolute path can have wildcards too, each matching within one part of
 the path: `uprobe:/opt/app/lib/lib*.so:*publish*` attaches to the matching
@@ -523,11 +538,11 @@ that is a linker script is passed over, and a library and a symlink to it
 are one file. A pattern may match up to 256 files. `usdt` probes take such
 paths as well, and so does `scry probes`.
 
-User programs have no types for scry to read, so their arguments are
-the registers that carry them: `args.arg0` to `args.arg5` (`arg7` on
+User programs have no types that scry can read, so their arguments are the
+registers that they are passed in: `args.arg0` to `args.arg5` (`arg7` on
 aarch64), as unsigned 64-bit values. `retval` is a signed 64-bit value, so a
-function that returns a 32-bit `int` needs a cast: `(int32)retval`. `str(args.arg0)` and
-`str(retval)` read user memory.
+function that returns a 32-bit `int` needs a cast: `(int32)retval`.
+`str(args.arg0)` and `str(retval)` read user memory.
 
 `usdt` probes are declared in a program's `.note.stapsdt` notes, as
 `sys/sdt.h` writes them; `scry probes 'usdt:/path/to/program'` lists
@@ -582,9 +597,9 @@ from without the cost of seeing each one:
 hardware:cache-misses:1000000 { @[comm, kstack(5)] = count(); }
 ```
 
-Each run stands for about N events. Without N, an event has a period of its
-own, which `check` and `scry probes 'software:'` show. The events, with other
-names some have:
+Each time the block runs, it stands for about N events. Without N, the event
+has a default period, which `check` and `scry probes 'software:'` show. These
+are the events, with the other names that some have:
 
 | Software | Default N |
 |---|---|
@@ -600,11 +615,11 @@ names some have:
 | `branch-instructions` (`branches`), `branch-misses`, `bus-cycles` | 100000 |
 | `stalled-cycles-frontend` (`frontend-stalls`), `stalled-cycles-backend` (`backend-stalls`) | 1000000 |
 
-An N a tenth of the default or less warns `busy-probe`, unless the block has
-a predicate. For hardware events, the kernel also stops counting for a moment
-when they come too fast, so a small N can miss some. Which hardware events
-there are depends on the CPU, and most virtual machines have none: then the
-run fails when it attaches, and says so.
+If N is a tenth of the default or less, there is a `busy-probe` warning,
+unless the block has a predicate. The kernel also stops counting hardware
+events for a moment if they come too fast, so a small N can miss some. Which
+hardware events are available depends on the CPU. Most virtual machines have
+none. The run then fails when it attaches the probe, and says why.
 
 These probes have no `args`.
 
@@ -623,10 +638,11 @@ runs the block once for each thing of a kind:
 iter:task_file { @open[args.task->comm, args.task->tgid] = count(); }
 ```
 
-They run once, in the order written, after `BEGIN` and once the other probes
-are attached, but before a `-c` command starts. With nothing else to wait for,
-the run then stops. The things can change while the kernel goes through them,
-so the result isn't a snapshot of one moment.
+They run once, in the order in which they are written. This is after `BEGIN`
+and after the other probes are attached, but before a `-c` command starts. If
+there is nothing else to wait for, the run then stops. The tasks, files and
+mappings can change while the kernel goes through them, so the result isn't a
+snapshot of one moment.
 
 The block runs in scry's own process, so `pid`, `comm`, `kstack`, `self->`
 and others about the current task are refused. Use `args.task`:
@@ -782,11 +798,11 @@ fentry:security_file_open { @opens[comm, path(args.file->f_path, 96)] = count();
 gives an empty string, not part of the path. `path(p, n)` sets another limit,
 at most 256. A map's whole key can take 128 bytes.
 
-For `fentry` and `fexit`, the kernel allows this in only a few functions: `filp_close`, `dentry_open`,
-`vfs_getattr`, `vfs_truncate`, `vfs_fallocate` and, on most kernels,
-`security_file_open`, `security_file_permission` and
-`security_inode_getattr`. In any other the run stops before it starts, and
-says so. `check` can't tell, because it doesn't load anything.
+For `fentry` and `fexit`, the kernel allows this in only a few functions:
+`filp_close`, `dentry_open`, `vfs_getattr`, `vfs_truncate`, `vfs_fallocate`
+and, on most kernels, `security_file_open`, `security_file_permission` and
+`security_inode_getattr`. In any other function, the run stops before it
+starts, and says why. `check` can't tell, because it doesn't load anything.
 
 ### `socket_cookie()`
 
@@ -816,10 +832,10 @@ in any kernel probe and on any kernel. It is 0 until something has asked for it.
 
 ### Values shown as text
 
-Some values are integers in the kernel that scry shows as text: it turns
-them into text on the traced host, using that host's user names, clock and
-time zone. They can be map keys or `printf` `%s` arguments, but nothing
-else: no arithmetic, comparisons or variables.
+Some values are integers in the kernel, but scry shows them as text. It does
+this on the traced host, with that host's user names, clock and time zone.
+These values can only be map keys or `printf` `%s` arguments. They can't be
+used in arithmetic or comparisons, or assigned to variables.
 
 | Value | Shows |
 |---|---|
@@ -827,9 +843,9 @@ else: no arithmetic, comparisons or variables.
 | `syscall(id)` | Native syscall name on the traced host, or the number if unknown. Compat processes can use different numbers. |
 | `usym(ptr)` | User function, offset and file in the process that hit the probe. Uses the same symbols as user stacks and falls back to the address. |
 | `ksym(addr)` | Kernel symbol, such as a function pointer's target: `vfs_read`, or `vfs_read+0x10` for an address inside it, with `[module]` after a module's. Falls back to the address |
-| `ntop(x)` | An address as the kernel keeps it, in network byte order: an IPv4 integer such as `sk->__sk_common.skc_daddr` as `10.1.2.3`, or a 4- or 16-byte array or struct, such as a tracepoint's `args.daddr_v6` or `sk->__sk_common.skc_v6_daddr`, as `10.1.2.3` or `2001:db8::1` |
+| `ntop(x)` | An IP address, from the form in which the kernel stores it, which is in network byte order. `x` can be an IPv4 integer such as `sk->__sk_common.skc_daddr`, shown as `10.1.2.3`. It can also be an array or struct of 4 or 16 bytes, such as a tracepoint's `args.daddr_v6` or `sk->__sk_common.skc_v6_daddr`, shown as `10.1.2.3` or `2001:db8::1` |
 | `cgroup_path(id)` | The path of a cgroup v2 ID, such as `cgroup`: `/system.slice/ssh.service`, from the hierarchy's root. Found when the value is shown, so a cgroup removed before then shows as its ID |
-| `macaddr(x)` | A MAC address: the first 6 bytes of an array, such as `args.dev->perm_addr`, or behind a pointer, such as `args.dev->dev_addr`, as `52:54:00:12:34:56` |
+| `macaddr(x)` | A MAC address, such as `52:54:00:12:34:56`, from the first 6 bytes of an array, such as `args.dev->perm_addr`, or behind a pointer, such as `args.dev->dev_addr` |
 | `strerror(n)` | What an error number means, such as `No such file or directory`. Takes the number or its negative, as system calls and kernel functions return it, and the kernel's own such as `ERESTARTSYS`. Others show as the number |
 | `signal_name(n)` | The signal's name, such as `SIGKILL`, or the number if it has none |
 | `strftime(format, t)` | A time from `nsecs`, formatted with `%Y %y %m %d %e %H %M %S %j %a %A %b %B %p %z %Z %F %T %D %R %s %%`, and `%f` for microseconds. Only in `printf`: as a map key it would make an entry per event |
@@ -913,15 +929,15 @@ A cast binds like `-x`, so `(u32)x + 1` casts only `x`.
 
 | Function | Value |
 |---|---|
-| `bswap(x)` | `x` with its bytes in reverse order, as many as it has: the width of a cast, as in `bswap((u16)x)`, a tracepoint field or a kernel struct member, else 8 |
+| `bswap(x)` | `x` with its bytes in reverse order. The number of bytes is the width of a cast, as in `bswap((u16)x)`, of a tracepoint field or of a kernel struct member. For anything else it is 8 |
 | `sizeof(struct NAME)`, `sizeof(u32)`, `sizeof(x)` | The bytes a type takes, from the kernel's types for a struct or a kernel value such as `curtask->comm`. A constant |
 | `offsetof(struct NAME, member)` | A member's byte offset in the struct; `a.b` names one inside another. A constant |
 | `container_of(p, struct NAME, member)` | The struct that `p`, a pointer to its `member`, is in: `(struct NAME *)((u64)p - offsetof(struct NAME, member))` |
 | `is_err(p)` | 1 if `p` is an error number the kernel returns as a pointer, as its `IS_ERR()` says, else 0 |
 | `kaddr("NAME")` | The address of a kernel function or variable, from `/proc/kallsyms`, as in `((struct task_struct *)kaddr("init_task"))->comm`. A constant. Needs root, and a name only one symbol has. Per-CPU variables are refused |
-| `cgroupid("/PATH")` | The ID of a cgroup v2 directory, to compare with `cgroup`, as in `/cgroup == cgroupid("/system.slice/ssh.service")/`. The path is from the hierarchy's root, or whole, starting `/sys/fs/cgroup`. A constant, for the cgroup itself and not those below it |
-| `uaddr("NAME")` | The address of a function or variable of the file the block's probe is in, in uprobe, uretprobe and usdt blocks, as in `args.arg0 == uaddr("handler")` or `str(uaddr("version"))`. A constant. Libraries and position-independent programs, which most are, load at a different address in each process, so they need the run limited to a running one with `-p`. Refused if several symbols share the name |
-| `reg("NAME")` | A whole 64-bit register as the probe found it, in kprobe, kretprobe, uprobe, uretprobe and usdt blocks. On x86_64 `rax` to `r15`, `rip` and `rflags`; on aarch64 `x0` to `x30`, `sp`, `pc` and `pstate`. Prefer `args` and `retval`, which work on both |
+| `cgroupid("/PATH")` | The ID of a cgroup v2 directory, to compare with `cgroup`, as in `/cgroup == cgroupid("/system.slice/ssh.service")/`. The path starts at the root of the hierarchy, or can be the full path starting with `/sys/fs/cgroup`. This is a constant. It matches the cgroup itself, not those below it |
+| `uaddr("NAME")` | The address of a function or variable in the file that the block's probe is in, as in `args.arg0 == uaddr("handler")` or `str(uaddr("version"))`. This is a constant, for `uprobe`, `uretprobe` and `usdt` blocks. Libraries and position-independent programs, which most are, are loaded at a different address in each process. For those, use `-p` to limit the run to a process that is already running. Refused if several symbols have the name |
+| `reg("NAME")` | The value of a 64-bit register when the probe fired, in `kprobe`, `kretprobe`, `uprobe`, `uretprobe` and `usdt` blocks. The names are `rax` to `r15`, `rip` and `rflags` on x86_64, and `x0` to `x30`, `sp`, `pc` and `pstate` on aarch64. Prefer `args` and `retval`, which work on both |
 | `pton("10.1.2.3")` | An IPv4 address as the kernel keeps it, to compare with one such as `sk->__sk_common.skc_daddr`. IPv6 isn't supported yet |
 
 ### Operators
@@ -996,9 +1012,9 @@ scry run opens.scry -- --comm=nginx --verbose
 ## Scratch variables
 
 `$name = expression` sets a variable for the rest of the block's run. It
-starts unset each time the block runs. `+=`, `-=`, `*=`, `/=`, `%=`,
-`<<=`, `>>=`, `&=`, `|=` and `^=` work too. A variable keeps one type: it can't switch between integer, string and
-tuple.
+starts unset each time the block runs. `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`,
+`>>=`, `&=`, `|=` and `^=` work too. A variable keeps one type, so it can't
+switch between integer, string and tuple.
 
 ```
 tracepoint:sched:sched_switch {
@@ -1024,7 +1040,7 @@ read. Probes can't read them back.
 | `stats(x)` | How many values, their average and their total |
 | `hist(x)` | A power-of-two histogram of `x` |
 | `lhist(x, min, max, step)` | A histogram of `x` in buckets `step` wide from `min` to `max`, plus one below and one above. The bounds must be constants, with at most 1000 buckets between them |
-| `llhist(x, factor, low, high, steps)` | A log-linear histogram, like DTrace's `llquantize`: each power of `factor` from `factor^low` up to `factor^(high+1)` is split into buckets `factor^(m+1)/steps` wide, plus one below and one above. `llhist(us, 10, 0, 5, 10)` counts 1 to 9 one at a time, 10 to 90 in tens, and so on up to a million, so both fast and slow operations keep detail. `steps` must divide `factor^(low+1)`, and the buckets below each power are left out. At most 1000 buckets. Constants only |
+| `llhist(x, factor, low, high, steps)` | A log-linear histogram, like DTrace's `llquantize`. Each power of `factor` from `factor^low` up to `factor^(high+1)` is split into buckets that are `factor^(m+1)/steps` wide, and there is one more bucket below and one above. For example, `llhist(us, 10, 0, 5, 10)` counts 1 to 9 one at a time, 10 to 90 in tens, and so on up to a million, so it shows both fast and slow operations in detail. `steps` must divide `factor^(low+1)`, and the buckets below each power are left out. There can be at most 1000 buckets, and the parameters after `x` must be constants |
 | `tseries(x, interval, n)` | One value of `x` for each `interval`, such as `100ms`, for the last `n` of them: see [Time series](#time-series) |
 
 Each map keeps one aggregate, and the same key types, wherever it is used.
@@ -1113,13 +1129,13 @@ The variables can't be set, and hold only inside the loop. `break`,
 `continue` and `return` work as in other loops, and the loop can't be
 inside another that runs as a loop.
 
-- In `BEGIN`, `END` and `interval` blocks, the map is read once when the
-  loop starts, merged across CPUs, and goes from the smallest value to the
-  largest, as `print()` shows it. Its values must be one number, a string or
-  a tuple, so not `hist()`, `lhist()` or `tseries()`. For `stats()`, the variable's numbers
-  are [`$s.count`, `$s.avg` and `$s.total`](#looking-in-maps). The loop goes through
-  every entry, however many. Values are as recorded, without
-  `normalize()`.
+- In `BEGIN`, `END` and `interval` blocks, the map is read once when the loop
+  starts, and merged across CPUs. The loop goes through every entry, however
+  many there are, from the smallest value to the largest, as `print()` shows
+  them. The values must be one number, a string or a tuple, so this doesn't
+  work for `hist()`, `lhist()` or `tseries()`. For `stats()`, the numbers in
+  the variable are [`$s.count`, `$s.avg` and `$s.total`](#looking-in-maps).
+  Values are as they were recorded, without `normalize()`.
 - In probes, this needs Linux 5.13, and only works for
   [assigned values](#assigned-values), since each CPU keeps its own part of
   an aggregate. Entries come in no particular order, and other CPUs can
@@ -1147,24 +1163,27 @@ tracepoint:syscalls:sys_exit_read /@start[tid] != 0/ {
 }
 ```
 
-Delete entries once they are used, or the map fills up with threads that
-never came back. A map holds integers, strings or [tuples](#tuples), as in
-`@file[tid] = str(args.filename)`, and a string read where there is none
-is empty. A map of strings is as long as the longest string assigned to it,
-and a map of strings or tuples can't be zeroed, truncated or normalized. Reading and assigning
-aren't one step, so `@n[k] = @n[k] + 1` on two CPUs at once can lose an
-update; `count()` never does. A key can read another map, as in
-`@bytes[@fd[tid]]`, up to 4 reads deep. `BEGIN`, `END` and `interval` blocks
-can read maps but not assign them.
+Delete entries once they are used. Otherwise the map fills up with threads
+that never came back.
 
+A map holds integers, strings or [tuples](#tuples), as in
+`@file[tid] = str(args.filename)`. If a string is read from an entry that
+isn't there, it is empty. A map of strings has room for the longest string
+that is assigned to it. A map of strings or tuples can't be zeroed, truncated
+or normalized.
+
+Reading and assigning are separate steps, so `@n[k] = @n[k] + 1` on two CPUs
+at once can lose an update. `count()` never does. A key can read another map,
+as in `@bytes[@fd[tid]]`, up to 4 reads deep. `BEGIN`, `END` and `interval`
+blocks can read maps but not assign them.
 
 ### Thread variables
 
-`self->name` is a variable for each thread, kept from one probe to the next:
-the map `@name[tid]` by another name, without the `@`. It holds an integer
-or a string, reads as 0 or an empty string where the thread hasn't set it,
-and works with `delete()` and
-`has_key()`. Unlike maps, thread variables aren't printed with the results.
+`self->name` is a variable that each thread has its own copy of, and that is
+kept from one probe to the next. It is another name for the map `@name[tid]`,
+written without the `@`. It holds an integer or a string, and is 0 or an empty
+string if the thread hasn't set it. `delete()` and `has_key()` work on it.
+Unlike maps, thread variables aren't printed with the results.
 
 ```
 kprobe:vfs_read { self->start = nsecs; }
@@ -1197,15 +1216,17 @@ block:
 interval:s:5 { printf("%d threads seen\n", len(@seen)); }
 ```
 
-`BEGIN`, `END` and `interval` blocks can also read maps and use
-`has_key()`. They read aggregates too: the total of `count()` and `sum()`
-over every CPU, the smallest of `min()`, the largest of `max()` and the mean
-of `avg()`, as printed. A `stats()` map's numbers are read one at a time, as
-`@s[key].count`, `@s[key].avg` and `@s[key].total`. A key that isn't there reads as 0. Keys there are
-integers and strings. Each statement reads the
-map as it is when it runs, and `normalize()` doesn't change what is read.
-Probes can read only assigned values, since each CPU keeps its own part of
-an aggregate.
+`BEGIN`, `END` and `interval` blocks can also read maps and use `has_key()`.
+Unlike probes, they can read aggregates. They get the same number as is
+printed: the total of `count()` and `sum()` over every CPU, the smallest of
+`min()`, the largest of `max()` and the mean of `avg()`. The numbers of a
+`stats()` map are read one at a time, as `@s[key].count`, `@s[key].avg` and
+`@s[key].total`.
+
+A key that isn't there reads as 0. In these blocks, keys can only have
+integers and strings. Each statement reads the map as it is when the statement
+runs, and `normalize()` doesn't change what is read. Probes can only read
+assigned values, because each CPU keeps its own part of an aggregate.
 
 ```
 END {
@@ -1273,10 +1294,11 @@ read:end {
 }
 ```
 
-A pair can keep up to 8 values: integers, pointers, strings and stacks.
-For example, `with { stack = kstack }` lets the end use the issuing stack
-as a map key. A kept `ustack` includes the issuing process ID. A script can have up to 16 pairs. A pair can't start and end at the same
-probe: the kernel doesn't order two programs on one probe.
+A pair can keep up to 8 values, which can be integers, pointers, strings and
+stacks. For example, `with { stack = kstack }` lets the end use the stack from
+the start as a map key. A kept `ustack` includes the ID of the process that
+started the pair. A script can have up to 16 pairs. A pair can't start and end
+at the same probe, because the kernel doesn't order two programs on one probe.
 
 With wildcards on both sides, add `func` to the key, so each function's
 start is matched with its own return rather than whichever returns first
@@ -1340,25 +1362,26 @@ again before their end, and the starts the full map couldn't keep:
 - Open starts are kept until they end, however old: the oldest may be the
   hung operations you are looking for. A full map refuses new starts and
   counts them; `--map-entries` makes it larger.
-- Some keys aren't unique. Block requests matched by `(args.dev,
-  args.sector)` are a good illustration, but flush requests carry no
-  meaningful sector, and a request completed in parts ends more than once.
+- Some keys aren't unique. Matching block requests by
+  `(args.dev, args.sector)` usually works, but flush requests have no
+  meaningful sector, and a request that is completed in parts ends more than
+  once.
 
 ## Actions
 
 | Action | Does |
 |---|---|
 | `printf(format, args...)` | Prints a line. C-style formats: `%d %i %u %x %X %o %p %s %c %%`, and `%r`, `%rx` or `%rh` for `buf()`. `%s` also shows a kernel enum by name. Flags, widths and precision work as in C. Up to 16 arguments |
-| `errorf(format, args...)`, `warnf(format, args...)` | Like `printf()`, but on stderr as an error or a warning, with its place in the script: `slow.scry:3: error: ...`. The run goes on, and its exit status stays the same. In `--json` output their type is `errorf` or `warnf`, since `error` and `warning` are scry's own |
+| `errorf(format, args...)`, `warnf(format, args...)` | Like `printf()`, but prints an error or a warning on stderr, with its place in the script: `slow.scry:3: error: ...`. The run continues, and its exit status stays the same. In `--json` output their type is `errorf` or `warnf`, because scry uses `error` and `warning` for its own messages |
 | `print(@map)` | Prints a map now |
 | `print(value)` | Prints one value and a newline, as `printf` would with `%d` or `%u` for an integer, `%s` for a string, a tuple or text such as `username`, and `%r` for a buffer. `print(@map)` with no key prints the whole map |
-| `printa(format, @map)` | Prints a line per entry through a `printf` format: the key's parts fill its conversions in order, and the value goes where `%@` marks, as in `printa("%-16s %@8d\n", @calls)`, or last if no conversion has `@`. Entries come in the order `print()` shows them, largest last. For maps holding one number per entry: `count()`, `sum()`, `min()`, `max()`, `avg()` and assigned values. Counts as one event |
+| `printa(format, @map)` | Prints a line for each entry with a `printf` format, as in `printa("%-16s %@8d\n", @calls)`. The parts of the key are used for the conversions in order. The value is used for the conversion with `@`, or for the last one if none has it. Entries are in the same order as for `print()`, with the largest last. This is for maps with one number per entry: `count()`, `sum()`, `min()`, `max()`, `avg()` and assigned values. It counts as one event |
 | `print(@map, N)` | Prints only the map's `N` largest entries. `N` must be a constant |
 | `clear(@map)` | Empties a map |
 | `zero(@map)` | Sets every value to zero and keeps the keys, so a quiet key still shows. Entries of `avg()`, `stats()`, `min()`, `max()` and histograms then hold nothing, so they aren't shown until they are updated again |
-| `normalize(@map, N)` | From now on, shows the map's values divided by `N`, rounded toward zero, as in `normalize(@bytes, 1024)` for KiB, or a count per second in an `interval:s:5` block with `normalize(@calls, 5)`. The output says what it divided by. Not for histograms. An `avg()` or `stats()` keeps its count of values as it is |
+| `normalize(@map, N)` | From now on, shows the values of the map divided by `N` and rounded toward zero, as in `normalize(@bytes, 1024)` for KiB. In an `interval:s:5` block, `normalize(@calls, 5)` gives a count per second. The output says what it divided by. Doesn't work for histograms. For `avg()` and `stats()`, the number of values isn't divided |
 | `trunc(@map, N)` | Keeps the map's `N` largest entries, the ones `print(@map, N)` shows, and removes the rest. `trunc(@map)` empties it like `clear()` |
-| `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map with no key. For a histogram or series it removes every bucket of the entry: 66 deletes for `hist()`, and one per bucket for `lhist()`, `llhist()` and `tseries()`, so it costs more |
+| `delete(@map[key])` | Removes one entry, in kernel probes. `delete(@map)` empties a map without a key. For a histogram or series, it removes every bucket of the entry, which costs more: 66 deletes for `hist()`, and one per bucket for `lhist()`, `llhist()` and `tseries()` |
 | `exit()` | Stops the run, as Ctrl-C would |
 
 `printf` events are sent from the kernel through a ring buffer and formatted
@@ -1366,11 +1389,12 @@ by scry. If the buffer fills, events are lost and the count is printed. A
 run stops after `--max-events` (10,000) events, and each `print()` counts as
 one.
 
-In a kernel probe, `print()`, `printa()`, `clear()`, `zero()`, `trunc()` and `normalize()` are sent through the same ring
-buffer, and scry does them when it reads it, about every 100ms. So a
-`print()` can show updates made just after it, and a `clear()` empties what
-the map holds by then. Each print reads the whole map, so printing from a
-busy probe is slow: prefer an `interval` block.
+In a kernel probe, `print()`, `printa()`, `clear()`, `zero()`, `trunc()` and
+`normalize()` are sent through the same ring buffer. scry does them when it
+reads the buffer, about every 100ms. A `print()` can therefore show updates
+that were made just after it, and a `clear()` empties what the map holds by
+then. Each print reads the whole map, so printing from a busy probe is slow.
+Prefer an `interval` block.
 
 ## Limits
 
@@ -1401,9 +1425,9 @@ memory:
 
 ## What scry never does
 
-scry only observes. It has no way to change what the system does: no
-`system()`, no sending signals, no changing return values or memory. The two
-exceptions, which it warns about, are the semaphore of a
-[guarded USDT probe](#user-programs) and the ID
-[`socket_cookie()`](#socket_cookie) may give a socket. It
-never pins BPF objects, so everything it loads goes away when it exits.
+scry only observes. It has no way to change what the system does: it has no
+`system()`, sends no signals, and doesn't change return values or memory.
+There are two exceptions, and it warns about both. They are the semaphore of a
+[guarded USDT probe](#user-programs), and the ID that
+[`socket_cookie()`](#socket_cookie) may give to a socket. scry never pins BPF
+objects, so everything it loads goes away when it exits.
