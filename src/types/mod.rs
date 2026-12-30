@@ -1,7 +1,6 @@
 //! Checks a parsed script against the language and the target host, and
-//! produces a typed tree for the IR stage.
-//!
-//! It only accepts what the compiler can generate code for.
+//! produces a typed tree for the IR stage. It only accepts what the compiler
+//! can generate code for.
 
 mod busy;
 mod evaluate;
@@ -47,19 +46,20 @@ pub struct TypedScript {
     pub formats: Vec<FormatInfo>,
     /// Every `strftime()` format. [`Formatted::Time`] indexes into this.
     pub time_formats: Vec<String>,
-    /// The names of every enum `printf`'s `%s` shows. [`Formatted::Enum`]
+    /// The names of every enum that is shown by a `%s`. [`Formatted::Enum`]
     /// indexes into this.
     pub enums: Vec<EnumNames>,
     /// Every pair. [`TypedStmt::PairStart`] and [`TypedStmt::PairEnd`]
     /// index into this.
     pub pairs: Vec<PairInfo>,
-    /// Identifies the program the current process runs, kept with user
-    /// stacks and addresses so they are named from the right memory map.
-    /// `None` if the kernel's types don't allow it.
+    /// Identifies the program that the current process is running. It is
+    /// stored with user stacks and addresses, so that they are named from the
+    /// right memory map. `None` if the kernel's types don't have the members
+    /// it needs.
     pub image: Option<TypedExpr>,
 }
 
-/// A pair: its name, the types of its key, and the values it keeps at the
+/// A pair, with the types of its key and of the values that it keeps from the
 /// start, which are integers or strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairInfo {
@@ -68,17 +68,19 @@ pub struct PairInfo {
     pub captures: Vec<String>,
     /// The type of each kept value.
     pub capture_types: Vec<Type>,
-    /// Whether starts for one key stack up: `pair nested`.
+    /// Whether this is a `pair nested`, for which a key can have several open
+    /// starts.
     pub nested: bool,
     /// How many `NAME:end` blocks it has.
     pub handlers: usize,
-    /// The probes it starts and ends at, wildcards expanded.
+    /// The probes that it starts and ends at, with wildcards expanded.
     pub start: Vec<String>,
     pub end: Vec<String>,
     pub span: Span,
 }
 
-/// One `NAME:end` block, run by the pair's end probe if its predicate holds.
+/// A `NAME:end` block, which the pair's end probe runs if the predicate is
+/// true.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handler {
     pub predicate: Option<TypedExpr>,
@@ -89,14 +91,15 @@ pub struct Handler {
 /// A `printf` format and the types of its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatInfo {
-    /// The format string as written, after escapes.
+    /// The format string, after converting escapes.
     pub text: String,
     pub args: Vec<Type>,
-    /// For `errorf()` and `warnf()`, how to report what they print.
+    /// For `errorf()` and `warnf()`, how to report the text.
     pub report: Option<Report>,
 }
 
-// What a format conversion needs, if a value of type `ty` doesn't fit it.
+// Returns what a format conversion needs, if a value of type `ty` doesn't fit
+// it.
 fn unfit(kind: crate::format::Kind, ty: Type) -> Option<&'static str> {
     let text = matches!(
         ty,
@@ -121,7 +124,7 @@ fn unfit(kind: crate::format::Kind, ty: Type) -> Option<&'static str> {
     (!fits).then_some(wanted)
 }
 
-/// The most arguments one `printf` can take.
+/// The most arguments that one `printf` can take.
 pub const MAX_PRINTF_ARGS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,15 +134,17 @@ pub struct TypedBlock {
     pub attach: Vec<AttachPoint>,
     pub predicate: Option<TypedExpr>,
     pub stmts: Vec<TypedStmt>,
-    /// The bytes each scratch variable needs, by [`TypedExprKind::Var`] id:
-    /// 8 for integers, and the longest string rounded up to 8.
+    /// The size in bytes of each scratch variable, by [`TypedExprKind::Var`]
+    /// id. This is 8 for integers, and the length of the longest string
+    /// rounded up to 8.
     pub vars: Vec<u32>,
-    /// Each scratch variable's type, as wide as every value assigned to it.
+    /// The type of each scratch variable, which is wide enough for every value
+    /// assigned to it.
     pub var_types: Vec<Type>,
     pub span: Span,
 }
 
-/// The most bytes one block's scratch variables can take together.
+/// The most bytes that all scratch variables of a block can take together.
 pub const MAX_VAR_BYTES: u32 = 4096;
 
 /// Where a block runs.
@@ -158,19 +163,20 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Whether the block runs in userspace, which limits what it can use.
-    /// `BEGIN` and `END` always will. `interval` blocks do for now, but
+    /// `BEGIN` and `END` always will. `interval` blocks also do, but they
     /// could become kernel timers without changing what scripts mean.
     pub fn in_userspace(self) -> bool {
         self != BlockKind::Probe
     }
 }
 
-/// The shortest period an `interval` probe can have.
+/// The shortest period that an `interval` probe can have.
 pub const MIN_INTERVAL: Duration = Duration::from_millis(10);
-/// The longest, which is also the longest a run can last.
+/// The longest period that an `interval` probe can have, which is also the
+/// longest time limit of a run.
 pub const MAX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Where a block's program gets attached.
+/// What the program of a block is attached to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachPoint {
     Tracepoint {
@@ -178,65 +184,68 @@ pub enum AttachPoint {
         name: String,
         span: Span,
     },
-    /// A kernel function's entry or return.
+    /// The entry or return of a kernel function.
     Function {
         function: String,
-        /// How many bytes into the function, for `kprobe:FUNCTION+OFFSET`.
+        /// The offset into the function in bytes, for
+        /// `kprobe:FUNCTION+OFFSET`.
         into: u64,
         probe: FunctionProbe,
-        /// The kernel module the function is in, if it isn't in the
-        /// kernel itself and the module has BTF.
+        /// The kernel module that has the function, if it isn't in the kernel
+        /// itself and the module has BTF.
         module: Option<String>,
-        /// The module the script names, as in `kprobe:MODULE:FUNCTION`,
-        /// whether or not it has BTF, or [`target::KERNEL`].
+        /// The module named in the script, as in `kprobe:MODULE:FUNCTION`,
+        /// whether or not it has BTF. This can also be [`target::KERNEL`].
         named_module: Option<String>,
         span: Span,
     },
-    /// `fentry:bpf:NAME` or `fexit:bpf:NAME`: a function of a BPF program
-    /// loaded before the run, at its entry, or at its return if `ret`.
+    /// `fentry:bpf:NAME` or `fexit:bpf:NAME`: the entry, or the return if
+    /// `ret`, of a function in a BPF program that was loaded before the run.
     BpfProgram {
         function: String,
-        /// The program's ID, and the function's type ID in its BTF.
+        /// The ID of the program, and the type ID of the function in the
+        /// program's BTF.
         program: u32,
         type_id: u32,
         ret: bool,
         span: Span,
     },
-    /// `usdt:BINARY:PROVIDER:NAME`: one site of a USDT probe, at `offset`
-    /// bytes into the file.
+    /// `usdt:BINARY:PROVIDER:NAME`: one site of a USDT probe, `offset` bytes
+    /// into the file.
     Usdt {
         binary: String,
         provider: String,
         name: String,
         offset: u64,
-        /// The file offset of the probe's semaphore, if it has one: the
-        /// kernel raises it while the probe is attached.
+        /// The offset in the file of the probe's semaphore, if it has one. The
+        /// kernel raises the semaphore while the probe is attached.
         semaphore: Option<u64>,
         span: Span,
     },
-    /// `profile:hz:N` and the like: a timer on every CPU.
+    /// `profile:hz:N` and the other `profile` probes: a timer on every CPU.
     Profile { rate: ProfileRate, span: Span },
-    /// `rawtracepoint:NAME`: a tracepoint, with the arguments the kernel
-    /// passes it rather than the record made from them.
+    /// `rawtracepoint:NAME`: a tracepoint, which reads the arguments passed by
+    /// the kernel instead of the record that is made from them.
     RawTracepoint {
         name: String,
-        /// The kernel module it is in, if it isn't in the kernel itself.
+        /// The kernel module that has the tracepoint, if it isn't in the
+        /// kernel itself.
         module: Option<String>,
         span: Span,
     },
-    /// `iter:NAME`: everything of a kind the kernel has, once, when the run
+    /// `iter:NAME`: runs once for every kernel object of a kind, when the run
     /// starts.
     Iter {
         iterator: IteratorKind,
-        /// Where the program finds its object and task in its context, and
-        /// the process ID in the task, as in [`iterators::Context`].
+        /// The offsets of the object and its task in the program's context,
+        /// and of the process ID in the task, as in [`iterators::Context`].
         object: u32,
         task: u32,
         tgid: u32,
         span: Span,
     },
-    /// `software:EVENT:N` or `hardware:EVENT:N`: every `period` events on
-    /// each CPU.
+    /// `software:EVENT:N` or `hardware:EVENT:N`: fires on each CPU after every
+    /// `period` events.
     Event {
         kind: EventKind,
         event: &'static Event,
@@ -244,15 +253,15 @@ pub enum AttachPoint {
         span: Span,
     },
     /// `uprobe:BINARY:SYMBOL`, or `uretprobe:...` if `ret`: a function in a
-    /// program or library, at `offset` bytes into the file.
+    /// program or library, `offset` bytes into the file.
     User {
         binary: String,
-        /// The function, or the address itself if no symbol covers it.
+        /// The function, or the address if there is no symbol for it.
         symbol: String,
-        /// How many bytes into the function, for
+        /// The offset into the function in bytes, for
         /// `uprobe:BINARY:SYMBOL+OFFSET`.
         into: u64,
-        /// The address in the file, if that is how the script names it, as
+        /// The address in the file, if the script gives one, as in
         /// `uprobe:BINARY:0xADDRESS`.
         address: Option<u64>,
         offset: u64,
@@ -264,28 +273,29 @@ pub enum AttachPoint {
 /// How often a profile probe fires on each CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileRate {
-    /// Times a second, which the kernel spreads evenly.
+    /// This many times a second, which the kernel spreads evenly.
     Hz(u64),
-    /// Once per this many nanoseconds of CPU time.
+    /// Once every this many nanoseconds of CPU time.
     Period(u64),
 }
 
-/// The most often a profile probe may fire on each CPU, in times a second.
+/// The most times per second that a profile probe may fire on each CPU.
 pub const MAX_PROFILE_HZ: u64 = 1000;
 
 /// The ways to trace a kernel function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionProbe {
-    /// A kprobe at the function's entry: it sees the arguments, from the
-    /// registers that carry them.
+    /// A kprobe at the entry of the function. It reads the arguments from the
+    /// registers that they are passed in.
     Kprobe,
-    /// A kprobe at the function's return: it sees the return value only.
+    /// A kprobe at the return of the function. It can only read the return
+    /// value.
     Kretprobe,
-    /// A BPF trampoline at the function's entry: cheaper than a kprobe,
-    /// and it sees every argument.
+    /// A BPF trampoline at the entry of the function. This is cheaper than a
+    /// kprobe, and can read every argument.
     Fentry,
-    /// A trampoline at the function's return: it sees the arguments and
-    /// the return value.
+    /// A trampoline at the return of the function. It can read the arguments
+    /// and the return value.
     Fexit,
 }
 
@@ -310,15 +320,15 @@ impl FunctionProbe {
         .find(|p| p.name() == name)
     }
 
-    /// Whether one program serves a single function only: a trampoline is
-    /// loaded for its function.
+    /// Whether each program can only be attached to a single function. This is
+    /// the case for trampolines, which are loaded for their function.
     pub fn one_function_per_program(self) -> bool {
         matches!(self, FunctionProbe::Fentry | FunctionProbe::Fexit)
     }
 }
 
-// A place in a function, as a stack frame names it: `vfs_read+0x1f`, or
-// the function alone at its start.
+// Formats a place in a function as in a stack frame, such as `vfs_read+0x1f`.
+// At the start of the function, this is only its name.
 fn with_offset(function: &str, into: u64) -> String {
     if into == 0 {
         function.to_string()
@@ -328,7 +338,7 @@ fn with_offset(function: &str, into: u64) -> String {
 }
 
 impl AttachPoint {
-    /// The probe as a script would name it, such as
+    /// The name of the probe as in a script, such as
     /// `tracepoint:sched:sched_switch` or `kprobe:vfs_read`.
     pub fn name(&self) -> String {
         match self {
@@ -393,10 +403,10 @@ impl AttachPoint {
         }
     }
 
-    /// Whether each attach point of this kind gets a program of its own:
-    /// trampolines are loaded for one function, raw tracepoint programs for
-    /// one tracepoint and iterators for one kind of thing, and each USDT
-    /// site has its own argument locations.
+    /// Whether each attach point of this kind needs its own program.
+    /// Trampolines are loaded for one function, raw tracepoint programs for
+    /// one tracepoint, and iterators for one kind of object. For USDT, each
+    /// site has its arguments in different places.
     pub fn one_per_program(&self) -> bool {
         match self {
             AttachPoint::Function { probe, .. } => probe.one_function_per_program(),
@@ -423,9 +433,8 @@ impl AttachPoint {
         }
     }
 
-    /// The kind of probe, such as `tracepoint`. A program's attach points
-    /// all have the same kind, since each kind gives a program a different
-    /// context.
+    /// The kind of probe, such as `tracepoint`. All attach points of a program
+    /// have the same kind, because each kind has a different context.
     pub fn kind(&self) -> &'static str {
         match self {
             AttachPoint::Tracepoint { .. } => "tracepoint",
@@ -447,21 +456,22 @@ impl AttachPoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapId(pub usize);
 
-/// A map's name, key and value, as fixed by its first use.
+/// The name, key and value of a map, which are determined by its first use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapInfo {
     /// `None` for the anonymous map `@`.
     pub name: Option<String>,
-    /// The type of each key part. Empty for a map with no key, like `@x`.
+    /// The type of each part of the key. This is empty for a map with no key,
+    /// such as `@x`.
     pub key: Vec<Type>,
     pub value: MapValue,
-    /// Where the map is first used, for error notes.
+    /// Where the map is first used, for notes in errors.
     pub span: Span,
-    /// Whether a probe deletes from it. A map with no key that is deleted
-    /// from is kept as a one-entry hash rather than an array, since a
-    /// deleted hash entry is gone on every CPU.
+    /// Whether a probe deletes from the map. If the map has no key, it is then
+    /// a one-entry hash rather than an array, because deleting an entry from a
+    /// hash removes it on every CPU.
     pub deleted: bool,
-    /// The kind and size the script declared for it, if it did.
+    /// The kind and size of the map, if the script declares them.
     pub declared: Option<(HashKind, u32)>,
 }
 
@@ -472,7 +482,7 @@ impl MapInfo {
     }
 }
 
-/// What a map's values hold.
+/// What the values of a map contain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapValue {
     /// The number of times the statement ran, from `count()`.
@@ -485,48 +495,51 @@ pub enum MapValue {
     Max { signed: bool },
     /// The mean of the values, rounded toward zero, from `avg(x)`.
     Avg { signed: bool },
-    /// The count, mean and total of the values, from `stats(x)`. Kept
-    /// like `avg()`'s.
+    /// The count, mean and total of the values, from `stats(x)`. The map has
+    /// the same layout as for `avg()`.
     Stats { signed: bool },
     /// How many values fell in each power-of-two bucket, from `hist(x)`.
     Hist { signed: bool },
-    /// How many values fell in each bucket `step` wide from `min` up to
-    /// `max`, from `lhist(x, min, max, step)`. Kept like `hist()`, with
-    /// bucket 0 for values below `min`, then [`MapValue::lhist_buckets`],
-    /// then one for `max` and above.
+    /// How many values fell in each bucket of width `step` from `min` up to
+    /// `max`, from `lhist(x, min, max, step)`. The map has the same layout as
+    /// for `hist()`. Bucket 0 is for values below `min`, followed by
+    /// [`MapValue::lhist_buckets`] buckets, and one for values of `max` and
+    /// above.
     Lhist {
         signed: bool,
         min: i64,
         max: i64,
         step: i64,
     },
-    /// How many values fell in each bucket of a log-linear histogram,
-    /// from `llhist(x, factor, low, high, steps)`. Kept like `hist()`,
-    /// bucket `i` holding the values below [`LogLinear::bounds`]`[i]` and
-    /// at or above the bound before it.
+    /// How many values fell in each bucket of a log-linear histogram, from
+    /// `llhist(x, factor, low, high, steps)`. The map has the same layout as
+    /// for `hist()`. Bucket `i` has the values below
+    /// [`LogLinear::bounds`]`[i]` that aren't below the previous bound.
     Llhist { signed: bool, log: LogLinear },
-    /// One value for each of the last `intervals` stretches of `interval`
-    /// nanoseconds, from `tseries(x, interval, intervals)`. Kept like
-    /// `hist()`, with a bucket for each interval, used again once
-    /// `intervals` more have passed. A bucket says when it was last updated,
-    /// so one left from an earlier interval can be told apart.
+    /// One value for each of the last `intervals` intervals, each `interval`
+    /// nanoseconds long, from `tseries(x, interval, intervals)`. The map has
+    /// the same layout as for `hist()`, with a bucket for each interval. A
+    /// bucket is reused after `intervals` intervals. It also stores the time
+    /// of its last update, which shows whether it is left over from an earlier
+    /// interval.
     Tseries {
         signed: bool,
         interval: u64,
         intervals: u32,
         keeps: SeriesValue,
     },
-    /// The value last assigned, as in `@start[tid] = nsecs`. Unlike the
-    /// aggregates, it is shared by all CPUs, so a probe can read it back.
+    /// The last value assigned, as in `@start[tid] = nsecs`. Unlike
+    /// aggregates, it is shared by all CPUs, so a probe can read it.
     Value { signed: bool },
-    /// The string last assigned, as in `@file[tid] = str(args.filename)`,
-    /// shared like [`MapValue::Value`]. `len` is the longest assigned.
+    /// The last string assigned, as in `@file[tid] = str(args.filename)`. It
+    /// is shared by all CPUs, like [`MapValue::Value`]. `len` is the length of
+    /// the longest string assigned.
     Str { len: usize },
-    /// A tuple, last assigned, shared by all CPUs like a plain value.
+    /// The last tuple assigned, shared by all CPUs, like [`MapValue::Value`].
     Tuple(&'static [Type]),
 }
 
-/// What a `tseries()` keeps of the values in one interval.
+/// Which value a `tseries()` keeps for each interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeriesValue {
     Last,
@@ -543,7 +556,7 @@ impl SeriesValue {
         SeriesValue::Max,
     ];
 
-    /// How a script asks for it.
+    /// The name that selects it in a script.
     fn name(self) -> &'static str {
         match self {
             SeriesValue::Last => "last",
@@ -556,7 +569,7 @@ impl SeriesValue {
 
 impl MapValue {
     /// Whether the map holds assigned values, which all CPUs share, rather
-    /// than aggregates, which each CPU keeps apart.
+    /// than aggregates, which are kept separately for each CPU.
     pub fn is_assigned(self) -> bool {
         matches!(
             self,
@@ -564,7 +577,7 @@ impl MapValue {
         )
     }
 
-    /// How the value is written in a script, such as `count()` or
+    /// The type of the values as written in a script, such as `count()` or
     /// `sum(int)`.
     pub fn name(self) -> String {
         let (function, signed) = match self {
@@ -607,7 +620,7 @@ impl MapValue {
         format!("{function}({})", Type::Int { signed }.name())
     }
 
-    /// Whether the values are signed. Counts aren't.
+    /// Whether the values are signed. Counts are unsigned.
     pub fn is_signed(self) -> bool {
         match self {
             MapValue::Count | MapValue::Str { .. } | MapValue::Tuple(_) => false,
@@ -624,12 +637,14 @@ impl MapValue {
         }
     }
 
-    /// How many buckets an `lhist()` has between its `min` and `max`.
+    /// The number of buckets that an `lhist()` has between its `min` and
+    /// `max`.
     pub fn lhist_buckets(min: i64, max: i64, step: i64) -> u64 {
         ((max as i128 - min as i128) as u128).div_ceil(step as u128) as u64
     }
 
-    /// Whether the map is keyed by bucket as well: a histogram or a series.
+    /// Whether the map's kernel key also has a bucket, which it does for
+    /// histograms and series.
     pub fn has_buckets(self) -> bool {
         self.is_hist() || matches!(self, MapValue::Tseries { .. })
     }
@@ -642,7 +657,8 @@ impl MapValue {
         )
     }
 
-    // The same function with values of both signednesses becomes signed.
+    // Combines two uses of the same map. If they use the same function, but
+    // one value is signed and the other isn't, the result is signed.
     fn unify(self, other: MapValue) -> Option<MapValue> {
         use MapValue::*;
         Some(match (self, other) {
@@ -716,68 +732,73 @@ impl MapValue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
-    /// A 64-bit integer. Its signedness decides how it compares, divides,
-    /// shifts right and prints.
+    /// A 64-bit integer. Whether it is signed decides how it is compared,
+    /// divided, shifted right and printed.
     Int { signed: bool },
     /// A NUL-padded string of exactly `len` bytes, such as `comm`.
     Str { len: usize },
-    /// A stack trace: `kstack`, or `ustack` if `user`. It can only be a map
-    /// key. In the kernel it is 8 bytes: the stack's id in the stack map,
-    /// with the process ID above it for a user stack. Userspace names the
-    /// frames when it reads the map.
+    /// A stack trace: `kstack`, or `ustack` if `user`. It can only be used in
+    /// a map key. In the kernel it takes 8 bytes for the ID of the stack in
+    /// the stack map, and a user stack takes another 8 for the process ID.
+    /// Userspace names the frames when it reads the map.
     Stack { user: bool, frames: Frames },
-    /// An integer in the kernel that userspace shows as text, such as a
-    /// user ID shown as the user's name. It can be a map key or a `printf`
-    /// `%s` argument.
+    /// An integer in the kernel that userspace shows as text, such as a user
+    /// ID shown as the name of the user. It can be used in a map key or as a
+    /// `%s` argument of `printf`.
     Formatted(Formatted),
     /// A user address and its process ID, shown as a symbol.
     UserSymbol,
-    /// The strings of an array of pointers, such as `execve`'s `argv`,
-    /// from `join()`: [`JOIN_ARGS`] slots of [`JOIN_ARG_LEN`] bytes, which
-    /// userspace joins with spaces. It can only be a `printf` `%s` argument.
+    /// The strings from an array of pointers, such as the `argv` of `execve`,
+    /// from `join()`. It has [`JOIN_ARGS`] slots of [`JOIN_ARG_LEN`] bytes,
+    /// and userspace joins the strings with spaces. It can only be used as a
+    /// `%s` argument of `printf`.
     Joined,
-    /// `len` bytes kept whole, NULs included: `buf()`, printed with `%r`, or
-    /// when `address`, a network address shown as text: 4 or 16 bytes from
-    /// `ntop()` of an array, or 6 from `macaddr()`. It can be a map key or a `printf` argument.
+    /// `len` bytes, including any NULs. These are from `buf()`, which are
+    /// printed with `%r`, or if `address` is set, a network address that is
+    /// shown as text. That is 4 or 16 bytes from `ntop()` of an array, or 6
+    /// from `macaddr()`. It can be used in a map key or as an argument of
+    /// `printf`.
     Bytes { len: usize, address: bool },
-    /// A runtime length followed by at most `max` bytes, zero-padded.
+    /// A length that is only known when the probe runs, followed by at most
+    /// `max` bytes, padded with zeros.
     Prefix { max: usize },
-    /// `(a, b, ...)`: integers and strings kept together, laid out one
-    /// after another as a map key's parts are. The element types are
-    /// interned by [`Type::tuple`], so that `Type` stays `Copy`.
+    /// `(a, b, ...)`, a group of integers and strings. They are laid out one
+    /// after another, like the parts of a map key. The element types are
+    /// interned by [`Type::tuple`], so that `Type` can be `Copy`.
     Tuple(&'static [Type]),
 }
 
-/// Which of a stack's frames are kept, and how they are shown.
+/// How many of a stack's frames are kept, and how they are shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frames {
-    /// The most frames kept, from the innermost.
+    /// The most frames to keep, starting at the innermost.
     pub depth: u8,
     pub style: FrameStyle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameStyle {
-    /// `vfs_read+0x1f`, with the module or file if there is one.
+    /// As in `vfs_read+0x1f`, with the module or file if there is one.
     Named,
-    /// As `perf script` prints them: the address, then the name and file.
+    /// In the format of `perf script`: the address, then the name and the
+    /// file.
     Perf,
-    /// The address alone.
+    /// Only the address.
     Raw,
 }
 
 impl Frames {
-    /// The most frames a stack keeps, the kernel's default limit
-    /// (`PERF_MAX_STACK_DEPTH`).
+    /// The most frames that a stack can have, which is the kernel's default
+    /// limit (`PERF_MAX_STACK_DEPTH`).
     pub const MAX_DEPTH: u8 = 127;
 
-    /// What a plain `kstack` or `ustack` gives.
+    /// The frames of a plain `kstack` or `ustack`.
     pub const ALL: Frames = Frames {
         depth: Frames::MAX_DEPTH,
         style: FrameStyle::Named,
     };
 
-    // The arguments that ask for these, such as `(perf, 3)`.
+    // Returns the arguments that select these frames, such as `(perf, 3)`.
     fn arguments(self) -> String {
         let style = match self.style {
             FrameStyle::Named => None,
@@ -793,13 +814,13 @@ impl Frames {
     }
 }
 
-/// The most elements a tuple can have.
+/// The most elements that a tuple can have.
 pub const MAX_TUPLE_LEN: usize = 8;
 
-/// The bytes in a MAC address.
+/// The size of a MAC address in bytes.
 pub const MAC_LEN: usize = 6;
 
-/// The most bytes `buf()` reads.
+/// The most bytes that `buf()` can read.
 pub const MAX_BUF_LEN: usize = 64;
 
 /// Where [`TypedExprKind::ReadBytes`] copies from.
@@ -807,50 +828,52 @@ pub const MAX_BUF_LEN: usize = 64;
 pub enum BytesFrom {
     /// The tracepoint record, at `offset` in the context.
     Context { offset: u32 },
-    /// User memory if `user`, else kernel memory, at the address `ptr`
-    /// gives.
+    /// The memory at the address `ptr`, which is user memory if `user` and
+    /// kernel memory otherwise.
     Memory { ptr: Box<TypedExpr>, user: bool },
 }
 
-// What `buf()` and `ntop()` were given: something to copy as bytes, or a
-// plain value.
+// The argument of `buf()` or `ntop()`: either something whose bytes can be
+// copied, or a plain value.
 enum ByteSource {
     Bytes { from: BytesFrom, len: usize },
     Value(TypedExpr),
 }
 
-/// How many strings `join()` reads, and the most bytes it reads of each.
+/// How many strings `join()` reads, followed by the most bytes it reads of
+/// each.
 pub const JOIN_ARGS: usize = 16;
 pub const JOIN_ARG_LEN: usize = 64;
 
-/// How a [`Type::Formatted`] integer is shown.
+/// How to show a [`Type::Formatted`] integer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Formatted {
-    /// A syscall number in the traced machine's native ABI.
+    /// The number of a system call in the native ABI of the traced machine.
     Syscall,
-    /// A user ID, as the user's name: `username`.
+    /// The name of a user, from its ID: `username`.
     User,
-    /// An IPv4 address as the kernel keeps it, in network byte order:
+    /// An IPv4 address in network byte order, as the kernel stores it:
     /// `ntop(x)`.
     Ipv4,
-    /// A `nsecs` time, as `strftime()` formats it with the format at this
+    /// A time from `nsecs`, formatted by `strftime()` with the format at this
     /// index in [`TypedScript::time_formats`].
     Time { format: u32 },
-    /// A kernel enum's value, as its name in [`TypedScript::enums`] at
+    /// The name of a value of a kernel enum, from [`TypedScript::enums`] at
     /// this index.
     Enum { names: u32 },
-    /// A kernel address, as a symbol: `ksym(x)`.
+    /// The symbol at a kernel address: `ksym(x)`.
     KernelSymbol,
-    /// An error number or its negative, as what it means: `strerror(x)`.
+    /// The meaning of an error number, which can also be negative:
+    /// `strerror(x)`.
     Error,
-    /// A signal's number, as its name: `signal_name(x)`.
+    /// The name of a signal, from its number: `signal_name(x)`.
     Signal,
-    /// A cgroup v2 ID, as its path: `cgroup_path(x)`.
+    /// The path of a cgroup v2, from its ID: `cgroup_path(x)`.
     Cgroup,
 }
 
-/// The names a kernel enum gives its values. A signed enum's values are
-/// sign-extended, as a load of one is.
+/// The values of a kernel enum, with their names. The values of a signed enum
+/// are sign-extended, like those loaded in a probe.
 pub type EnumNames = Vec<(u64, String)>;
 
 impl Type {
@@ -900,9 +923,9 @@ impl Type {
         }
     }
 
-    /// The tuple type with these elements. Each different list of elements
-    /// is kept once for the life of the process, so there are only as many
-    /// as there are tuple types in the scripts checked.
+    /// Returns the tuple type with these elements. Each distinct list of
+    /// elements is kept until the process exits, so the memory this takes only
+    /// depends on how many tuple types there are in the scripts being checked.
     pub fn tuple(elements: &[Type]) -> Type {
         static TUPLES: std::sync::Mutex<Vec<&'static [Type]>> = std::sync::Mutex::new(Vec::new());
         let mut tuples = TUPLES
@@ -916,24 +939,27 @@ impl Type {
         Type::Tuple(kept)
     }
 
-    /// The bytes a value of this type takes in a key, a record, a variable
-    /// or a map's value: always a multiple of 8, so integers stay aligned.
+    /// The size in bytes of a value of this type in a key, record, variable or
+    /// map value. This is always a multiple of 8, so that integers stay
+    /// aligned.
     pub fn size(self) -> u32 {
         match self {
             Type::Int { .. } | Type::Stack { user: false, .. } | Type::Formatted(_) => 8,
             Type::Joined => (JOIN_ARGS * JOIN_ARG_LEN) as u32,
             Type::Prefix { max } => 8 + (max as u32).next_multiple_of(8),
             Type::Str { len } | Type::Bytes { len, .. } => (len as u32).next_multiple_of(8),
-            // A stack hash or address followed by the process ID.
+            // These have the hash of a stack or an address, followed by the
+            // process ID.
             Type::Stack { user: true, .. } | Type::UserSymbol => 16,
             Type::Tuple(elements) => elements.iter().map(|e| e.size()).sum(),
         }
     }
 
-    /// The type that can hold values of both `self` and `other`, for a
-    /// variable or a map's value set in several places: an integer is
-    /// signed if either is, a string as long as the longer, and a tuple
-    /// does the same element by element.
+    /// Returns the type that can hold values of both `self` and `other`, for a
+    /// variable or map that is assigned in several places. An integer is
+    /// signed if either type is, a string has the longer length, and the
+    /// elements of a tuple are widened one by one. Returns `None` if there is
+    /// no such type.
     pub fn widen(self, other: Type) -> Option<Type> {
         match (self, other) {
             (Type::Int { signed: a }, Type::Int { signed: b }) => {
@@ -998,8 +1024,9 @@ impl Type {
         self == Type::I64
     }
 
-    // The type that can hold values of both `self` and `other`, if any.
-    // Integers of different signedness give a signed integer.
+    // Returns the type that can hold values of both `self` and `other`, if
+    // there is one. If one integer is signed and the other isn't, the result
+    // is signed.
     fn unify(self, other: Type) -> Option<Type> {
         match (self, other) {
             (Type::Int { signed: a }, Type::Int { signed: b }) => {
@@ -1026,14 +1053,16 @@ pub enum TypedStmt {
         keys: Vec<TypedExpr>,
         span: Span,
     },
-    /// `$name = value`, with the variable's id in [`TypedBlock::vars`].
+    /// `$name = value`, with the index of the variable in
+    /// [`TypedBlock::vars`].
     Let {
         var: usize,
         value: TypedExpr,
         span: Span,
     },
-    /// `@map[keys] = count()`, or `sum(value)` and the like. The map's
-    /// [`MapValue`] says which. `value` is `None` for `count()`.
+    /// `@map[keys] = count()`, `sum(value)` and the like. The map's
+    /// [`MapValue`] says which function it is. `value` is `None` for
+    /// `count()`.
     Update {
         map: MapId,
         keys: Vec<TypedExpr>,
@@ -1047,20 +1076,21 @@ pub enum TypedStmt {
         args: Vec<TypedExpr>,
         span: Span,
     },
-    /// `exit()`: stop the run once userspace sees this, and skip the rest of
-    /// the block.
+    /// `exit()`: skips the rest of the block, and stops the run once userspace
+    /// receives the record.
     Exit { span: Span },
-    /// A `for` loop that runs as a loop: `body` once for each value of the
-    /// counter, at most [`MAX_LOOP_PASSES`] times. Without a counter, the
-    /// passes of a loop unrolled by the checker that uses `break`, which
-    /// jumps past them.
+    /// A `for` loop that isn't unrolled, which runs `body` once for each value
+    /// of the counter, at most [`Counter::max_passes`] times.
+    ///
+    /// If there is no counter, `body` has all the passes of an unrolled loop
+    /// that uses `break`, which jumps past them.
     Loop {
         counter: Option<Counter>,
         body: Vec<TypedStmt>,
         span: Span,
     },
-    /// `for (...) in @map`: `body` once for each entry, with its key's
-    /// parts in the variables `keys` and its value in `value`.
+    /// `for (...) in @map`: runs `body` once for each entry. The parts of its
+    /// key are in the variables `keys`, and its value is in `value`.
     MapLoop {
         map: MapId,
         keys: Vec<usize>,
@@ -1068,27 +1098,28 @@ pub enum TypedStmt {
         body: Vec<TypedStmt>,
         span: Span,
     },
-    /// One pass of a loop unrolled by the checker, whose `continue` jumps
-    /// to its end.
+    /// One pass of an unrolled loop that uses `continue`, which jumps to the
+    /// end of the pass.
     Pass { body: Vec<TypedStmt>, span: Span },
     /// `break`: leaves the innermost [`TypedStmt::Loop`].
     Break { span: Span },
-    /// `continue`: goes to the end of the innermost [`TypedStmt::Pass`], or
-    /// on to the next value of a counted [`TypedStmt::Loop`].
+    /// `continue`: jumps to the end of the innermost [`TypedStmt::Pass`], or
+    /// to the next value of a [`TypedStmt::Loop`] with a counter.
     Continue { span: Span },
-    /// `return`: leaves the block, or a pair's handler.
+    /// `return`: leaves the block, or the handler of a pair.
     Return { span: Span },
-    /// Records when pair `pair` started for `keys`, with the values it
-    /// keeps. Made for the pair's start probe.
+    /// Records the start of pair `pair` for `keys`, with the values that it
+    /// keeps. The checker creates this for the pair's start probe.
     PairStart {
         pair: usize,
         keys: Vec<TypedExpr>,
         captures: Vec<TypedExpr>,
         span: Span,
     },
-    /// Ends pair `pair` for `keys`: finds and removes its start, sets
-    /// `vars` to the nanoseconds since then and each kept value, and runs
-    /// each handler whose predicate holds. Made for the pair's end probe.
+    /// Ends pair `pair` for `keys`. This finds and removes the start, sets
+    /// `vars` to the nanoseconds since then and to each kept value, and runs
+    /// each handler whose predicate is true. The checker creates this for the
+    /// pair's end probe.
     PairEnd {
         pair: usize,
         keys: Vec<TypedExpr>,
@@ -1096,27 +1127,27 @@ pub enum TypedStmt {
         handlers: Vec<Handler>,
         span: Span,
     },
-    /// `print(@map)`: print the map now. Userspace only, for now.
-    /// `print(@map)`, or `print(@map, top)` for only the `top` largest
-    /// entries.
+    /// `print(@map)`: prints the map now. `print(@map, top)` only prints the
+    /// `top` largest entries. If a probe does this, it sends a request to
+    /// userspace.
     Print {
         map: MapId,
         top: Option<u64>,
         span: Span,
     },
-    /// `print(open(NAME))`: print pair `pair`'s open starts, with their
-    /// ages. Userspace only.
+    /// `print(open(NAME))`: prints the open starts of pair `pair`, with their
+    /// ages. Only in userspace.
     PrintOpen { pair: usize, span: Span },
-    /// `clear(@map)`: remove every entry, or with `zero()` and `trunc()`
-    /// keep some. A kernel probe sends it to userspace, which does it, as
-    /// for `print()`.
+    /// `clear(@map)`, which removes every entry, or `zero()` or `trunc()`,
+    /// which keep some. If a probe does this, it sends a request to userspace,
+    /// as for `print()`.
     Clear { map: MapId, keep: Keep, span: Span },
-    /// `normalize(@map, by)`: from now on, show the map's values divided by
-    /// `by`. Done in userspace, like `print()`.
+    /// `normalize(@map, by)`: divides the values of the map by `by` whenever
+    /// they are shown from now on. Userspace does this, as for `print()`.
     Normalize { map: MapId, by: u64, span: Span },
-    /// `printa(format, @map)`: a `printf` of format number `format` for each
-    /// entry, its arguments the key's parts with the value inserted at
-    /// `value_at`. Done in userspace, like `print()`.
+    /// `printa(format, @map)`: runs a `printf` with format number `format` for
+    /// each entry. Its arguments are the parts of the key, with the value
+    /// inserted at position `value_at`. Userspace does this, as for `print()`.
     Printa {
         map: MapId,
         format: usize,
@@ -1125,40 +1156,42 @@ pub enum TypedStmt {
     },
 }
 
-/// The counter of a [`TypedStmt::Loop`]: variable `var` goes from `start`
-/// up to, but not including, the value of `end`, which are evaluated once,
-/// before the first pass, and kept in variable `end_var`.
+/// The counter of a [`TypedStmt::Loop`]. Variable `var` goes from `start` up
+/// to, but not including, `end`. Both are evaluated once, before the first
+/// pass, and the end is kept in variable `end_var`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counter {
     pub var: usize,
     pub end_var: usize,
     pub start: TypedExpr,
     pub end: TypedExpr,
-    /// Whether the counter is compared with the end as a signed number.
+    /// Whether the counter and the end are compared as signed numbers.
     pub signed: bool,
-    /// The most passes the loop runs: what is left of [`MAX_LOOP_PASSES`]
-    /// once the unrolled loops around it and in it are counted, or
-    /// [`MAX_LONG_LOOP_PASSES`] for a callback or in userspace. A loop that
-    /// would run more stops there, and is counted.
+    /// The most passes that the loop runs. If a loop reaches this limit before
+    /// its end, it stops there and is counted.
+    ///
+    /// The limit is [`MAX_LONG_LOOP_PASSES`] for a callback or in userspace.
+    /// Otherwise it is [`MAX_LOOP_PASSES`] divided by the number of times that
+    /// the unrolled loops around it and in it repeat.
     pub max_passes: u64,
-    /// Whether the body runs as a `bpf_loop` callback, verified once,
-    /// rather than as a loop the verifier follows pass by pass.
+    /// Whether the body is a callback of `bpf_loop`, which the verifier checks
+    /// once, rather than a loop in which it follows every pass.
     pub callback: bool,
 }
 
-/// What a [`TypedExprKind::OpenStart`] reads.
+/// The part of an open start that [`TypedExprKind::OpenStart`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartPart {
     /// The nanoseconds since the start.
     Ns,
-    /// Kept value number `n`.
+    /// The kept value with this index.
     Kept(usize),
-    /// 1 if the key has an open start, else 0.
+    /// 1 if the key has an open start, and 0 if not.
     Open,
 }
 
-/// The numbers a `stats()` map keeps for each key, in the order a loop's
-/// variable holds them as a tuple.
+/// The numbers that a `stats()` map keeps for each key. In a loop through such
+/// a map, the value is a tuple with these in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stat {
     Count,
@@ -1169,7 +1202,7 @@ pub enum Stat {
 impl Stat {
     const ALL: [Stat; 3] = [Stat::Count, Stat::Avg, Stat::Total];
 
-    /// The field's name in a script.
+    /// The name of the field in a script.
     fn name(self) -> &'static str {
         match self {
             Stat::Count => "count",
@@ -1178,7 +1211,7 @@ impl Stat {
         }
     }
 
-    // The type of the number, where the values are signed or not.
+    // The type of the number, given whether the map's values are signed.
     fn ty(self, signed: bool) -> Type {
         match self {
             Stat::Count => Type::U64,
@@ -1203,9 +1236,10 @@ impl Stat {
 pub enum Keep {
     /// Nothing: `clear(@m)` or `trunc(@m)`.
     Nothing,
-    /// Every key, with its value zeroed: `zero(@m)`.
+    /// Every key, with its value set to zero: `zero(@m)`.
     Keys,
-    /// The N largest entries, as `print(@m, N)` would show: `trunc(@m, N)`.
+    /// The N largest entries, which are the ones shown by `print(@m, N)`:
+    /// `trunc(@m, N)`.
     Largest(u64),
 }
 
@@ -1219,158 +1253,167 @@ pub struct TypedExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedExprKind {
     Int(u64),
-    /// Index in the block's snapshot of the kernel load averages.
+    /// One of the kernel's load averages, by its index in the values read for
+    /// the block.
     Avenrun(usize),
-    /// `(a, b, ...)`, of [`Type::Tuple`].
+    /// `(a, b, ...)`, whose type is [`Type::Tuple`].
     Tuple(Vec<TypedExpr>),
-    /// Element `index` of a tuple held in a variable or a map. An element
-    /// of a tuple written out is that element itself.
+    /// Element `index` of a tuple in a variable or map. For a tuple written
+    /// directly in the script, the checker uses the element itself instead.
     Element {
         tuple: Box<TypedExpr>,
         index: usize,
     },
-    /// A string literal's bytes, without a NUL. Its type's length counts
-    /// the NUL.
+    /// The bytes of a string literal, without a NUL. The length in its type
+    /// includes the NUL.
     Str(Vec<u8>),
     Builtin(Builtin),
-    /// An integer tracepoint argument of `size` bytes at `offset` in the
-    /// context. Pointers are integers here too.
+    /// An integer argument of a tracepoint, which has `size` bytes at `offset`
+    /// in the context. Pointers are also integers here.
     Arg {
         offset: u32,
         size: u32,
     },
-    /// The value of `@map[keys]`, a map of assigned values, or 0 if the
-    /// key isn't there.
+    /// The value of `@map[keys]` in a map of assigned values, or 0 if the key
+    /// isn't there.
     MapRead {
         map: MapId,
         keys: Vec<TypedExpr>,
     },
-    /// `size` bytes of memory at `ptr + offset`, read with
-    /// `bpf_probe_read_user` if `user`, else the kernel version, as an
-    /// integer. A read that faults gives 0.
+    /// An integer of `size` bytes read from memory at `ptr + offset`. This
+    /// uses `bpf_probe_read_user` if `user`, and the kernel version otherwise.
+    /// If the read faults, the value is 0.
     Load {
         ptr: Box<TypedExpr>,
         offset: u32,
         size: u32,
         user: bool,
     },
-    /// The address of the program's context, for reading trampoline
-    /// arguments with [`TypedExprKind::Load`]: a direct load would give
-    /// the verifier a typed pointer that it won't let us compute with.
+    /// The address of the program's context, for reading the arguments of a
+    /// trampoline with [`TypedExprKind::Load`]. With a direct load, the
+    /// verifier would treat the result as a typed pointer and not let us
+    /// calculate with it.
     Context,
-    /// A `__data_loc char[]` tracepoint argument: a `u32` at `offset` whose
-    /// low 16 bits say where in the record the string is.
+    /// A `__data_loc char[]` argument of a tracepoint. There is a `u32` at
+    /// `offset`, whose low 16 bits are the position of the string in the
+    /// record.
     DataLocArg {
         offset: u32,
     },
-    /// A `char[len]` tracepoint argument at `offset`, as a string.
+    /// A `char[len]` argument of a tracepoint at `offset`, as a string.
     CharArrayArg {
         offset: u32,
         len: u32,
     },
-    /// `str(ptr)`: the NUL-terminated string at an address, read with
-    /// `bpf_probe_read_user_str` if `user`, else the kernel version. The
-    /// length is in the expression's type.
+    /// `str(ptr)`: the NUL-terminated string at an address. This is read with
+    /// `bpf_probe_read_user_str` if `user`, and with the kernel version
+    /// otherwise. The length is in the type of the expression.
     ReadStr {
         ptr: Box<TypedExpr>,
         user: bool,
     },
-    /// `path(p)`: the path of the `struct path` `offset` bytes into what the
-    /// argument at `slot` in the context points to, or if `through`, into
-    /// what the pointer that far into it points to. The length is in the
-    /// expression's type.
+    /// `path(p)`: the path of a `struct path`. The argument at `slot` in the
+    /// context points to a struct, and the `struct path` is `offset` bytes
+    /// into it. If `through` is given, that struct instead has a pointer at
+    /// offset `through`, and the `struct path` is `offset` bytes into what
+    /// this pointer points to. The length is in the type of the expression.
     Path {
         slot: u32,
         through: Option<u32>,
         offset: u32,
     },
-    /// `socket_cookie(sk)`: the cookie of the socket that the value at `slot`
-    /// in the context points to, or if `through`, that the pointer that far
-    /// into what it points to does.
+    /// `socket_cookie(sk)`: the cookie of a socket. The value at `slot` in the
+    /// context points to the socket. If `through` is given, it instead points
+    /// to a struct that has a pointer to the socket at that offset.
     SocketCookie {
         slot: u32,
         through: Option<u32>,
     },
-    /// Bytes copied whole, as many as the expression's [`Type::Bytes`] says.
+    /// Copied bytes. The [`Type::Bytes`] of the expression says how many.
     ReadBytes(BytesFrom),
-    /// A bounded copy of just the requested prefix.
+    /// `buf(ptr, len)`, where `len` is only known when the probe runs. Only
+    /// that many bytes are copied, up to the maximum in the type of the
+    /// expression.
     ReadPrefix {
         ptr: Box<TypedExpr>,
         user: bool,
         len: Box<TypedExpr>,
     },
-    /// A scratch variable, by its id in [`TypedBlock::vars`]. Its type is
-    /// the one it was last set to.
+    /// A scratch variable, by its index in [`TypedBlock::vars`]. The type of
+    /// the expression is the type of the variable at this point in the script.
     Var(usize),
     Unary {
         op: UnaryOp,
         operand: Box<TypedExpr>,
     },
-    /// `bswap(x)`: the low `width` bytes of `operand` in reverse order, 2,
-    /// 4 or 8 of them.
+    /// `bswap(x)`: the low `width` bytes of `operand` in reverse order.
+    /// `width` is 2, 4 or 8.
     Swap {
         operand: Box<TypedExpr>,
         width: u32,
     },
-    /// Comparisons and `&&`/`||` give 0 or 1.
-    /// `join(ptr)`: the strings an array of pointers at `ptr` points to,
+    /// `join(ptr)`: the strings in the array of pointers at `ptr`, which are
     /// read from user memory if `user`.
     Join {
         ptr: Box<TypedExpr>,
         user: bool,
     },
-    /// `strncmp(lhs, rhs, len)`, or `memcmp()`, whose sides can also be
-    /// [`Type::Bytes`]: 0 if their first `len` bytes match, else 1.
+    /// `strncmp(lhs, rhs, len)`, or `memcmp()`, for which the sides can also
+    /// be [`Type::Bytes`]. This is 0 if the first `len` bytes match, and 1 if
+    /// not.
     StrNcmp {
         lhs: Box<TypedExpr>,
         rhs: Box<TypedExpr>,
         len: usize,
     },
-    /// `strlen(string)`: the bytes before its NUL.
+    /// `strlen(string)`: the number of bytes before the NUL.
     StrLen(Box<TypedExpr>),
-    /// `str_concat(lhs, rhs)`: `lhs` with `rhs` after it.
+    /// `str_concat(lhs, rhs)`: `lhs` followed by `rhs`.
     StrConcat {
         lhs: Box<TypedExpr>,
         rhs: Box<TypedExpr>,
     },
-    /// `strstr(haystack, needle)`, where `needle` first is in `haystack` or
-    /// -1, or without `index`, `strcontains()`: 1 if it is there, else 0.
+    /// With `index`, this is `strstr(haystack, needle)`: the position of the
+    /// first `needle` in `haystack`, or -1. Without it, this is
+    /// `strcontains()`: 1 if there is a match, and 0 if not.
     StrSearch {
         haystack: Box<TypedExpr>,
         needle: Box<TypedExpr>,
         index: bool,
     },
-    /// `has_key(@map[keys])`: 1 if the map has the key, else 0.
+    /// `has_key(@map[keys])`: 1 if the map has the key, and 0 if not.
     HasKey {
         map: MapId,
         keys: Vec<TypedExpr>,
     },
-    /// `len(@map)`: how many keys the map has. Userspace only: the runtime
-    /// puts the count in before running the block.
+    /// `len(@map)`: how many keys the map has. Only in userspace, where the
+    /// runtime fills in the number before it runs the block.
     MapLen {
         map: MapId,
     },
-    /// `@map[keys].count` and the like: one number of an entry of a
-    /// `stats()` map, or 0 without one. Userspace only.
+    /// `@map[keys].count` and the like: one of the numbers in an entry of a
+    /// `stats()` map, or 0 if there is no entry. Only in userspace.
     MapStat {
         map: MapId,
         keys: Vec<TypedExpr>,
         stat: Stat,
     },
-    /// Part of pair number `pair`'s latest open start for `keys`, in a probe:
-    /// `read[tid].ns`, `read[tid].fd` or `has_key(read[tid])`. 0, or an
-    /// empty string, without one.
+    /// A part of the latest open start of pair number `pair` for `keys`, in a
+    /// probe: `read[tid].ns`, `read[tid].fd` or `has_key(read[tid])`. This is
+    /// 0 or an empty string if there is no open start.
     OpenStart {
         pair: usize,
         keys: Vec<TypedExpr>,
         part: StartPart,
     },
-    /// `cond ? then : otherwise`, both integers or both strings.
+    /// `cond ? then : otherwise`, where both results are integers or both are
+    /// strings.
     Cond {
         cond: Box<TypedExpr>,
         then: Box<TypedExpr>,
         otherwise: Box<TypedExpr>,
     },
+    /// Comparisons, `&&` and `||` give 0 or 1.
     Binary {
         op: BinaryOp,
         lhs: Box<TypedExpr>,
@@ -1394,13 +1437,13 @@ pub enum Builtin {
     Elapsed,
     Uid,
     Gid,
-    /// The task's cgroup v2 ID.
+    /// The cgroup v2 ID of the task.
     Cgroup,
-    /// The current `struct task_struct *`. Typed from BTF, so the checker
-    /// makes it a kernel place, and `curtask->...` reads its members.
+    /// The current `struct task_struct *`. Its type comes from BTF, so
+    /// `curtask->...` can read its members.
     CurTask,
-    /// The traced function's name. Like `probe`, the checker replaces it
-    /// with a string constant.
+    /// The name of the traced function. As with `probe`, the checker replaces
+    /// this with a string constant.
     Func,
     /// The kernel stack, as a [`Type::Stack`].
     KStack,
@@ -1410,24 +1453,24 @@ pub enum Builtin {
     Rand,
     /// The NUMA node of the CPU the probe fired on.
     NumaId,
-    /// The kernel's `jiffies`, ticks since boot.
+    /// The kernel's `jiffies`, which counts ticks since boot.
     Jiffies,
     /// `pid(curr_ns)` and `tid(curr_ns)`: the process and thread IDs in
     /// scry's own PID namespace, or 0 for a task outside it.
     NsPid,
     NsTid,
-    /// The process ID of the command `-c` started. [`fill_cpid`] replaces
-    /// it with a constant once the command has one.
+    /// The process ID of the command started with `-c`. [`fill_cpid`] replaces
+    /// this with a constant once the command has been started.
     Cpid,
-    /// The probe that fired, as the script would name it, such as
-    /// `tracepoint:sched:sched_switch`. The checker replaces it with a
-    /// string constant, splitting a block with several probes into one per
-    /// probe, so later stages never see it.
+    /// The name of the probe that fired, as in a script, such as
+    /// `tracepoint:sched:sched_switch`. The checker replaces this with a
+    /// string constant, so later stages never see it. If a block has several
+    /// probes, the checker first splits it into one block per probe.
     Probe,
 }
 
-/// The length of `probe`'s string type, NUL included. Real tracepoint names
-/// are at most about 60 bytes; longer ones are refused.
+/// The length of `probe`'s string type, including the NUL. The names of real
+/// tracepoints have at most about 60 bytes, and longer ones are refused.
 pub const PROBE_LEN: usize = 64;
 
 /// The length of `comm`, the kernel's `TASK_COMM_LEN`.
@@ -1454,8 +1497,8 @@ const BUILTINS: [(&str, Builtin, Type); 18] = [
     ("cpid", Builtin::Cpid, Type::U64),
 ];
 
-/// Builtins read from `curtask` through the kernel's types: each name, and
-/// the members of `struct task_struct` it follows.
+/// The builtins that are read from `curtask` using the kernel's types. Each
+/// has its name, and the members of `struct task_struct` that lead to it.
 pub(crate) const TASK_BUILTINS: [(&str, &[&str]); 4] = [
     ("ppid", &["real_parent", "tgid"]),
     ("pcomm", &["real_parent", "comm"]),
@@ -1463,8 +1506,8 @@ pub(crate) const TASK_BUILTINS: [(&str, &[&str]); 4] = [
     ("leader_tid", &["group_leader", "pid"]),
 ];
 
-/// Whether a bare name means something to the checker: a builtin, or a
-/// name it resolves itself. A probe group or filter can't take one.
+/// Whether a bare name has a meaning in the language, as a builtin or another
+/// name known to the checker. Probe groups and filters can't use such a name.
 pub fn is_builtin_name(name: &str) -> bool {
     BUILTINS.iter().any(|(n, ..)| *n == name)
         || matches!(
@@ -1474,7 +1517,7 @@ pub fn is_builtin_name(name: &str) -> bool {
         || TASK_BUILTINS.iter().any(|(n, _)| *n == name)
 }
 
-/// Every function a script can call.
+/// Every function that a script can call.
 pub const FUNCTIONS: [&str; 60] = [
     // Aggregates.
     "count",
@@ -1544,23 +1587,23 @@ pub const FUNCTIONS: [&str; 60] = [
 /// Functions that only appear inside `print()`: `print(open(PAIR))`.
 pub const PAIR_FUNCTIONS: [&str; 1] = ["open"];
 
-// Names we plan to support, so they get "isn't supported yet" instead of
-// "unknown".
+// Names that we plan to support. The error for these is "isn't supported yet"
+// rather than "unknown".
 const LATER_BUILTINS: [&str; 0] = [];
-// Functions that are statements of their own, and give no value.
+// Functions that are statements by themselves and have no value.
 const STATEMENTS: [&str; 7] = [
     "printf", "errorf", "warnf", "print", "clear", "delete", "exit",
 ];
 
-/// How many bytes `str()` reads unless told otherwise, and the most it can
-/// be told to read.
+/// How many bytes `str()` reads by default, followed by the most it can read.
 pub const DEFAULT_STR_LEN: usize = 64;
 pub const MAX_STR_LEN: usize = 256;
-/// How long a path `path()` gives unless told otherwise. A longer path
-/// doesn't come back shortened but empty, so this is more than for `str()`.
+/// The default length of a `path()`. If a path is longer than the space for
+/// it, the result is empty rather than shortened, so this is more than for
+/// `str()`.
 pub const DEFAULT_PATH_LEN: usize = 128;
 
-// The probe types there are, which can't be names of pairs.
+// The kinds of probe, which can't be used as names of pairs.
 const PROBE_KINDS: [&str; 16] = [
     "iter",
     "rawtracepoint",
@@ -1580,15 +1623,15 @@ const PROBE_KINDS: [&str; 16] = [
     "END",
 ];
 
-// The most argument slots a trampoline passes a program.
+// The most argument slots that a trampoline passes to a program.
 const MAX_TRAMPOLINE_SLOTS: u32 = 12;
 
-/// A kernel function's arguments and return value as a `kind` probe sees
-/// them, or why it can't.
+/// The arguments and return value of a kernel function for a certain kind of
+/// probe, or the reason why the probe can't read them.
 pub type FunctionFields = (Result<Vec<Field>, String>, Result<Field, String>);
 
-/// The arguments and return value of `function`, with signature `sig`, as a
-/// `kind` probe sees them.
+/// Returns what a `kind` probe can read of `function`, whose signature is
+/// `sig`.
 pub fn function_fields(
     btf: &crate::btf::Btf,
     function: &str,
@@ -1610,8 +1653,8 @@ pub fn function_fields(
         btf_type: Some(ty),
         source: FieldSource::Context,
     };
-    // A trampoline passes each argument in one or more 8-byte slots of an
-    // array, followed by the return value.
+    // A trampoline passes an array of 8-byte slots. Each argument takes one or
+    // more, and the return value comes last.
     let mut slot = 0;
     let mut trampoline_fields = Vec::new();
     for (index, (name, ty)) in sig.params.iter().enumerate() {
@@ -1670,8 +1713,8 @@ pub fn function_fields(
     }
 }
 
-/// The arguments of a raw tracepoint with signature `sig`. The program gets
-/// each in 8 bytes, as a trampoline does.
+/// Returns the arguments of a raw tracepoint with signature `sig`. As with a
+/// trampoline, the program gets each one in 8 bytes.
 pub fn raw_tracepoint_fields(btf: &crate::btf::Btf, sig: &crate::btf::Signature) -> Vec<Field> {
     sig.params
         .iter()
@@ -1690,8 +1733,8 @@ pub fn raw_tracepoint_fields(btf: &crate::btf::Btf, sig: &crate::btf::Signature)
         .collect()
 }
 
-/// A USDT argument as a field: its place, size and signedness come from
-/// the note.
+/// Converts a USDT argument to a field. The note gives its location, its size
+/// and whether it is signed.
 pub fn usdt_field(index: usize, arg: &crate::usdt::Arg) -> Field {
     use crate::usdt::Location;
     let kind = match (arg.size, arg.signed) {
@@ -1745,11 +1788,10 @@ pub fn usdt_field(index: usize, arg: &crate::usdt::Arg) -> Field {
     }
 }
 
-// Whether `$name` is a script argument: `$1` and on, or `$#`.
-// The error for a `container_of()` the parser couldn't turn into other
-// expressions, or a `struct NAME` outside the calls that take one. Kept
-// out of `expr`, whose frame every level of an expression adds to the
-// stack.
+// Returns the error for a `container_of()` that the parser couldn't turn into
+// other expressions, or for a `struct NAME` in a place where it isn't allowed.
+// This is separate from `expr` to keep that function's frame small, because it
+// recurses for every level of an expression.
 #[inline(never)]
 fn misplaced_type(expr: &ast::Expr) -> Diagnostic {
     match &expr.kind {
@@ -1780,8 +1822,9 @@ fn no_struct(name: &str, span: Span) -> Diagnostic {
     )
 }
 
-// `pton("10.1.2.3")`: an IPv4 address as the kernel keeps it, in network
-// byte order, read as an integer: what `ntop()` shows as that address.
+// `pton("10.1.2.3")`: converts an IPv4 address to an integer in network byte
+// order, which is how the kernel stores it. `ntop()` shows this integer as the
+// same address.
 #[inline(never)]
 fn pton(args: &[ast::Expr], span: Span) -> Result<u64, Diagnostic> {
     let [
@@ -1811,7 +1854,8 @@ fn pton(args: &[ast::Expr], span: Span) -> Result<u64, Diagnostic> {
     }
 }
 
-// The script argument `$N` in `params`, which must have been given.
+// Returns the script argument `$N` from `params`, or an error if it wasn't
+// given.
 fn param<'p>(params: &'p [String], name: &str, span: Span) -> Result<&'p str, Diagnostic> {
     let index: usize = name.parse().unwrap_or(0);
     match index.checked_sub(1).and_then(|i| params.get(i)) {
@@ -1832,7 +1876,8 @@ fn param<'p>(params: &'p [String], name: &str, span: Span) -> Result<&'p str, Di
     }
 }
 
-// A script argument as an integer: decimal or 0x hex, with an optional `-`.
+// Parses a script argument as a decimal or 0x hex integer, with an optional
+// `-`.
 fn parse_int_param(text: &str) -> Option<i64> {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -1848,8 +1893,9 @@ fn parse_int_param(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-// `(u32)x` and the like: masks an unsigned value to its size, or shifts a
-// signed one up and back down to extend its sign.
+// Converts an integer for a cast such as `(u32)x`. An unsigned value is masked
+// to its size. A signed one is shifted up and back down, which extends its
+// sign.
 fn int_cast(operand: TypedExpr, size: u32, signed: bool) -> TypedExpr {
     let span = operand.span;
     let ty = Type::Int { signed };
@@ -1896,7 +1942,8 @@ fn int_cast(operand: TypedExpr, size: u32, signed: bool) -> TypedExpr {
     }
 }
 
-/// A user function's arguments and return value: registers, without types.
+/// Returns the arguments and return value of a user function. These are
+/// registers without types.
 pub fn user_fields(ret: bool) -> FunctionFields {
     let register = |name: String, offset: u32, kind: FieldKind| Field {
         name,
@@ -1915,8 +1962,8 @@ pub fn user_fields(ret: bool) -> FunctionFields {
     let fields = (0..crate::arch::REGISTER_ARGS)
         .map(|i| {
             let offset = crate::arch::arg_offset(i).expect("a register argument");
-            // A pointer, as far as `str()` is concerned, and a number
-            // otherwise.
+            // This can be used as a pointer in `str()`, and is a number
+            // everywhere else.
             register(format!("arg{i}"), offset, FieldKind::Pointer)
         })
         .collect();
@@ -1926,8 +1973,8 @@ pub fn user_fields(ret: bool) -> FunctionFields {
     )
 }
 
-/// Refuses a script that attaches to more than `max` probes, pointing at
-/// the probe in the script that matched the most.
+/// Refuses a script that attaches to more than `max` probes. The error points
+/// at the probe in the script that matched the most.
 pub fn check_probe_limit(script: &TypedScript, max: u32) -> Result<(), Diagnostic> {
     let spans: Vec<Span> = script
         .blocks
@@ -1973,9 +2020,9 @@ pub fn check(
     check_with_params(source, script, target, &[], None)
 }
 
-/// [`check`], with the script's arguments for `$1`, `str($1)` and `$#`, and
-/// the process the run is limited to, if it is already running, for
-/// `uaddr()`.
+/// Like [`check`], but with the arguments of the script, for `$1`, `str($1)`
+/// and `$#`. `process` is the process that the run is limited to, if it is
+/// already running, for `uaddr()`.
 pub fn check_with_params(
     source: &Source,
     script: &ast::Script,
@@ -1989,11 +2036,12 @@ pub fn check_with_params(
     } = &options::split(script, params)?;
     let substituted = probes::with_params(script, params)?;
     let script = substituted.as_ref().unwrap_or(script);
-    // The checker goes in order, so it can come to a map before all there is
-    // to know about it: a `delete()` or a loop above its first assignment,
-    // or a loop above one that makes its strings longer. Then it checks the
-    // script again with the maps the last pass found, until they stay the
-    // same. Only loops can need more than two passes.
+    // The checker reads the script from top to bottom, so it may not have all
+    // the information about a map when it is used. For example, a `delete()`
+    // or a loop can come before the first assignment to the map, or a loop
+    // before an assignment that makes its strings longer. The checker
+    // therefore repeats the check with the maps found by the last pass, until
+    // they stay the same. Only loops can need more than two passes.
     let mut later: Option<Vec<MapInfo>> = None;
     for _ in 0..MAX_PASSES {
         let pass = check_pass(
@@ -2010,7 +2058,7 @@ pub fn check_with_params(
             Some(later) => same_maps(later, &pass.maps),
         };
         if settled {
-            // A map that is still missing is what made the rest fail.
+            // If a map is still missing, that is the cause of the other error.
             return match pass.missing {
                 Some(missing) => Err(missing),
                 None => pass.checked,
@@ -2025,10 +2073,10 @@ pub fn check_with_params(
     ))
 }
 
-// The most passes the checker makes over a script.
+// The most times that the checker goes through a script.
 const MAX_PASSES: usize = 8;
 
-// Whether two passes found the same maps, with the same types.
+// Whether two passes found the same maps with the same types.
 fn same_maps(a: &[MapInfo], b: &[MapInfo]) -> bool {
     a.len() == b.len()
         && a.iter().all(|a| {
@@ -2037,15 +2085,16 @@ fn same_maps(a: &[MapInfo], b: &[MapInfo]) -> bool {
         })
 }
 
-// One pass of the checker.
+// The result of one pass of the checker.
 struct Pass {
     checked: Result<Checked, Diagnostic>,
-    // The maps it found, up to any error.
+    // The maps found by this pass, up to the first error if there was one.
     maps: Vec<MapInfo>,
-    // Whether it needed to know a map better than it did.
+    // Whether a map was used before its types were fully known, so that
+    // another pass is needed.
     deferred: bool,
-    // The first use of a map that no pass had found yet, which this one
-    // passed over.
+    // The error for the first use of a map that no pass had found yet. This
+    // pass skipped that use.
     missing: Option<Diagnostic>,
 }
 
@@ -2102,8 +2151,9 @@ fn check_pass(
     }
 }
 
-// Replaces `probe` in a block with the name of its probe. A kernel block
-// with several probes that uses `probe` becomes one block per probe.
+// Replaces `probe` and `func` in a block with the names of its probe and
+// function. If a kernel block with several probes uses one of them, it becomes
+// one block per probe.
 fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedBlock>, Diagnostic> {
     let mut uses_probe = false;
     let mut func: Option<Span> = None;
@@ -2117,7 +2167,7 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
     if !uses_probe && func.is_none() {
         return Ok(vec![block]);
     }
-    // Each probe's function, for `func`.
+    // The function of a probe, for `func`.
     let function = |point: &AttachPoint| match point {
         AttachPoint::Function { function, .. } | AttachPoint::BpfProgram { function, .. } => {
             Some(function.clone())
@@ -2157,7 +2207,7 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
         Ok(block)
     };
     if block.kind.in_userspace() {
-        // As written: `BEGIN`, `END` or `interval:s:1`.
+        // The name as written in the script: `BEGIN`, `END` or `interval:s:1`.
         let name = ast.probes[0].parts.join(":");
         return Ok(vec![named(name, None, block)?]);
     }
@@ -2178,9 +2228,9 @@ fn split_by_probe(block: TypedBlock, ast: &ast::ProbeBlock) -> Result<Vec<TypedB
         .collect()
 }
 
-/// Whether `stmt` always ends the run: `exit()`, an `if` whose sides both
-/// always do, or an unrolled loop or pass that always does without a
-/// `break` or `continue`.
+/// Whether `stmt` always ends the run. This is true for `exit()`, for an `if`
+/// where both sides always end the run, and for an unrolled loop or pass that
+/// always does so without a `break` or `continue`.
 pub fn always_exits(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Exit { .. } => true,
@@ -2197,8 +2247,7 @@ pub fn always_exits(stmt: &TypedStmt) -> bool {
     }
 }
 
-/// Whether no more of the block `stmt` is in runs: it always calls `exit()`
-/// or `return`.
+/// Whether `stmt` always leaves its block, through `exit()` or `return`.
 pub fn always_ends(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Exit { .. } | TypedStmt::Return { .. } => true,
@@ -2215,8 +2264,8 @@ pub fn always_ends(stmt: &TypedStmt) -> bool {
     }
 }
 
-/// Whether no more of the loop `stmt` is in runs: it always calls `exit()`,
-/// `return` or `break`.
+/// Whether `stmt` always leaves the loop it is in, through `exit()`, `return`
+/// or `break`.
 pub fn always_stops(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Break { .. } => true,
@@ -2228,8 +2277,9 @@ pub fn always_stops(stmt: &TypedStmt) -> bool {
     }
 }
 
-/// Whether nothing after `stmt` runs: it always calls `exit()` or `return`,
-/// or leaves the pass of the loop it is in with `break` or `continue`.
+/// Whether nothing after `stmt` in its list can run, because it always calls
+/// `exit()` or `return`, or always leaves the pass of its loop through `break`
+/// or `continue`.
 pub fn always_leaves(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Continue { .. } => true,
@@ -2240,7 +2290,8 @@ pub fn always_leaves(stmt: &TypedStmt) -> bool {
     }
 }
 
-/// Every statement in `stmts`, with those in pair handlers, outer first.
+/// Returns every statement in `stmts`, including those in pair handlers. A
+/// statement comes before the ones inside it.
 pub fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
     let mut all = Vec::new();
     for stmt in stmts {
@@ -2266,8 +2317,8 @@ pub fn all_stmts(stmts: &[TypedStmt]) -> Vec<&TypedStmt> {
     all
 }
 
-/// Whether `stmts` can `break` out of the loop they are in: a `break` that
-/// isn't in a loop of its own.
+/// Whether `stmts` can `break` out of the loop that they are in. A `break` in
+/// a loop inside `stmts` doesn't count.
 pub fn breaks_out(stmts: &[TypedStmt]) -> bool {
     stmts.iter().any(|stmt| match stmt {
         TypedStmt::Break { .. } => true,
@@ -2279,8 +2330,8 @@ pub fn breaks_out(stmts: &[TypedStmt]) -> bool {
     })
 }
 
-/// Whether `stmts` can `continue` the loop they are in: a `continue` that
-/// isn't in a loop or pass of its own.
+/// Whether `stmts` can `continue` the loop that they are in. A `continue` in a
+/// loop or pass inside `stmts` doesn't count.
 pub fn continues(stmts: &[TypedStmt]) -> bool {
     stmts.iter().any(|stmt| match stmt {
         TypedStmt::Continue { .. } => true,
@@ -2291,9 +2342,10 @@ pub fn continues(stmts: &[TypedStmt]) -> bool {
     })
 }
 
-/// Puts the process ID of the command `-c` started in place of `cpid`, or
-/// refuses a script that uses it when there is no command. `command` is
-/// `Some(0)` for a command not started yet, as when checking.
+/// Replaces `cpid` with the process ID of the command started with `-c`, or
+/// returns an error if the script uses it and there is no command. `command`
+/// is `Some(0)` if the command hasn't been started yet, for example in
+/// `check`.
 pub fn fill_cpid(script: &mut TypedScript, command: Option<u32>) -> Result<(), Diagnostic> {
     let mut unfilled = None;
     for block in &mut script.blocks {
@@ -2317,8 +2369,8 @@ pub fn fill_cpid(script: &mut TypedScript, command: Option<u32>) -> Result<(), D
     }
 }
 
-/// Calls `f` on every expression in `stmts` and `predicate`, outer ones
-/// first.
+/// Calls `f` on every expression in `stmts` and `predicate`. An expression
+/// comes before the ones inside it.
 pub fn visit_exprs(
     stmts: &[TypedStmt],
     predicate: Option<&TypedExpr>,
@@ -2336,8 +2388,9 @@ pub fn visit_exprs(
     for_each_expr(&mut block, &mut |e| f(e));
 }
 
-/// Calls `f` on every expression in `stmts`, outer ones first, to change
-/// them: the runtime uses it to put the time into userspace blocks.
+/// Calls `f` on every expression in `stmts`, which can change it. An
+/// expression comes before the ones inside it. The runtime uses this to put
+/// the time into userspace blocks.
 pub fn map_exprs(stmts: &mut [TypedStmt], f: &mut dyn FnMut(&mut TypedExpr)) {
     let mut block = TypedBlock {
         kind: BlockKind::Probe,
@@ -2352,8 +2405,8 @@ pub fn map_exprs(stmts: &mut [TypedStmt], f: &mut dyn FnMut(&mut TypedExpr)) {
     stmts.clone_from_slice(&block.stmts);
 }
 
-/// The expressions directly inside `expr`, such as a binary operation's
-/// two sides or a map read's keys.
+/// Returns the direct subexpressions of `expr`, such as the two sides of a
+/// binary operation or the keys of a map read.
 pub fn children(expr: &TypedExpr) -> Vec<&TypedExpr> {
     match &expr.kind {
         TypedExprKind::ReadStr { ptr, .. }
@@ -2405,7 +2458,7 @@ pub fn reads_var(expr: &TypedExpr, var: usize) -> bool {
     expr.kind == TypedExprKind::Var(var) || children(expr).into_iter().any(|c| reads_var(c, var))
 }
 
-/// [`children`], to change them.
+/// Like [`children`], but the expressions can be changed.
 pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
     match &mut expr.kind {
         TypedExprKind::ReadStr { ptr, .. }
@@ -2452,7 +2505,8 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
     }
 }
 
-// Calls `f` on every expression in a block, outer ones first.
+// Calls `f` on every expression in a block. An expression comes before the
+// ones inside it.
 fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
     fn walk(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
         f(expr);
@@ -2559,8 +2613,9 @@ fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
 
 struct Checker<'a> {
     source: &'a Source,
-    // After the first pass, the maps the last pass found, for a `delete()`
-    // or a loop above what gives a map its types.
+    // The maps found by the last pass, or `None` in the first pass. They are
+    // needed for a `delete()` or loop that comes before the statement that
+    // gives a map its types.
     later: Option<&'a [MapInfo]>,
     // See [`Pass`].
     deferred: bool,
@@ -2579,95 +2634,103 @@ struct Checker<'a> {
     vars: Vec<VarInfo>,
     // The script's arguments, other than its `--NAME` options.
     params: &'a [String],
-    // The options given, and the names `getopt()` has asked for so far.
+    // The options given to the script, and the names that `getopt()` has asked
+    // for so far.
     named: &'a [options::Named],
     options: Vec<String>,
-    // The one process to trace, from `-p`.
+    // The only process to trace, from `-p`.
     process: Option<u32>,
-    // The script's pairs, with what checking has learned of them.
+    // The script's pairs, with what the checker has found out about them so
+    // far.
     pairs: Vec<PairState>,
     // The pair whose end handlers are being checked, if any.
     current_pair: Option<usize>,
-    // The counters of the `for` loops around the statement being checked:
-    // a constant in each pass of an unrolled loop, or a variable.
+    // The counters of the `for` loops around the current statement. A counter
+    // is a constant in each pass of an unrolled loop, and a variable
+    // otherwise.
     counters: Vec<(String, LoopCounter)>,
-    // How many times the unrolled loops around it repeat their bodies,
-    // together.
+    // How many times the unrolled loops around the current statement repeat it
+    // in total.
     unrolled: u64,
-    // Whether it is in a loop that runs as a loop, rather than unrolled.
+    // Whether the current statement is in a loop that isn't unrolled.
     in_loop: bool,
     // How many variables there were before that loop.
     loop_vars: usize,
-    // The most times a body in the loop being checked repeats, with the
-    // unrolled loops around it: `unrolled` at its deepest.
+    // The highest value of `unrolled` for any statement in the loop being
+    // checked.
     deepest: u64,
 }
 
 #[derive(Clone, Copy)]
 enum LoopCounter {
     Constant(u64),
-    // The variable with this id, of this type.
+    // The variable with this index and type.
     Var(usize, Type),
-    // The variable with this id, which holds a `stats()` map's values as a
-    // tuple of each [`Stat`], signed or not.
+    // The variable with this index, which holds an entry of a `stats()` map as
+    // a tuple with every [`Stat`]. The flag says whether the values are
+    // signed.
     Stats(usize, bool),
 }
 
-/// The most times `for` loops, nested ones multiplied, repeat a body. An
-/// unrolled loop's passes are each generated, and the verifier follows each
-/// pass of a loop that isn't, keeping the branches it hasn't taken yet: it
-/// gives up past 8192 of them.
+/// The most times that `for` loops can repeat a statement, where the passes of
+/// nested loops are multiplied. For an unrolled loop, we generate code for
+/// every pass. For other loops, the verifier follows every pass and keeps
+/// track of the branches that it hasn't taken yet, and it gives up when there
+/// are more than 8192 of them.
 pub const MAX_LOOP_PASSES: u64 = 100;
 
-/// The most passes of a loop run through `bpf_loop`, whose body the
-/// verifier checks once, or of a loop in a `BEGIN`, `END` or `interval`
-/// block. Each pass costs time in the probe, for every event.
+/// The most passes of a loop that uses `bpf_loop`, whose body the verifier
+/// only checks once, or of a loop in a `BEGIN`, `END` or `interval` block. In
+/// a probe, every pass takes time for every event.
 pub const MAX_LONG_LOOP_PASSES: u64 = 10_000;
 
 struct VarInfo {
     name: String,
-    // Whether it is set on every path to here. After an `if` that sets it
-    // on one side only, it isn't.
+    // Whether the variable is set on every path that leads here. It isn't
+    // after an `if` that only sets it on one side.
     set: bool,
-    // The type it was last set to, or that holds what every path to here
-    // set it to.
+    // The type of the last value assigned to it. If several paths lead here,
+    // this type can hold the values from all of them.
     ty: Type,
-    // The type that holds everything it was ever set to.
+    // The type that can hold every value ever assigned to it.
     widest: Type,
-    // The bytes it needs for the largest value it is set to.
+    // The size in bytes of the largest value assigned to it.
     size: u32,
-    // Where it was first set, for error notes.
+    // Where it was first assigned, for notes in errors.
     span: Span,
 }
 
-// A probe's arguments and return value, or why we couldn't read them.
+// The arguments and return value of a probe, or the reasons why we couldn't
+// read them.
 #[derive(Clone)]
 struct ProbeArgs {
-    // For messages: "tracepoint `sched:sched_switch`".
+    // The probe in messages, such as "tracepoint `sched:sched_switch`".
     what: String,
-    // For notes that compare probes: "sched:sched_switch".
+    // The probe in notes that compare probes, such as "sched:sched_switch".
     label: String,
-    // A syscall tracepoint or a uprobe, whose pointers point to user memory.
+    // Whether pointers point to user memory, which is the case for syscall
+    // tracepoints and uprobes.
     user_memory: bool,
     fields: Result<Vec<Field>, String>,
     retval: Result<Field, String>,
-    // Whether its context is the registers, for `reg()`.
+    // Whether the context of the probe is the registers, for `reg()`.
     registers: bool,
-    // The program or library a user probe is in, for `uaddr()`.
+    // The program or library of a user probe, for `uaddr()`.
     binary: Option<String>,
-    // The kernel module of a function in one, whose BTF describes its
-    // arguments' types.
+    // The kernel module that the function is in, if any. The types of its
+    // arguments are in the BTF of the module.
     module: Option<String>,
 }
 
 impl Checker<'_> {
-    // Checks the whole script, up to the first error.
+    // Checks the whole script, stopping at the first error.
     fn script(&mut self, script: &ast::Script) -> Result<Checked, Diagnostic> {
         let probes = pair_blocks(script)?;
-        // Check the kernel blocks first, so `print(@m)` in `BEGIN` can refer to
-        // a map that a later probe creates.
+        // Check the kernel blocks first, so that `print(@m)` in `BEGIN` can
+        // use a map that is created by a later probe.
         let mut blocks: Vec<Option<Vec<TypedBlock>>> = vec![None; probes.len()];
-        // Whether each pair's key names the probe, with `func` or `probe`.
+        // Whether the key of each pair includes the name of the probe, through
+        // `func` or `probe`.
         let mut keyed_by_probe = vec![false; script.pairs.len()];
         for userspace in [false, true] {
             for (index, block) in probes.iter().enumerate() {
@@ -2747,9 +2810,9 @@ impl Checker<'_> {
         })
     }
 
-    // Checks a block. Probes that each get a program of their own, where
-    // `args` can be in a different place for each, are checked one at a
-    // time, giving a block each.
+    // Checks a block, which can result in several typed blocks. Probes that
+    // each need their own program are checked one at a time, because `args`
+    // can be in different places for each.
     fn block(&mut self, block: &ast::ProbeBlock) -> Result<Vec<TypedBlock>, Diagnostic> {
         let mut kind = block_kind(block);
         if let BlockKind::Interval { period } = &mut kind {
@@ -2785,9 +2848,9 @@ impl Checker<'_> {
         if attach.is_empty() {
             return Ok(vec![self.body(block, kind, attach)?]);
         }
-        // Each kind of probe gives a program a different context, so a
-        // block mixing kinds is checked once per kind, in the order each
-        // kind first appears.
+        // Each kind of probe has a different context. If a block has several
+        // kinds of probes, check it once for each kind, in the order in which
+        // the kinds first appear.
         let mut groups: Vec<(Vec<AttachPoint>, Vec<ProbeArgs>)> = Vec::new();
         for (point, probe) in attach.into_iter().zip(std::mem::take(&mut self.probes)) {
             match groups.iter_mut().find(|(a, _)| a[0].kind() == point.kind()) {
@@ -2801,9 +2864,9 @@ impl Checker<'_> {
         let warnings_start = self.warnings.len();
         let mut typed = Vec::new();
         for (attach, probes) in groups {
-            // Two modules' types can't be told apart, since each module's
-            // type IDs go on from the kernel's: a block with functions in
-            // several modules is checked a probe at a time too.
+            // The type IDs of every module continue those of the kernel, so
+            // the types of two modules can't be told apart. If a block has
+            // functions in several modules, check it one probe at a time.
             let mut modules: Vec<&str> =
                 probes.iter().filter_map(|p| p.module.as_deref()).collect();
             modules.sort();
@@ -2815,8 +2878,8 @@ impl Checker<'_> {
                 typed.push(self.body(block, kind, attach)?);
                 continue;
             }
-            // Where the first probe's warnings end: the same warnings again
-            // for each probe would only be noise.
+            // The number of warnings after checking the first probe. The other
+            // probes would only repeat the same warnings.
             let mut warnings_end = None;
             for (point, probe) in attach.into_iter().zip(probes) {
                 self.probes = vec![probe];
@@ -2828,7 +2891,8 @@ impl Checker<'_> {
                 }
             }
         }
-        // The same warning from each kind's check, once.
+        // Checking each kind can give the same warning, so only keep one of
+        // each.
         let mut seen = std::collections::HashSet::new();
         let mut index = 0;
         self.warnings.retain(|w| {
@@ -2838,7 +2902,7 @@ impl Checker<'_> {
         Ok(typed)
     }
 
-    // Checks a block's predicate and statements for the probes in
+    // Checks the predicate and statements of a block for the probes in
     // `self.probes`.
     fn body(
         &mut self,
@@ -2864,12 +2928,12 @@ impl Checker<'_> {
         Ok(typed)
     }
 
-    // Checks statements in order, warning about any after one that always
-    // calls `exit()`: the kernel refuses code that can't be reached, so it
-    // isn't generated.
-    // A `for` loop becomes its body's statements, once for each pass.
-    // Statements after one that always calls `exit()` or `break`s are
-    // checked, with a warning, but left out.
+    // Checks statements in order. An unrolled `for` loop becomes the
+    // statements of its body, once for each pass.
+    //
+    // Statements after one that always leaves, such as `exit()` or `break`,
+    // are checked but not included in the result, and there is a warning about
+    // them. This is because the kernel refuses code that can't be reached.
     fn stmts(&mut self, stmts: &[ast::Stmt]) -> Result<Vec<TypedStmt>, Diagnostic> {
         let mut typed = Vec::new();
         let mut reachable = true;
@@ -2920,9 +2984,10 @@ impl Checker<'_> {
         Ok(typed)
     }
 
-    // `for $var in start..end { body }`. With constant bounds and few enough
-    // passes, the body is checked once for each value, with `$var` a
-    // constant in it, and generated each time. Otherwise it runs as a loop.
+    // Checks `for $var in start..end { body }`. If the bounds are constant and
+    // there are few enough passes, the loop is unrolled: its body is checked
+    // and generated once for each value, with `$var` as a constant. Otherwise
+    // it stays a loop.
     fn for_loop(
         &mut self,
         var: &str,
@@ -2936,8 +3001,9 @@ impl Checker<'_> {
         self.loop_var_is_new(var, span, "the loop's counter")?;
         let constant =
             |typed: &TypedExpr| is_constant(typed).then(|| evaluate::evaluate(typed, &[]) as i64);
-        // In userspace, and in the kernel with `bpf_loop`, a loop the
-        // verifier doesn't follow can run longer.
+        // Loops can have more passes if the verifier doesn't have to follow
+        // each one, which is the case in userspace, and in the kernel with
+        // `bpf_loop`.
         let userspace = self.context.in_userspace();
         let callback = !userspace && self.target.has_bpf_loop();
         let long = userspace || callback;
@@ -2949,7 +3015,8 @@ impl Checker<'_> {
             )),
             _ => None,
         };
-        // A constant loop too long to unroll runs as a loop where it can.
+        // A loop with constant bounds that is too long to unroll stays a loop,
+        // if it can have that many passes.
         let unrollable = constant_passes.is_some_and(|(_, _, passes)| {
             self.unrolled.saturating_mul(passes) <= MAX_LOOP_PASSES || !long || self.in_loop
         });
@@ -3004,7 +3071,7 @@ impl Checker<'_> {
         let end_var = self.hidden_var(&format!("for {var} end"), ty, span);
         let counters = vec![(var.to_string(), LoopCounter::Var(counter, ty))];
         let (typed, deepest) = self.loop_body(counters, body)?;
-        // What the loops around it and in it leave of the passes.
+        // The limit also covers the unrolled loops around this one and in it.
         let max_passes = if long {
             MAX_LONG_LOOP_PASSES
         } else {
@@ -3025,7 +3092,8 @@ impl Checker<'_> {
         }])
     }
 
-    // Refuses a loop's variable that is a script argument, or in use.
+    // Returns an error if a loop's variable is a script argument or is already
+    // in use.
     fn loop_var_is_new(&self, var: &str, span: Span, what: &str) -> Result<(), Diagnostic> {
         if is_script_arg(var)
             || self.vars.iter().any(|v| v.name == var)
@@ -3043,9 +3111,9 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // The body of a loop that runs as a loop, with its `counters`, and the
-    // most times it repeats a body with the unrolled loops around it and in
-    // it.
+    // Checks the body of a loop that isn't unrolled. `counters` are its
+    // variables. Also returns the most times that the unrolled loops around it
+    // and in it repeat a statement.
     fn loop_body(
         &mut self,
         counters: Vec<(String, LoopCounter)>,
@@ -3063,7 +3131,8 @@ impl Checker<'_> {
         self.in_loop = false;
         self.counters.truncate(outer_counters);
         let typed = typed?;
-        // The body may run no times, so a variable it sets isn't set after.
+        // The body may not run at all, so a variable that is only set in it
+        // isn't set after the loop.
         for (i, var) in self.vars.iter_mut().enumerate() {
             var.set = before.get(i).copied().unwrap_or(false);
         }
@@ -3071,7 +3140,7 @@ impl Checker<'_> {
         Ok((typed, deepest))
     }
 
-    // `for ($key, ..., $value) in @map { ... }`.
+    // Checks `for ($key, ..., $value) in @map { ... }`.
     fn map_loop(
         &mut self,
         vars: &[(String, Span)],
@@ -3095,9 +3164,10 @@ impl Checker<'_> {
             ));
         }
         let known = self.maps.iter().position(|m| &m.name == name);
-        // In a probe the variables get their room from the map's types, which
-        // code further down can still widen, or give it in the first place.
-        // By the time userspace blocks are checked, the types are final.
+        // In a probe, the size of the variables depends on the types of the
+        // map. Code further down can still make those wider, or even be the
+        // first to set them. In userspace blocks, which are checked last, the
+        // types are final.
         let found = if userspace {
             known.map(|index| self.maps[index].clone())
         } else {
@@ -3178,7 +3248,8 @@ impl Checker<'_> {
                     format!("this loop already has a `${}`", shown_var(var)),
                 ));
             }
-            // Its own variable in each loop, since maps' types differ.
+            // Each loop has its own variables, because the types of the maps
+            // differ.
             let id = self.hidden_var(&format!("for {var} at {}", at.start), ty, *at);
             ids.push(id);
             counters.push((var.clone(), LoopCounter::Var(id, ty)));
@@ -3203,10 +3274,10 @@ impl Checker<'_> {
         })
     }
 
-    // Refuses statements in a loop through `map` that change it, other than
-    // deleting the entry at hand, whose key is in the variables `keys`: an
-    // entry added meanwhile may or may not get its own pass, and a deleted
-    // one may already have had it.
+    // Returns an error if a loop through `map` changes the map. An entry that
+    // is added during the loop may or may not be visited, and one that is
+    // deleted may already have been visited. The only change allowed is to
+    // delete the current entry, whose key is in the variables `keys`.
     fn keep_loops_map(
         &self,
         body: &[TypedStmt],
@@ -3237,19 +3308,20 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // The map called `name`, if the last pass found it.
+    // Returns the map called `name`, if the last pass found it.
     fn later_map(&self, name: &Option<String>) -> Option<&MapInfo> {
         self.later?.iter().find(|m| &m.name == name)
     }
 
-    // Leaves a use of a map that isn't known yet to a later pass. `error`
-    // is what is wrong if none finds it.
+    // Skips a use of a map that isn't known yet, so that a later pass can
+    // check it. `error` is reported if no pass finds the map.
     fn defer(&mut self, error: Diagnostic) {
         self.deferred = true;
         self.missing.get_or_insert(error);
     }
 
-    // A loop with constant bounds, checked and generated once per pass.
+    // Checks a loop with constant bounds, and generates its body once for each
+    // pass.
     fn unroll(
         &mut self,
         var: &str,
@@ -3274,8 +3346,9 @@ impl Checker<'_> {
             let pass = self.stmts(&body.stmts);
             self.counters.pop();
             match pass {
-                // A `continue` jumps to the end of its pass, so the pass is
-                // kept apart, and what it sets may not be set after it.
+                // A `continue` jumps to the end of its pass. The pass
+                // therefore needs a statement of its own, and variables set in
+                // it may not be set after it.
                 Ok(pass) if continues(&pass) => {
                     for (i, var) in self.vars.iter_mut().enumerate() {
                         var.set = pass_before.get(i).copied().unwrap_or(false);
@@ -3289,7 +3362,8 @@ impl Checker<'_> {
                     break;
                 }
             }
-            // The passes after one that always stops can't be reached.
+            // If a pass always stops the loop, the passes after it can't be
+            // reached.
             if typed.iter().any(always_stops) {
                 break;
             }
@@ -3299,8 +3373,8 @@ impl Checker<'_> {
         if !breaks_out(&typed) {
             return Ok(typed);
         }
-        // A `break` can skip what comes after it, so a variable set in the
-        // loop isn't set after it.
+        // A `break` can skip any part of the loop, so variables that are only
+        // set in the loop aren't set after it.
         for (i, var) in self.vars.iter_mut().enumerate() {
             var.set = before.get(i).copied().unwrap_or(false);
         }
@@ -3316,8 +3390,9 @@ impl Checker<'_> {
         self.vars.iter().map(|v| v.ty).collect()
     }
 
-    // Where two paths meet, a variable's type must hold what either left in
-    // it: as `self.vars` has it, or as `other` does.
+    // Widens the types of variables where two paths meet. A variable can then
+    // hold its value from either path, with the types in `self.vars` or in
+    // `other`.
     fn widen_vars(&mut self, other: &[Type]) {
         for (var, &other) in self.vars.iter_mut().zip(other) {
             if let Some(widened) = var.ty.widen(other) {
@@ -3326,8 +3401,9 @@ impl Checker<'_> {
         }
     }
 
-    // After a loop, which can end after any pass, or none, or partway
-    // through one. `before` is the variables' types before it.
+    // Widens the types of variables after a loop, which can end after any
+    // number of passes, including none, or in the middle of one. `before` has
+    // the types before the loop.
     fn widen_vars_after_loop(&mut self, before: &[Type]) {
         self.widen_vars(before);
         for var in &mut self.vars {
@@ -3337,7 +3413,8 @@ impl Checker<'_> {
         }
     }
 
-    // A variable the script can't name, such as a loop's end: its id.
+    // Returns the index of a variable that the script can't name, such as the
+    // end of a loop.
     fn hidden_var(&mut self, name: &str, ty: Type, span: Span) -> usize {
         if let Some(id) = self.vars.iter().position(|v| v.name == name) {
             self.vars[id].ty = ty;
@@ -3355,8 +3432,8 @@ impl Checker<'_> {
         self.vars.len() - 1
     }
 
-    // `if (cond) { ... } else { ... }`. A variable is set after it if it is
-    // set on every side that carries on past it.
+    // Checks `if (cond) { ... } else { ... }`. A variable is set after it if
+    // it is set on every side that continues past it.
     fn if_stmt(
         &mut self,
         cond: &ast::Expr,
@@ -3479,7 +3556,7 @@ impl Checker<'_> {
             ExprKind::Call { name, args } if AGGREGATES.contains(&name.as_str()) => {
                 (name.as_str(), args)
             }
-            // Anything else is a value to keep, as in `@start[tid] = nsecs`.
+            // Anything else is a value to assign, as in `@start[tid] = nsecs`.
             _ => return self.assign_map(name, keys, *span, value, stmt.span),
         };
         if ast::is_thread_map(name) {
@@ -3621,8 +3698,7 @@ impl Checker<'_> {
         })
     }
 
-    // `@map[keys] = value`: keeps an integer for the key, which probes can
-    // read back.
+    // Checks `@map[keys] = value`, which stores a value that probes can read.
     fn assign_map(
         &mut self,
         name: &Option<String>,
@@ -3641,9 +3717,9 @@ impl Checker<'_> {
             .iter()
             .map(|key| self.expr(key))
             .collect::<Result<Vec<_>, _>>()?;
-        // The map exists before its value is checked, so the value can read
-        // it, as in `@calls[tid] = @calls[tid] + 1`. What it holds is
-        // settled by the value.
+        // Create the map before checking the value, so that the value can read
+        // it, as in `@calls[tid] = @calls[tid] + 1`. The type of the map's
+        // values is known once the value has been checked.
         let created = !self.maps.iter().any(|m| &m.name == name);
         if created {
             self.map(
@@ -3681,8 +3757,8 @@ impl Checker<'_> {
         })
     }
 
-    // `@map[keys]` in an expression: the value last assigned for the key, or
-    // 0 if there is none.
+    // Checks `@map[keys]` in an expression. This is the last value assigned
+    // for the key, or 0 if there is none.
     fn read_map(
         &mut self,
         name: &Option<String>,
@@ -3699,8 +3775,9 @@ impl Checker<'_> {
         Ok((TypedExprKind::MapRead { map, keys }, ty))
     }
 
-    // `@map[keys].count`, `$value.count` in a loop through a `stats()` map,
-    // and the like. `None` if `base` isn't a `stats()` value.
+    // Checks `@map[keys].count`, or `$value.count` in a loop through a
+    // `stats()` map, and the other fields. Returns `None` if `base` isn't a
+    // `stats()` value.
     #[inline(never)]
     fn stat(
         &mut self,
@@ -3734,7 +3811,7 @@ impl Checker<'_> {
                     return Ok(None);
                 };
                 if !self.context.in_userspace() {
-                    // Says why a probe can't read it.
+                    // The error explains why a probe can't read it.
                     self.readable_value(value, name, span)?;
                 }
                 let stat = Stat::named(field, span)?;
@@ -3758,16 +3835,16 @@ impl Checker<'_> {
         .with_note("a map exists once a probe above assigns to it, as in `@start[tid] = nsecs`")
     }
 
-    // The type of the values of map `name` as this block reads them, or why
-    // it can't.
+    // Returns the type that the values of map `name` have when this block
+    // reads them, or an error if it can't read them.
     fn readable_value(
         &self,
         value: MapValue,
         name: &Option<String>,
         span: Span,
     ) -> Result<Type, Diagnostic> {
-        // Userspace merges an aggregate's values from every CPU, as
-        // `print()` does. A probe sees only its own CPU's.
+        // Userspace merges the values of an aggregate from every CPU, like
+        // `print()`. A probe can only see the value of its own CPU.
         let userspace = self.context.in_userspace();
         Ok(match value {
             MapValue::Value { signed } => Type::Int { signed },
@@ -3816,8 +3893,8 @@ impl Checker<'_> {
         })
     }
 
-    // The keys of a map read or `has_key()`. In userspace they must be
-    // integers or strings, the only keys userspace can make.
+    // Checks the keys of a map read or `has_key()`. In userspace they must be
+    // integers or strings, because the runtime can't create any other keys.
     fn read_keys(&mut self, keys: &[ast::Expr]) -> Result<Vec<TypedExpr>, Diagnostic> {
         let userspace = self.context.in_userspace();
         let typed = keys
@@ -3840,7 +3917,8 @@ impl Checker<'_> {
         Ok(typed)
     }
 
-    // `strncmp(a, b, n)`: compares the first `n` bytes of two strings.
+    // Checks `strncmp(a, b, n)`, which compares the first `n` bytes of two
+    // strings.
     fn strncmp(
         &mut self,
         args: &[ast::Expr],
@@ -3879,14 +3957,15 @@ impl Checker<'_> {
             TypedExprKind::StrNcmp {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
-                // Strings are no longer than this, and zero after their end.
+                // Strings are never longer than this, and are followed by
+                // zeros.
                 len: (count as usize).min(MAX_STR_LEN),
             },
             Type::I64,
         ))
     }
 
-    // `has_key(@map[keys])`, in a probe.
+    // Checks `has_key(@map[keys])` in a probe.
     fn has_key(
         &mut self,
         args: &[ast::Expr],
@@ -3939,7 +4018,7 @@ impl Checker<'_> {
         Ok((TypedExprKind::HasKey { map, keys }, Type::U64))
     }
 
-    // `len(@map)`, in a userspace block.
+    // Checks `len(@map)` in a userspace block.
     fn map_len(
         &mut self,
         args: &[ast::Expr],
@@ -3981,8 +4060,8 @@ impl Checker<'_> {
         Ok((TypedExprKind::MapLen { map: MapId(index) }, Type::U64))
     }
 
-    // `printf("format", args...)`, `errorf()` or `warnf()`: the format must be a string literal, and
-    // each argument must suit its conversion.
+    // Checks `printf("format", args...)`, `errorf()` or `warnf()`. The format
+    // must be a string literal, and each argument must fit its conversion.
     fn printf(
         &mut self,
         function: &str,
@@ -4105,8 +4184,8 @@ impl Checker<'_> {
         }
     }
 
-    // A kernel value whose type is an enum, typed to show as the name the
-    // enum gives it, for `%s`. `None` for anything else.
+    // If a kernel value has an enum type, returns it with a type that shows it
+    // as its name in the enum, for `%s`. Returns `None` for anything else.
     #[inline(never)]
     fn enum_name(&mut self, arg: &ast::Expr) -> Result<Option<TypedExpr>, Diagnostic> {
         let Some(place) = self.kernel_place(arg)? else {
@@ -4137,8 +4216,8 @@ impl Checker<'_> {
         }))
     }
 
-    // `print(value)`: a `printf` of one value, with the conversion its type
-    // needs and a newline.
+    // Checks `print(value)`. This becomes a `printf` of one value and a
+    // newline, with the conversion that fits its type.
     #[inline(never)]
     fn print_value(&mut self, arg: &ast::Expr, span: Span) -> Result<TypedStmt, Diagnostic> {
         let typed = match self.enum_name(arg)? {
@@ -4170,7 +4249,8 @@ impl Checker<'_> {
         Ok(self.push_printf(format!("{conversion}\n"), vec![typed], span))
     }
 
-    // An argument that must be a constant, such as `lhist()`'s step.
+    // Evaluates an argument that must be a constant, such as the step of
+    // `lhist()`.
     fn constant(&mut self, expr: &ast::Expr, what: &str) -> Result<i64, Diagnostic> {
         let typed = self.int_expr(expr, what)?;
         if !is_constant(&typed) {
@@ -4183,7 +4263,7 @@ impl Checker<'_> {
         Ok(evaluate::evaluate(&typed, &[]) as i64)
     }
 
-    // The shape of `llhist(x, factor, low, high, steps)`, from the four
+    // Reads the shape of `llhist(x, factor, low, high, steps)` from the four
     // constants after the value.
     fn llhist(&mut self, signed: bool, limits: &[ast::Expr]) -> Result<MapValue, Diagnostic> {
         let [factor, low, high, steps] = limits else {
@@ -4256,8 +4336,8 @@ impl Checker<'_> {
         Ok(MapValue::Llhist { signed, log })
     }
 
-    // The shape of `tseries(x, interval, intervals, keeps)`, from what
-    // follows the value.
+    // Reads the shape of `tseries(x, interval, intervals, keeps)` from the
+    // arguments after the value.
     fn tseries(&mut self, signed: bool, limits: &[ast::Expr]) -> Result<MapValue, Diagnostic> {
         let (interval, intervals) = (&limits[0], &limits[1]);
         let interval_value = self.constant(interval, "`tseries()`'s interval")?;
@@ -4300,9 +4380,9 @@ impl Checker<'_> {
         })
     }
 
-    // `printa(format, @map)`: a line per entry, with the key's parts and
-    // the value as the format's arguments. The value goes where `%@` is,
-    // or last.
+    // Checks `printa(format, @map)`, which prints a line for each entry. The
+    // arguments of the format are the parts of the key and the value. The
+    // value is shown by `%@`, or by the last conversion if there is no `%@`.
     fn printa(&mut self, args: &[ast::Expr], span: Span) -> Result<TypedStmt, Diagnostic> {
         let usage = "`printa()` takes a format and a map, as in `printa(\"%-16s %@d\\n\", @calls)`";
         let [first, map_arg] = args else {
@@ -4422,8 +4502,8 @@ impl Checker<'_> {
         })
     }
 
-    // `print(@map)` or `clear(@map)`. The map must be one the script counts
-    // into somewhere.
+    // Checks `print(@map)`, `clear(@map)` and the like. The script must also
+    // update the map somewhere.
     fn map_action(
         &mut self,
         action: &str,
@@ -4515,8 +4595,7 @@ impl Checker<'_> {
             }
             None => None,
         };
-        // A string or a tuple has no size to rank by, and nothing to divide
-        // or zero.
+        // Strings and tuples can't be ranked by size, divided or set to zero.
         if matches!(
             self.maps[map.0].value,
             MapValue::Str { .. } | MapValue::Tuple(_)
@@ -4556,7 +4635,7 @@ impl Checker<'_> {
         Ok(TypedStmt::Clear { map, keep, span })
     }
 
-    // `delete(@map[keys])`.
+    // Checks `delete(@map[keys])`.
     fn delete(&mut self, args: &[ast::Expr], span: Span) -> Result<TypedStmt, Diagnostic> {
         let [arg] = args else {
             return Err(Diagnostic::new(
@@ -4580,8 +4659,8 @@ impl Checker<'_> {
         }
         let value = match self.maps.iter().find(|m| &m.name == name) {
             Some(existing) => existing.value,
-            // Assigned further down, as an earlier pass found, or a later
-            // one will.
+            // The map is assigned further down. An earlier pass has found it,
+            // or a later one will.
             None => match self.later_map(name) {
                 Some(later) => later.value,
                 None => {
@@ -4604,14 +4683,14 @@ impl Checker<'_> {
             .iter()
             .map(|key| self.expr(key))
             .collect::<Result<Vec<_>, _>>()?;
-        // Check the key against the map's, as an update would.
+        // Check the key against the map's key types, as for an update.
         let map = self.map(name, &keys, value, arg.span, arg.span)?;
         self.maps[map.0].deleted = true;
         Ok(TypedStmt::Delete { map, keys, span })
     }
 
-    // `args.NAME[i]` of a tracepoint's array: one element, read from the
-    // record.
+    // Checks `args.NAME[i]` for an array in a tracepoint, which reads one
+    // element from the record.
     fn tracepoint_element(
         &mut self,
         base: &ast::Expr,
@@ -4643,8 +4722,9 @@ impl Checker<'_> {
         };
         let i = match self.index(index)? {
             places::Index::Constant(i) => i,
-            // Read through the context's address, since the verifier
-            // refuses a load from the context at an offset it can't see.
+            // Read this through the address of the context, because the
+            // verifier refuses a load from the context at an offset that it
+            // doesn't know.
             places::Index::Runtime(index) => {
                 let context = TypedExpr {
                     kind: TypedExprKind::Context,
@@ -4680,9 +4760,9 @@ impl Checker<'_> {
         ))
     }
 
-    // Finds `args.name` in every probe of the block. They must all have it,
-    // at the same place and of the same kind. Also returns whether the
-    // probes' pointers are user pointers: true if every probe is a syscall
+    // Finds `args.name` in the probes of the block. All of them must have it,
+    // at the same place and with the same type. Also returns whether pointers
+    // are to user memory, which is the case if every probe is a syscall
     // tracepoint.
     fn arg(
         &self,
@@ -4770,16 +4850,16 @@ impl Checker<'_> {
         Ok((field, user))
     }
 
-    // `str(args.ptr)` or `str(args.ptr, len)`. The pointer must come straight
-    // from a tracepoint argument, so we know whether it points to user or
-    // kernel memory: syscall arguments point to user memory, and other
-    // tracepoints' pointers to kernel memory.
+    // Checks `str(args.ptr)` or `str(args.ptr, len)`. The pointer must come
+    // directly from an argument, because that tells us which memory it points
+    // to. For system calls this is user memory, and for other tracepoints it
+    // is kernel memory.
     fn read_str(
         &mut self,
         args: &[ast::Expr],
         span: Span,
     ) -> Result<(TypedExprKind, Type), Diagnostic> {
-        // str($1) is the argument as a string.
+        // `str($1)` is the argument as a string.
         if let [arg] = args
             && let ExprKind::Var(name) = &arg.kind
             && is_script_arg(name)
@@ -4827,8 +4907,8 @@ impl Checker<'_> {
         ))
     }
 
-    // `buf(x)` or `buf(x, n)` of an array or struct, or `buf(ptr, n)`:
-    // bytes kept whole, NULs included.
+    // Checks `buf(x)` or `buf(x, n)` for an array or struct, or `buf(ptr, n)`
+    // for memory. The result has all of the bytes, including NULs.
     fn buf(&mut self, args: &[ast::Expr], span: Span) -> Result<(TypedExprKind, Type), Diagnostic> {
         let (arg, len, requested) = match args {
             [arg] => (arg, None, None),
@@ -4923,8 +5003,9 @@ impl Checker<'_> {
         }
     }
 
-    // `expr` as bytes, if it is an array or struct: a tracepoint's array
-    // field, or a kernel-typed place in memory. Otherwise its value.
+    // Returns where to copy the bytes of `expr` from, if it is an array or
+    // struct. That can be an array field of a tracepoint, or a place in memory
+    // with a kernel type. For anything else, returns its value.
     fn bytes_of(&mut self, expr: &ast::Expr, function: &str) -> Result<ByteSource, Diagnostic> {
         use crate::btf::Kind;
         if let Some(place) = self.kernel_place(expr)? {
@@ -4979,17 +5060,18 @@ impl Checker<'_> {
         })
     }
 
-    // The pointer `function()` reads through, and whether it points to user
-    // memory: pointers from `syscalls:*` tracepoints and user probes do, and
-    // pointers from kernel functions and other tracepoints don't.
+    // Returns the pointer that `function()` reads through, and whether it
+    // points to user memory. Pointers from `syscalls:*` tracepoints and user
+    // probes do. Pointers from kernel functions and other tracepoints point to
+    // kernel memory.
     fn pointer(
         &mut self,
         ptr: &ast::Expr,
         function: &str,
     ) -> Result<(TypedExpr, bool), Diagnostic> {
         self.refuse_reads_in_userspace(ptr.span)?;
-        // Keep the address space of the pointer when copying a byte
-        // range that starts partway into a buffer.
+        // When copying bytes that start partway into a buffer, use the same
+        // kind of memory as for the pointer to the buffer.
         if function == "buf"
             && let ExprKind::Binary {
                 op: BinaryOp::Add,
@@ -5001,8 +5083,9 @@ impl Checker<'_> {
             let offset = self.int_expr(rhs, "a byte offset")?;
             return Ok((places::element_address(base, offset, 1, None), user));
         }
-        // `uptr(p)` and `kptr(p)` say which memory any address is in, and
-        // `uaddr()` and `kaddr()` give addresses that are in one.
+        // `uptr(p)` and `kptr(p)` say which memory an address is in. The
+        // addresses from `uaddr()` and `kaddr()` are always in user and kernel
+        // memory.
         if let ExprKind::Call { name, args } = &ptr.kind
             && let Some(user) = places::address_space_of(name)
         {
@@ -5014,9 +5097,9 @@ impl Checker<'_> {
             };
             return Ok((value, user));
         }
-        // A value with a kernel type, such as a kernel function's argument
-        // or a member reached from one, is in kernel memory unless `uptr()`
-        // was on the way to it.
+        // A value with a kernel type, such as an argument of a kernel function
+        // or a member reached through one, is in kernel memory, unless
+        // `uptr()` was used to reach it.
         if let Some(place) = self.kernel_place(ptr)? {
             let btf = self.btf(ptr.span)?;
             if !matches!(
@@ -5043,8 +5126,8 @@ impl Checker<'_> {
             ExprKind::Ident(name) if name == "retval" => {
                 let found = self.retval_field(ptr.span)?;
                 let user = self.probes.iter().all(|p| p.user_memory).then_some(true);
-                // A uretprobe's retval is an integer to scripts, but may
-                // be a pointer.
+                // The `retval` of a uretprobe is an integer in scripts, but it
+                // can be used as a pointer here.
                 let found = Field {
                     kind: FieldKind::Pointer,
                     ..found
@@ -5087,8 +5170,8 @@ impl Checker<'_> {
         Ok((ptr, user))
     }
 
-    // Gives each declared map its kind and size, once every use of it has
-    // been checked.
+    // Sets the kind and size of each declared map. This runs after every use
+    // of the maps has been checked.
     fn apply_map_decls(&mut self, decls: &[ast::MapDecl]) -> Result<(), Diagnostic> {
         for decl in decls {
             let name = map_name(&decl.name);
@@ -5136,8 +5219,8 @@ impl Checker<'_> {
                 ))
                 .with_note(used));
             }
-            // Stacks' frames are in a map of their own, which nothing
-            // removes them from, so it would fill up as keys are evicted.
+            // The frames of stacks are stored in a separate map. Nothing
+            // removes them from it when keys are evicted, so it would fill up.
             if decl.kind.is_lru() && map.key.iter().any(|t| matches!(t, Type::Stack { .. })) {
                 return Err(refuse(
                     Code::Unsupported,
@@ -5154,10 +5237,10 @@ impl Checker<'_> {
         Ok(())
     }
 
-    // Finds the map called `name`, or adds it. A map's key types are fixed by
-    // its first use, and every later use must match, except that an integer
-    // part becomes signed if any use of it is signed, and a string part as
-    // long as its longest use.
+    // Finds the map called `name`, or adds it. The first use of a map decides
+    // the types of its key, and every later use must match them. There are two
+    // exceptions: an integer becomes signed if any use of it is signed, and a
+    // string becomes as long as its longest use.
     fn map(
         &mut self,
         name: &Option<String>,
@@ -5172,8 +5255,9 @@ impl Checker<'_> {
         {
             self.refuse_stack(refused)?;
         }
-        // Each event's time differs, so a key of formatted times would make
-        // an entry per event, all printed alike.
+        // The time is different for each event. A formatted time in a key
+        // would therefore create an entry for every event, many of which would
+        // look the same.
         if let Some(time) = keys
             .iter()
             .find(|k| matches!(k.ty, Type::Formatted(Formatted::Time { .. })))
@@ -5233,10 +5317,8 @@ impl Checker<'_> {
         Ok(MapId(self.maps.len() - 1))
     }
 
-    // `$name = value`, or `$name += value` and the like, which mean
-    // `$name = $name + value`.
-    // `pid(init)` or `pid(curr_ns)`, and the same for `tid`: an ID in the
-    // initial PID namespace, as `pid` is, or in scry's own.
+    // Checks `pid(init)` or `pid(curr_ns)`, and the same for `tid`. These are
+    // IDs in the initial PID namespace, like plain `pid`, or in scry's own.
     #[inline(never)]
     fn id_in_namespace(
         &self,
@@ -5278,9 +5360,9 @@ impl Checker<'_> {
         Ok((TypedExprKind::Builtin(builtin), Type::U64))
     }
 
-    // `bswap(x)`: `x` with its bytes in reverse order, as many as its type
-    // has: a cast's, a tracepoint field's or a kernel member's width, else
-    // 8.
+    // Checks `bswap(x)`, which reverses the bytes of `x`. The number of bytes
+    // comes from the type of `x`: the size of a cast, tracepoint field or
+    // kernel member, and 8 for anything else.
     #[inline(never)]
     fn bswap(
         &mut self,
@@ -5319,8 +5401,8 @@ impl Checker<'_> {
         ))
     }
 
-    // `sizeof(struct NAME)`, `sizeof(u32)` or `sizeof(EXPR)`: the bytes the
-    // type takes, from the kernel's types for a struct or a kernel value.
+    // Checks `sizeof(struct NAME)`, `sizeof(u32)` or `sizeof(EXPR)`. The size
+    // of a struct or kernel value comes from the kernel's types.
     #[inline(never)]
     fn size_of(&mut self, args: &[ast::Expr], span: Span) -> Result<u64, Diagnostic> {
         let [arg] = args else {
@@ -5353,9 +5435,9 @@ impl Checker<'_> {
         })
     }
 
-    // `offsetof(struct NAME, member)`, where the member can be inside
-    // others, as in `offsetof(struct sk_buff, cb)` or `offsetof(struct
-    // sock, __sk_common.skc_daddr)`: its byte offset.
+    // Checks `offsetof(struct NAME, member)`, which is the offset of a member
+    // in bytes. The member can be inside others, as in
+    // `offsetof(struct sock, __sk_common.skc_daddr)`.
     #[inline(never)]
     fn offset_of(&self, args: &[ast::Expr], span: Span) -> Result<u64, Diagnostic> {
         let wrong = || {
@@ -5371,7 +5453,7 @@ impl Checker<'_> {
         let ExprKind::StructType(name) = &struct_type.kind else {
             return Err(wrong());
         };
-        // `a.b.c`, outermost first.
+        // The names in `a.b.c`, outermost first.
         let mut path = Vec::new();
         let mut at = member;
         loop {
@@ -5426,8 +5508,9 @@ impl Checker<'_> {
         Ok((bits / 8).into())
     }
 
-    // How many CPUs the target could have, for `ncpus`. Kept out of
-    // `expr`, whose frame every level of an expression adds to the stack.
+    // Returns how many CPUs the target could have, for `ncpus`. This is
+    // separate from `expr` to keep that function's frame small, because it
+    // recurses for every level of an expression.
     #[inline(never)]
     fn ncpus(&self, span: Span) -> Result<u64, Diagnostic> {
         self.target.possible_cpus().map_err(|why| {
@@ -5439,12 +5522,12 @@ impl Checker<'_> {
         })
     }
 
-    // The script argument `$N`, which must have been given.
+    // Returns the script argument `$N`, or an error if it wasn't given.
     fn param(&self, name: &str, span: Span) -> Result<&str, Diagnostic> {
         param(self.params, name, span)
     }
 
-    // `$N` as an integer, or `$#`, the number of arguments.
+    // Returns `$N` as an integer, or the number of arguments for `$#`.
     fn param_int(&self, name: &str, span: Span) -> Result<i64, Diagnostic> {
         if name == "#" {
             return Ok(self.params.len() as i64);
@@ -5460,6 +5543,8 @@ impl Checker<'_> {
         })
     }
 
+    // Checks `$name = value`, or an assignment such as `$name += value`, which
+    // means `$name = $name + value`.
     fn set_var(
         &mut self,
         name: &str,
@@ -5499,8 +5584,8 @@ impl Checker<'_> {
         let var = match self.vars.iter().position(|v| v.name == name) {
             Some(id) => {
                 let existing = &mut self.vars[id];
-                // A tuple variable keeps one layout, as wide as every tuple
-                // assigned to it.
+                // A tuple variable has a single layout, which is wide enough
+                // for every tuple assigned to it.
                 let tuples =
                     matches!(existing.ty, Type::Tuple(_)) || matches!(value.ty, Type::Tuple(_));
                 let widened = existing.ty.widen(value.ty);
@@ -5518,7 +5603,8 @@ impl Checker<'_> {
                     )
                     .with_note(format!("it was first set on {place}")));
                 }
-                // Its passes share one body, which has one length for it.
+                // All passes of the loop share one body, in which the variable
+                // has a single length.
                 if self.in_loop && id < self.loop_vars && strings::appends_to(&value, id) {
                     return Err(unsupported(
                         value.span,
@@ -5576,8 +5662,8 @@ impl Checker<'_> {
         self.require_int(typed, what)
     }
 
-    // Stacks can only be map keys, since only userspace can name their
-    // frames.
+    // Returns an error for a stack. Stacks can only be used in map keys,
+    // because only userspace can name their frames.
     fn refuse_stack(&self, typed: &TypedExpr) -> Result<(), Diagnostic> {
         match typed.ty {
             Type::Tuple(_) => Err(Diagnostic::new(
@@ -5702,7 +5788,8 @@ impl Checker<'_> {
 
     fn expr(&mut self, expr: &ast::Expr) -> Result<TypedExpr, Diagnostic> {
         let (kind, ty) = match &expr.kind {
-            // Literals are signed, unless they only fit unsigned.
+            // Literals are signed, unless they only fit in an unsigned
+            // integer.
             ExprKind::Int(value) => (
                 TypedExprKind::Int(*value),
                 Type::Int {
@@ -5848,7 +5935,7 @@ impl Checker<'_> {
                 };
                 let address = match self.bytes_of(arg, "ntop")? {
                     // An array or struct, such as `u8 daddr_v6[16]` or a
-                    // `struct in6_addr`, shown as text in userspace.
+                    // `struct in6_addr`, which userspace shows as text.
                     ByteSource::Bytes {
                         from,
                         len: len @ (4 | 16),
@@ -5872,7 +5959,7 @@ impl Checker<'_> {
                         self.require_int(typed, "the argument of `ntop()`")?
                     }
                 };
-                // The address's 32 bits, shown as text in userspace.
+                // The 32 bits of the address, which userspace shows as text.
                 let span = address.span;
                 (
                     TypedExprKind::Binary {
@@ -5985,7 +6072,8 @@ impl Checker<'_> {
                     )
                     .with_note("the builtins are pid, tid, ppid, uid, gid, comm, pcomm, leader_comm, leader_tid, cpu, ncpus, numaid, cgroup, nsecs, elapsed, jiffies, rand, probe, func, retval, curtask, kstack and ustack"));
                 };
-                // The runtime gives userspace blocks the time when they run.
+                // The runtime sets the time in userspace blocks when it runs
+                // them.
                 let timeless = matches!(
                     builtin,
                     Builtin::Probe | Builtin::Nsecs | Builtin::Elapsed | Builtin::Cpid
@@ -6009,8 +6097,9 @@ impl Checker<'_> {
             }
             ExprKind::Unary { op, operand } => {
                 let operand = self.int_expr(operand, "the operand")?;
-                // Negating makes a value signed, so `-pid` is negative. `!`
-                // gives 0 or 1, and `~` keeps the operand's signedness.
+                // Negating a value makes it signed, so `-pid` is negative. `!`
+                // gives 0 or 1, and `~` doesn't change whether the value is
+                // signed.
                 let ty = match op {
                     UnaryOp::Neg | UnaryOp::Not => Type::I64,
                     UnaryOp::BitNot => operand.ty,
@@ -6220,7 +6309,8 @@ impl Checker<'_> {
                         span: expr.span,
                     })
                     .map(|mut typed| {
-                        // Negative arguments stay signed; others are like literals.
+                        // Negative arguments are signed. Others are treated
+                        // like literals.
                         typed.ty = Type::I64;
                         typed
                     });
@@ -6278,19 +6368,19 @@ impl Checker<'_> {
     }
 }
 
-/// Whether a binary operation on integers is signed: the operation compares,
-/// divides or shifts as signed if this is true for its operands.
+/// Whether a binary operation on integers of these types compares, divides or
+/// shifts them as signed.
 pub fn operation_is_signed(op: BinaryOp, lhs: Type, rhs: Type) -> bool {
     match op {
-        // A shift's signedness comes from the value being shifted.
+        // Whether a shift is signed depends only on the value being shifted.
         BinaryOp::Shl | BinaryOp::Shr => lhs.is_signed(),
         _ => lhs.is_signed() || rhs.is_signed(),
     }
 }
 
-// The type of a binary operation's result. Comparisons and `&&`/`||` give 0
-// or 1, typed as signed like any small literal. Everything else takes the
-// operation's signedness.
+// Returns the type of the result of a binary operation. Comparisons, `&&` and
+// `||` give 0 or 1, which is signed like any small literal. The result of any
+// other operation is signed if the operation is.
 fn binary_type(op: BinaryOp, lhs: Type, rhs: Type) -> Type {
     use BinaryOp::*;
     match op {
@@ -6305,21 +6395,21 @@ fn unsupported(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Code::Unsupported, span, message)
 }
 
-// The functions whose results only a map can hold.
+// The functions whose results can only be stored in a map.
 const AGGREGATES: [&str; 10] = [
     "count", "sum", "min", "max", "avg", "stats", "hist", "lhist", "llhist", "tseries",
 ];
 
-/// The most buckets an `lhist()` can have between its smallest and largest
-/// values.
+/// The most buckets that an `lhist()` can have between its smallest and
+/// largest values.
 pub const MAX_LHIST_BUCKETS: u64 = 1000;
 
-/// The shortest `tseries()` interval, in nanoseconds. Times are shown to the
-/// millisecond.
+/// The shortest interval of a `tseries()`, in nanoseconds. Times are shown
+/// with milliseconds.
 const MIN_SERIES_INTERVAL: i64 = 1_000_000;
 
-// Whether an expression is the same every time: literals, script
-// arguments and operations on them.
+// Whether an expression always has the same value, which is the case for
+// literals, script arguments and operations on them.
 fn is_constant(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::Int(_) => true,
@@ -6345,7 +6435,7 @@ fn aggregate_outside_assignment(name: &str, span: Span) -> Diagnostic {
     )
 }
 
-// The function's name alone, such as `sum()`, for messages.
+// Returns only the name of the function, such as `sum()`, for messages.
 fn aggregate_name(value: MapValue) -> &'static str {
     match value {
         MapValue::Count => "`count()`",
@@ -6372,9 +6462,10 @@ pub fn map_name(name: &Option<String>) -> String {
     format!("@{}", name.as_deref().unwrap_or(""))
 }
 
-// The key types that two uses of a map or pair key have in common: integer
-// parts are signed if either is, and string parts as long as the longer.
-// Shorter strings are zero-padded in the key, so they match the same text.
+// Combines the key types of two uses of a map or pair. An integer is signed if
+// either use is, and a string has the longer length. Shorter strings are
+// padded with zeros in the key, so they still match the same text. Returns
+// `None` if the types don't match.
 pub(super) fn unify_key(a: &[Type], b: &[Type]) -> Option<Vec<Type>> {
     if a.len() != b.len() {
         return None;
