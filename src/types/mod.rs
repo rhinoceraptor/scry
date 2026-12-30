@@ -2388,33 +2388,52 @@ pub fn visit_exprs(
     predicate: Option<&TypedExpr>,
     f: &mut dyn FnMut(&TypedExpr),
 ) {
-    let mut block = TypedBlock {
-        kind: BlockKind::Probe,
-        attach: Vec::new(),
-        predicate: predicate.cloned(),
-        stmts: stmts.to_vec(),
-        vars: Vec::new(),
-        var_types: Vec::new(),
-        span: Span::new(0, 0),
-    };
-    for_each_expr(&mut block, &mut |e| f(e));
+    fn walk(expr: &TypedExpr, f: &mut dyn FnMut(&TypedExpr)) {
+        f(expr);
+        for child in children(expr) {
+            walk(child, f);
+        }
+    }
+    if let Some(predicate) = predicate {
+        walk(predicate, f);
+    }
+    for stmt in all_stmts(stmts) {
+        for expr in own_exprs(stmt) {
+            walk(expr, f);
+        }
+    }
 }
 
-/// Calls `f` on every expression in `stmts`, which can change it. An
-/// expression comes before the ones inside it. The runtime uses this to put
-/// the time into userspace blocks.
-pub fn map_exprs(stmts: &mut [TypedStmt], f: &mut dyn FnMut(&mut TypedExpr)) {
-    let mut block = TypedBlock {
-        kind: BlockKind::Probe,
-        attach: Vec::new(),
-        predicate: None,
-        stmts: stmts.to_vec(),
-        vars: Vec::new(),
-        var_types: Vec::new(),
-        span: Span::new(0, 0),
-    };
-    for_each_expr(&mut block, f);
-    stmts.clone_from_slice(&block.stmts);
+// Returns the expressions of `stmt`, without those of the statements inside
+// it. The predicates of a pair's handlers are included.
+fn own_exprs(stmt: &TypedStmt) -> Vec<&TypedExpr> {
+    match stmt {
+        TypedStmt::Update { keys, value, .. } => keys.iter().chain(value).collect(),
+        TypedStmt::Delete { keys, .. } => keys.iter().collect(),
+        TypedStmt::If { cond, .. } => vec![cond],
+        TypedStmt::Let { value, .. } => vec![value],
+        TypedStmt::Loop { counter, .. } => match counter {
+            Some(counter) => vec![&counter.start, &counter.end],
+            None => Vec::new(),
+        },
+        TypedStmt::Printf { args, .. } => args.iter().collect(),
+        TypedStmt::PairStart { keys, captures, .. } => keys.iter().chain(captures).collect(),
+        TypedStmt::PairEnd { keys, handlers, .. } => {
+            let predicates = handlers.iter().filter_map(|h| h.predicate.as_ref());
+            keys.iter().chain(predicates).collect()
+        }
+        TypedStmt::Pass { .. }
+        | TypedStmt::MapLoop { .. }
+        | TypedStmt::Exit { .. }
+        | TypedStmt::Break { .. }
+        | TypedStmt::Continue { .. }
+        | TypedStmt::Return { .. }
+        | TypedStmt::Print { .. }
+        | TypedStmt::PrintOpen { .. }
+        | TypedStmt::Clear { .. }
+        | TypedStmt::Normalize { .. }
+        | TypedStmt::Printa { .. } => Vec::new(),
+    }
 }
 
 /// Returns the direct subexpressions of `expr`, such as the two sides of a
@@ -2517,99 +2536,63 @@ pub fn children_mut(expr: &mut TypedExpr) -> Vec<&mut TypedExpr> {
     }
 }
 
-// Calls `f` on every expression in a block. An expression comes before the
-// ones inside it.
+// Calls `f` on every expression in a block, which can change it. An expression
+// comes before the ones inside it.
 fn for_each_expr(block: &mut TypedBlock, f: &mut dyn FnMut(&mut TypedExpr)) {
-    fn walk(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
-        f(expr);
-        for child in children_mut(expr) {
-            walk(child, f);
-        }
-    }
     if let Some(predicate) = &mut block.predicate {
-        walk(predicate, f);
+        map_expr(predicate, f);
     }
-    for stmt in &mut block.stmts {
+    map_exprs(&mut block.stmts, f);
+}
+
+fn map_expr(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
+    f(expr);
+    for child in children_mut(expr) {
+        map_expr(child, f);
+    }
+}
+
+/// Like [`visit_exprs`], but `f` can change the expressions. The runtime uses
+/// this to put the time into userspace blocks.
+pub fn map_exprs(stmts: &mut [TypedStmt], f: &mut dyn FnMut(&mut TypedExpr)) {
+    for stmt in stmts {
         match stmt {
             TypedStmt::Update { keys, value, .. } => {
-                keys.iter_mut()
-                    .chain(value.iter_mut())
-                    .for_each(|e| walk(e, f));
+                keys.iter_mut().chain(value).for_each(|e| map_expr(e, f));
             }
-            TypedStmt::Delete { keys, .. } => keys.iter_mut().for_each(|e| walk(e, f)),
+            TypedStmt::Delete { keys, .. } => keys.iter_mut().for_each(|e| map_expr(e, f)),
             TypedStmt::If {
                 cond,
                 then,
                 otherwise,
                 ..
             } => {
-                walk(cond, f);
-                for side in [then, otherwise] {
-                    let mut inner = TypedBlock {
-                        kind: BlockKind::Probe,
-                        attach: Vec::new(),
-                        predicate: None,
-                        stmts: std::mem::take(side),
-                        vars: Vec::new(),
-                        var_types: Vec::new(),
-                        span: Span::new(0, 0),
-                    };
-                    for_each_expr(&mut inner, f);
-                    *side = inner.stmts;
-                }
+                map_expr(cond, f);
+                map_exprs(then, f);
+                map_exprs(otherwise, f);
             }
-            TypedStmt::Let { value, .. } => walk(value, f),
+            TypedStmt::Let { value, .. } => map_expr(value, f),
             TypedStmt::Loop { counter, body, .. } => {
                 if let Some(counter) = counter {
-                    walk(&mut counter.start, f);
-                    walk(&mut counter.end, f);
+                    map_expr(&mut counter.start, f);
+                    map_expr(&mut counter.end, f);
                 }
-                let mut inner = TypedBlock {
-                    kind: BlockKind::Probe,
-                    attach: Vec::new(),
-                    predicate: None,
-                    stmts: std::mem::take(body),
-                    vars: Vec::new(),
-                    var_types: Vec::new(),
-                    span: Span::new(0, 0),
-                };
-                for_each_expr(&mut inner, f);
-                *body = inner.stmts;
+                map_exprs(body, f);
             }
-            TypedStmt::Printf { args, .. } => args.iter_mut().for_each(|e| walk(e, f)),
+            TypedStmt::Printf { args, .. } => args.iter_mut().for_each(|e| map_expr(e, f)),
             TypedStmt::PairStart { keys, captures, .. } => {
-                keys.iter_mut().chain(captures).for_each(|e| walk(e, f))
+                keys.iter_mut().chain(captures).for_each(|e| map_expr(e, f));
             }
             TypedStmt::PairEnd { keys, handlers, .. } => {
-                keys.iter_mut().for_each(|e| walk(e, f));
+                keys.iter_mut().for_each(|e| map_expr(e, f));
                 for handler in handlers {
-                    let mut inner = TypedBlock {
-                        kind: BlockKind::Probe,
-                        attach: Vec::new(),
-                        predicate: handler.predicate.take(),
-                        stmts: std::mem::take(&mut handler.stmts),
-                        vars: Vec::new(),
-                        var_types: Vec::new(),
-                        span: handler.span,
-                    };
-                    for_each_expr(&mut inner, f);
-                    handler.predicate = inner.predicate;
-                    handler.stmts = inner.stmts;
+                    if let Some(predicate) = &mut handler.predicate {
+                        map_expr(predicate, f);
+                    }
+                    map_exprs(&mut handler.stmts, f);
                 }
             }
-            TypedStmt::Pass { body, .. } | TypedStmt::MapLoop { body, .. } => {
-                let mut inner = TypedBlock {
-                    kind: BlockKind::Probe,
-                    attach: Vec::new(),
-                    predicate: None,
-                    stmts: std::mem::take(body),
-                    vars: Vec::new(),
-                    var_types: Vec::new(),
-                    span: Span::new(0, 0),
-                };
-                for_each_expr(&mut inner, f);
-                *body = inner.stmts;
-            }
+            TypedStmt::Pass { body, .. } | TypedStmt::MapLoop { body, .. } => map_exprs(body, f),
             TypedStmt::Exit { .. }
             | TypedStmt::Break { .. }
             | TypedStmt::Continue { .. }

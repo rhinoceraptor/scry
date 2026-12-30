@@ -58,7 +58,7 @@ Cleanups that keep behavior the same unless they are listed as fixes or message 
 
 ### Types
 
-- [ ] Walk statements directly in `visit_exprs`, `map_exprs` and `for_each_expr`, without cloning them or making up a `TypedBlock`.
+- [x] Walk statements directly in `visit_exprs`, `map_exprs` and `for_each_expr`, without cloning them or making up a `TypedBlock`.
 - [ ] Add constructors to `TypedExpr` in place of the `int` and `binary` closures in `types/places.rs`.
 - [ ] Tell kinds of probes apart with an enum in `path()` and `socket_cookie()`, not by the start of a label.
 - [ ] Save, restore and merge the state of variables around loops and `if`s with one type.
