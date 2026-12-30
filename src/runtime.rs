@@ -5097,6 +5097,11 @@ mod tests {
                     $n = args.args[2];
                     for $j in 0..3 {{ if ($j == $n) {{ return; }} }}
                     @unrolled_on[$n] = count();
+                    for $j in 0..5 {{
+                        if ($j + 3 < $n) {{ continue; }}
+                        @first[$n] = max($j);
+                        break;
+                    }}
                     for $i in 0..$n {{
                         if ($i == 3) {{ return; }}
                         @returning[$n] = count();
@@ -5147,6 +5152,8 @@ mod tests {
         if callback {
             assert_eq!(entries("@long"), [(vec![], 1000)]);
         }
+        // The `continue` skips the `break` until `$j` is 2.
+        assert_eq!(entries("@first"), [(vec![Value::Uint(5)], 2)]);
         let args = entries("@arg");
         assert!(
             args.contains(&(vec![Value::Uint(5), Value::Int(1)], 12345)),

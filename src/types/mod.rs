@@ -2242,12 +2242,14 @@ pub fn always_exits(stmt: &TypedStmt) -> bool {
             body,
             ..
         } => body.iter().any(always_exits) && !breaks_out(body),
-        TypedStmt::Pass { body, .. } => body.iter().any(always_exits),
+        TypedStmt::Pass { body, .. } => body.iter().any(always_exits) && !continues(body),
         _ => false,
     }
 }
 
-/// Whether `stmt` always leaves its block, through `exit()` or `return`.
+/// Whether `stmt` always leaves its block, through `exit()` or `return`. As in
+/// [`always_exits`], a pass with a `continue` doesn't, because that can skip
+/// them.
 pub fn always_ends(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Exit { .. } | TypedStmt::Return { .. } => true,
@@ -2259,20 +2261,20 @@ pub fn always_ends(stmt: &TypedStmt) -> bool {
             body,
             ..
         } => body.iter().any(always_ends) && !breaks_out(body),
-        TypedStmt::Pass { body, .. } => body.iter().any(always_ends),
+        TypedStmt::Pass { body, .. } => body.iter().any(always_ends) && !continues(body),
         _ => false,
     }
 }
 
 /// Whether `stmt` always leaves the loop it is in, through `exit()`, `return`
-/// or `break`.
+/// or `break`. A pass with a `continue` doesn't, as in [`always_exits`].
 pub fn always_stops(stmt: &TypedStmt) -> bool {
     match stmt {
         TypedStmt::Break { .. } => true,
         TypedStmt::If {
             then, otherwise, ..
         } => then.iter().any(always_stops) && otherwise.iter().any(always_stops),
-        TypedStmt::Pass { body, .. } => body.iter().any(always_stops),
+        TypedStmt::Pass { body, .. } => body.iter().any(always_stops) && !continues(body),
         _ => always_ends(stmt),
     }
 }

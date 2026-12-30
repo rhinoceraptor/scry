@@ -48,7 +48,7 @@ Cleanups that keep behavior the same unless they are listed as fixes or message 
 
 ### Fixes
 
-- [ ] Unroll every pass of a loop that has both a `continue` and a `break`, `return` or `exit()`. Now `always_exits`, `always_ends` and `always_stops` ignore the `continue`, so only the first pass is generated.
+- [x] Unroll every pass of a loop that has both a `continue` and a `break`, `return` or `exit()`. Before, only the first pass was generated.
 - [ ] Refuse replies from an agent whose histogram buckets can't exist. An index that is too large panics in `output`, or draws an endless histogram.
 
 ### Messages

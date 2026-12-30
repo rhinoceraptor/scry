@@ -4319,6 +4319,27 @@ fn continues_loops() {
     ));
 }
 
+// A `continue` can skip a `break`, `return` or `exit()` further down, so the
+// passes after it and the code after the loop can still run.
+#[test]
+fn unrolls_every_pass_when_a_continue_can_skip_the_end() {
+    for end in ["break;", "return;", "exit();"] {
+        let script = check_ok(&format!(
+            "BEGIN {{ for $i in 0..3 {{ if ($i == nsecs) {{ continue; }} {end} }} printf(\"after\"); }}"
+        ));
+        let stmts = all_stmts(&script.blocks[0].stmts);
+        let passes = stmts
+            .iter()
+            .filter(|s| matches!(s, TypedStmt::Pass { .. }))
+            .count();
+        assert_eq!(passes, 3, "{end} {stmts:?}");
+        assert!(
+            matches!(stmts.last(), Some(TypedStmt::Printf { .. })),
+            "{end} {stmts:?}"
+        );
+    }
+}
+
 #[test]
 fn returns_from_blocks() {
     let checked = check_with(
