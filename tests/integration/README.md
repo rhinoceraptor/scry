@@ -5,8 +5,8 @@ VM, never on this machine. Each test also checks that scry left nothing
 behind on the VM: no process, no loaded program, no temp copy, nothing
 pinned.
 
-They are an ordinary Cargo test target, `integration`, whose tests are all
-`#[ignore]`d, so `cargo test` passes them over. `just itest` runs them:
+They are an ordinary Cargo test target, `integration`. All of its tests are
+`#[ignore]`d, so `cargo test` skips them. `just itest` runs them:
 
 ```sh
 just itest ubuntu-26                    # everything
@@ -39,21 +39,22 @@ slow: write and debug tests against an x86_64 VM first.
 
 ## Coverage
 
-`just itest-coverage ubuntu-26` runs the same tests, with the same
-arguments, under `cargo llvm-cov` and prints a summary, with HTML in
-`target/llvm-cov/integration`. `just coverage-all ubuntu-26` adds the
-unit tests to the same report, in `target/llvm-cov/all`. The scry it builds for musl is instrumented,
-both the copy on the VM and the one that sends itself over SSH, so the
-report covers what ran on the VM as well as on this machine.
+`just itest-coverage ubuntu-26` runs the same tests, with the same arguments,
+under `cargo llvm-cov`. It prints a summary, and writes HTML to
+`target/llvm-cov/integration`. `just coverage-all ubuntu-26` adds the unit
+tests to the same report, in `target/llvm-cov/all`. The musl build of scry is
+instrumented, both for the copy on the VM and for the one that sends itself
+over SSH. The report therefore covers what ran on the VM as well as on this
+machine.
 
-scry on this machine writes its profiles where `cargo llvm-cov` says, in
-`LLVM_PROFILE_FILE`. When the tests see that variable, each test also
-adds `LLVM_PROFILE_FILE` to the VM's `/etc/environment`, undone after the
-test. sudo and SSH logins read that file, so it reaches `ctx.on` and the
-remote copy alike, and every scry on the VM merges its profile into one
-file in `/var/tmp/scry-coverage`. The recipe fetches that file and removes
-the directory afterwards, even when tests fail. A scry killed with
-`kill -9` writes no profile.
+On this machine, scry writes its profiles to the path that `cargo llvm-cov`
+sets in `LLVM_PROFILE_FILE`. If that variable is set, each test also adds
+`LLVM_PROFILE_FILE` to `/etc/environment` on the VM, and removes it
+afterwards. sudo and SSH logins read that file, so it affects both `ctx.on`
+and the remote copy. Every scry on the VM merges its profile into one file in
+`/var/tmp/scry-coverage`. The recipe fetches that file and then removes the
+directory, even if tests fail. A scry that is killed with `kill -9` writes no
+profile.
 
 It needs a VM of this machine's architecture, since the cross-built copy
 for another isn't instrumented.
@@ -62,7 +63,7 @@ for another isn't instrumented.
 
 | Suite | What it covers | How it runs |
 |---|---|---|
-| `kills` | scry killed with SIGKILL at random moments, spread over loading, attaching, the run and detaching, for many kprobes, many tracepoints, `fentry`, uprobes, events and pairs, and `-c`; `SCRY_KILLS` (default 8 per kind) and `SCRY_KILL_SEED` choose them | on the VM |
+| `kills` | scry killed with SIGKILL at random moments while loading, attaching, running and detaching. It does this for many kprobes, many tracepoints, `fentry`, uprobes, events and pairs, and `-c`. `SCRY_KILLS` (default 8) sets the number of kills for each kind, and `SCRY_KILL_SEED` the moments | on the VM |
 | `language` | aggregates, map values, tuples, conditionals, loops, operators, strings, indexes, builtins, comments, `BEGIN`/`END`/`interval`, casts, `printf` formatting | on the VM, `--json` |
 | `probes` | tracepoints, kprobes, fentry/fexit, uprobes, USDT, profile, stacks, `ntop()`, pairs (keys on each side, handlers, kept pointers, losses), every example | on the VM, `--json` |
 | `commands` | `check`, `--approved`, `probes`, `doctor`, errors, limits, how runs stop, `-c`, `-p`, self-exclusion, escaping | on the VM |
@@ -100,10 +101,10 @@ fn sums_reads() {
 }
 ```
 
-`trace` gives a `Trace`: what was `printed`, each map's entries as last
-reported (`entries`, `value`, `keys`, `count`), `pair`, `started`,
-`finished`, `errors` and every message. `refused()` checks that the run
-failed with one error and gives it.
+`trace` gives a `Trace`, which has what was `printed`, the entries of each map
+as last reported (`entries`, `value`, `keys`, `count`), `pair`, `started`,
+`finished`, `errors` and every message. `refused()` checks that the run failed
+with one error, and returns it.
 
 A plain `-c` command (no quotes, `$`, `;` or other shell syntax) runs
 directly and is the traced process. One with shell syntax runs under
@@ -113,7 +114,7 @@ prefix the last one with `exec` if it is the one to trace.
 A test that can't run on this VM, such as one needing a newer kernel,
 calls `skip!("reason")`, which says so on stderr and returns.
 
-A test that changes the VM records how to undo the change first, with
-`ctx.vm.will_undo("shell code run as root")`. The log of undo steps is
-kept on the VM and replayed after each test and at the start of each run,
-so an interrupted run is put right by the next.
+A test that changes the VM first records how to undo the change, with
+`ctx.vm.will_undo("shell code run as root")`. These steps are kept in a log on
+the VM, and run after each test and at the start of each run. If a run is
+interrupted, the next one therefore undoes its changes.
