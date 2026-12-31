@@ -764,13 +764,13 @@ fn connected(
     let started = match action {
         Action::Run => format!("running on {target}"),
         Action::Check => format!(
-            "checking on {target}: this binary is sent there to compile against its kernel, but nothing is loaded or attached"
+            "checking on {target}: a copy of scry is sent there to compile against its kernel, but nothing is loaded or attached"
         ),
         Action::Probes { .. } => format!(
-            "searching on {target}: this binary is sent there to read its probes, but nothing is loaded or attached"
+            "searching on {target}: a copy of scry is sent there to read its probes, but nothing is loaded or attached"
         ),
         Action::Doctor => format!(
-            "checking {target}: this binary is sent there to look, and attaches one test probe for a moment, which traces only itself"
+            "checking {target}: a copy of scry is sent there to look, and attaches one test probe for a moment, which traces only itself"
         ),
     };
     output.notice(&started)?;

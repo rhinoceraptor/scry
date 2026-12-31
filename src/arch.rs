@@ -4,6 +4,52 @@
 //! scry compiles scripts on the machine being traced, so the architecture is
 //! always the one this binary was built for.
 
+/// An architecture that scry supports. Only remote mode needs this, to choose
+/// which build of scry to send to a host. Everything else in this module is
+/// about the architecture this binary was built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Arch {
+    /// The architecture this binary was built for.
+    pub const NATIVE: Arch = if cfg!(target_arch = "x86_64") {
+        Arch::X86_64
+    } else {
+        Arch::Aarch64
+    };
+
+    /// Returns the architecture that `uname -m` calls `name`, or `None` if
+    /// scry doesn't support it.
+    pub fn from_uname(name: &str) -> Option<Arch> {
+        match name {
+            "x86_64" => Some(Arch::X86_64),
+            "aarch64" => Some(Arch::Aarch64),
+            _ => None,
+        }
+    }
+
+    /// The name of the architecture, as printed by `uname -m`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "aarch64",
+        }
+    }
+
+    /// Returns the architecture of an ELF file from the `e_machine` field of
+    /// its header, or `None` if scry doesn't support it.
+    pub fn from_elf_machine(machine: object::elf::Machine) -> Option<Arch> {
+        match machine {
+            object::elf::EM_X86_64 => Some(Arch::X86_64),
+            object::elf::EM_AARCH64 => Some(Arch::Aarch64),
+            _ => None,
+        }
+    }
+}
+
 /// The byte offset in `struct pt_regs` of the register holding argument
 /// `index` (from 0) at a function's entry, for the arguments passed in
 /// registers.

@@ -13,15 +13,16 @@
 
 use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread;
 
 use anyhow::{Result, anyhow};
 
 use super::agent::{Agent, BlockedSignals, StopRequest, StopWatcher};
+use super::binaries::Binaries;
 use super::ssh::Ssh;
 use super::sudo::{self, Failure};
-use super::{Connection, Options, bootstrap, preflight_result, run_preflight};
+use super::{Connection, Options, preflight_result, run_preflight};
 use crate::protocol::{Reply, Request};
 
 /// How many hosts are checked at once. sshd starts refusing logins when more
@@ -150,7 +151,7 @@ fn run(
 
 // Checks every host, and prepares the commands that start the agents.
 fn connect(hosts: &[Host]) -> Result<Vec<Result<Connection>>> {
-    let binary = Arc::new(bootstrap::this_binary()?);
+    let mut binaries = Binaries::default();
     let checked = in_parallel(hosts, |host| {
         let options = &host.options;
         let ssh = Ssh::new(options.host.as_deref(), options.ssh_command.as_deref())?;
@@ -175,7 +176,7 @@ fn connect(hosts: &[Host]) -> Result<Vec<Result<Connection>>> {
             // anything then either. It usually doesn't need to, because it
             // reuses the connection opened by the check.
             let ssh = ssh.without_questions().unwrap_or(ssh);
-            preflight_result(&ssh, &output, host.options.force_temp_file, &binary)
+            preflight_result(&ssh, &output, host.options.force_temp_file, &mut binaries)
         })
         .collect())
 }

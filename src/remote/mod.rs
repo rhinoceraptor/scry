@@ -1,12 +1,13 @@
 //! Runs scripts on other hosts.
 //!
-//! An agent is this same binary, started on the traced host with the hidden
-//! `agent` command. It reads a [`Request`](crate::protocol::Request) from
-//! stdin, compiles and runs the script there with [`session`](crate::session),
-//! and sends the replies back on stdout as [`wire`](crate::protocol::wire)
-//! frames.
+//! An agent is a copy of scry, built for the architecture of the traced host
+//! and started there with the hidden `agent` command. It reads a
+//! [`Request`](crate::protocol::Request) from stdin, compiles and runs the
+//! script there with [`session`](crate::session), and sends the replies back on
+//! stdout as [`wire`](crate::protocol::wire) frames.
 
 pub mod agent;
+pub mod binaries;
 pub mod bootstrap;
 pub mod many;
 pub mod preflight;
@@ -19,6 +20,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::output::escape_text;
+
+use binaries::Binaries;
 
 /// Which host to run on, and how.
 #[derive(Debug, Clone, Default)]
@@ -41,9 +44,10 @@ pub struct Connection {
     pub target: String,
 }
 
-/// What is needed to start an agent from this binary, besides the command.
+/// What is needed to start an agent, besides the command.
 pub struct Bootstrap {
-    /// The binary to send. It is shared because all hosts get the same one.
+    /// The binary to send. It is shared because hosts of the same architecture
+    /// get the same one.
     pub binary: Arc<Vec<u8>>,
     /// Whether to answer sudo's password prompt by asking on the terminal.
     pub sudo_password: bool,
@@ -56,10 +60,10 @@ pub struct Bootstrap {
 /// host key on the terminal. If we use our own ControlMaster, this also opens
 /// the connection that the agent then reuses.
 pub fn connect(options: &Options) -> Result<Connection> {
-    let binary = Arc::new(bootstrap::this_binary()?);
+    let mut binaries = Binaries::default();
     let ssh = ssh::Ssh::new(options.host.as_deref(), options.ssh_command.as_deref())?;
     let output = run_preflight(&ssh)?;
-    preflight_result(&ssh, &output, options.force_temp_file, &binary)
+    preflight_result(&ssh, &output, options.force_temp_file, &mut binaries)
 }
 
 fn run_preflight(ssh: &ssh::Ssh) -> Result<Output> {
@@ -75,7 +79,7 @@ fn preflight_result(
     ssh: &ssh::Ssh,
     output: &Output,
     force_temp_file: bool,
-    binary: &Arc<Vec<u8>>,
+    binaries: &mut Binaries,
 ) -> Result<Connection> {
     if !output.status.success() {
         bail!(
@@ -86,7 +90,10 @@ fn preflight_result(
         );
     }
     let report = preflight::Report::parse(&String::from_utf8_lossy(&output.stdout));
-    let plan = preflight::plan(&report, std::env::consts::ARCH, force_temp_file)
+    let plan = preflight::plan(&report, force_temp_file)
+        .with_context(|| format!("can't trace {}", ssh.target()))?;
+    let binary = binaries
+        .for_arch(plan.arch)
         .with_context(|| format!("can't trace {}", ssh.target()))?;
     let sudo_password = plan.become_root == preflight::Become::SudoPassword;
     if sudo_password && !sudo::can_ask() {
@@ -102,7 +109,7 @@ fn preflight_result(
     Ok(Connection {
         command,
         bootstrap: Bootstrap {
-            binary: Arc::clone(binary),
+            binary,
             sudo_password,
             target: ssh.target().to_string(),
         },

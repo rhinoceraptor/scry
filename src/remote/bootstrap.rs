@@ -1,4 +1,4 @@
-//! Starts the agent on a host from this binary, which is sent over SSH.
+//! Starts the agent on a host from a scry binary, which is sent over SSH.
 //!
 //! The remote command first prints [`READY`] on stdout, once it runs as root,
 //! and the binary is only sent after that. Before then, sudo may be reading a
@@ -133,50 +133,10 @@ pub fn preflight_command() -> String {
     format!("sh -c '{}'", super::preflight::SCRIPT)
 }
 
-/// Reads this binary in order to send it. A dynamically linked build is
-/// refused, because it would need the same libraries on the host.
-pub fn this_binary() -> Result<Vec<u8>> {
-    let binary = std::fs::read("/proc/self/exe").context("reading this binary failed")?;
-    if has_interpreter(&binary) {
-        bail!(
-            "this build of scry is dynamically linked, so it can't run on another host; use the static build (nix build .#static)"
-        );
-    }
-    Ok(binary)
-}
-
-// Whether a 64-bit little-endian ELF file asks for a dynamic loader, which it
-// does if it has a PT_INTERP program header. Both supported architectures are
-// 64-bit and little-endian.
-fn has_interpreter(elf: &[u8]) -> bool {
-    const PT_INTERP: u32 = 3;
-    let u16_at = |at: usize| {
-        elf.get(at..at + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
-    };
-    let u32_at = |at: usize| {
-        elf.get(at..at + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-    };
-    let u64_at = |at: usize| {
-        elf.get(at..at + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-    };
-    let (Some(phoff), Some(phentsize), Some(phnum)) = (u64_at(0x20), u16_at(0x36), u16_at(0x38))
-    else {
-        return false;
-    };
-    (0..phnum).any(|i| {
-        usize::try_from(phoff)
-            .ok()
-            .and_then(|phoff| u32_at(phoff + i * phentsize))
-            == Some(PT_INTERP)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arch::Arch;
 
     #[test]
     fn scripts_survive_single_quotes() {
@@ -188,6 +148,7 @@ mod tests {
     #[test]
     fn builds_remote_commands() {
         let plan = |become_root, delivery| Plan {
+            arch: Arch::NATIVE,
             become_root,
             delivery,
             notices: Vec::new(),
@@ -240,18 +201,5 @@ mod tests {
         let junk = wait_ready(&mut &b"Welcome!\n"[..]).unwrap_err();
         assert!(junk.to_string().contains("Welcome!"), "{junk}");
         assert!(wait_ready(&mut &b""[..]).is_err());
-    }
-
-    #[test]
-    fn finds_the_dynamic_loader() {
-        // This test binary is only static in the static build. In either case,
-        // the answer must match its program headers.
-        let binary = std::fs::read("/proc/self/exe").unwrap();
-        let dynamic = std::fs::read_to_string("/proc/self/maps")
-            .unwrap()
-            .lines()
-            .any(|line| line.contains("/ld-linux") || line.contains("/ld-musl"));
-        assert_eq!(has_interpreter(&binary), dynamic);
-        assert!(!has_interpreter(b"not an ELF file"));
     }
 }

@@ -7,6 +7,8 @@
 
 use anyhow::{Result, bail};
 
+use crate::arch::Arch;
+
 /// The script, which prints `key=value` lines on stdout. It is passed to the
 /// remote login shell in single quotes, so it must not contain `'` or `\`.
 ///
@@ -132,6 +134,8 @@ pub enum Delivery {
 /// What to do on the host, based on a [`Report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
+    /// The architecture of the host, which the agent must be built for.
+    pub arch: Arch,
     /// How the agent becomes root.
     pub become_root: Become,
     pub delivery: Delivery,
@@ -146,16 +150,16 @@ const MFD_EXEC: u32 = 0x10;
 
 /// Decides how to start the agent. The error says why it can't be started.
 /// `force_temp_file` skips the memfd.
-pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<Plan> {
+pub fn plan(report: &Report, force_temp_file: bool) -> Result<Plan> {
     if report.arch.is_empty() {
         bail!("the host didn't answer the checks; is its shell sh-compatible?");
     }
-    if report.arch != local_arch {
+    let Some(arch) = Arch::from_uname(&report.arch) else {
         bail!(
-            "the host is {}, but this binary is {local_arch}; only the same architecture is supported for now",
+            "the host's architecture is {:?}, but scry only supports x86_64 and aarch64",
             report.arch
         );
-    }
+    };
     match kernel_version(&report.kernel) {
         Some(version) if version >= MIN_KERNEL => {}
         _ => bail!(
@@ -212,6 +216,7 @@ pub fn plan(report: &Report, local_arch: &str, force_temp_file: bool) -> Result<
         }
     };
     Ok(Plan {
+        arch,
         become_root,
         delivery,
         notices,
@@ -263,7 +268,8 @@ mod tests {
 
     #[test]
     fn prefers_the_memfd() {
-        let plan = plan(&report(), "x86_64", false).unwrap();
+        let plan = plan(&report(), false).unwrap();
+        assert_eq!(plan.arch, Arch::X86_64);
         assert_eq!(plan.become_root, Become::Sudo);
         assert_eq!(
             plan.delivery,
@@ -283,7 +289,7 @@ mod tests {
         ] {
             let mut report = report();
             change(&mut report);
-            let plan = plan(&report, "x86_64", false).unwrap();
+            let plan = plan(&report, false).unwrap();
             assert_eq!(
                 plan.delivery,
                 Delivery::TempFile {
@@ -295,7 +301,7 @@ mod tests {
         let mut report = report();
         report.python = false;
         report.exec_dir = None;
-        assert!(plan(&report, "x86_64", false).is_err());
+        assert!(plan(&report, false).is_err());
     }
 
     #[test]
@@ -303,26 +309,23 @@ mod tests {
         let refused = |change: fn(&mut Report)| {
             let mut report = report();
             change(&mut report);
-            plan(&report, "x86_64", false).unwrap_err().to_string()
+            plan(&report, false).unwrap_err().to_string()
         };
-        assert!(refused(|r| r.arch = "aarch64".to_string()).contains("architecture"));
+        assert!(refused(|r| r.arch = "riscv64".to_string()).contains("riscv64"));
         assert!(refused(|r| r.kernel = "5.4.0-100-generic".to_string()).contains("5.8"));
         assert!(refused(|r| r.sudo = SudoCheck::Missing).contains("no sudo"));
         assert!(refused(|r| r.arch = String::new()).contains("didn't answer"));
         let mut root = report();
         root.root = true;
         root.sudo = SudoCheck::NotAsked;
-        assert_eq!(
-            plan(&root, "x86_64", false).unwrap().become_root,
-            Become::AlreadyRoot
-        );
+        assert_eq!(plan(&root, false).unwrap().become_root, Become::AlreadyRoot);
     }
 
     #[test]
     fn answers_sudo_password_prompts_when_it_must() {
         let mut report = report();
         report.sudo = SudoCheck::Password;
-        let plan = plan(&report, "x86_64", false).unwrap();
+        let plan = plan(&report, false).unwrap();
         assert_eq!(plan.become_root, Become::SudoPassword);
         assert_eq!(
             Report::parse("uid=1000\nsudo=missing\n").sudo,
