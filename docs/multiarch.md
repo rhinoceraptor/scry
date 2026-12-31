@@ -1,6 +1,6 @@
 # Tracing hosts of another architecture
 
-Status: two designs are being tried, each on its own branch. Neither is merged.
+Status: two designs work, each on its own branch. Neither is merged.
 This page says what they are, and how to choose. Once one is chosen, its
 decisions move to [architecture](architecture.md) and [remote mode](remote.md),
 and this page goes away.
@@ -47,7 +47,9 @@ Both designs need the same change, on the branch `multiarch-base`:
   copy in memory.
 - Before sending, scry checks that the file is an ELF for that architecture and
   is static.
-- The remote integration tests run against a VM of another architecture.
+
+On each design's own branch, the remote integration tests also run against a VM
+of another architecture.
 
 ## Design A: one binary that carries the other build
 
@@ -122,4 +124,39 @@ incident, and HTTPS needs either a crate that links C or assembly, or running
 
 ## Results
 
-Filled in when both work.
+Measured on 2026-12-30, from an x86_64 machine.
+
+| | A: one file | B: separate files |
+|---|---|---|
+| To install | `scry`, 6.5 MiB | `scry`, 3.6 MiB, and `scry-aarch64`, 3.0 MiB |
+| Sent to an aarch64 host | 3.0 MiB | 3.0 MiB |
+| Sent to an x86_64 host | 3.5 MiB | 3.5 MiB |
+| `check` on the arm64 VM, 5 runs | 0.95 to 1.25s | 0.96 to 1.30s |
+| Lines added in `src` and `nix`, with unit tests | about 150 | about 180 |
+| Remote suite, `ubuntu-26-arm64` | 29 of 29 | 29 of 29 |
+| Remote suite, `ubuntu-26` | 29 of 29 | 29 of 29 |
+
+A run on two hosts of different architectures was only tested with a stand-in for
+`ssh`, which checked that each was sent the right build. Tracing from an aarch64
+machine to an x86_64 host isn't tested, since that needs an aarch64 machine.
+
+What the user sees when something is wrong:
+
+| | A | B |
+|---|---|---|
+| No build for the host | Says to use the release with both | Names the file and the places it looked |
+| The file went through `strip` | The other build is gone, with the same message as above. Hosts of the same architecture still work | Nothing changes |
+| The download was cut short | Refuses every host | Refuses only hosts that need the damaged file |
+| `scry` is copied somewhere alone | Still works | The other build isn't found |
+| Only one file is upgraded | Can't happen | Fails after sending, when the versions differ. If they don't, as during development, the failure may be confusing |
+
+## Recommendation
+
+Design A. The two cost the same to run and about the same to maintain, so what
+matters is how each fails. A's extra 3 MiB is paid once, at download. B's failure
+is a missing or old file, found out during an incident. A also keeps the promise
+that scry is one static binary, which B would need to change.
+
+B is better if most users never trace another architecture and the size of the
+download matters, or if a third architecture is added. The two can also be
+combined later: B's lookup could be the fallback for a plain build.
