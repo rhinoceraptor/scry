@@ -51,9 +51,10 @@ pub fn dd(n: u32) -> String {
 #[derive(Debug)]
 pub struct Ctx {
     pub vm: Vm,
-    /// The path of the static scry for this machine, for runs over SSH. It
-    /// can also find the build for the VM, if that is another one.
+    /// The path of the static scry for this machine, for runs over SSH.
     pub bin: PathBuf,
+    /// The path on this machine of the static scry for the VM.
+    vm_bin: PathBuf,
     /// Whether the VM has this machine's architecture.
     pub same_arch: bool,
     /// The `XDG_STATE_HOME` for local runs, which keeps them out of the user's
@@ -133,11 +134,6 @@ impl Ctx {
             PathBuf::from(path)
         };
         assert_static(&vm_bin);
-        let bin = if same_arch {
-            bin
-        } else {
-            install_builds(&bin, &vm_bin, &vm.arch)
-        };
         vm.copy(&vm_bin, VM_BIN);
         vm.undo();
         let before = vm.settle(Duration::ZERO);
@@ -166,6 +162,7 @@ impl Ctx {
         Ctx {
             vm,
             bin,
+            vm_bin,
             same_arch,
             state_home,
             coverage,
@@ -243,13 +240,27 @@ impl Ctx {
     }
 
     /// Returns `--ssh-command` and `--host` arguments for the VM, with `ssh`
-    /// as the command.
-    pub fn ssh_args(&self, ssh: &str) -> [String; 4] {
-        [
+    /// as the command, and those of [`build_args`](Ctx::build_args).
+    pub fn ssh_args(&self, ssh: &str) -> Vec<String> {
+        let mut args = vec![
             "--ssh-command".into(),
             format!("{ssh} -F {}", self.vm.ssh_config.display()),
             "--host".into(),
             self.vm.host.clone(),
+        ];
+        args.extend(self.build_args());
+        args
+    }
+
+    /// Returns the `--remote-scry-binary` argument for a VM of another
+    /// architecture. Returns nothing if scry can send itself to the VM.
+    pub fn build_args(&self) -> Vec<String> {
+        if self.same_arch {
+            return Vec::new();
+        }
+        vec![
+            "--remote-scry-binary".into(),
+            self.vm_bin.display().to_string(),
         ]
     }
 }
@@ -309,19 +320,6 @@ pub fn json_lines(output: &[u8]) -> Vec<Value> {
         .filter(|line| line.starts_with('{'))
         .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e} in {line:?}")))
         .collect()
-}
-
-/// Copies scry for this machine and for the VM into one directory, as an
-/// installed release has them. Returns the path of the one for this machine.
-fn install_builds(bin: &Path, vm_bin: &Path, vm_arch: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bin");
-    fs::create_dir_all(&dir).expect("a directory for the builds");
-    let path = dir.join("scry");
-    for (from, to) in [(bin, &path), (vm_bin, &dir.join(format!("scry-{vm_arch}")))] {
-        let _ = fs::remove_file(to);
-        fs::copy(from, to).expect("copying a build of scry");
-    }
-    path
 }
 
 /// Checks that a binary is statically linked, because it is copied to the VM

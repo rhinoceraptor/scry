@@ -59,11 +59,10 @@ pub struct Bootstrap {
 /// preflight runs in the foreground, so ssh can ask for a password or about a
 /// host key on the terminal. If we use our own ControlMaster, this also opens
 /// the connection that the agent then reuses.
-pub fn connect(options: &Options) -> Result<Connection> {
-    let mut binaries = Binaries::default();
+pub fn connect(options: &Options, binaries: &mut Binaries) -> Result<Connection> {
     let ssh = ssh::Ssh::new(options.host.as_deref(), options.ssh_command.as_deref())?;
     let output = run_preflight(&ssh)?;
-    preflight_result(&ssh, &output, options.force_temp_file, &mut binaries)
+    preflight_result(&ssh, &output, options.force_temp_file, binaries)
 }
 
 fn run_preflight(ssh: &ssh::Ssh) -> Result<Output> {

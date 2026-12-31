@@ -24,7 +24,7 @@ On your machine: the static `scry` binary and `ssh`.
 On the host:
 
 - Linux 5.8 or later on x86_64 or aarch64. scry checks this before sending
-  anything. If your machine's architecture is the other one, see
+  anything. If it isn't your machine's architecture, see
   [below](#hosts-of-another-architecture).
 - An SSH login that is root, or that can use `sudo`. If sudo wants a
   password, scry asks for it on your terminal (see "Sudo passwords"
@@ -70,17 +70,18 @@ If your ssh config sets a fixed `ControlPath` with no user in it, a run as
 
 ## Hosts of another architecture
 
-The host needs a scry built for its own architecture, which must be a file on
-your machine. For an aarch64 host it is called `scry-aarch64`, and for an x86_64
-host `scry-x86_64`. scry looks for it in:
+scry normally sends a copy of itself, which only runs on hosts of your machine's
+architecture. For other hosts, give it a scry built for them:
 
-1. the directory that scry itself is in, after following links
-2. `$XDG_DATA_HOME/scry/agents/VERSION`, or `~/.local/share/scry/agents/VERSION`,
-   where `VERSION` is what `scry --version` prints
+```
+nix build .#static-aarch64 -o result-aarch64
+scry run --host ssh://user@arm1 --remote-scry-binary result-aarch64/bin/scry -e '...'
+```
 
-`nix build .#static-multiarch` puts all the files in one directory. The file must
-be the static build of the same version. The host runs it as root, so scry
-refuses one that any user on your machine could have put there or can write to.
+- The path is on your machine. It must be a static build, of the same version as
+  the scry you run. The host runs it as root, so only use a file you trust.
+- With several hosts, scry sends the file to those of its architecture, and a copy
+  of itself to the rest.
 
 ## Several hosts
 

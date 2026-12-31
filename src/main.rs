@@ -14,6 +14,7 @@ use scry::input::{ScriptInput, read_script};
 use scry::output::hosts::{self, HostWriter};
 use scry::output::{Format, Output, escape_text};
 use scry::protocol::{Action, Import, Limits, Message, Reply, Request, StopReason};
+use scry::remote::binaries::Binaries;
 use scry::remote::many::{self, Event};
 use scry::remote::ssh::parse_destination;
 use scry::runlog::{self, Outcome, RunLog, RunStart};
@@ -179,6 +180,11 @@ struct RemoteArgs {
     /// security tools flag programs run from memory
     #[arg(long)]
     temp_file: bool,
+    /// Send this scry to hosts of its architecture, instead of a copy of the
+    /// one you are running. The path is on this machine. Needed for a host of
+    /// another architecture, and must be a static build of the same version
+    #[arg(long, value_name = "PATH")]
+    remote_scry_binary: Option<PathBuf>,
     /// Run the script through an agent started by this shell command, such
     /// as `sudo scry agent`. For testing the agent protocol
     #[arg(long, value_name = "COMMAND", hide = true,
@@ -610,6 +616,7 @@ fn execute_on_hosts(
     out: &mut dyn Write,
     status: &mut dyn Write,
 ) -> Result<bool> {
+    let mut binaries = Binaries::new(remote.remote_scry_binary.as_deref())?;
     let labels = hosts::labels(&remote.host);
     let (out, status) = (RefCell::new(out), RefCell::new(status));
     // JSON and folded lines include the name of the host themselves.
@@ -638,7 +645,7 @@ fn execute_on_hosts(
             label,
         })
         .collect();
-    many::call(&targets, request, &mut |index, event| {
+    many::call(&targets, &mut binaries, request, &mut |index, event| {
         let (presenter, log) = &mut runs[index];
         match event {
             Event::Connected { target, notices } => {
@@ -733,7 +740,8 @@ fn deliver(
         shell.arg("-c").arg(command);
         remote::agent::call(shell, None, request, &mut |reply| presenter.reply(reply))?;
     } else if host.is_some() || remote.ssh_command.is_some() {
-        let connection = remote::connect(&remote.options(host))?;
+        let mut binaries = Binaries::new(remote.remote_scry_binary.as_deref())?;
+        let connection = remote::connect(&remote.options(host), &mut binaries)?;
         connected(
             &mut presenter.output,
             &request.action,

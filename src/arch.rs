@@ -7,7 +7,7 @@
 /// An architecture that scry supports. Only remote mode needs this, to choose
 /// which build of scry to send to a host. Everything else in this module is
 /// about the architecture this binary was built for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     X86_64,
     Aarch64,

@@ -3,7 +3,7 @@
 //! including a remote agent, works from their contents.
 
 use std::collections::HashMap;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -99,9 +99,8 @@ fn again(files: &[Loaded], importer: usize, earlier: usize, shown: &str) -> Stri
     format!("`{shown}` is already imported, and everything in it can be used from there on")
 }
 
-/// Opens a regular file, unless any user could have put it there or can write
-/// to it. This is for files that end up being run as root.
-pub(crate) fn open_trusted(path: &Path) -> Result<(File, Metadata), String> {
+// Reads a file to import. Returns its text, and its device and inode.
+fn read(path: &Path) -> Result<(String, (u64, u64)), String> {
     let real = fs::canonicalize(path).map_err(|err| err.to_string())?;
     let given = std::path::absolute(path).map_err(|err| err.to_string())?;
     // Both the path as given and the one that its links lead to must be safe.
@@ -117,12 +116,6 @@ pub(crate) fn open_trusted(path: &Path) -> Result<(File, Metadata), String> {
     if meta.mode() & WORLD_WRITABLE != 0 {
         return Err("any user can write to it".to_string());
     }
-    Ok((file, meta))
-}
-
-// Reads a file to import. Returns its text, and its device and inode.
-fn read(path: &Path) -> Result<(String, (u64, u64)), String> {
-    let (file, meta) = open_trusted(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_SOURCE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)

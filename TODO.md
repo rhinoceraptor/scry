@@ -22,7 +22,6 @@ Left out on purpose: `system`, `signal`, `override` and `write_user` (observe on
 - [ ] [Several hosts](docs/remote.md#several-hosts): add up maps across hosts (counts, sums and histograms at least), since each host's are printed apart now.
 - [ ] Several hosts: `check` and `--approved` for a whole set of hosts, which are refused together now.
 - [ ] Several hosts: read the list from a file, and start tracing on every host at the same moment rather than as each one is ready.
-- [ ] Sending to a different architecture (would need both builds, perhaps embedded or fetched).
 - [ ] Kubernetes nodes, and hosts without `sshd`.
 - [ ] Shortcuts such as `gcp://`.
 - [ ] Remote `doctor` without root or any sudo, to explain what's missing (the preflight refuses now).

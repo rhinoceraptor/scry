@@ -46,13 +46,15 @@ fn lima_key() -> String {
 /// Returns `--ssh-command` and `--host` arguments to log in as `user`. Lima's
 /// ControlPath doesn't include the user, so without ControlPath=none this
 /// would reuse the master connection of the Lima user.
-fn ssh_args_as(ctx: &Ctx, user: &str) -> [String; 4] {
-    [
+fn ssh_args_as(ctx: &Ctx, user: &str) -> Vec<String> {
+    let mut args = vec![
         "--ssh-command".into(),
         format!("ssh -F {} -o ControlPath=none", ctx.vm.ssh_config.display()),
         "--host".into(),
         format!("{user}@{}", ctx.vm.host),
-    ]
+    ];
+    args.extend(ctx.build_args());
+    args
 }
 
 /// Returns the path of an ssh config in which the VM has two names, `one` and
@@ -124,6 +126,7 @@ fn run_blocking(ctx: &Ctx, block: &str) {
     command
         .env("SCRY_TEST_BLOCK", block)
         .args(["run", "--ssh-command", &ssh, "--host", &ctx.vm.host])
+        .args(ctx.build_args())
         .args(["--duration", "1s", "-e", SCRIPT]);
     assert_cmd::Command::from_std(command)
         .assert()
@@ -431,15 +434,13 @@ fn needs_a_build_for_the_host() {
     if ctx.same_arch {
         skip!("the VM has this machine's architecture");
     }
-    // The build from cargo, which has nothing for other architectures.
-    std::process::Command::new(assert_cmd::cargo::cargo_bin!("scry"))
-        .env("XDG_DATA_HOME", &ctx.state_home)
-        .arg("check")
-        .args(ctx.ssh_args("ssh"))
+    let ssh = format!("ssh -F {}", ctx.vm.ssh_config.display());
+    ctx.local()
+        .args(["check", "--ssh-command", &ssh, "--host", &ctx.vm.host])
         .args(["-e", SCRIPT])
         .assert()
         .failure()
-        .stderr(contains("no build of scry for it"));
+        .stderr(contains("give a static build for"));
 }
 
 #[test]
@@ -569,6 +570,7 @@ fn several_hosts_at_once() {
         .local()
         .args(["run", "--json", "--duration", "2s", "--ssh-command"])
         .arg(two_names(&ctx))
+        .args(ctx.build_args())
         .args(["--host", "ssh://one", "--host", "ssh://two", "-e", SCRIPT])
         .output()
         .unwrap();
@@ -604,6 +606,7 @@ fn a_failed_host_leaves_the_others_running() {
     command
         .args(["run", "--duration", "1s", "--ssh-command"])
         .arg(two_names(&ctx))
+        .args(ctx.build_args())
         .args(["--host", "gone", "--host", "one", "-e", SCRIPT]);
     command
         .assert()
@@ -629,6 +632,7 @@ fn draws_the_hosts_that_worked() {
         .args(["flamegraph", "--folded", "--duration", "2s"])
         .arg("--ssh-command")
         .arg(two_names(&ctx))
+        .args(ctx.build_args())
         .args(["--host", "one", "--host", "two", "--host", "gone"]);
     command
         .assert()
@@ -645,6 +649,7 @@ fn ctrl_c_stops_every_host() {
     let mut command = ctx.local();
     command
         .args(["run", "--ssh-command", &two_names(&ctx)])
+        .args(ctx.build_args())
         .args(["--host", "one", "--host", "two", "-e", SCRIPT]);
     let job = Job::start(command);
     job.wait_for("one | Attached");
@@ -664,7 +669,7 @@ fn asks_for_each_hosts_sudo_password() {
     add_sudo_user(&ctx);
     let ssh = format!("{} -o ControlPath=none", two_names(&ctx));
     let user_at = |name: &str| format!("{SUDO_USER}@{name}");
-    let args = [
+    let mut args = vec![
         "--ssh-command".into(),
         ssh,
         "--host".into(),
@@ -672,6 +677,7 @@ fn asks_for_each_hosts_sudo_password() {
         "--host".into(),
         user_at("two"),
     ];
+    args.extend(ctx.build_args());
     let both = run_typing_with(&ctx, &args, &format!("{SUDO_PASSWORD}\n{SUDO_PASSWORD}\n"));
     let cancelled = run_typing_with(&ctx, &args, "\x03");
     ctx.vm.undo();

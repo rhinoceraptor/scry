@@ -96,18 +96,6 @@
 
       host = static "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-musl";
       aarch64 = static "aarch64-unknown-linux-musl";
-
-      # A scry for this machine, with the build for hosts of the other
-      # architecture next to it, where it looks for it (see
-      # src/remote/binaries.rs). Both are copies, since scry looks in the
-      # directory that links to it lead to.
-      other = if pkgs.stdenv.hostPlatform.isx86_64 then "aarch64" else "x86_64";
-      otherPackage = (static "${other}-unknown-linux-musl").package;
-      multiarch = pkgs.runCommand "scry-multiarch" { } ''
-        mkdir -p $out/bin
-        cp ${host.package}/bin/scry $out/bin/scry
-        cp ${otherPackage}/bin/scry $out/bin/scry-${other}
-      '';
     in
     {
       rust-project = {
@@ -125,7 +113,6 @@
         default = self'.packages.scrytrace;
         static = host.package;
         static-tests = host.tests;
-        static-multiarch = multiarch;
 
         # Unprivileged test coverage as lcov, for CI. `just coverage` is the
         # local equivalent.

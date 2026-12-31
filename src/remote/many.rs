@@ -59,11 +59,12 @@ pub enum Event {
 /// its results, and a second one exits.
 pub fn call(
     hosts: &[Host],
+    binaries: &mut Binaries,
     request: &Request,
     on_event: &mut dyn FnMut(usize, Event),
 ) -> Result<()> {
     let mut agents = Vec::new();
-    for (index, connection) in connect(hosts)?.into_iter().enumerate() {
+    for (index, connection) in connect(hosts, binaries)?.into_iter().enumerate() {
         let started = connection.and_then(|connection| {
             let label = hosts[index].label.clone();
             let agent = Agent::spawn(connection.command, Some(connection.bootstrap), label)?;
@@ -150,8 +151,7 @@ fn run(
 }
 
 // Checks every host, and prepares the commands that start the agents.
-fn connect(hosts: &[Host]) -> Result<Vec<Result<Connection>>> {
-    let mut binaries = Binaries::default();
+fn connect(hosts: &[Host], binaries: &mut Binaries) -> Result<Vec<Result<Connection>>> {
     let checked = in_parallel(hosts, |host| {
         let options = &host.options;
         let ssh = Ssh::new(options.host.as_deref(), options.ssh_command.as_deref())?;
@@ -176,7 +176,7 @@ fn connect(hosts: &[Host]) -> Result<Vec<Result<Connection>>> {
             // anything then either. It usually doesn't need to, because it
             // reuses the connection opened by the check.
             let ssh = ssh.without_questions().unwrap_or(ssh);
-            preflight_result(&ssh, &output, host.options.force_temp_file, &mut binaries)
+            preflight_result(&ssh, &output, host.options.force_temp_file, binaries)
         })
         .collect())
 }

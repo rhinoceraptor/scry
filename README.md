@@ -168,9 +168,9 @@ scry flamegraph --host ssh://web1 --folded > web1.folded
 - Root, or `CAP_BPF` and `CAP_PERFMON`, on the traced host. Over SSH: a root
   login, or `sudo` (scry asks for its password on your terminal if it
   wants one).
-- For remote runs, a build of scry for the host's architecture. A copy of scry
-  itself will do if it is the same as yours. For the other,
-  see [other architectures](docs/remote.md#hosts-of-another-architecture).
+- For remote runs, the same architecture on both ends, or a scry for the host's
+  architecture, given with
+  [`--remote-scry-binary`](docs/remote.md#hosts-of-another-architecture).
 
 Repeat `--host` to trace [several hosts at once](docs/remote.md#several-hosts),
 with each line of output marked with its host.
