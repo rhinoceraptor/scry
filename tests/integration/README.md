@@ -32,9 +32,8 @@ VM at a time, stopping the others (`just vm-stop NAME`).
 
 For a VM of another architecture, such as `ubuntu-26-arm64`, `just itest`
 cross-builds the copy for the VM with nix and passes it in `SCRY_VM_BIN`.
-The remote suite runs this machine's binary over SSH, and scry sends
-itself to the host, so most of it is skipped there; instead it checks that
-scry refuses a host of another architecture. The arm64 VM is emulated and
+The remote suite runs this machine's binary over SSH, with the one for
+the VM next to it. The arm64 VM is emulated and
 slow: write and debug tests against an x86_64 VM first.
 
 ## Coverage

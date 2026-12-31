@@ -23,20 +23,6 @@ const SCRIPT: &str = "tracepoint:sched:sched_switch { @[comm] = count(); }";
 const SUDO_USER: &str = "scrypw";
 const SUDO_PASSWORD: &str = "scry-test-password";
 
-/// Skips the test if scry can't run on the host. It sends itself there, so the
-/// architectures must be the same.
-macro_rules! require_same_arch {
-    ($ctx:expr) => {
-        if !$ctx.same_arch {
-            skip!(
-                "this machine is {} and the VM {}: runs over SSH need one architecture",
-                std::env::consts::ARCH,
-                $ctx.vm.arch
-            );
-        }
-    };
-}
-
 /// Starts a run over SSH in the background, using `ssh` as the SSH command,
 /// and waits until its probes are attached.
 fn start_run(ctx: &Ctx, ssh: &str, args: &[&str]) -> Job {
@@ -152,7 +138,6 @@ fn run_blocking(ctx: &Ctx, block: &str) {
 #[ignore = "needs a test VM"]
 fn runs_from_memory() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let job = start_run(&ctx, "ssh", &["--duration", "4s", "-e", SCRIPT]);
     let exe = ctx.vm.out("sudo readlink /proc/$(pgrep -o -x scry)/exe");
     let result = job.finish();
@@ -169,7 +154,6 @@ fn runs_from_memory() {
 #[ignore = "needs a test VM"]
 fn flamegraph_over_ssh() {
     let ctx = setup();
-    require_same_arch!(ctx);
     // This is a process to sample, which exits by itself shortly after the
     // run.
     ctx.vm
@@ -190,7 +174,6 @@ fn flamegraph_over_ssh() {
 #[ignore = "needs a test VM"]
 fn temp_file() {
     let ctx = setup();
-    require_same_arch!(ctx);
     ctx.remote("run")
         .args(["--duration", "1s", "--temp-file", "-e", SCRIPT])
         .assert()
@@ -202,7 +185,6 @@ fn temp_file() {
 #[ignore = "needs a test VM"]
 fn without_python() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let python = ctx.vm.out("readlink -f /usr/bin/python3");
     let python = python.trim();
     ctx.vm.will_undo(&format!("umount {python}"));
@@ -224,7 +206,6 @@ fn without_python() {
 #[ignore = "needs a test VM"]
 fn seccomp_blocks_memfd_create() {
     let ctx = setup();
-    require_same_arch!(ctx);
     run_blocking(&ctx, "memfd_create");
 }
 
@@ -232,7 +213,6 @@ fn seccomp_blocks_memfd_create() {
 #[ignore = "needs a test VM"]
 fn seccomp_blocks_execveat() {
     let ctx = setup();
-    require_same_arch!(ctx);
     run_blocking(&ctx, "execveat");
 }
 
@@ -240,7 +220,6 @@ fn seccomp_blocks_execveat() {
 #[ignore = "needs a test VM"]
 fn memfd_noexec_2() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let was = ctx.vm.sh("cat /proc/sys/vm/memfd_noexec");
     if !was.status.success() {
         skip!("the kernel has no vm.memfd_noexec");
@@ -270,7 +249,6 @@ fn memfd_noexec_2() {
 #[ignore = "needs a test VM"]
 fn as_root_without_sudo() {
     let ctx = setup();
-    require_same_arch!(ctx);
     // Let root log in with the Lima key during this test.
     let vm = &ctx.vm;
     vm.out("sudo install -d -m 700 /root/.ssh");
@@ -306,7 +284,6 @@ fn as_root_without_sudo() {
 #[ignore = "needs a test VM"]
 fn asks_for_the_sudo_password() {
     let ctx = setup();
-    require_same_arch!(ctx);
     add_sudo_user(&ctx);
     let result = run_typing(&ctx, &format!("{SUDO_PASSWORD}\n"));
     ctx.vm.undo();
@@ -320,7 +297,6 @@ fn asks_for_the_sudo_password() {
 #[ignore = "needs a test VM"]
 fn refuses_a_wrong_sudo_password() {
     let ctx = setup();
-    require_same_arch!(ctx);
     add_sudo_user(&ctx);
     let result = run_typing(&ctx, "wrong\nwrong\nwrong\n");
     ctx.vm.undo();
@@ -333,7 +309,6 @@ fn refuses_a_wrong_sudo_password() {
 #[ignore = "needs a test VM"]
 fn wont_ask_for_a_sudo_password_without_a_terminal() {
     let ctx = setup();
-    require_same_arch!(ctx);
     add_sudo_user(&ctx);
     let mut command = std::process::Command::new("setsid");
     command
@@ -355,7 +330,6 @@ fn wont_ask_for_a_sudo_password_without_a_terminal() {
 #[ignore = "needs a test VM"]
 fn check_over_ssh_loads_nothing() {
     let ctx = setup();
-    require_same_arch!(ctx);
     ctx.remote("check")
         .args(["-e", SCRIPT])
         .assert()
@@ -367,7 +341,6 @@ fn check_over_ssh_loads_nothing() {
 #[ignore = "needs a test VM"]
 fn doctor_and_probes_over_ssh() {
     let ctx = setup();
-    require_same_arch!(ctx);
     ctx.remote("doctor").assert().success();
     ctx.remote("probes")
         .args(["-v", "tracepoint:syscalls:sys_enter_openat"])
@@ -380,7 +353,6 @@ fn doctor_and_probes_over_ssh() {
 #[ignore = "needs a test VM"]
 fn json_and_approved_over_ssh() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let script = r#"BEGIN { printf("hello %s\n", str($1)); } tracepoint:sched:sched_process_exit /pid == 1/ { @ = count(); }"#;
     let check = ctx
         .remote("check")
@@ -425,7 +397,6 @@ fn json_and_approved_over_ssh() {
 #[ignore = "needs a test VM"]
 fn the_run_log() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let log: PathBuf = ctx.state_home.join("scry/runs.jsonl");
     let _ = fs::remove_file(&log);
     ctx.remote("run")
@@ -455,23 +426,26 @@ fn c_is_refused_over_ssh() {
 
 #[test]
 #[ignore = "needs a test VM"]
-fn refuses_another_architecture() {
+fn needs_a_build_for_the_host() {
     let ctx = setup();
     if ctx.same_arch {
         skip!("the VM has this machine's architecture");
     }
-    ctx.remote("check")
+    // The build from cargo, which has nothing for other architectures.
+    std::process::Command::new(assert_cmd::cargo::cargo_bin!("scry"))
+        .env("XDG_DATA_HOME", &ctx.state_home)
+        .arg("check")
+        .args(ctx.ssh_args("ssh"))
         .args(["-e", SCRIPT])
         .assert()
         .failure()
-        .stderr(contains("only the same architecture is supported"));
+        .stderr(contains("no build of scry for it"));
 }
 
 #[test]
 #[ignore = "needs a test VM"]
 fn ctrl_c() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let job = start_run(&ctx, "ssh", &["-e", SCRIPT]);
     job.signal(libc::SIGINT);
     let result = job.finish();
@@ -483,7 +457,6 @@ fn ctrl_c() {
 #[ignore = "needs a test VM"]
 fn ctrl_c_in_a_terminal() {
     let ctx = setup();
-    require_same_arch!(ctx);
     // Here Ctrl-C is typed in a terminal, unlike the signal above. If stderr
     // is a terminal, scry writes a newline after the echoed ^C. That once took
     // a lock held by the printing thread, so the request to stop and the pings
@@ -506,7 +479,6 @@ fn ctrl_c_in_a_terminal() {
 #[ignore = "needs a test VM"]
 fn kill_9_of_the_local_side() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let job = start_run(&ctx, "ssh", &["-e", SCRIPT]);
     job.signal(libc::SIGKILL);
     // What matters is that the VM is clean afterwards, which the fixture
@@ -518,7 +490,6 @@ fn kill_9_of_the_local_side() {
 #[ignore = "needs a test VM"]
 fn ssh_killed() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let job = start_run(&ctx, "ssh", &["-e", SCRIPT]);
     send_signal(job.child("ssh"), libc::SIGKILL);
     let result = job.finish();
@@ -530,7 +501,6 @@ fn ssh_killed() {
 #[ignore = "needs a test VM"]
 fn a_quiet_link() {
     let ctx = setup();
-    require_same_arch!(ctx);
     // The connection goes quiet without closing, as when a laptop sleeps. The
     // ssh process of this run has a separate connection, so stopping it
     // doesn't affect any other.
@@ -555,7 +525,6 @@ fn a_quiet_link() {
 #[ignore = "needs a test VM"]
 fn agent_killed() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let job = start_run(&ctx, "ssh", &["-e", SCRIPT]);
     ctx.vm.out("sudo pkill -9 -x scry");
     let result = job.finish();
@@ -567,7 +536,6 @@ fn agent_killed() {
 #[ignore = "needs a test VM"]
 fn sends_imported_files_with_the_script() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let dir = ctx.state_home.join("imports");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -595,7 +563,6 @@ fn sends_imported_files_with_the_script() {
 #[ignore = "needs a test VM"]
 fn several_hosts_at_once() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let log: PathBuf = ctx.state_home.join("scry/runs.jsonl");
     let _ = fs::remove_file(&log);
     let output = ctx
@@ -633,7 +600,6 @@ fn several_hosts_at_once() {
 #[ignore = "needs a test VM"]
 fn a_failed_host_leaves_the_others_running() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let mut command = ctx.local();
     command
         .args(["run", "--duration", "1s", "--ssh-command"])
@@ -654,7 +620,6 @@ fn a_failed_host_leaves_the_others_running() {
 #[ignore = "needs a test VM"]
 fn draws_the_hosts_that_worked() {
     let ctx = setup();
-    require_same_arch!(ctx);
     // This is a process to sample, which exits by itself shortly after the
     // run.
     ctx.vm
@@ -677,7 +642,6 @@ fn draws_the_hosts_that_worked() {
 #[ignore = "needs a test VM"]
 fn ctrl_c_stops_every_host() {
     let ctx = setup();
-    require_same_arch!(ctx);
     let mut command = ctx.local();
     command
         .args(["run", "--ssh-command", &two_names(&ctx)])
@@ -697,7 +661,6 @@ fn ctrl_c_stops_every_host() {
 #[ignore = "needs a test VM"]
 fn asks_for_each_hosts_sudo_password() {
     let ctx = setup();
-    require_same_arch!(ctx);
     add_sudo_user(&ctx);
     let ssh = format!("{} -o ControlPath=none", two_names(&ctx));
     let user_at = |name: &str| format!("{SUDO_USER}@{name}");

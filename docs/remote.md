@@ -23,8 +23,9 @@ On your machine: the static `scry` binary and `ssh`.
 
 On the host:
 
-- Linux 5.8 or later, on the same architecture as your machine (x86_64 or
-  aarch64). scry checks this before sending anything.
+- Linux 5.8 or later on x86_64 or aarch64. scry checks this before sending
+  anything. If your machine's architecture is the other one, see
+  [below](#hosts-of-another-architecture).
 - An SSH login that is root, or that can use `sudo`. If sudo wants a
   password, scry asks for it on your terminal (see "Sudo passwords"
   below). Without a terminal, as when a script or an AI agent runs scry,
@@ -66,6 +67,20 @@ and be private. A master closes 10 minutes after its last use.
 If your ssh config sets a fixed `ControlPath` with no user in it, a run as
 `root@web1` may reuse a connection that is logged in as someone else. Put
 `%C` or `%r` in your `ControlPath`, or pass `-o ControlPath=none`.
+
+## Hosts of another architecture
+
+The host needs a scry built for its own architecture, which must be a file on
+your machine. For an aarch64 host it is called `scry-aarch64`, and for an x86_64
+host `scry-x86_64`. scry looks for it in:
+
+1. the directory that scry itself is in, after following links
+2. `$XDG_DATA_HOME/scry/agents/VERSION`, or `~/.local/share/scry/agents/VERSION`,
+   where `VERSION` is what `scry --version` prints
+
+`nix build .#static-multiarch` puts all the files in one directory. The file must
+be the static build of the same version. The host runs it as root, so scry
+refuses one that any user on your machine could have put there or can write to.
 
 ## Several hosts
 
@@ -126,7 +141,7 @@ because some of them may be mounted `noexec`. To test a directory, it creates
 a `scry-check.XXXXXX` directory there, runs an empty script in it, and removes
 it.
 
-From that, scry refuses a host with another architecture, an older
+From that, scry refuses a host for which it has no build, an older
 kernel, or no way to become root, and chooses how to start the copy.
 
 ### Sudo passwords
@@ -159,7 +174,7 @@ again, as sudo itself allows, usually three times.
 
 ### 2. Sending the binary
 
-scry starts one more remote command and writes its own binary to it. That
+scry starts one more remote command and writes the binary for the host to it. That
 command runs under `sudo -n` (or `sudo -S`, as above), unless you logged in as
 root. The whole bootstrap runs under sudo, because sudo closes inherited file
 descriptors.

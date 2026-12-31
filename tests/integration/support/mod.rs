@@ -51,10 +51,10 @@ pub fn dd(n: u32) -> String {
 #[derive(Debug)]
 pub struct Ctx {
     pub vm: Vm,
-    /// The path of the static scry for this machine, for runs over SSH.
+    /// The path of the static scry for this machine, for runs over SSH. It
+    /// can also find the build for the VM, if that is another one.
     pub bin: PathBuf,
-    /// Whether `bin` can run on the VM. This is needed for runs over SSH,
-    /// because scry sends itself to the host.
+    /// Whether the VM has this machine's architecture.
     pub same_arch: bool,
     /// The `XDG_STATE_HOME` for local runs, which keeps them out of the user's
     /// own run log.
@@ -133,6 +133,11 @@ impl Ctx {
             PathBuf::from(path)
         };
         assert_static(&vm_bin);
+        let bin = if same_arch {
+            bin
+        } else {
+            install_builds(&bin, &vm_bin, &vm.arch)
+        };
         vm.copy(&vm_bin, VM_BIN);
         vm.undo();
         let before = vm.settle(Duration::ZERO);
@@ -304,6 +309,19 @@ pub fn json_lines(output: &[u8]) -> Vec<Value> {
         .filter(|line| line.starts_with('{'))
         .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e} in {line:?}")))
         .collect()
+}
+
+/// Copies scry for this machine and for the VM into one directory, as an
+/// installed release has them. Returns the path of the one for this machine.
+fn install_builds(bin: &Path, vm_bin: &Path, vm_arch: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bin");
+    fs::create_dir_all(&dir).expect("a directory for the builds");
+    let path = dir.join("scry");
+    for (from, to) in [(bin, &path), (vm_bin, &dir.join(format!("scry-{vm_arch}")))] {
+        let _ = fs::remove_file(to);
+        fs::copy(from, to).expect("copying a build of scry");
+    }
+    path
 }
 
 /// Checks that a binary is statically linked, because it is copied to the VM

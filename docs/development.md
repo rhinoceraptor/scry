@@ -21,6 +21,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt
 nix build .#static          # static musl release binary in result/bin/scry
 nix build .#static-aarch64  # cross-built for arm64 (from x86_64)
+nix build .#static-multiarch # both builds, side by side
 nix flake check             # build, tests, clippy, docs, fmt, static build
 nix build .#coverage        # unprivileged test coverage as lcov, for CI
 just vm-test VM             # root tests in a Lima VM, for its architecture
