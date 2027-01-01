@@ -167,6 +167,20 @@ pub(super) fn element_address(
     }
 }
 
+// C has no arrays or structs in registers or bitfields, and those that are
+// passed by value are refused earlier. But the types come from the kernel or a
+// module, which could describe one.
+fn not_in_memory(btf: &crate::btf::Btf, ty: crate::btf::TypeId, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        Code::TypeMismatch,
+        span,
+        format!(
+            "the kernel's types say that this `{}` isn't in memory, so it can't be read",
+            btf.describe(ty)
+        ),
+    )
+}
+
 fn indirect_path(span: Span) -> Diagnostic {
     unsupported(
         span,
@@ -830,7 +844,7 @@ impl Checker<'_> {
             Kind::Struct(_) | Kind::Union(_) => match place.place {
                 Location::Memory { ptr, offset } => (ptr, offset, ty),
                 Location::Value(_) | Location::Bits { .. } => {
-                    unreachable!("structs passed by value are refused, and bitfields are integers")
+                    return Err(not_in_memory(btf, place.ty, span));
                 }
             },
             _ => {
@@ -888,13 +902,23 @@ impl Checker<'_> {
                 if more { ", ..." } else { "" }
             )));
         };
+        let Some(offset) = offset.checked_add(found.bit_offset / 8) else {
+            return Err(unsupported(span, format!("`{name}` is too far away")));
+        };
         if found.bitfield_size != 0 || found.bit_offset % 8 != 0 {
+            let kind = btf.kind(btf.resolve(found.ty));
+            if !matches!(kind, Kind::Int { .. } | Kind::Enum { .. }) {
+                return Err(unsupported(
+                    span,
+                    format!("`{name}` is a bitfield that isn't an integer"),
+                ));
+            }
             let bits = match found.bitfield_size {
-                0 => btf.size(found.ty).unwrap_or(0) * 8,
+                0 => btf.size(found.ty).unwrap_or(0).saturating_mul(8),
                 bits => bits,
             };
             let shift = found.bit_offset % 8;
-            if bits == 0 || shift + bits > 64 {
+            if bits == 0 || bits > 64 - shift {
                 return Err(unsupported(
                     span,
                     format!("`{name}` is a bitfield spread over more than 8 bytes"),
@@ -903,7 +927,7 @@ impl Checker<'_> {
             return Ok(KernelPlace {
                 place: Location::Bits {
                     ptr,
-                    offset: offset + found.bit_offset / 8,
+                    offset,
                     shift,
                     bits,
                 },
@@ -912,10 +936,7 @@ impl Checker<'_> {
             });
         }
         Ok(KernelPlace {
-            place: Location::Memory {
-                ptr,
-                offset: offset + found.bit_offset / 8,
-            },
+            place: Location::Memory { ptr, offset },
             ty: found.ty,
             user,
         })
@@ -975,7 +996,7 @@ impl Checker<'_> {
             (None, place) => (KernelPlace { place, ty, user }.load(8, span), 0),
             (Some(_), Location::Memory { ptr, offset }) => (ptr, offset),
             (Some(_), Location::Value(_) | Location::Bits { .. }) => {
-                unreachable!("arrays aren't passed in registers")
+                return Err(not_in_memory(btf, place.ty, span));
             }
         };
         let i = match index {
@@ -1076,7 +1097,7 @@ impl Checker<'_> {
                 if matches!(btf.kind(btf.resolve(*elem)), Kind::Int { size: 1, .. }) =>
             {
                 let Location::Memory { ptr, offset } = place.place else {
-                    unreachable!("arrays aren't passed in registers")
+                    return Err(not_in_memory(btf, place.ty, span));
                 };
                 let len = (*len as usize).clamp(1, MAX_STR_LEN);
                 let ptr = offset_by(ptr, offset);

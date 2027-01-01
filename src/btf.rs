@@ -705,7 +705,7 @@ impl Btf {
             if member.name == 0 {
                 if let Some(found) = self.member_at(member.ty, name, depth + 1, visits) {
                     return Some(FoundMember {
-                        bit_offset: found.bit_offset + member.bit_offset,
+                        bit_offset: found.bit_offset.checked_add(member.bit_offset)?,
                         ..found
                     });
                 }

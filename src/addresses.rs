@@ -102,10 +102,10 @@ fn load_bias(file: &object::File, mappings: &[Mapping]) -> Result<u64, &'static 
     let mut found: Vec<u64> = mappings
         .iter()
         .filter_map(|m| {
-            let end = m.offset + (m.end - m.start);
-            let (address, offset, _) = segments
-                .iter()
-                .find(|(_, offset, size)| *offset < end && m.offset < offset + size)?;
+            let end = m.offset.saturating_add(m.end.saturating_sub(m.start));
+            let (address, offset, _) = segments.iter().find(|(_, offset, size)| {
+                *offset < end && m.offset < offset.saturating_add(*size)
+            })?;
             // The file's address for the start of the mapping. It can be
             // before the start of the segment, since mappings are made of
             // whole pages.
