@@ -437,11 +437,10 @@ impl Agent {
         // running.
         let _keeper = keep_link(input, stop.clone());
         loop {
-            let Some(mut reply) = read_frame::<Reply>(&mut self.stdout)? else {
+            let Some(reply) = read_frame::<Reply>(&mut self.stdout)? else {
                 bail!("the agent exited before it finished");
             };
-            clean(&mut reply);
-            check(&reply)?;
+            let reply = accept(reply)?;
             let last = matches!(reply, Reply::Done | Reply::Failed { .. });
             on_reply(reply);
             if last {
@@ -673,6 +672,13 @@ fn notice(text: &[u8]) {
     let _ = unsafe { libc::write(libc::STDERR_FILENO, text.as_ptr().cast(), text.len()) };
 }
 
+// Makes a reply from another host safe to print, or refuses it.
+pub(crate) fn accept(mut reply: Reply) -> Result<Reply> {
+    clean(&mut reply);
+    check(&reply)?;
+    Ok(reply)
+}
+
 // Refuses a reply with histogram buckets that can't exist. The agent's host may
 // not be trustworthy, and drawing such a histogram could panic or never end.
 fn check(reply: &Reply) -> Result<()> {
@@ -696,6 +702,7 @@ fn clean(reply: &mut Reply) {
             text(&mut map.name);
             map.key_types.iter_mut().for_each(text);
             text(&mut map.value);
+            text(&mut map.kind);
         }
     };
     match reply {
@@ -706,7 +713,7 @@ fn clean(reply: &mut Reply) {
         Reply::Probes(probes) => {
             for probe in probes {
                 text(&mut probe.name);
-                for arg in probe.args.iter_mut().flatten() {
+                for arg in probe.args.iter_mut().flatten().chain(&mut probe.retval) {
                     text(&mut arg.name);
                     text(&mut arg.c_type);
                     text(&mut arg.ty);
@@ -768,7 +775,8 @@ mod tests {
     use super::*;
     use crate::protocol::wire::read_frame;
     use crate::protocol::{
-        Action, Aggregate, Bucket, Limits, Linear, LogLinear, MapEntry, MapSnapshot,
+        Action, Aggregate, Bucket, Limits, Linear, LogLinear, MapEntry, MapMeta, MapSnapshot,
+        ProbeArg, ProbeInfo,
     };
     use crate::syntax::diagnostic::{Code, Diagnostic};
     use crate::syntax::span::Span;
@@ -944,6 +952,41 @@ mod tests {
         };
         assert_eq!(diagnostic.message, "bad \\x1b[2J name");
         assert_eq!(diagnostic.notes, ["line one\nline two"]);
+    }
+
+    #[test]
+    fn cleans_return_values_and_kinds_of_maps() {
+        let bad = || "\x1b[2J".to_string();
+        let mut reply = Reply::Probes(vec![ProbeInfo {
+            name: bad(),
+            args: None,
+            retval: Some(ProbeArg {
+                name: bad(),
+                c_type: bad(),
+                ty: bad(),
+            }),
+        }]);
+        clean(&mut reply);
+        assert!(!format!("{reply:?}").contains("\\u{1b}"), "{reply:?}");
+        let mut reply = Reply::Message(Message::Started {
+            version: String::new(),
+            probes: Vec::new(),
+            maps: vec![MapMeta {
+                name: bad(),
+                key_types: vec![bad()],
+                value: bad(),
+                kind: bad(),
+                max_entries: 1,
+                declared: true,
+            }],
+            formats: Vec::new(),
+            limits: request(Action::Run, "").limits,
+            estimated_map_memory: 0,
+            excluded: Vec::new(),
+            only: None,
+        });
+        clean(&mut reply);
+        assert!(!format!("{reply:?}").contains("\\u{1b}"), "{reply:?}");
     }
 
     fn check_histogram(value: Aggregate) -> Result<()> {

@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 4167aeded68d6ff023e57613e4d4d3fe8360de98e4ebf3f091c5a0655046e1a7 # shrinks to log = LogLinear { factor: 19, low: 9, high: 14, steps: 2 }
+cc 4597dc52121d5d7d90a59dfc487288147048c54ea45690667fa7a46e12a1c493 # shrinks to factor = 2, low = 4294967295, high = 4294967295, steps = 1

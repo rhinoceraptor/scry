@@ -179,6 +179,27 @@ mod tests {
         ));
     }
 
+    // A tuple inside a tuple takes only two bytes, so a frame from a hostile
+    // host could nest them millions deep, and overflow the stack.
+    #[test]
+    fn refuses_deeply_nested_tuples() {
+        let nested = |depth: usize| {
+            // The tag of a tuple, then a length of 1; the innermost is empty.
+            let mut body = [5, 1].repeat(depth - 1);
+            body.extend([5, 0]);
+            let mut stream = (body.len() as u32).to_le_bytes().to_vec();
+            stream.extend(body);
+            read_frame::<Value>(&mut stream.as_slice())
+        };
+        assert_eq!(
+            nested(2).unwrap(),
+            Some(Value::Tuple(vec![Value::Tuple(Vec::new())]))
+        );
+        assert!(matches!(nested(1 << 20), Err(FrameError::Malformed(_))));
+        // The depth is counted again for each value.
+        assert!(nested(2).is_ok());
+    }
+
     mod props {
         use proptest::prelude::*;
 

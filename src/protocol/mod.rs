@@ -10,9 +10,11 @@
 
 pub mod wire;
 
+use std::cell::Cell;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::syntax::diagnostic::{Diagnostic, Severity};
 
@@ -312,9 +314,9 @@ impl LogLinear {
             return bounds;
         }
         for m in self.low..=self.high {
-            let (Some(start), Some(end)) =
-                (self.factor.checked_pow(m), self.factor.checked_pow(m + 1))
-            else {
+            let start = self.factor.checked_pow(m);
+            let end = start.and_then(|start| start.checked_mul(self.factor));
+            let (Some(start), Some(end)) = (start, end) else {
                 return bounds;
             };
             let width = end / self.steps;
@@ -335,7 +337,7 @@ impl LogLinear {
                 next = at.checked_add(width);
             }
         }
-        if let Some(last) = self.factor.checked_pow(self.high + 1) {
+        if let Some(last) = self.factor.checked_pow(self.high.saturating_add(1)) {
             bounds.push(last);
         }
         bounds
@@ -502,7 +504,28 @@ pub enum Value {
     /// Bytes from `buf()`, including any NULs.
     Bytes(Vec<u8>),
     /// The elements of a tuple, which are integers and strings.
-    Tuple(Vec<Value>),
+    Tuple(#[serde(deserialize_with = "tuple_items")] Vec<Value>),
+}
+
+/// How deeply tuples can be nested in a value from another host. Scripts can't
+/// nest them at all.
+const MAX_TUPLE_DEPTH: u32 = 8;
+
+// Reads the elements of a tuple, unless it is nested too deeply. Each level is
+// a recursive call, both here and when the value is printed or dropped, so a
+// hostile host could otherwise overflow the stack.
+fn tuple_items<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Value>, D::Error> {
+    thread_local! {
+        static DEPTH: Cell<u32> = const { Cell::new(0) };
+    }
+    let depth = DEPTH.get();
+    if depth == MAX_TUPLE_DEPTH {
+        return Err(D::Error::custom("tuples are nested too deeply"));
+    }
+    DEPTH.set(depth + 1);
+    let items = Vec::deserialize(from);
+    DEPTH.set(depth);
+    items
 }
 
 /// The limits of a run.
@@ -933,6 +956,17 @@ mod props {
 
         // Shapes that a broken agent might send don't cause a panic or an
         // endless loop.
+        #[test]
+        fn log_linear_shapes_at_the_limits_are_safe(
+            factor in prop::sample::select(vec![0, 1, 2, 10, u64::MAX]),
+            low in prop::sample::select(vec![0, 1, 63, u32::MAX - 1, u32::MAX]),
+            high in prop::sample::select(vec![0, 1, 63, u32::MAX - 1, u32::MAX]),
+            steps in prop::sample::select(vec![0, 1, 2, u64::MAX]),
+        ) {
+            let log = LogLinear { factor, low, high, steps };
+            prop_assert!(log.bounds().len() <= LogLinear::MAX_BOUNDS + 1);
+        }
+
         #[test]
         fn any_log_linear_shape_is_safe(log in any::<(u64, u32, u32, u64)>()) {
             let (factor, low, high, steps) = log;

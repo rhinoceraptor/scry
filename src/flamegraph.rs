@@ -44,6 +44,9 @@ const BOX_HEIGHT: f64 = 16.0;
 const HEADER: f64 = 64.0;
 // Boxes narrower than this are left out, along with everything above them.
 const MIN_BOX_WIDTH: f64 = 0.1;
+/// The most frames of a stack that are drawn. The kernel records at most 127
+/// for each of its two stacks.
+const MAX_FRAMES: usize = 512;
 // About how wide a character of the 12px monospace font is.
 const CHAR_WIDTH: f64 = 7.3;
 
@@ -60,9 +63,9 @@ impl Node {
 }
 
 /// Draws folded stacks, one `stack count` per line, as an SVG on `out`.
-/// `subtitle` says what was sampled. Lines that don't end in a count are
-/// skipped. Returns `None`, without writing anything, if there are no samples
-/// to draw.
+/// `subtitle` says what was sampled. Only the 512 frames nearest
+/// the root are drawn. Lines that don't end in a count are skipped. Returns
+/// `None`, without writing anything, if there are no samples to draw.
 pub fn svg(folded: &str, subtitle: &str, mut out: impl Write) -> io::Result<Option<Drawn>> {
     let mut root = Node::default();
     let mut stacks = 0;
@@ -79,7 +82,7 @@ pub fn svg(folded: &str, subtitle: &str, mut out: impl Write) -> io::Result<Opti
         stacks += 1;
         root.samples = root.samples.saturating_add(count);
         let mut node = &mut root;
-        for frame in stack.split(';') {
+        for frame in stack.split(';').take(MAX_FRAMES) {
             node = node.children.entry(frame.to_string()).or_default();
             node.samples = node.samples.saturating_add(count);
         }
@@ -132,7 +135,7 @@ impl Drawing {
         let mut child_start = start;
         for (child_name, child) in &node.children {
             self.draw(child_name, child, child_start, depth + 1);
-            child_start += child.samples;
+            child_start = child_start.saturating_add(child.samples);
         }
     }
 
@@ -262,6 +265,11 @@ fn xml_escape(text: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
+            // XML can't have these at all, and a viewer would refuse the file.
+            '\n' | '\t' | '\r' => escaped.push(c),
+            c if c.is_ascii_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => {
+                escaped.push('\u{fffd}')
+            }
             c => escaped.push(c),
         }
     }
@@ -332,6 +340,29 @@ mod tests {
         let (_, svg) = draw("big 100000\nsmall;above 1\n");
         assert!(!svg.contains(r#"data-name="small""#), "{svg}");
         assert!(!svg.contains(r#"data-name="above""#), "{svg}");
+    }
+
+    // Names from `output` are escaped already, except for the last two, but
+    // XML can't have any of these.
+    #[test]
+    fn replaces_characters_that_xml_cannot_have() {
+        let (_, svg) = draw("a\0\x1b\x7f\u{fffe}\u{ffff}b 1\n");
+        assert!(svg.contains(&format!("data-name=\"a{}b\"", "\u{fffd}".repeat(5))));
+    }
+
+    // A hostile host can send a stack with any number of frames.
+    #[test]
+    fn cuts_stacks_that_are_too_deep() {
+        let (drawn, svg) = draw(&format!("{}a 1\n", "a;".repeat(1 << 20)));
+        assert_eq!(drawn.unwrap().samples, 1);
+        assert_eq!(svg.matches("<rect x=").count(), MAX_FRAMES + 1);
+    }
+
+    #[test]
+    fn draws_counts_near_the_limit() {
+        let max = u64::MAX;
+        let (drawn, _) = draw(&format!("a;x {max}\na;y {max}\nb {max}\n"));
+        assert_eq!(drawn.unwrap().samples, max);
     }
 
     #[test]

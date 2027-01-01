@@ -716,8 +716,7 @@ impl<'a> Output<'a> {
         if let Json::Object(fields) = &mut value {
             object.append(fields);
         }
-        serde_json::to_writer(&mut *self.out, &Json::Object(object))?;
-        writeln!(self.out)
+        writeln!(self.out, "{}", escape_json(&Json::Object(object)))
     }
 }
 
@@ -1187,6 +1186,22 @@ pub fn escape(bytes: &[u8]) -> String {
         }
         for byte in chunk.invalid() {
             out.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    out
+}
+
+// Writes a JSON value on one line. serde_json only escapes the control
+// characters below U+0020, but terminals also act on those from U+007F, and
+// reorder text at bidirectional overrides. These can only be inside strings,
+// where an escape stands for the same character, so readers see no difference.
+fn escape_json(value: &Json) -> String {
+    let mut out = String::new();
+    for c in value.to_string().chars() {
+        if c.is_control() || is_invisible(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
         }
     }
     out
@@ -2003,6 +2018,19 @@ mod tests {
         );
         assert!(out.lines().all(|line| line.starts_with("{\"schema\":1,")));
         assert!(!out.contains('\u{1b}'), "JSON escapes control characters");
+    }
+
+    // serde_json leaves these as they are, but U+009B starts an escape code
+    // on some terminals. The strings are still the same to a JSON parser.
+    #[test]
+    fn escapes_traced_strings_in_json() {
+        let traced = "\x1b[2J\x7f\u{9b}2J\u{202e}é\\";
+        let (out, _) = render(Format::Json, &[started(), printf(traced.as_bytes(), 1)]);
+        let line = out.lines().last().unwrap();
+        assert!(!line.chars().any(|c| c.is_control() || is_invisible(c)));
+        assert!(line.contains(r"\u001b[2J\u007f\u009b2J\u202eé"), "{line}");
+        let json: Json = serde_json::from_str(line).unwrap();
+        assert_eq!(json["args"][0], traced);
     }
 
     #[test]
