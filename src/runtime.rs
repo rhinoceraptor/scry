@@ -6,12 +6,12 @@
 
 pub mod command;
 mod load;
-mod maps;
+pub(crate) mod maps;
 mod memlock;
 pub mod programs;
 mod raw;
 mod refcount;
-mod shown;
+pub(crate) mod shown;
 pub mod signals;
 pub(crate) mod stacks;
 pub mod syscall_entry;

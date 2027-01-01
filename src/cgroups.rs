@@ -90,7 +90,7 @@ impl Cgroups {
 // Finds where cgroup v2 is mounted, from `/proc/self/mounts`. If it is mounted
 // in several places, the first is used. Hosts still using v1 often have it at
 // `/sys/fs/cgroup/unified`.
-fn find_mount(mounts: &str) -> Option<PathBuf> {
+pub(crate) fn find_mount(mounts: &str) -> Option<PathBuf> {
     mounts.lines().find_map(|line| {
         let mut fields = line.split(' ').skip(1);
         let (path, kind) = (fields.next()?, fields.next()?);

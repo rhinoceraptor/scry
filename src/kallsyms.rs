@@ -145,7 +145,7 @@ pub fn function_size(module: Option<&str>, name: &str) -> Result<u64, String> {
     find_size(&text, module, name)
 }
 
-fn find_size(kallsyms: &str, module: Option<&str>, name: &str) -> Result<u64, String> {
+pub(crate) fn find_size(kallsyms: &str, module: Option<&str>, name: &str) -> Result<u64, String> {
     let lines = || {
         kallsyms
             .lines()
@@ -181,7 +181,7 @@ fn find_size(kallsyms: &str, module: Option<&str>, name: &str) -> Result<u64, St
 // The reason why every address in kallsyms is zero.
 const HIDDEN: &str = "the kernel hides its symbols' addresses (run as root, and see the kernel.kptr_restrict sysctl)";
 
-fn find_address(kallsyms: impl BufRead, name: &str) -> Result<u64, String> {
+pub(crate) fn find_address(kallsyms: impl BufRead, name: &str) -> Result<u64, String> {
     let mut found = Vec::new();
     let mut absolute = false;
     for line in kallsyms.lines() {

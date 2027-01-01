@@ -56,7 +56,7 @@ fn in_file(file: &object::File, name: &str) -> Result<u64, String> {
     }
 }
 
-fn addresses(file: &object::File, name: &str) -> Vec<u64> {
+pub(crate) fn addresses(file: &object::File, name: &str) -> Vec<u64> {
     file.symbols()
         .chain(file.dynamic_symbols())
         // Thread-local variables have offsets rather than addresses.
@@ -90,7 +90,7 @@ fn mappings_of(pid: u32, binary: &Path) -> Result<Vec<Mapping>, String> {
 // Returns the difference between where a program was loaded and the addresses
 // in its file, by comparing a mapping of its code with the segment it maps.
 // Only code is used, because a process can also map a file just to read it.
-fn load_bias(file: &object::File, mappings: &[Mapping]) -> Result<u64, &'static str> {
+pub(crate) fn load_bias(file: &object::File, mappings: &[Mapping]) -> Result<u64, &'static str> {
     let segments: Vec<(u64, u64, u64)> = file
         .segments()
         .filter(|s| s.permissions().executable())

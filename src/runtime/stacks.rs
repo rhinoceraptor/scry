@@ -543,7 +543,7 @@ fn read_identity(pid: u32) -> Option<u32> {
     parse_identity(&text)
 }
 
-fn parse_identity(stat: &str) -> Option<u32> {
+pub(crate) fn parse_identity(stat: &str) -> Option<u32> {
     // The command name is in parentheses and can contain spaces and
     // parentheses itself, so count the fields from the last `)`. The state is
     // field 3.

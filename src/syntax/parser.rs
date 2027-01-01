@@ -2963,7 +2963,7 @@ mod tests {
     mod props {
         use proptest::prelude::*;
 
-        use super::*;
+        use crate::fuzzing::check_script;
 
         // Generates scripts made of the language's own tokens in any order.
         // These get further into the parser than random text does.
@@ -3197,42 +3197,15 @@ mod tests {
             pieces.concat()
         }
 
-        // Checks that parsing, checking and compiling either works, or gives
-        // an error that can be shown and whose span is in the script. This
-        // runs on the stack that scry uses for scripts.
-        fn assert_sound(text: &str) -> Result<(), TestCaseError> {
-            crate::syntax::on_script_stack(|| assert_sound_here(text)).unwrap()
-        }
-
-        fn assert_sound_here(text: &str) -> Result<(), TestCaseError> {
-            use crate::codegen::lower::{DEFAULT_MAP_ENTRIES, Options, compile};
-            use crate::types::{check, target::FakeKernel};
-
-            let source = Source::new("-e", text).unwrap();
-            let result = parse(&source)
-                .and_then(|script| check(&source, &script, &FakeKernel { bpf_loop: true }))
-                .and_then(|checked| compile(&checked.script, &Options::new(DEFAULT_MAP_ENTRIES)));
-            if let Err(diagnostic) = result {
-                prop_assert!(diagnostic.span.start <= diagnostic.span.end);
-                prop_assert!(
-                    diagnostic.span.end as usize <= text.len(),
-                    "{:?}",
-                    diagnostic
-                );
-                diagnostic.render(&source);
-            }
-            Ok(())
-        }
-
         proptest! {
             #[test]
             fn parses_token_soup_or_says_why(text in token_soup()) {
-                assert_sound(&text)?;
+                check_script(&text, true);
             }
 
             #[test]
             fn parses_any_text_or_says_why(text in any::<String>()) {
-                assert_sound(&text)?;
+                check_script(&text, true);
             }
 
             // Damaged versions of valid scripts, which get the furthest into
@@ -3245,7 +3218,7 @@ mod tests {
             ) {
                 let text = mutate(&text, &mutations);
                 let start = std::time::Instant::now();
-                assert_sound(&text)?;
+                check_script(&text, true);
                 prop_assert!(
                     start.elapsed() < std::time::Duration::from_secs(5),
                     "took {:?}",

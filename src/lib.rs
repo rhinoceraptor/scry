@@ -8,6 +8,8 @@ pub mod doctor;
 pub mod elf;
 pub mod flamegraph;
 pub mod format;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 pub mod imports;
 pub mod input;
 pub mod instructions;

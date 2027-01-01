@@ -768,7 +768,7 @@ impl Btf {
 }
 
 /// Writes BTF for tests, with a handful of made-up kernel types.
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 pub mod builder {
     use super::TypeId;
 

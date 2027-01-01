@@ -28,7 +28,7 @@ pub const READY: &str = "scry-ready";
 /// Runs the binary from a memfd. The arguments are its size, the memfd flags,
 /// and a directory to fall back to or `-`. The script is passed in single
 /// quotes, so it must not contain `'` or `\`.
-const PYTHON: &str = r#"
+pub(crate) const PYTHON: &str = r#"
 import os, sys, tempfile
 size, flags, fallback = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 sys.stdout.write("scry-ready" + chr(10))
@@ -72,7 +72,7 @@ os.execv(path, ["scry", "agent", "--remove", path])
 
 /// Runs the binary from a file. The arguments are its size and the parent
 /// directory.
-const SH: &str = r#"
+pub(crate) const SH: &str = r#"
 set -e
 echo scry-ready
 d=$(mktemp -d "$2/scry.XXXXXX")

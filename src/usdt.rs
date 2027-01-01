@@ -88,7 +88,7 @@ pub fn read(file: &object::File, symbol: &dyn Fn(&str) -> Option<u64>) -> Vec<Pr
     parse_notes(notes, base_section, symbol)
 }
 
-fn parse_notes(
+pub(crate) fn parse_notes(
     mut data: &[u8],
     base_section: Option<u64>,
     symbol: &dyn Fn(&str) -> Option<u64>,

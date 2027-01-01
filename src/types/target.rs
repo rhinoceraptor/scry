@@ -469,7 +469,7 @@ fn traceable_functions() -> Option<&'static [TraceableFunction]> {
 // Parses the lines of `available_filter_functions`, which are `NAME`, or
 // `NAME [MODULE]` for the function of a module. Names that aren't plain
 // identifiers are skipped.
-fn parse_filter_functions(list: &str) -> Vec<TraceableFunction> {
+pub(crate) fn parse_filter_functions(list: &str) -> Vec<TraceableFunction> {
     list.lines()
         .filter_map(|line| {
             let (name, module) = match line.split_once(' ') {
@@ -619,10 +619,10 @@ pub fn is_tracefs_name(part: &str) -> bool {
 /// A target for tests on which every tracepoint exists and has the same
 /// arguments: `int a`, `unsigned char b`, `short c`, `char name[13]`,
 /// `const char *path` and `long big`.
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 pub struct EveryTracepoint;
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Target for EveryTracepoint {
     fn tracepoint(&self, _: &str, _: &str) -> Lookup {
         Lookup::Found(
@@ -648,13 +648,13 @@ impl Target for EveryTracepoint {
 
 /// BTF with a few kernel functions and structs, whose types are simplified
 /// versions of Linux's.
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 pub fn fake_btf() -> &'static crate::btf::Btf {
     static BTF: std::sync::OnceLock<crate::btf::Btf> = std::sync::OnceLock::new();
     BTF.get_or_init(build_fake_btf)
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 fn build_fake_btf() -> crate::btf::Btf {
     let mut b = crate::btf::builder::Builder::new();
     let int = b.int("int", 4, true);
@@ -834,12 +834,12 @@ fn build_fake_btf() -> crate::btf::Btf {
 
 /// Like [`EveryTracepoint`], but also with the kernel functions and structs
 /// from [`fake_btf`], and with `bpf_loop` if that is set.
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 pub struct FakeKernel {
     pub bpf_loop: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Target for FakeKernel {
     fn tracepoint(&self, category: &str, name: &str) -> Lookup {
         EveryTracepoint.tracepoint(category, name)

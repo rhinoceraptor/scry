@@ -87,7 +87,7 @@ impl Binaries {
 /// Returns the architecture that an ELF file is for. Fails if scry doesn't
 /// support it, or if the file is dynamically linked, because it would then need
 /// the same libraries on the host.
-fn static_arch(binary: &[u8]) -> Result<Arch> {
+pub(crate) fn static_arch(binary: &[u8]) -> Result<Arch> {
     let header = FileHeader64::<LittleEndian>::parse(binary).context("it isn't an ELF file")?;
     let machine = header.e_machine.get(LittleEndian);
     let arch = Arch::from_elf_machine(machine).with_context(|| {

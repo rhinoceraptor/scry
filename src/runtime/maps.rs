@@ -34,18 +34,34 @@ pub fn read_map(
     stacks: Option<StackNamer>,
     shown: &Shown,
 ) -> Result<Vec<MapEntry>> {
+    Ok(merge_entries(
+        compiled,
+        read_words(compiled, map)?,
+        stacks,
+        shown,
+    ))
+}
+
+// Decodes the entries of a map, as returned by `read_words`, and merges the
+// values of all CPUs.
+pub(crate) fn merge_entries(
+    compiled: &CompiledMap,
+    entries: Vec<(Vec<u8>, Vec<u64>)>,
+    stacks: Option<StackNamer>,
+    shown: &Shown,
+) -> Vec<MapEntry> {
     if compiled.is_raw() {
-        return Ok(read_words(compiled, map)?
+        return entries
             .into_iter()
             .map(|(key, words)| MapEntry {
                 key: decode_key(&compiled.key, &key, stacks, shown),
                 value: Aggregate::Value(raw_value(compiled, &words, shown)),
             })
-            .collect());
+            .collect();
     }
-    let raw = read_raw(compiled, map)?;
+    let raw = split_cpus(compiled, entries);
     if let MapValue::Tseries { interval, .. } = compiled.info.value {
-        return Ok(merge_tseries(compiled, &raw)
+        return merge_tseries(compiled, &raw)
             .into_iter()
             .map(|(key, values)| MapEntry {
                 key: decode_key(&compiled.key, &key, stacks, shown),
@@ -54,20 +70,19 @@ pub fn read_map(
                     points: series_points(compiled.info.value, interval, &values, shown),
                 },
             })
-            .collect());
+            .collect();
     }
     if compiled.has_buckets() {
-        return Ok(merge_hist(compiled, raw, stacks, shown));
+        return merge_hist(compiled, raw, stacks, shown);
     }
-    Ok(raw
-        .into_iter()
+    raw.into_iter()
         .filter_map(|(key, cpus)| {
             Some(MapEntry {
                 key: decode_key(&compiled.key, &key, stacks, shown),
                 value: merge(compiled.info.value, &cpus)?,
             })
         })
-        .collect())
+        .collect()
 }
 
 // Decodes a value from a map of strings or tuples. A string ends at its first
@@ -176,10 +191,14 @@ fn read_words(compiled: &CompiledMap, map: &Map) -> Result<Vec<(Vec<u8>, Vec<u64
 // Reads every key of a map with its values: one per CPU, or a single one for a
 // shared map.
 fn read_raw(compiled: &CompiledMap, map: &Map) -> Result<Raw> {
-    Ok(read_words(compiled, map)?
+    Ok(split_cpus(compiled, read_words(compiled, map)?))
+}
+
+fn split_cpus(compiled: &CompiledMap, entries: Vec<(Vec<u8>, Vec<u64>)>) -> Raw {
+    entries
         .into_iter()
         .map(|(key, words)| (key, by_cpu(compiled, &words)))
-        .collect())
+        .collect()
 }
 
 /// Reads the keys of a hash map, without their values. An array has no keys.

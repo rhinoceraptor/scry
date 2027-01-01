@@ -56,6 +56,7 @@ lto = "fat"
 codegen-units = 1
 opt-level = "s"
 
-# The Kani proofs are behind #[cfg(kani)], which `cargo kani` sets.
+# The Kani proofs are behind #[cfg(kani)], which `cargo kani` sets. `cargo fuzz`
+# sets `fuzzing`.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(fuzzing)"] }

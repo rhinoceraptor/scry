@@ -152,7 +152,7 @@ fn read_users() -> HashMap<u32, Vec<u8>> {
 
 // Parses lines of the form `name:password:uid:...`. If several lines have the
 // same ID, the first name is used, as in getpwuid.
-fn parse_passwd(text: &[u8]) -> HashMap<u32, Vec<u8>> {
+pub(crate) fn parse_passwd(text: &[u8]) -> HashMap<u32, Vec<u8>> {
     let mut users = HashMap::new();
     for line in text.split(|&b| b == b'\n') {
         let mut fields = line.split(|&b| b == b':');

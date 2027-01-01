@@ -369,11 +369,16 @@ const MAX_NOTES_SIZE: u64 = 64 << 10;
 pub fn read_build_id(path: &Path) -> Option<Vec<u8>> {
     use std::os::unix::fs::FileExt;
     let file = std::fs::File::open(path).ok()?;
-    let read = |offset: u64, len: u64| -> Option<Vec<u8>> {
+    find_build_id(|offset, len| {
         let mut buf = vec![0; usize::try_from(len).ok()?];
         file.read_exact_at(&mut buf, offset).ok()?;
         Some(buf)
-    };
+    })
+}
+
+// Finds the build ID of an ELF file. `read` returns the bytes at an offset in
+// the file, given the offset and how many.
+pub(crate) fn find_build_id(read: impl Fn(u64, u64) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     let header = read(0, 64)?;
     // ELFCLASS64 and ELFDATA2LSB, which apply to both of our architectures.
     if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 {
@@ -510,7 +515,7 @@ fn library_matches(library: &str, name: &[u8]) -> bool {
 /// name is `library.so` or `library.so.N...`, and uses the one with the
 /// longest name. Returns `None` if there isn't one or the cache has an unknown
 /// format.
-fn ld_cache_lookup(cache: &[u8], library: &str) -> Option<PathBuf> {
+pub(crate) fn ld_cache_lookup(cache: &[u8], library: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     // After a cache in the old format comes one in the new format, aligned to
     // 8 bytes.
