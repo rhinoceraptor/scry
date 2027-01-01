@@ -25,6 +25,8 @@
             # `just coverage`. The toolchain's llvm-tools-preview provides the
             # matching llvm-cov and llvm-profdata.
             cargo-llvm-cov
+            # `just fuzz`.
+            cargo-fuzz
             # The test VMs (`just vm-*`, `just itest`) and remote mode over SSH.
             lima
             qemu

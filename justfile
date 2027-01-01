@@ -46,6 +46,54 @@ kani *args:
     echo "no systemd user session: running Kani without a memory limit" >&2
     exec "${kani[@]}"
 
+# Runs the targets in fuzz/ (all of them, or those given) side by side, each
+# for FUZZ_SECONDS (60), for example `FUZZ_SECONDS=600 just fuzz script btf`.
+# New inputs are kept in fuzz/corpus, so the next run continues from there. An
+# input that fails is saved in fuzz/artifacts, and the log in fuzz/logs.
+#
+# cargo fuzz needs unstable compiler flags, which RUSTC_BOOTSTRAP allows with
+# our pinned toolchain. With a systemd user session, all of this runs in a
+# scope capped at FUZZ_MEMORY (8G).
+# Coverage-guided fuzzing
+fuzz *targets:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTC_BOOTSTRAP=1
+    targets=({{targets}})
+    if [ ${#targets[@]} = 0 ]; then
+        mapfile -t targets < <(cargo fuzz list)
+    fi
+    cargo fuzz build
+    SCRY_FUZZ_SEEDS="$PWD/fuzz/seeds" cargo test --quiet --lib writes_seeds
+    mkdir -p fuzz/logs
+    cap=()
+    if systemctl --user is-system-running --quiet 2>/dev/null || [ "$(systemctl --user is-system-running 2>/dev/null)" = degraded ]; then
+        cap=(systemd-run --user --scope --quiet -p MemoryMax="${FUZZ_MEMORY:-8G}" -p MemorySwapMax=0)
+    else
+        echo "no systemd user session: fuzzing without a memory limit for all targets together" >&2
+    fi
+    # At most 10 at once, and no more than half of the CPUs.
+    jobs=$(( $(nproc) / 2 ))
+    jobs=$(( jobs < 1 ? 1 : jobs > 10 ? 10 : jobs ))
+    printf '%s\n' "${targets[@]}" | "${cap[@]}" xargs -P "$jobs" -I{} just _fuzz-one {} "${FUZZ_SECONDS:-60}"
+
+_fuzz-one target seconds:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target={{target}}
+    mkdir -p "fuzz/corpus/$target" "fuzz/artifacts/$target"
+    options=(-max_total_time={{seconds}} -timeout=10 -rss_limit_mb=700 -artifact_prefix="fuzz/artifacts/$target/")
+    if [ -f "fuzz/$target.dict" ]; then options+=(-dict="fuzz/$target.dict"); fi
+    if "fuzz/target/$(uname -m)-unknown-linux-gnu/release/$target" \
+        "fuzz/corpus/$target" "fuzz/seeds/$target" "${options[@]}" > "fuzz/logs/$target" 2>&1; then
+        echo "$target: $(grep DONE "fuzz/logs/$target" | tr '\t' ' ')"
+    else
+        echo "$target FAILED (fuzz/logs/$target):"
+        grep -m1 -A1 -E 'panicked at|ERROR:' "fuzz/logs/$target" | cut -c1-300 || true
+        grep 'Test unit written' "fuzz/logs/$target" || true
+        exit 1
+    fi
+
 static:
     nix build .#static
 

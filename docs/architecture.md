@@ -51,6 +51,7 @@ Paths are relative to [src](../src/).
 | `flamegraph` | The `flamegraph` command's script, and the SVG it draws from folded stacks |
 | `session` | Runs one `Request` (run, check, probes, doctor) for both local runs and the agent |
 | `remote/` | `ssh` (command line, ControlMaster), `preflight`, `binaries` (which build of scry to send), `bootstrap` (memfd or temp file), `agent` (both ends of the link), `many` (several hosts at once) |
+| `fuzzing` | What the [fuzz targets](development.md#testing) check; only built for tests and `cargo fuzz` |
 | `imports` | Finds and reads the files a script imports |
 | `approval`, `runlog` | Plan hash for `--approved`; the local run log |
 | `probes`, `doctor` | The `probes` and `doctor` commands |

@@ -16,6 +16,7 @@ The dev shell has everything that the checks, VM tests and integration tests nee
 ```sh
 cargo build
 cargo test                  # must pass without root
+just fuzz                   # coverage-guided fuzzing, 60 seconds per target
 just coverage               # cargo test with coverage: summary and HTML report
 cargo clippy --all-targets -- -D warnings
 cargo fmt
@@ -73,6 +74,28 @@ when a separate connection is needed. Scry uses `%C`.
   - Script fuzzing (`syntax::parser` props): every input must parse, check and compile, or give a diagnostic inside the script, within 5 seconds. The inputs are random text, the tokens of the language in any order, and damaged copies of the examples and of generated scripts. The damage is to delete words, replace them, repeat them many times, or swap them for others of their kind.
   - The fuzzing tests run on `syntax::on_script_stack`, as scry does, which gives the checker enough stack for the deepest script that is allowed. A stack overflow aborts the test binary instead of failing a test. To find the script that caused one, write each case to a file before trying it.
   - To run more cases, use `PROPTEST_CASES=10000 cargo test props`. A failure saves its seed under `proptest-regressions/`. Commit that file with the fix, so that the case is tried first from then on.
+- Fuzzing looks for input that makes scry panic, hang, overflow its stack or print something unsafe. `src/fuzzing.rs` has one function per target, which takes any bytes and panics if scry handles them wrongly. Two things run these functions:
+  - `cargo test` runs them on damaged copies of valid input (`fuzzing::props`), so every change gets a quick check.
+  - `just fuzz` runs them under libFuzzer, which finds inputs that reach new code. It starts from the same valid input. `just fuzz script btf` runs only those targets, and `FUZZ_SECONDS=600` changes the time for each from 60 seconds.
+
+  | Target | Input |
+  |---|---|
+  | `script` | Scripts, which are checked and compiled |
+  | `replies` | Replies from an agent, printed in every format |
+  | `folded` | Folded stacks, drawn as a flame graph |
+  | `btf` | The kernel's types and a module's, and scripts that use them |
+  | `tracepoint` | The `format` file of a tracepoint, and scripts that read its fields |
+  | `proc_text` | `/proc/kallsyms`, `/proc/PID/maps`, `/etc/passwd` and similar lists |
+  | `elf_file` | ELF files: symbols, USDT notes, build IDs, instructions; and the linker's cache |
+  | `host_checks` | The answers of a remote host's preflight, and the command made from them |
+  | `bytecode` | Programs, for `codegen::validate` |
+  | `formats` | `printf` and `strftime` formats |
+  | `map_entries` | The keys and values of maps |
+
+  - To add a target, write its function in `src/fuzzing.rs`, list it with some valid input in `fuzzing/props.rs`, and add a file in `fuzz/fuzz_targets` and a `[[bin]]` in `fuzz/Cargo.toml`.
+  - A failing input is saved in `fuzz/artifacts/TARGET`. Run `RUSTC_BOOTSTRAP=1 cargo fuzz run TARGET FILE` to try it again, and `cargo fuzz tmin` in the same way to make it smaller. Add a unit test for the cause with the fix. The corpus, logs and artifacts aren't committed.
+  - `fuzz/` is a workspace of its own, because `libfuzzer-sys` compiles C++ (libFuzzer). It must never become a dependency of scry itself. Its `Cargo.lock` starts from a copy of ours, so that both test the same versions: after changing ours, copy it there and run `cargo fuzz build`.
+  - Nothing here runs what it compiles or loads it into the kernel, so it is safe on the host. Don't add a target that calls `session::execute` or `agent::serve`, which would trace the host.
 - Proofs use [Kani](https://model-checking.github.io/kani/). They are in a `proofs` module behind `#[cfg(kani)]`, and `just kani` runs them (only on x86_64). The flake packages Kani's release bundle with the toolchain that it pins. The proofs check every input up to a certain size, rather than samples. They show that instruction encoding puts each field in its place, and that `codegen::validate` never panics on one instruction or a function with one slot.
 
   `just kani` gives each proof 5 minutes. If there is a systemd user session, it also limits each to `KANI_MEMORY` (8G). Kani has no memory limit of its own, so a proof that grows too large would take all the memory. The cost of a proof grows steeply with the size of the input and with structures on the heap, so keep proofs small and pure:

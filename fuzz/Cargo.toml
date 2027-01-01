@@ -1,0 +1,94 @@
+# The coverage-guided fuzz targets, run with `just fuzz`. This is a workspace
+# of its own, so that libfuzzer-sys, which compiles C++, never becomes a
+# dependency of scry.
+[package]
+name = "scry-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+scrytrace = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "script"
+path = "fuzz_targets/script.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replies"
+path = "fuzz_targets/replies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "folded"
+path = "fuzz_targets/folded.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "btf"
+path = "fuzz_targets/btf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tracepoint"
+path = "fuzz_targets/tracepoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proc_text"
+path = "fuzz_targets/proc_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "elf_file"
+path = "fuzz_targets/elf_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host_checks"
+path = "fuzz_targets/host_checks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bytecode"
+path = "fuzz_targets/bytecode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "formats"
+path = "fuzz_targets/formats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "map_entries"
+path = "fuzz_targets/map_entries.rs"
+test = false
+doc = false
+bench = false
